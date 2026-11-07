@@ -110,6 +110,48 @@ LPM firmware (lpm0..4 all zero), and it locks the WLAN/BT combo chip's deep
 sleep; the SoC's own sleep is separately assertion-blocked. Nothing here is
 fixable by property fabrication — the values are honestly zero.
 
+### THIRD SESSION (2026-11-07, continued decode): the LPM/LPEM theory RETIRED
+
+Deeper decode of the remaining gates overturned the v1+v2 story. Three findings:
+
+1. **`Platform supports LPEM: 0` is a DEVICE-TREE key — and stock n104ap does
+   not have it** [V]: `ApplePPMCPMSSystemCapabilityMonitor::initWithParent`
+   (AppleT8030PPM slice, sub_FFFFFFF00938B2D8) reads DT key
+   `cpms-use-lpem-data` from its provider, logs "Platform supports LPEM: %d"
+   and publishes `UseLpemData`; the LPEM data banks come from DT `kLPEMDict`.
+   The stock `devicetree.n104ap.stock.bin` contains **zero** occurrences of
+   `cpms-use-lpem-data`, `kLPEMDict`, `LPEMData`, `info-has_lpem`,
+   `pmu-lpem-rev`, `pmu-enable-ulpm`. Conclusion: the whole LPEM apparatus is
+   per-board optional and dormant on stock iPhone 11 — `FWOK=0` and
+   `LPEM: 0` are STOCK-NORMAL values for this board, not a Liter8 regression,
+   and there is nothing honest to inject (the LPEMData banks do not exist
+   either). Stock iPhone 11 deep-sleeps fine with the same zeros.
+2. **No active sleep-prevention assertions** [V]: `DriverPMAssertionsDetailed`
+   on the live boot holds exactly three entries —
+   `com.apple.pci.hostBridge.preventSleep` (Assertions=1, **Level 0** =
+   released), `com.apple.acipc.bb.preventSleep` (Assertions=1, **Level 0**),
+   `en0` (Assertions=256, Level 255). `WakeOnMagicPacket` exists in the
+   kernelcache; en0's bit 256 is the WoL capability flag, normal for an active
+   WiFi interface, not a sleep blocker. The aggregate
+   `DriverPMAssertions = 256` seen earlier is en0's mask, not a block.
+3. **The en0/AMFM deep-sleep-locked state may still be real on the combo chip**
+   [I] — but with the LPEM chain stock-normal, it cannot explain a
+   stock-vs-tethered deep-sleep difference by itself.
+
+**Where the arc stands:** every mechanism hypothesis for "deep sleep blocked"
+has been retired with evidence. What remains genuinely unexplained is the
+SYMPTOM itself: the warm device / battery drain / load 129-442 at ~0% CPU
+observed on our boots. Candidate explanations now open (all unproven):
+(a) the load average is miscomputed on the patched kernel (accounting side
+effect of our patch set — 442 with 0% CPU run-queue is not physically normal),
+(b) a stubbed path (SEP/AppleKeyStore stubs) busy-polls somewhere below the
+process accounting, (c) deep sleep actually works and the symptom is
+misattributed. The next session's concrete step is a DIRECT measurement, not
+another decode: read the sleep counters (IOPMrootDomain sleep statistics /
+`kern.sleeptime`/`kern.waketime` sysctls), let the device idle 30+ min, read
+again, and correlate with battery level (AppleSmartBattery) — that decides
+between (a)/(b)/(c) with data instead of another property chase.
+
 ### Consequence for the fix [V + I]
 
 1. Static DT injection of `IOPMUBootLPMFWOK` is structurally impossible AND
