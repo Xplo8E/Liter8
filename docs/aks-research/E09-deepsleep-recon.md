@@ -79,6 +79,37 @@ likely; the RTC variant is a different class]. Either way the deeper fact stands
 **the LPM firmware images (lpm0..lpm4) were never loaded/validated on the PMU
 coprocessor — `Platform supports LPEM: 0` confirms the platform-wide verdict.**
 
+### Runtime probe (2026-11-07, boot after decode — tethered boot, SSH + ioreg)
+
+Full `ioreg` dump taken ~2 min after boot (SSH up 0:01, **load average 442** — the
+deep-sleep-blocked signature again). Three corrections/settlements:
+
+1. **The properties ARE published on this boot** [V]: primary
+   `AppleDialogSPMIPMU` (id 0x100000410, `IOPMUPrimary=1`) carries
+   `IOPMUBootLPMFWOK = 0`, `IOPMUBootLPMCtrl = {lpm0..lpm4=0, imgIdx=0,
+   imgIdxFindMy=0}`, `IOPMUBootStage = 48`, `IOPMUBootLPMFWSCC = 0`,
+   `IOPMUBootLPMState = 0`, `IOPMUBootUPOState = 0`. The v1-capture
+   "property not found" lines were a race (OLYHAL queried at t≈44-103s before
+   publication) or a one-off write failure — publication works normally, and it
+   honestly publishes 0.
+2. **OLYHAL is the WLAN chip HAL, not the display HAL** [V — v1 attribution
+   corrected]: its registry entry matches `IONameMatched = "wlan"`, vendor
+   Murata, module `GODF`/`moana` (the WiFi/BT combo chip). `deviceCheckLPEM`
+   therefore gates the COMBO CHIP's low-power path, and
+   `AppleMultiFunctionManager` (`IONameMatched = "amfm"`, valid_clients =
+   AppleBCMWLANPortInterfacePCIe / AppleOLYHALPortInterfacePCIe*) locks the
+   combo chip's deep sleep. (n104ap is an LCD phone; the v1 "OLED display/AOD"
+   story was implausible all along.)
+3. **The platform-level block is real and separate** [V]: IOPMrootDomain has
+   `IOSleepSupported = Yes` but `DriverPMAssertions = 256` (incl.
+   `com.apple.pci.hostBridge.preventSleep`) and `IOPMSystemSleepType = 7`; plus
+   `Platform supports LPEM: 0` from ApplePPM::initLocal in the serial capture.
+
+Net: the FWOK=0 verdict comes from the PMU coprocessor genuinely not loading its
+LPM firmware (lpm0..4 all zero), and it locks the WLAN/BT combo chip's deep
+sleep; the SoC's own sleep is separately assertion-blocked. Nothing here is
+fixable by property fabrication — the values are honestly zero.
+
 ### Consequence for the fix [V + I]
 
 1. Static DT injection of `IOPMUBootLPMFWOK` is structurally impossible AND
