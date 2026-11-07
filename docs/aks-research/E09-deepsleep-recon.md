@@ -4,6 +4,104 @@ Date: 2026-11-07. Branch: research/e07-passcode-gate (analysis session; no devic
 Related: issue #16 on GitHub (delayed black-screen freeze, d421ap — SEP-update timer, separate failure).
 Evidence tags: [V] measured/decoded, [I] inference, [R] runtime-pending.
 
+## DECODE RESULT (2026-11-07, second session — the gate decode is DONE)
+
+**Verdict: the DT-injection fix is REFUTED, and the blocker is real LPM-firmware
+absence, not a missing property.** The property is not injected by iBoot at all —
+E09 v1's premise was wrong. Artifacts: `research/aks-e09/` (rebuilt kext slices +
+`slices.json`), kernels loaded via ida-mcp headless workers.
+
+### What the property actually is [V]
+
+- `IOPMUBootLPMFWOK` is a **runtime IORegistry property published by the
+  AppleDialogSPMIPMU driver** (`AppleDialogSPMIPMU.cpp`), not a device-tree entry:
+  - `setLPMFWOK` (SPMIPMU slice sub_FFFFFFF0091E9AEC): reads a 4-byte PMU register
+    at `(u16)driver+162 + 4` over SPMI (IOService vtable read/write +1440/+1448),
+    clears/sets bit 1 by the FWOK argument, writes it back, logs
+    `PMU-LPM: FWOK=%d FLAGS=0x%x`, then publishes the property via setProperty on
+    the service. On any register-write failure it returns early and **publishes
+    nothing and logs nothing** (the silent no-publish path).
+  - Only caller: the `setProperties` override (`AppleDialogSPMIPMU.cpp:1460`,
+    sub_FFFFFFF0091E890C), i.e. the property lands only when a boot dictionary is
+    pushed into the driver's IOService::setProperties. Gate before the LPM block:
+    `(u16)driver+164 != 0 && lpemRev == 1`; `pmu-lpem-rev` boot-arg/EDT defaults to
+    1 when absent. The same handler applies `lpm0..lpm4`/`imgIdx`/`imgIdxFindMy`
+    via setLPMCTRL (sub_FFFFFFF0091E9944 → publishes `IOPMUBootLPMCtrl` as an
+    **OSDictionary**).
+  - `AppleDialogSPMIPMU::start` (sub_FFFFFFF0091E4130) creates the internal LPEM
+    control dictionary seeded with zeros, reads EDT `info-has_lpem`,
+    `info-has_slpsmc`, `info-has_sysrst`, `info-has_mcurst`, publishes
+    `IOPMUPrimary` for the primary instance.
+- Reader, `AppleOLYHAL::deviceCheckLPEM` (OLYHAL slice sub_FFFFFFF008F8ED88):
+  copyPrimaryPMU (sub_FFFFFFF008F8EBF0) = IOService matching class
+  **AppleDialogSPMIPMU** filtered on the runtime-published `IOPMUPrimary`
+  property → requires `IOPMUBootLPMFWOK != 0` (OSNumber) AND `IOPMUBootLPMCtrl`
+  (OSDictionary) with any of `lpm1`/`lpm2`/`lpm3` nonzero. Any miss → the exact
+  serial-log lines from v1. The deep-sleep interlock string
+  `deepSleepLocked: port is not marked on` belongs to
+  **com.apple.driver.AppleMultiFunctionManager** (the "AMFM" in the log).
+- `lpem-workaround` = an OLYHAL check reading that key from its provider's
+  property table (sub_FFFFFFF008F8A660); its consumer path is orphaned in IDA
+  analysis — semantics UNDECODED, do not use blind.
+- PMU firmware side: ApplePMPFirmware loads the PMP coprocessor via RTBuddy
+  (`firmware-name`, reads IODeviceTree:/chosen and /arm-io/pmgr, pmp-* boot args);
+  iBoot carries the `ApplePMUFirmware-26.40.1.Zc0b.debug` version string and our
+  boot set ships PMP.img4.
+
+### Why iBoot was never the setter [V]
+
+`iBoot.24B119.raw` (md5 6aa31c3bb7f16915db4c1c2183927837, from the last-built
+Ramdisk set) contains **zero** IOPMU/LPMFWOK strings — only the PMU firmware
+version banner. There is no iBoot LPM-validation path to decode; the v1 gate
+question "does iBoot's validation run and fail, or get skipped" is moot.
+
+### Runtime state on our boot [V] (Serialis capture 2026-11-06_12-31-29, mined 2026-11-07)
+
+```
+AppleDialogSPMIPMU::start: Primary PMU detected       ← driver started, primary exists
+PMU-LPM: lpms=0x0 lpmi=0x0 lpmi2=0x0                  ← setLPMCTRL ran, ALL-ZERO input
+PMU-LPM: FWOK=0 FLAGS=0x0                             ← setLPMFWOK ran, LPM FW NOT OK
+PMU-LPM: Log data is NOT valid. 0x0 0x0
+PMU-LPM: LPMS cleared
+Platform supports LPEM: 0                             ← ApplePPM::initLocal + AppleBTM::start
+PMP started / RTBuddy(PMP): start (Oct 13 2026...)    ← PMP coprocessor ALIVE
+AppleDialogSPMIPMURTC started!/tick read!/ending!
+AppleOLYHALPlatformFunctionEmbeddedAMFM::deviceCheckLPEM:
+    IOPMUBootLPMFWOK property not found               ← ×4, at t≈44s/56s/84s/103s
+```
+
+Reading: the boot dictionary DOES arrive and the driver DOES process it — but the
+PMU's LPM firmware state is all zeros (FWOK=0). And since OLYHAL says the property
+is *not found* rather than found-with-0, the FWOK publication itself never landed:
+either the FWOK register write failed (silent early return) [I], or publication
+targeted a different service instance than copyPrimaryPMU selected [I — less
+likely; the RTC variant is a different class]. Either way the deeper fact stands:
+**the LPM firmware images (lpm0..lpm4) were never loaded/validated on the PMU
+coprocessor — `Platform supports LPEM: 0` confirms the platform-wide verdict.**
+
+### Consequence for the fix [V + I]
+
+1. Static DT injection of `IOPMUBootLPMFWOK` is structurally impossible AND
+   dishonest: the lookup targets the runtime AppleDialogSPMIPMU service (picked by
+   runtime `IOPMUPrimary`), not a DT node; the `IOPMUBootLPMCtrl` requirement is an
+   OSDictionary with nonzero lpm1/2/3, unrepresentable as a flat DT property.
+2. Even if a runtime helper forced the properties (root helper through the
+   driver's own setProperties override — the Apple-designed surface), it would
+   claim FWOK=1 against a PMU whose LPM firmware never loaded → OLYHAL would
+   drive display LPM transitions the coprocessor cannot service → the
+   black-screen-during-sleep risk E09 v1 predicted. Do NOT fabricate.
+3. Honest remaining paths, in order of cost:
+   - Decode why the LPM images are zero: where setProperties' boot dictionary
+     originates (ApplePMP/ApplePMPFirmware push chain, `_readBootKey` boot keys on
+     the seaship PMU), and what gates `Platform supports LPEM: 0` in ApplePPM.
+   - `has-lpem-fw-scc` / `IOPMUBootLPMFWSCC` and `seaship-su-boot`,
+     `IOPMUBootReasonLPMSU`, `_resetLpemInRestoreMode` are the neighboring
+     surfaces if the LPM-firmware load path is pursued.
+   - Or accept deep sleep as a known limitation of the tethered boot (documented;
+     matches the load-15-43-at-0%-CPU observation being chronic, not fatal).
+
+---
+
 ## Symptom
 
 The device does not reach deep sleep on the SEP-less Liter8 boot (Vinay: "deep sleep
