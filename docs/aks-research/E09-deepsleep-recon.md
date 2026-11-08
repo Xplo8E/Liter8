@@ -152,6 +152,51 @@ another decode: read the sleep counters (IOPMrootDomain sleep statistics /
 again, and correlate with battery level (AppleSmartBattery) — that decides
 between (a)/(b)/(c) with data instead of another property chase.
 
+### FOURTH SESSION (2026-11-07/08, measurement): the symptom re-scoped — WEDGE ON UNTETHERED SLEEP ENTRY
+
+Direct measurement battery over live boots (force_sleep probe at
+`research/aks-e09/forcesleep/`):
+
+1. **(a) loadavg = boot-time accounting artifact, SOLVED** [V]: fresh boot
+   reads 243 (1-min), decaying exponentially through 138/52/27 → steady ~3-7
+   with every process at 0.0% CPU. `ps aux` shows zero userspace CPU. The
+   historical "load 129-295/442" observations were the decay tail of a giant
+   accounting impulse taken at boot — a miscomputed signal, not physical load.
+2. **(b) stubbed-path busy-poll = CLEARED** [V]: `AppleSmartBattery`
+   `InstantAmperage -81 mA` (near idle), `PowerTelemetryData SystemLoad
+   ~1.7 W` (screen-state dependent), no thermal pressure. A busy-polling
+   kernel path would not look like this. (Fuel gauge garbage at boot —
+   `InstantAmperage -5440 mA` at boot+1min — normalizes after boot.)
+3. **(c) THE REAL SYMPTOM: the device WEDGES on untethered sleep entry** [V
+   from the overnight incident + PMU state]:
+   - 2h locked/untouched USB-attached → `kern.sleeptime = 0` (never
+     attempts sleep on-cable; USB host connection suppresses it, not the
+     polling — re-verified with zero polling during the window).
+   - Unplugged 00:27 + locked → by morning the device was dead, back in
+     pwnDFU. Evidence says WEDGE not PANIC: PMU `IOPMUBootErrorPanicCount=0`,
+     DumpPanic harvested no panic log (breadcrumb + finishedThisBoot +
+     finishedPMUFaultHandling only), and the PMU fault record
+     `("rst","dbg_rst,reset_in_2","timeout,dblclick_timeout")` matches the
+     morning button-reset, not a kernel panic. The device hung mid sleep
+     transition, sat frozen overnight, and the button holds forced the PMU
+     reset. "Deep sleep issues" = the phone freezes when left alone.
+4. **Forced-sleep probe blocked by AMFI** [V]: `force_sleep` (dlsym'd
+   IOPMLib → IOPMFindPowerManagement returns no port; then
+   IOServiceOpen on IOPMrootDomain) fails `IOServiceOpen → 0xe00002e2
+   (kIOReturnNotPermitted)` — the AMFI user-client entitlement gate.
+   Kernel decode: `RootDomainUserClient::externalMethod` (selector 2 = the
+   sleep command, routed via the handler whose log string is "IOPMRootDomain
+   SleepSystem unserialization failure", root/local clients allowed);
+   `RootDomainUserClient::start` sets `IOUserClientEntitlements` from
+   `qword_FFFFFFF00AD99BE0` (chained-fixup slot, unreadable statically).
+   The selector-2 route is validated — only the open gate blocks it.
+
+**Next step (agreed direction): one boot-artifact kernel patch to bypass the
+RootDomainUserClient open gate, then force the sleep attempt with the serial
+capture attached** — that is the only way to observe the wedge point live
+(the death only happens untethered; serial needs the cable). Panic-vs-wedge
+is already decided (wedge); the patch buys the actual hang site in the trace.
+
 ### Consequence for the fix [V + I]
 
 1. Static DT injection of `IOPMUBootLPMFWOK` is structurally impossible AND
