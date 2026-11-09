@@ -1,5 +1,22 @@
 # E09 — Deep-Sleep Blocked: Display LPM Firmware Path (SEP-less)
 
+> **PARKED (2026-11-09).** Four sessions, four commits (d538f60 → 56596f9).
+> Final state: the v1 "display LPM firmware blocks deep sleep" theory is
+> RETIRED — `IOPMUBootLPMFWOK=0` and `Platform supports LPEM: 0` are
+> stock-normal for n104ap (LPEM DT keys absent from stock DT; OLYHAL is the
+> WLAN chip HAL, not display). loadavg mystery SOLVED (boot accounting
+> impulse, not physical load). The REAL symptom: **the device WEDGES on
+> untethered sleep entry** (hangs mid-transition, no panic: PMU
+> PanicCount=0, no harvested panic log; button holds do the PMU reset).
+> USB-attached boots never attempt sleep (verified clean, 2h). Death is
+> only reproducible untethered; serial needs the cable. **Next step when
+> resumed: boot-artifact kernel patch to bypass the AMFI
+> kIOReturnNotPermitted gate on IOServiceOpen(IOPMrootDomain), then run
+> `/var/root/force_sleep` (probe built, selector 2 = sleep command,
+> decoded) with a Serialis capture attached to catch the wedge site live.**
+> Artifacts: `research/aks-e09/` (kext slices + forcesleep probe), serial
+> captures 2026-11-06_12-31-29 and 2026-11-08_08-36-57.
+
 Date: 2026-11-07. Branch: research/e07-passcode-gate (analysis session; no device changes).
 Related: issue #16 on GitHub (delayed black-screen freeze, d421ap — SEP-update timer, separate failure).
 Evidence tags: [V] measured/decoded, [I] inference, [R] runtime-pending.
