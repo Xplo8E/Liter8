@@ -19,13 +19,17 @@ SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 # Self-test on the host first: the scope guards (real answer, procname,
 # subsystem, marker ownership and modes). The sandbox marker path and the
 # fake os_variant flag let the unprivileged test exercise the flip path.
+# The sandbox is a fresh mktemp directory, not a fixed shared path: on a
+# multi-user host a pre-created /tmp/l8td-sandbox with a symlinked marker
+# would have the test's put_marker() truncate the symlink target, and
+# fetch_payloads builds this by default.
 if command -v clang >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then
+    SANDBOX=$(mktemp -d "${TMPDIR:-/tmp}/l8td-sandbox.XXXXXX")
+    trap 'rm -rf "$SANDBOX" .l8trustd-test' EXIT
     xcrun clang -DLITER8_TRUSTD_TEST \
-        -DLITER8_TRUSTD_MARKER="\"/tmp/l8td-sandbox/marker\"" \
+        -DLITER8_TRUSTD_MARKER="\"$SANDBOX/marker\"" \
         l8trustd.m -o .l8trustd-test
-    mkdir -p /tmp/l8td-sandbox
     ./.l8trustd-test
-    rm -f .l8trustd-test /tmp/l8td-sandbox/marker
 fi
 
 xcrun clang -isysroot "$SDK" -arch arm64 -arch arm64e \

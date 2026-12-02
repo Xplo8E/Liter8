@@ -943,12 +943,38 @@ patch_trustd_for_truststore() {
     T_STAGED=$T_DEVICE.liter8-new
     T_WANT=$(shasum -a 256 "$T_PATCHED" | awk '{print $1}')
     put "$T_PATCHED" "$T_STAGED"
+    # The backup must exist, complete, before the active binary is replaced.
+    # A partway cp (the System volume ran out of space mid-copy, say) leaves
+    # a truncated .orig that every later provision unconditionally treats as
+    # the pristine: re-provisioning would patch from garbage and the rollback
+    # would be garbage too. The backup is staged to .orig.part and verified
+    # against the live binary by hash on the HOST - the ramdisk is not
+    # trusted to carry a hashing tool, and two empty strings compare equal -
+    # and only a verified backup is published as .orig. The swap itself runs
+    # as a separate transaction that requires .orig to exist first; a
+    # failure anywhere leaves the staged patch inert next to the untouched
+    # daemon and a harmless .orig.part the next run overwrites.
+    if [ -z "$(sh_dev "[ -f '$T_DEVICE.orig' ] && echo present" | tr -d '\r')" ]; then
+        must_dev "cp '$T_DEVICE' '$T_DEVICE.orig.part' || exit 1" \
+            "could not stage the trustd backup"
+        sh_dev "/bin/cat '$T_DEVICE'" > "$T_DIR/trustd.live.readback" \
+            || die "could not read the live trustd for the backup check"
+        sh_dev "/bin/cat '$T_DEVICE.orig.part'" > "$T_DIR/trustd.orig.readback" \
+            || die "could not read back the staged trustd backup"
+        T_LIVE_WANT=$(shasum -a 256 "$T_DIR/trustd.live.readback" | awk '{print $1}')
+        T_BACKUP_GOT=$(shasum -a 256 "$T_DIR/trustd.orig.readback" | awk '{print $1}')
+        [ "$T_BACKUP_GOT" = "$T_LIVE_WANT" ] \
+            || die "trustd backup does not match the live binary ($T_BACKUP_GOT vs $T_LIVE_WANT); nothing was replaced"
+        must_dev "mv '$T_DEVICE.orig.part' '$T_DEVICE.orig' || exit 1" \
+            "could not publish the verified trustd backup"
+        ok "trustd backup created and verified ($T_LIVE_WANT)"
+    fi
     must_dev "
-[ -f '$T_DEVICE.orig' ] || cp '$T_DEVICE' '$T_DEVICE.orig'
+[ -f '$T_DEVICE.orig' ] || exit 1
 chmod 0755 '$T_STAGED'
 mv -f '$T_STAGED' '$T_DEVICE'
 echo DONE_OK
-" "could not activate patched trustd"
+" "could not activate patched trustd (no verified backup in place; the original was left alone)"
     sh_dev "/bin/cat '$T_DEVICE'" > "$T_DIR/trustd.readback" \
         || die "could not read back trustd"
     T_GOT=$(shasum -a 256 "$T_DIR/trustd.readback" | awk '{print $1}')
