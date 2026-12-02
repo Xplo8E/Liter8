@@ -125,26 +125,72 @@ static void l8_acm_load_master_once(void) {
                      LITER8_ACM_MASTER, got);
         return;
     }
-    /* Create it: exclusive, private, filled from the system RNG. A racing
-     * process loses the O_EXCL race and falls through to a fresh read. */
-    fd = open(LITER8_ACM_MASTER, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    /* Create it: exclusive, private, filled from the system RNG, and
+     * published by rename so the path never exists half-written. The write
+     * goes to <master>.new; a racing creator loses the O_EXCL race on that
+     * temp path and then waits briefly for the winner's rename to land
+     * rather than giving up - this whole function runs under pthread_once,
+     * so "come back later" would permanently disable software crypto in
+     * this process. */
+    const char *temp = LITER8_ACM_MASTER ".new";
+    fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd >= 0) {
-        if (l8_acm_read_random(gMasterKey) &&
-            write(fd, gMasterKey, L8_ACM_MASTER_LEN) == L8_ACM_MASTER_LEN) {
+        BOOL ok = l8_acm_read_random(gMasterKey);
+        if (ok) {
+            size_t put = 0;
+            while (put < L8_ACM_MASTER_LEN) {
+                ssize_t n = write(fd, gMasterKey + put, L8_ACM_MASTER_LEN - put);
+                if (n <= 0) { ok = NO; break; }
+                put += (size_t)n;
+            }
+        }
+        if (ok) fsync(fd);
+        close(fd);
+        if (ok && rename(temp, LITER8_ACM_MASTER) == 0) {
             gMasterLoaded = YES;
             os_log_error(OS_LOG_DEFAULT, "l8acm: created master key %{public}s",
                          LITER8_ACM_MASTER);
-        } else {
-            memset(gMasterKey, 0, sizeof gMasterKey);
+            return;
         }
-        close(fd);
+        unlink(temp);
+        if (!ok) {
+            memset(gMasterKey, 0, sizeof gMasterKey);
+            os_log_error(OS_LOG_DEFAULT,
+                         "l8acm: could not write %{public}s, forwarding to ACM", temp);
+            return;
+        }
+        /* The rename failed (a concurrent creator won the publish); fall
+         * through to the retry read below, which picks up their key. */
+        memset(gMasterKey, 0, sizeof gMasterKey);
+    } else if (errno != EEXIST) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "l8acm: cannot read or create %{public}s (%{public}i), forwarding to ACM",
+                     LITER8_ACM_MASTER, errno);
         return;
     }
-    /* Neither readable nor creatable: sandbox or permissions. Say so once
-     * and let every call forward to the original. */
+    /* Lost the creation race: the winner is between open() and rename().
+     * Bounded wait for the published file, then a fresh full read. */
+    for (int attempt = 0; attempt < 100; attempt++) {
+        fd = open(LITER8_ACM_MASTER, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t got = 0;
+            while (got < L8_ACM_MASTER_LEN) {
+                ssize_t n = read(fd, gMasterKey + got, (size_t)(L8_ACM_MASTER_LEN - got));
+                if (n <= 0) break;
+                got += n;
+            }
+            close(fd);
+            if (got == L8_ACM_MASTER_LEN) {
+                gMasterLoaded = YES;
+                return;
+            }
+        }
+        usleep(10000); /* 10 ms; the publish is microseconds away */
+    }
+    memset(gMasterKey, 0, sizeof gMasterKey);
     os_log_error(OS_LOG_DEFAULT,
-                 "l8acm: cannot read or create %{public}s (%{public}i), forwarding to ACM",
-                 LITER8_ACM_MASTER, errno);
+                 "l8acm: %{public}s never appeared after the creation race, forwarding to ACM",
+                 LITER8_ACM_MASTER);
 }
 
 static BOOL l8_acm_load_master(void) {

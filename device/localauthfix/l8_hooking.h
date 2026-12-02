@@ -83,7 +83,14 @@ static inline void l8_encoding_letters(const char *encoding, char *out, size_t s
  * the method alone and says so: forwarding through a guessed cast corrupts
  * arguments or kills the host process, and the marker does not prevent it
  * because the swizzle happens either way. For class methods pass the result
- * of class_getClassMethod (the metaclass-owned Method). */
+ * of class_getClassMethod (the metaclass-owned Method).
+ *
+ * Idempotent by design: some install paths deliberately run per image-load
+ * pass so classes that appear late still get hooked (l8_dto_install and the
+ * ratchet probes). A second pass over an already-hooked method must not save
+ * the replacement as its own original - that turns every forwarding call into
+ * unbounded recursion, marker or no marker. The already-swapped method is
+ * recognised by its implementation and left exactly as it is. */
 static inline BOOL l8_swap_any(Method method, const char *name, unsigned arguments,
                                const char *const *candidates, unsigned candidate_count,
                                IMP replacement, IMP *original) {
@@ -92,7 +99,9 @@ static inline BOOL l8_swap_any(Method method, const char *name, unsigned argumen
     l8_encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
     for (unsigned i = 0; i < candidate_count; i++) {
         if (strcmp(letters, candidates[i]) != 0) continue;
-        *original = method_getImplementation(method);
+        IMP current = method_getImplementation(method);
+        if (current == replacement) return YES;
+        *original = current;
         method_setImplementation(method, replacement);
         return YES;
     }

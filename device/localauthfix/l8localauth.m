@@ -641,8 +641,11 @@ static void l8_ratchet_install(void) {
             char letters[160];
             l8_encoding_letters(method_getTypeEncoding(m), letters, sizeof letters);
             if (strncmp(letters, "@@:^", 4) == 0) {
-                gOriginalACMRequirement = method_getImplementation(m);
-                method_setImplementation(m, (IMP)l8_acm_requirement);
+                IMP current = method_getImplementation(m);
+                if (current != (IMP)l8_acm_requirement) {
+                    gOriginalACMRequirement = current;
+                    method_setImplementation(m, (IMP)l8_acm_requirement);
+                }
                 hooked |= 1 << 0;
             } else {
                 os_log_error(OS_LOG_DEFAULT,
@@ -700,8 +703,11 @@ static void l8_ratchet_install(void) {
             char armLetters[160];
             l8_encoding_letters(method_getTypeEncoding(arm), armLetters, sizeof armLetters);
             if (strncmp(armLetters, "v@:@@@", 6) == 0) {
-                gOriginalDTOArmRequest = method_getImplementation(arm);
-                method_setImplementation(arm, (IMP)l8_dto_armRequest);
+                IMP current = method_getImplementation(arm);
+                if (current != (IMP)l8_dto_armRequest) {
+                    gOriginalDTOArmRequest = current;
+                    method_setImplementation(arm, (IMP)l8_dto_armRequest);
+                }
                 hooked |= 1 << 6;
             } else {
                 os_log_error(OS_LOG_DEFAULT,
@@ -765,7 +771,9 @@ static BOOL swap(Class cls, const char *name, unsigned arguments, const char *ty
                      "not hooked", name, letters, types);
         return NO;
     }
-    *original = method_getImplementation(method);
+    IMP current = method_getImplementation(method);
+    if (current == replacement) return YES;
+    *original = current;
     method_setImplementation(method, replacement);
     return YES;
 }
@@ -783,7 +791,9 @@ static BOOL swap_any(Class cls, const char *name, unsigned arguments,
     encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
     for (unsigned i = 0; i < candidate_count; i++) {
         if (strcmp(letters, candidates[i]) != 0) continue;
-        *original = method_getImplementation(method);
+        IMP current = method_getImplementation(method);
+        if (current == replacement) return YES;
+        *original = current;
         method_setImplementation(method, replacement);
         return YES;
     }
@@ -1007,6 +1017,16 @@ static void install(void) {
 
 static const NSInteger kL8UserCancel = -2;
 
+/* The idempotence regression pair: the true original answers YES, the hook
+ * forwards to whatever the test installed as the original. If a second swap
+ * pass overwrote the saved original with the hook itself, the forward would
+ * recurse instead of answering. */
+static IMP gL8SwapTestForwardOriginal;
+static BOOL l8_swap_test_forward(id self, SEL _cmd) { return YES; }
+static BOOL l8_swap_test_hook(id self, SEL _cmd) {
+    return ((BOOL (*)(id, SEL))gL8SwapTestForwardOriginal)(self, _cmd);
+}
+
 int main(void) {
     @autoreleasepool {
         // The spelled-out values must equal the framework's.
@@ -1098,8 +1118,51 @@ int main(void) {
             gateError = nil;
             (void)((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
                 instance, gate, 501u, &gateError);
+            /* Second install pass over the live gate: the DTO/MC machinery
+             * runs per image-load pass, so a double install is reachable in
+             * production. The original pointer must survive it byte for byte,
+             * or the next forwarding call recurses through the replacement
+             * forever - marker or no marker. */
+            PasscodeSetIMP gateSaved = (gateMask & 1u) ? gOriginalUserHelperPasscodeSet
+                                                       : gOriginalHelperPasscodeSet;
+            install_if_ready();
+            PasscodeSetIMP gateAfter = (gateMask & 1u) ? gOriginalUserHelperPasscodeSet
+                                                       : gOriginalHelperPasscodeSet;
+            if (gateAfter != gateSaved) return 16;
+            gateError = nil;
+            (void)((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
+                instance, gate, 501u, &gateError);
         } else {
             printf("note: passcode gate classes absent on this host; gate test skipped\n");
+        }
+
+        /* The central idempotence guard, independent of which framework
+         * classes the host happens to carry: a synthetic class, two install
+         * passes over the same method, and the saved original must still be
+         * the true one after both. The pre-fix swap saved the replacement as
+         * its own original on the second pass, arming unbounded recursion. */
+        {
+            Class synthetic = objc_allocateClassPair([NSObject class], "L8SwapTestIdemp", 0);
+            class_addMethod(synthetic, sel_registerName("hasPasscode"),
+                            (IMP)l8_swap_test_forward, "B@:");
+            objc_registerClassPair(synthetic);
+            Method probe = class_getInstanceMethod(synthetic, sel_registerName("hasPasscode"));
+            IMP saved = NULL;
+            if (!l8_swap_any(probe, "L8SwapTestIdemp hasPasscode", 2,
+                             kHasPasscodeEncodings, 2, (IMP)l8_swap_test_hook, &saved))
+                return 24;
+            if (saved != (IMP)l8_swap_test_forward) return 25;
+            gL8SwapTestForwardOriginal = saved;
+            if (!l8_swap_any(probe, "L8SwapTestIdemp hasPasscode", 2,
+                             kHasPasscodeEncodings, 2, (IMP)l8_swap_test_hook, &saved))
+                return 26;
+            if (saved != (IMP)l8_swap_test_forward) return 27;
+            /* The hook must actually run and forward to the true original,
+             * which answers YES. */
+            id probeInstance = ((id (*)(id, SEL))objc_msgSend)(
+                (id)synthetic, sel_registerName("new"));
+            if (!((BOOL (*)(id, SEL))objc_msgSend)(
+                    probeInstance, sel_registerName("hasPasscode"))) return 28;
         }
 
         // The software ACM crypto core: round-trip, seed/context binding,

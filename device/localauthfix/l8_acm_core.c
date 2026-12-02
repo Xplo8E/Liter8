@@ -9,20 +9,20 @@ static void l8_sha256(const void *data, size_t len, uint8_t out[CC_SHA256_DIGEST
 }
 
 /* HKDF-SHA256 (RFC 5869) with a single output block of want_len bytes; the
- * two derived keys never need more than one expand round. */
-static void l8_hkdf_sha256(const uint8_t master[L8_ACM_MASTER_LEN],
-                           const uint8_t salt[CC_SHA256_DIGEST_LENGTH],
-                           const char *info, size_t info_len,
-                           uint8_t *out, size_t want_len) {
+ * two derived keys never need more than one expand round. Returns 0 on
+ * success; an allocation failure is reported rather than silently answered
+ * with publicly-known all-zero keys, which would let encode publish a blob
+ * no later decode can read. */
+static int l8_hkdf_sha256(const uint8_t master[L8_ACM_MASTER_LEN],
+                          const uint8_t salt[CC_SHA256_DIGEST_LENGTH],
+                          const char *info, size_t info_len,
+                          uint8_t *out, size_t want_len) {
     uint8_t prk[CC_SHA256_DIGEST_LENGTH];
     uint8_t block[CC_SHA256_DIGEST_LENGTH];
     size_t info_full = info_len + 1;
     uint8_t *t_input = malloc(info_full);
 
-    if (t_input == NULL) {
-        memset(out, 0, want_len);
-        return;
-    }
+    if (t_input == NULL) return -1;
     /* extract: PRK = HMAC-SHA256(salt, IKM) */
     CCHmac(kCCHmacAlgSHA256, salt, CC_SHA256_DIGEST_LENGTH, master, L8_ACM_MASTER_LEN, prk);
     /* expand round 1: T(1) = HMAC(PRK, info || 0x01) */
@@ -34,28 +34,28 @@ static void l8_hkdf_sha256(const uint8_t master[L8_ACM_MASTER_LEN],
     memset(prk, 0, sizeof prk);
     memset(block, 0, sizeof block);
     free(t_input);
+    return 0;
 }
 
-static void l8_derive_keys(const uint8_t master[L8_ACM_MASTER_LEN],
-                           const void *seed, size_t seed_len,
-                           const void *ctx, size_t ctx_len,
-                           uint8_t key_enc[32], uint8_t key_mac[32]) {
+/* Returns 0 on success, -1 when an allocation failed; the caller must not
+ * use the key outputs after a failure. */
+static int l8_derive_keys(const uint8_t master[L8_ACM_MASTER_LEN],
+                          const void *seed, size_t seed_len,
+                          const void *ctx, size_t ctx_len,
+                          uint8_t key_enc[32], uint8_t key_mac[32]) {
     uint8_t salt[CC_SHA256_DIGEST_LENGTH];
     size_t bound = seed_len + ctx_len;
     uint8_t *bound_buf = malloc(bound ? bound : 1);
-    if (bound_buf == NULL) {
-        memset(key_enc, 0, 32);
-        memset(key_mac, 0, 32);
-        return;
-    }
+    if (bound_buf == NULL) return -1;
     if (seed_len) memcpy(bound_buf, seed, seed_len);
     if (ctx_len) memcpy(bound_buf + seed_len, ctx, ctx_len);
     l8_sha256(bound_buf, bound, salt);
     free(bound_buf);
 
-    l8_hkdf_sha256(master, salt, "l8acm-enc", 9, key_enc, 32);
-    l8_hkdf_sha256(master, salt, "l8acm-mac", 9, key_mac, 32);
+    int rc = l8_hkdf_sha256(master, salt, "l8acm-enc", 9, key_enc, 32);
+    if (rc == 0) rc = l8_hkdf_sha256(master, salt, "l8acm-mac", 9, key_mac, 32);
     memset(salt, 0, sizeof salt);
+    return rc;
 }
 
 /* MAC input: header || len64(seed) || seed || len64(ctx) || ctx || ct.
@@ -123,7 +123,11 @@ int l8_acm_core_encode(const uint8_t master[L8_ACM_MASTER_LEN],
     uint8_t *blob = malloc(blob_len ? blob_len : 1);
     if (blob == NULL) return -1;
 
-    l8_derive_keys(master, seed, seed_len, ctx, ctx_len, key_enc, key_mac);
+    if (l8_derive_keys(master, seed, seed_len, ctx, ctx_len, key_enc, key_mac) != 0) {
+        memset(blob, 0, blob_len);
+        free(blob);
+        return -1;
+    }
     memcpy(blob, "L8CM", 4);
     blob[4] = 0x01;
     memset(blob + 5, 0, 3);
@@ -163,7 +167,11 @@ int l8_acm_core_decode(const uint8_t master[L8_ACM_MASTER_LEN],
     size_t ct_len = blob_len - L8_ACM_HEADER_LEN - L8_ACM_MAC_LEN;
 
     uint8_t key_enc[32], key_mac[32], mac[L8_ACM_MAC_LEN];
-    l8_derive_keys(master, seed, seed_len, ctx, ctx_len, key_enc, key_mac);
+    if (l8_derive_keys(master, seed, seed_len, ctx, ctx_len, key_enc, key_mac) != 0) {
+        memset(key_enc, 0, sizeof key_enc);
+        memset(key_mac, 0, sizeof key_mac);
+        return -1;
+    }
     int rc = l8_compute_mac(key_mac, b, L8_ACM_HEADER_LEN, seed, seed_len,
                             ctx, ctx_len, b + L8_ACM_HEADER_LEN, ct_len, mac);
     if (rc != 0) {
