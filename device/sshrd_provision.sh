@@ -32,7 +32,7 @@ TOOLS="$BASE/../tools"
 OSLOG="$BASE/oslog"
 [ -f "$OSLOG" ] || OSLOG="$BASE/../payloads/oslog"
 
-STEPS="mounts ticket setup userland pairing wifi keychain cellular screentime injection tweaks cache jbtools logging sileo resolv apps verify"
+STEPS="mounts ticket setup userland pairing wifi keychain truststore cellular screentime injection tweaks cache jbtools logging sileo resolv apps verify"
 
 usage() {
     echo "steps: $STEPS"
@@ -872,6 +872,109 @@ if wants keychain && [ "$CHECK_ONLY" = 0 ]; then
     patch_securityd_for_keychain
     create_keychain_master
     create_keychain_marker
+fi
+
+# ------------------------------------------------------------ trust store
+# The user-domain trust store: trustd refuses to create its user- and
+# admin-domain stores when os_variant_uses_ephemeral_storage("com.apple.security")
+# answers true (it logs "variant does not allow file writes" once, then every
+# trust_store_* op on those domains fails -26276 for the process lifetime),
+# and the DT SEP workaround that keeps this boot alive makes the flag
+# globally true. The result: every .mobileconfig carrying a certificate rolls
+# back with "The certificate could not be imported". The l8trustd interposer
+# flips that one answer inside trustd only, and trustd then builds
+# /private/var/protected/trustd/private/TrustStore.sqlite3 as on any
+# persistent-storage device. Delivery is the securityd/l8keychain precedent,
+# not a tweak: trustd is in lhook's compiled-in kHardDeny list, so TweakInject
+# can never load into it and provision appends the weak load instead.
+deploy_truststore_library() {
+    T_LOCAL=payload/l8trustd.dylib
+    T_DEVICE=/mnt1/usr/lib/l8trustd.dylib
+    T_STAGED=$T_DEVICE.liter8-new
+    T_READBACK=payload/.work/userland/l8trustd.readback
+    mkdir -p payload/.work/userland
+
+    [ -f "$T_LOCAL" ] || die "missing $T_LOCAL; run fetch_payloads.sh truststore"
+    codesign -v "$T_LOCAL" || die "l8trustd.dylib has an invalid CodeDirectory"
+    T_WANT=$(shasum -a 256 "$T_LOCAL" | awk '{print $1}')
+    put "$T_LOCAL" "$T_STAGED"
+    must_dev "
+chmod 0755 '$T_STAGED'
+mv -f '$T_STAGED' '$T_DEVICE'
+echo DONE_OK
+" "could not activate l8trustd.dylib"
+    sh_dev "/bin/cat '$T_DEVICE'" > "$T_READBACK" \
+        || die "could not read back l8trustd.dylib"
+    T_GOT=$(shasum -a 256 "$T_READBACK" | awk '{print $1}')
+    [ "$T_GOT" = "$T_WANT" ] || die "l8trustd.dylib readback hash mismatch"
+    ok "l8trustd.dylib deployed and read back ($T_WANT)"
+}
+
+# trustd is patched with LC_LOAD_WEAK_DYLIB for /usr/lib/l8trustd.dylib (the
+# same structural edit launchdhook/patch_launchd.py applies to the other shim
+# consumers), then re-signed preserving Apple's identity and entitlements.
+# The pristine binary is preserved trustd.orig-style for rollback.
+patch_trustd_for_truststore() {
+    T_NAME=trustd
+    T_DEVICE=/mnt1/usr/libexec/trustd
+    T_DIR=payload/.work/userland
+    T_PRISTINE=$T_DIR/$T_NAME.pristine
+    T_PATCHED=$T_DIR/$T_NAME.patched
+    mkdir -p "$T_DIR"
+
+    sh_dev "if [ -f '$T_DEVICE.orig' ]; then /bin/cat '$T_DEVICE.orig'; else /bin/cat '$T_DEVICE'; fi" \
+        > "$T_PRISTINE" || die "could not read pristine trustd"
+    [ -s "$T_PRISTINE" ] || die "pristine trustd is empty"
+
+    python3 launchdhook/patch_launchd.py "$T_PRISTINE" \
+        -o "$T_PATCHED" --path /usr/lib/l8trustd.dylib --apply \
+        || die "could not append the weak l8trustd load command"
+
+    # Re-sign preserving Apple's identity and entitlements.
+    IDENT=$(/usr/bin/codesign -d --verbose=4 "$T_PRISTINE" 2>&1 | sed -n 's/^Identifier=//p' | head -1)
+    [ -n "$IDENT" ] || die "codesign did not report trustd's identifier"
+    /usr/bin/codesign -d --entitlements "$T_DIR/trustd.entitlements" --xml "$T_PRISTINE" >/dev/null 2>&1 \
+        || die "could not read trustd entitlements"
+    "$LDID" -I"$IDENT" -S"$T_DIR/trustd.entitlements" -Cadhoc "$T_PATCHED" \
+        || die "could not re-sign patched trustd"
+    /usr/bin/codesign -v "$T_PATCHED" >/dev/null 2>&1 \
+        || die "patched trustd signature verification failed"
+
+    T_STAGED=$T_DEVICE.liter8-new
+    T_WANT=$(shasum -a 256 "$T_PATCHED" | awk '{print $1}')
+    put "$T_PATCHED" "$T_STAGED"
+    must_dev "
+[ -f '$T_DEVICE.orig' ] || cp '$T_DEVICE' '$T_DEVICE.orig'
+chmod 0755 '$T_STAGED'
+mv -f '$T_STAGED' '$T_DEVICE'
+echo DONE_OK
+" "could not activate patched trustd"
+    sh_dev "/bin/cat '$T_DEVICE'" > "$T_DIR/trustd.readback" \
+        || die "could not read back trustd"
+    T_GOT=$(shasum -a 256 "$T_DIR/trustd.readback" | awk '{print $1}')
+    [ "$T_GOT" = "$T_WANT" ] || die "trustd readback hash mismatch"
+    ok "trustd patched, deployed and read back ($T_WANT)"
+}
+
+create_truststore_marker() {
+    # l8trustd's marker_enabled() requires this marker; without it the
+    # weak-loaded interposer stays inert on a fresh device.
+    T_MARKER=/mnt1/usr/lib/.liter8-trustd
+    must_dev "
+touch '$T_MARKER' || exit 1
+$RAMDISK_CHOWN 0:0 '$T_MARKER' || exit 1
+chmod 0600 '$T_MARKER' || exit 1
+ls -la '$T_MARKER'
+echo DONE_OK
+" "could not create the l8trustd enable marker"
+    ok "l8trustd enable marker present (root 0600)"
+}
+
+if wants truststore && [ "$CHECK_ONLY" = 0 ]; then
+    say "user-domain trust store"
+    deploy_truststore_library
+    patch_trustd_for_truststore
+    create_truststore_marker
 fi
 
 # -------------------------------------------------------------- cellular
@@ -2066,6 +2169,49 @@ else
     note "l8keychain master" "CHECK-FAILED: could not read the _securityd uid from the target's passwd"
 fi
 note "pairing fallback key" "$(sh_dev '[ -s /mnt2/root/Library/Lockdown/liter8_pairing_key.der ] && echo generated || echo pending' | tr -d '\r')"
+
+# The trustd user-domain trust store: the interposer, its enable marker, and
+# the same weak-load needle check securityd gets. The string alone is not
+# proof the shim will load: the command word must be LC_LOAD_WEAK_DYLIB
+# (0x80000018) at path-24, or trustd dies at exec when the dylib is absent.
+# Without the interposer every certificate profile install rolls back with
+# "unable to initialize trust store for user domain" (-26276), so a MISSING
+# here means profile installs are broken on this device, not a convenience.
+note "l8trustd dylib" "$(sh_dev '[ -f /mnt1/usr/lib/l8trustd.dylib ] && echo present || echo MISSING' | tr -d '\r')"
+note "l8trustd enable marker" "$(required_marker /mnt1/usr/lib/.liter8-trustd)"
+sh_dev 'cat /mnt1/usr/libexec/trustd' > payload/.work/verify.trustd 2>/dev/null || true
+TRUSTD_STATE=$(python3 - payload/.work/verify.trustd <<'PY' 2>&1
+import sys
+
+try:
+    blob = open(sys.argv[1], "rb").read()
+except OSError as error:
+    print(f"CHECK-FAILED: could not read trustd over the SSHRD link ({error})")
+    sys.exit(0)
+# The redirect above always creates the file, so a failed SSHRD read shows up
+# as an empty readback, not a missing file. Reporting that as MISSING would
+# blame the patch for a link failure.
+if not blob:
+    print("CHECK-FAILED: empty readback of trustd over the SSHRD link")
+    sys.exit(0)
+needle = b"/usr/lib/l8trustd.dylib"
+i = blob.find(needle)
+if i < 0:
+    print("MISSING: trustd carries no l8trustd.dylib path")
+    sys.exit(0)
+cmd = blob[i - 24:i - 20]
+if cmd == b"\x18\x00\x00\x80":
+    print("present")
+else:
+    print(f"MISSING: the l8trustd load command is {cmd.hex()}, not LC_LOAD_WEAK_DYLIB")
+PY
+)
+# Only the checker's three known verdicts pass through as-is; anything else
+# is reported as CHECK-FAILED, the same contract the securityd check keeps.
+case "$TRUSTD_STATE" in
+    present|MISSING:*|CHECK-FAILED:*) note "trustd weak load" "$TRUSTD_STATE" ;;
+    *) note "trustd weak load" "CHECK-FAILED: unexpected checker output: $(printf '%s' "$TRUSTD_STATE" | tail -1)" ;;
+esac
 
 # The os_log reader. Its state is the file's own hash, because the binary is
 # a fixed resource: the same bytes, or the tool is not the one that was
