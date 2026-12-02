@@ -50,6 +50,8 @@ device/launchdhook/lhookctl
 device/localauthfix/l8localauth.dylib
 # Built by device/personafix/build.sh, reproduced from source each run.
 device/personafix/l8persona.dylib
+# Built by device/trustdfix/build.sh, reproduced from source each run.
+device/trustdfix/l8trustd.dylib
 # Host-built/downloaded device payloads; always reproduced by fetch_payloads.sh.
 device/payload/
 .run-ios272b4/
