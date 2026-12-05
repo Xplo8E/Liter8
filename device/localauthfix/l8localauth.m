@@ -936,8 +936,10 @@ static void install_if_ready(void) {
                    (IMP)l8_evaluate, (IMP *)&gOriginalEvaluate) << 0;
     hooked |= swap(cls, "evaluatePolicy:options:error:", 5, "@@:q@^@",
                    (IMP)l8_evaluateSync, (IMP *)&gOriginalEvaluateSync) << 1;
-    hooked |= swap(cls, "canEvaluatePolicy:error:", 4, "B@:q^@",
-                   (IMP)l8_canEvaluate, (IMP *)&gOriginalCanEvaluate) << 2;
+    static const char *const canEvaluateEncodings[] = {"B@:q^@", "c@:q^@"};
+    hooked |= swap_any(cls, "canEvaluatePolicy:error:", 4, canEvaluateEncodings,
+                       sizeof canEvaluateEncodings / sizeof canEvaluateEncodings[0],
+                       (IMP)l8_canEvaluate, (IMP *)&gOriginalCanEvaluate) << 2;
     hooked |= swap(cls, "evaluateAccessControl:operation:localizedReason:reply:", 6,
                    "v@:^{__SecAccessControl=}q@@?",
                    (IMP)l8_access, (IMP *)&gOriginalAccess) << 3;
@@ -1143,8 +1145,10 @@ int main(void) {
          * its own original on the second pass, arming unbounded recursion. */
         {
             Class synthetic = objc_allocateClassPair([NSObject class], "L8SwapTestIdemp", 0);
+            char hasPasscodeTypes[8];
+            snprintf(hasPasscodeTypes, sizeof hasPasscodeTypes, "%s@:", @encode(BOOL));
             class_addMethod(synthetic, sel_registerName("hasPasscode"),
-                            (IMP)l8_swap_test_forward, "B@:");
+                            (IMP)l8_swap_test_forward, hasPasscodeTypes);
             objc_registerClassPair(synthetic);
             Method probe = class_getInstanceMethod(synthetic, sel_registerName("hasPasscode"));
             IMP saved = NULL;
