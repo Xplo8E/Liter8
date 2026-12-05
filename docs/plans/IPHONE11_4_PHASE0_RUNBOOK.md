@@ -20,14 +20,12 @@ Hardware and software:
   (GPIO12 = D+, GPIO13 = D- by default). Do NOT use USB-C cables.
 - China iPhone XS Max (`iPhone11,4`, `d331ap`, CPID `0x8020`, BDID `0x0A`),
   iOS 18.7.12 (22H390)
-- Mac with `irecovery` (`/opt/homebrew/bin/irecovery`) and `picotool`
-  (`~/Documents/code/usbliter8/build/picotool`)
+- Mac with `irecovery` (`/opt/homebrew/bin/irecovery`). `picotool` is optional — the BOOTSEL mass-storage method (below) needs no host tool.
 
 Verify host tools (expected output shown):
 
 ```bash
 irecovery --version          # e.g. "irecovery X.Y.Z" — must print a version
-~/Documents/code/usbliter8/build/picotool version   # picotool version line
 ```
 
 Firmware image (built from the `rp2040-stability` branch,
@@ -60,19 +58,18 @@ to address exactly this. This runbook is what verifies it.
 
 ## 2. Flash the RP2040
 
-Option A — picotool (hold BOOTSEL while plugging the board in):
+Primary — UF2 mass storage (no host tool needed): hold BOOTSEL, plug the
+board in, a volume named "RPI-RP2" (or similar) appears; copy the firmware
+onto it:
 
 ```bash
-~/Documents/code/usbliter8/build/picotool reboot -f -u   # if already running, to BOOTSEL
-~/Documents/code/usbliter8/build/picotool load -f ~/Documents/code/usbliter8/build/usbliter8.uf2
+cp ~/Documents/code/usbliter8/build/usbliter8.uf2 /Volumes/RPI-RP2/
 ```
 
-Expected: "Loading into Flash: [================] 100%" and
-"Device rebooted successfully" style output.
+The board unmounts and reboots automatically when the copy completes.
 
-Option B — UF2 mass storage: hold BOOTSEL, plug the board in, a volume named
-"RPI-RP2" (or similar) appears; drag `usbliter8.uf2` onto it. The board
-unmounts and reboots automatically when the copy completes.
+Optional — picotool (if you have it installed): `picotool reboot -f -u` (if
+already running, to BOOTSEL) then `picotool load -f <uf2>`.
 
 Failure paths to record: picotool reports "No accessible RP2040 devices" —
 re-seat the cable, check BOOTSEL; flash verify mismatch — do not proceed,
