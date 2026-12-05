@@ -267,12 +267,13 @@ static void install_if_ready(void) {
      * corrupting ordinary installd calls rather than just disabling the
      * fallback: the swizzle goes in whether or not the marker is armed.
      *
-     * B@:^@ read from the live runtime on n104/24B5099f. */
+     * B@:^@ read from the live runtime on n104/24B5099f (c@:^@ on x86_64
+     * macOS host tests where BOOL is signed char rather than bool). */
     char letters[64];
     encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
-    if (strcmp(letters, "B@:^@") != 0) {
+    if (strcmp(letters, "B@:^@") != 0 && strcmp(letters, "c@:^@") != 0) {
         os_log_error(OS_LOG_DEFAULT, "l8persona: resolvePersonaWithError: encoding is "
-                     "%{public}s, expected B@:^@; not hooked (pid %d)", letters, getpid());
+                     "%{public}s, expected B@:^@ or c@:^@; not hooked (pid %d)", letters, getpid());
         return;
     }
     gOriginalResolve = (ResolveIMP)method_getImplementation(method);
