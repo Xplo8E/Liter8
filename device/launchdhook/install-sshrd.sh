@@ -88,7 +88,7 @@ sync'
 "$SSH" '
 f=/mnt2/jb/etc/lhook.deny
 [ -f "$f" ] || exit 0
-for name in GSSCred; do
+for name in GSSCred ShopeeTW; do
     grep -qx "$name" "$f" || { printf "\n%s\n" "$name" >> "$f" && echo "deny list: added $name"; }
 done'
 echo 'Hook installed with readback verification. Boot normally, then run lhookctl enable after the interface is up.'

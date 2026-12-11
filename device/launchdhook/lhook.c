@@ -108,6 +108,7 @@ static const char *kDefaultDeny[] = {
     "diskarbitrationd", "syslogd", "usbmuxd",
     "mobile_obliterator", "restored_external", "aslmanager",
     "GSSCred",
+    "ShopeeTW", /* Limit lhook exposure pending device testing in #54. */
     NULL
 };
 
