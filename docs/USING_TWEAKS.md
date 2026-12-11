@@ -25,6 +25,15 @@ it was refused is still unknown. `fw finalize` installs a dpkg hook that re-sign
 TweakInject dylibs ad-hoc after every install anyway, so repo tweaks work as-is.
 Your own Theos builds can do the same with `<TweakName>_CODESIGN_FLAGS = -S -Cadhoc`.
 
+The default policy excludes the exact executable name `ShopeeTW` from
+injection. This also disables tweaks for that app. In
+[#54](https://github.com/Xplo8E/Liter8/issues/54), version 3.87.12 on
+n104ap (24B156) terminated with `CODESIGNING / Invalid Page` on four
+launches. The reports listed extra libraries even with no tweaks installed.
+Their role in the crash is unconfirmed. To check the exclusion, compare
+four fresh launches on the same build and check any new crash reports
+for both the termination reason and the absence of `lhook` and `systemhook.dylib`.
+
 Two of the shipped tweaks sit dormant until their marker exists:
 
 ```sh
