@@ -33,6 +33,7 @@ Tethered iOS 27 jailbreak for iPhone 11.
 
 ### Doesn't work yet
 
+- **Idle sleep without USB** can leave an iPhone 11 unresponsive on 27.2.1 (24B156). Keep USB connected when idle or see the [optional idle sleep workaround](device/idleassert/README.md).
 - **SEP**, and passcode with it
 - **Cellular data**, and VoLTE with it. The bearer comes up with a real carrier address and the modem acknowledges every instruction, but nothing ever comes back. Narrowed to inside the baseband, with everything above it ruled out: [the blocker, and what was eliminated](docs/CELLULAR_DATA_BLOCKER.md)
 - **Apple services**, iCloud included (the App Store is the exception, see above). Push has no token, because minting one needs a real activation record, which needs a SEP-attested key. Measured, not assumed
