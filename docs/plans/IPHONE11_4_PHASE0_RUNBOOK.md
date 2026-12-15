@@ -15,9 +15,12 @@ recon. Companion evidence: [IPHONE11_4_22H390_PHASE_A.md](IPHONE11_4_22H390_PHAS
 
 Hardware and software:
 
-- RP2040 board (e.g. Raspberry Pi Pico) flashed with the image below
-- Lightning-to-USB-A cable wired to the RP2040 PIO USB pins
-  (GPIO12 = D+, GPIO13 = D- by default). Do NOT use USB-C cables.
+- RP2350 board (Waveshare RP2350 USB-A, Waveshare RP2350 Zero, Pimoroni
+  TINY2350, or Raspberry Pi Pico 2), flashed with the image for that board
+  (table below)
+- Lightning-to-USB-A cable wired to the board's PIO USB pins (GPIO12 = D+,
+  GPIO13 = D- by default). Do NOT use USB-C cables. On the Waveshare RP2350
+  USB-A, the R13 resistor may need removal for host mode (upstream-documented).
 - China iPhone XS Max (`iPhone11,4`, `d331ap`, CPID `0x8020`, BDID `0x0A`),
   iOS 18.7.12 (22H390)
 - Mac with `irecovery` (`/opt/homebrew/bin/irecovery`). `picotool` is optional — the BOOTSEL mass-storage method (below) needs no host tool.
@@ -47,23 +50,44 @@ before proceeding.
 
 Operator consent line (fill in and keep with the run log):
 "I, the operator, direct a Phase 0 recon on iPhone11,4 (d331ap), build
-22H390: RP2040 pwn to Pwned DFU and read-only iBoot queries. Expected data
-loss: none (DFU/pwn is volatile; the phone's storage and OS are untouched)."
+22H390: RP2350 transport pwn to Pwned DFU and read-only iBoot queries.
+Expected data loss: none (DFU/pwn is volatile; the phone's storage and OS
+are untouched)."
 
-Known risk (from prior research, hardware-behavior UNVERIFIED): upstream
-documents RP2040 as unstable and A13 as nonfunctional on RP2040; the local
-`rp2040-stability` branch (sequence-tagged FIFO results, IRQ-locked race
-loop, transient-identify retry with bus resets, up to 5 attempts) is built
-to address exactly this. This runbook is what verifies it.
+Known risk (hardware-behavior UNVERIFIED until this runbook executes): the
+RP2350 is upstream's supported, tested transport, but this specific XS Max
++ cable + board combination is unproven until the bar below is met. The
+builds carry the board-agnostic stability fixes (sequence-tagged FIFO
+results, IRQ-locked race loop, transient-identify retry with bus resets)
+from the `rp2040-stability` branch, commit `c69e8a6`.
 
-## 2. Flash the RP2040
+Firmware images (pick the row matching your board):
+
+| Board | File (`~/Documents/code/usbliter8/artifacts/`) | SHA-256 |
+| --- | --- | --- |
+| Waveshare RP2350 USB-A | `usbliter8.waveshare_rp2350_usb_a.uf2` | `afacb135d8047fe5909d45526ba4f9d295a6542bfae2b16d0e080d23a474d3dc` |
+| Waveshare RP2350 Zero | `usbliter8.waveshare_rp2350_zero.uf2` | `50828a5deec07fd788bb6d33bd165bb1cf338b0ca3516b4daf15769907ef8cd9` |
+| Pimoroni TINY2350 | `usbliter8.pimoroni_tiny2350.uf2` | `823451c3a87bc156ef79342b3be704abbf6d370ffc93e6fb5899f1db667b478e` |
+| Raspberry Pi Pico 2 | `usbliter8.pico2.uf2` | `90a49d9d8c2ed71ea02e049da11fbc388ec976962d753175d3c17778895bebef` |
+
+Record this hash check before flashing (replace `<board>` with your row):
+
+```bash
+shasum -a 256 ~/Documents/code/usbliter8/artifacts/usbliter8.<board>.uf2
+```
+
+If the hash differs, STOP and re-verify the branch
+(`git -C ~/Documents/code/usbliter8 status`, branch `rp2040-stability`,
+commit `c69e8a6`) before proceeding.
+
+## 2. Flash the RP2350 board
 
 Primary — UF2 mass storage (no host tool needed): hold BOOTSEL, plug the
 board in, a volume named "RPI-RP2" (or similar) appears; copy the firmware
-onto it:
+for your board onto it:
 
 ```bash
-cp ~/Documents/code/usbliter8/build/usbliter8.uf2 /Volumes/RPI-RP2/
+cp ~/Documents/code/usbliter8/artifacts/usbliter8.<board>.uf2 /Volumes/RPI-RP2/
 ```
 
 The board unmounts and reboots automatically when the copy completes.
@@ -93,10 +117,9 @@ Sanity check from the Mac (phone still on the Mac): `irecovery -q` should
 print the DFU-mode serial, `CPID: 8020`, and `BDID: 0x0A` (no `PWND:` yet).
 Expected exit 0.
 
-Then unplug the phone from the Mac and plug it into the RP2040's PIO USB
-wiring. After boot (~2 s) the board LED shows steady orange (RGB boards) or
-breathing (single-color) = idle, ready to exploit. The exploit runs
-automatically within seconds of the phone appearing.
+Then unplug the phone from the Mac and plug it into the RP2350's PIO USB
+wiring. After boot (~2 s) the board LED shows the idle state (see section 4)
+and the exploit runs automatically within seconds of the phone appearing.
 
 ## 4. Read the RP2040 virtual COM log
 

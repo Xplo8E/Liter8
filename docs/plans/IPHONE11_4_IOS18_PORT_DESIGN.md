@@ -86,24 +86,27 @@ Notes:
   userland and TXM behavior are all different from the reference builds.
   Some resolvers will need new signature families; whether A12/iOS 18 even
   ships TXM/SPTM separately is unverified and gets measured, not assumed.
-- **usbliter8 RP2040 stability is build-verified only, and the RP2040 transport
-  is a hard requirement.** The T8020 path is upstream-supported but the RP2040
-  transport is documented as flaky; the stabilization branch
-  (`~/Documents/code/usbliter8`, `rp2040-stability`) must pass Phase 0's
-  repeatable-pwn bar before anything depends on it. If it fails, remediating
-  the RP2040 transport is part of this port and the port holds at the Phase 0
-  gate until it passes — there is no RP2350 fallback for this project.
+- **usbliter8 transport: RP2350 (operator decision, 2026-12-06).** The
+  RP2350 is upstream's supported, recommended transport. All four supported
+  RP2350 boards build from the local fork (`~/Documents/code/usbliter8`,
+  branch `rp2040-stability`, commit `c69e8a6`), including a fix for the
+  Waveshare NeoPixel boards that were broken against pico-sdk 2.x; the
+  board-agnostic stability fixes (sequence-tagged FIFO, IRQ-locked race loop,
+  bounded identify retries) ship in these builds too. Phase 0's
+  repeatable-pwn bar gates on the RP2350 transport. The RP2040 builds remain
+  available as an optional side track (upstream documents RP2040 as
+  unstable; its hardware validation is no longer a gate for this port).
 
 ## Approaches considered
 
 1. **Pure ladder** — all host-side resolver/fixture work first, hardware
    untouched until artifacts verify. Fully reviewable, but resolver work for
-   a new firmware era would start blind and the RP2040 fix would go
+   a new firmware era would start blind and the transport would go
    unvalidated for weeks.
 2. **Hardware-informed hybrid (chosen)** — same ladder, preceded by a short
-   Phase 0 that uses the hardware in hand to validate the RP2040 pwn and
-   measure the actual A12/iOS 18 boot chain from pwned DFU. Resolver work
-   then starts from measured facts. Costs one DFU session; every
+   Phase 0 that uses the hardware in hand to validate the RP2350 transport
+   pwn and measure the actual A12/iOS 18 boot chain from pwned DFU. Resolver
+   work then starts from measured facts. Costs one DFU session; every
    device-touching command still needs explicit operator approval.
 3. **Clone-and-point** — copy the iOS 27 resolver set and adjust offsets.
    Ruled out by the repo contract; it produces a liability, not a port.
@@ -112,16 +115,16 @@ Notes:
 
 ### Phase 0 — hardware recon (chosen, operator-supervised)
 
-1. Flash the stabilized RP2040 firmware; pwn the XS Max into Pwned DFU;
+1. Flash the RP2350 firmware (operator's board; artifacts under
+   `~/Documents/code/usbliter8/artifacts/`); pwn the XS Max into Pwned DFU;
    confirm the `PWND:[usbliter8]` serial and `CPID:8020`. Read-only for the
-   phone (leaves DFU state on reboot). Validates the stability fixes early.
+   phone (leaves DFU state on reboot). Validates the transport early.
 2. From pwned DFU, query the boot chain with `irecovery` (iBoot/iBSS versions,
    image modes, available commands) and record how the T8020/iOS 18 chain
    differs from the A13/iOS 27 one. This evidence feeds Phase A.
-3. Stop condition: RP2040 pwn is repeatable (3 consecutive successes) and a
+3. Stop condition: RP2350 pwn is repeatable (3 consecutive successes) and a
    boot-chain recon note exists under `docs/plans/`. Failure does not skip
-   this gate: the port holds here until the RP2040 transport passes it
-   (hard requirement per the operator).
+   this gate: the port holds here until the RP2350 transport passes it.
 
 ### Phases A–F — per `FIRMWARE_SUPPORT_GUIDE.md`, unchanged
 
@@ -164,7 +167,7 @@ Notes:
 - Fixtures: none (Phase A forbids)
 - Workflow profile: not created (Phase E)
 - Device validation: not started; Phase 0 runbook written for the operator (IPHONE11_4_PHASE0_RUNBOOK.md)
-- Open risk: RP2040 T8020 stability unverified on hardware (Phase 0 pending operator); 22H390 signing window; survey per-board component auto-selection (d331 vs d321) needs review; TXM/SPTM absent on A12/iOS 18 (measured) — plan composition must not depend on TXM
+- Open risk: RP2350 transport validation pending on hardware (Phase 0 pending operator); 22H390 signing window; survey per-board component auto-selection (d331 vs d321) needs review; TXM/SPTM absent on A12/iOS 18 (measured) — plan composition must not depend on TXM
 - Next action: Phase B resolver planning (kernel xnu-11417 profile + anchor re-derivation; ibss-validate-asn1; Setup guard discovery variant; OS-volume userland measurement)
 ```
 
