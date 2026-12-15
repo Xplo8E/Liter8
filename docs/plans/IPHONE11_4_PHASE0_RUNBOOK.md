@@ -95,11 +95,11 @@ The board unmounts and reboots automatically when the copy completes.
 Optional — picotool (if you have it installed): `picotool reboot -f -u` (if
 already running, to BOOTSEL) then `picotool load -f <uf2>`.
 
-Failure paths to record: picotool reports "No accessible RP2040 devices" —
+Failure paths to record: picotool reports "No accessible RP2040/RP2350 devices" —
 re-seat the cable, check BOOTSEL; flash verify mismatch — do not proceed,
 record the picotool output verbatim.
 
-## 3. Enter DFU on the XS Max and connect it to the RP2040
+## 3. Enter DFU on the XS Max and connect it to the RP2350
 
 DFU entry (phone connected to the Mac so you can observe it), Face ID
 procedure:
@@ -121,7 +121,7 @@ Then unplug the phone from the Mac and plug it into the RP2350's PIO USB
 wiring. After boot (~2 s) the board LED shows the idle state (see section 4)
 and the exploit runs automatically within seconds of the phone appearing.
 
-## 4. Read the RP2040 virtual COM log
+## 4. Read the RP2350 virtual COM log
 
 The board enumerates as a USB CDC serial device:
 
@@ -149,7 +149,7 @@ power or press its BOOTSEL/reset to run another attempt.
 
 ## 5. Pwned-DFU queries from the Mac
 
-After a green/serial-success run, unplug the phone from the RP2040 and
+After a green/serial-success run, unplug the phone from the RP2350 and
 replug it into the Mac, then:
 
 ```bash
@@ -173,7 +173,7 @@ bar below.
 
 ## 6. The 3-consecutive-success bar
 
-The sequence (DFU entry -> RP2040 pwn -> `PWND:[usbliter8]` confirmed via
+The sequence (DFU entry -> RP2350 pwn -> `PWND:[usbliter8]` confirmed via
 `irecovery -q`) must succeed 3 times in a row. Any failure resets the count
 to 0. After each attempt, reboot the phone out of DFU (Volume Up, Volume
 Down, hold Side until the Apple logo) before starting the next.
