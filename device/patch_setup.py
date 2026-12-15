@@ -42,6 +42,26 @@ RET      = 0xD65F03C0   # ret
 RELATIVE_METHODS = 0x80000000
 RELATIVE_METHOD_SIZE = 12
 
+# The one method type encoding this patcher accepts: `- (BOOL)…` with no
+# arguments beyond self/_cmd. `controllerNeedsToRun` is a predicate, so a
+# build that changed it to take an argument or return something else is a
+# different operation and must fail rather than be patched as this one.
+ACCEPTED_METHOD_TYPES = ("B16@0:8",)
+
+# Where that string may live. The compiler decides, and both shapes are
+# measured:
+#   __TEXT,__objc_methtype — every Objective-C class, and what the iOS 27
+#     build uses for all of them.
+#   __TEXT,__cstring — the Swift classes of this iOS 18 Setup image
+#     (`_TtC5Setup…`). Their relative ``types`` delta points into the C string
+#     pool beside the mangled names instead of the methtype section.
+# Measured on 22H390 iPhone11,2/4/6 (Setup sha256 595a9e83…, 3,633,392 bytes,
+# 58 class-owned implementations): 47 resolve in __objc_methtype at
+# 0x1002b1df6, 11 in __cstring at 0x100253e20, and all 58 decode to the same
+# "B16@0:8". A pointer that lands in any other section is a third shape and is
+# rejected: accepting "some mapped string" would let a wrong delta through.
+TYPE_ENCODING_SECTIONS = (("__TEXT", "__objc_methtype"), ("__TEXT", "__cstring"))
+
 
 def parse_segs(d):
     magic, cput, cpus, ftype, ncmds = struct.unpack_from("<IiiII", d, 0)
@@ -127,11 +147,47 @@ def discover_targets(data):
         except UnicodeDecodeError:
             return None
 
+    def optional_section(segment, name):
+        """Return a section that an image may legitimately not have.
+
+        __cstring is only needed by the Swift type-encoding shape, so an image
+        without it still patches through __objc_methtype as before rather than
+        failing on a section it never read.
+        """
+        matches = [s for s in segs if s["segment"] == segment and s["name"] == name]
+        if len(matches) > 1:
+            raise ValueError(f"expected at most one {segment},{name} section, found {len(matches)}")
+        return matches[0] if matches else None
+
     classlist = section("__DATA_CONST", "__objc_classlist")
     method_lists = section("__TEXT", "__objc_methlist")
     method_names = section("__TEXT", "__objc_methname")
-    method_types = section("__TEXT", "__objc_methtype")
     text = section("__TEXT", "__text")
+    # Kept in TYPE_ENCODING_SECTIONS order so __objc_methtype stays the primary
+    # shape and the Swift one is a fallback, never a widening of the first.
+    type_sections = [
+        found for found in (optional_section(segment, name)
+                            for segment, name in TYPE_ENCODING_SECTIONS)
+        if found is not None
+    ]
+    if not type_sections:
+        raise ValueError("no section can hold a method type encoding in this image")
+
+    def method_type_encoding(entry_va, types_delta):
+        """Resolve a relative types pointer to its encoding string.
+
+        The pointer is `entry + 4 + delta` (the types field's own address, as
+        the relative method_list_t layout defines it). Only a NUL-terminated
+        string inside one of TYPE_ENCODING_SECTIONS counts; a bind, an
+        unmapped VA or any other section returns None and is rejected by the
+        caller.
+        """
+        types_va = entry_va + 4 + types_delta
+        for accepted in type_sections:
+            value = cstring(types_va, accepted)
+            if value is not None:
+                return value
+        return None
 
     def methods_of(list_va):
         list_offset = va2off(list_va)
@@ -161,8 +217,7 @@ def discover_targets(data):
             selector_va = pointer_at_va(selector_slot)
             selector = cstring(selector_va, method_names) if selector_va else None
 
-            types_va = entry_va + 4 + types_delta
-            types = cstring(types_va, method_types)
+            types = method_type_encoding(entry_va, types_delta)
             implementation_va = entry_va + 8 + imp_delta
             implementation_offset = va2off(implementation_va)
             if implementation_offset is None or not contains(text, implementation_offset, 8):
@@ -208,9 +263,11 @@ def discover_targets(data):
             continue
         for selector, types, implementation_va, implementation_offset in methods_of(method_list_va):
             if selector == "controllerNeedsToRun":
-                if types != "B16@0:8":
+                if types not in ACCEPTED_METHOD_TYPES:
                     raise ValueError(
-                        f"{class_name} controllerNeedsToRun has unexpected types {types!r}"
+                        f"{class_name} controllerNeedsToRun has unexpected types {types!r}: "
+                        f"expected one of {list(ACCEPTED_METHOD_TYPES)} in "
+                        + " or ".join(",".join(section_name) for section_name in TYPE_ENCODING_SECTIONS)
                     )
                 targets.append({
                     "class": class_name,
