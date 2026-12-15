@@ -134,9 +134,9 @@ If fixture generation exposes a resolver problem, return to Phase B. Do not edit
 
 Add an experimental `DeviceWorkflowProfile` using the BuildManifest identity, measured launchd, service-cache and Setup guards, and reviewed hardware boot policy. Add profile and context tests. Keep `validationState` set to `.experimental`.
 
-`liter8 survey <extracted-dir> --guards` prints that profile with the identity and the four guards already filled in. It leaves `bootPlan` empty and `validationState` experimental on purpose: neither is measurable from the firmware files.
+`liter8 survey <extracted-dir> --guards [--board <device-class>]` prints that profile with the identity and the four guards already filled in. It leaves `bootPlan` empty and `validationState` experimental on purpose: neither is measurable from the firmware files.
 
-Add `--board <device-class>` when the tree holds more than one board. `survey` identifies components by fourcc, so an IPSW that ships one iBSS/iBEC per board (22H390 ships three) reports each of those ambiguous until a board is named; the kernelcache is shared and unaffected.
+`--board <device-class>` is required when the tree holds more than one board. `survey` identifies components by fourcc, so an IPSW that ships one iBSS/iBEC per board (22H390 ships three) reports each of those ambiguous until a board is named; the kernelcache is shared and unaffected.
 
 The device operator controls DFU transitions, destructive restore, sudo authorization and recovery. Record the exact command and output for each step.
 

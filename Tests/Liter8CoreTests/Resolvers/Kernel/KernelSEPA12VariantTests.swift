@@ -347,24 +347,70 @@ final class KernelSEPA12VariantTests: XCTestCase {
         }
     }
 
-    /// Axis (a): the recorded 27 body is present, so the absence claim is false
-    /// even though the plan would have skipped the method.
-    func testRecordedAbsenceIsRefusedWhenThe27ShapeIsPresent() {
-        assertInvalidPatch(
-            fullImage(extraWords: place(SEPSyntheticShape.didTimeout, at: 0x4C00)),
-            contains: "_didTimeout"
+    func lookup(_ records: [PatchRecord], _ id: String) throws -> PatchRecord {
+        try XCTUnwrap(records.first { $0.id == id }, id)
+    }
+
+    /// Axis (a): a build that still has the 27 `_didTimeout` body implements the
+    /// method, so the member resolves and patches - the two-record stub the 27
+    /// plan has always emitted - instead of being skipped as absent. This is the
+    /// case that would have caught the absence list aborting every iOS 27
+    /// kernelcache.
+    func testThe27DidTimeoutBodyIsPatchedNotSkipped() throws {
+        let site: UInt64 = 0x4C00
+        let records = try KernelSEPSilenceResolver().resolve(
+            in: fullImage(extraWords: place(SEPSyntheticShape.didTimeout, at: site))
         )
+
+        XCTAssertEqual(records.count, 9)
+        XCTAssertEqual(records[2].id, "kernel.sep.did-timeout.result")
+        XCTAssertEqual(records[2].offset, site)
+        XCTAssertEqual(records[2].originalWord, 0xD503_237F) // PACIBSP at the entry
+        XCTAssertEqual(records[2].replacementWord, ARM64.movX0Zero)
+        XCTAssertEqual(records[3].id, "kernel.sep.did-timeout.return")
+        XCTAssertEqual(records[3].offset, site + 4)
+        XCTAssertEqual(records[3].originalWord, 0xD100_C3FF) // SUB SP,SP,#0x30
+        XCTAssertEqual(records[3].replacementWord, ARM64.ret)
+        // The plan still patches the other entry in order, and only the reseed
+        // gate - whose shape and messages are absent here - is recorded absent.
+        XCTAssertEqual(records[4].id, "kernel.sep.power-notification.result")
+        // Only the reseed gate is absent here, and the stream says so.
+        XCTAssertFalse(records.contains { $0.id == "kernel.sep.prng-reseed" })
+        XCTAssertTrue(records.allSatisfy { record in
+            record.evidence.contains { $0 == "absent on this build, so not patched: AppleSEPManager PRNG reseed failure gate" }
+        })
     }
 
     /// Axis (a) alone: the recorded reseed body is back in its recorded shape
     /// and none of its messages are present, so only the reference-shape check
-    /// can refuse it. Without this case, deleting that check leaves the suite
-    /// green because the `_didTimeout` body carries axis (b)'s own handhold.
-    func testRecordedAbsenceIsRefusedWhenTheReseedShapeIsPresent() {
-        assertInvalidPatch(
-            fullImage(extraWords: place(SEPSyntheticShape.prngReseed, at: 0x4C00)),
-            contains: "AppleSEPManager PRNG reseed failure gate"
+    /// can see it. A present shape is patched, so the NOP lands at its offset.
+    func testThe27ReseedShapeIsPatchedNotSkipped() throws {
+        let site: UInt64 = 0x4C00
+        let records = try KernelSEPSilenceResolver().resolve(
+            in: fullImage(extraWords: place(SEPSyntheticShape.prngReseed, at: site))
         )
+
+        XCTAssertEqual(records.count, 8)
+        let reseed = try lookup(records, "kernel.sep.prng-reseed")
+        XCTAssertEqual(reseed.offset, site)
+        XCTAssertEqual(reseed.originalWord, 0x5400_0000) // B.EQ <target>
+        XCTAssertEqual(reseed.replacementWord, ARM64.nop)
+        XCTAssertFalse(records.contains { $0.id == "kernel.sep.did-timeout.result" })
+    }
+
+    /// A duplicated recorded body is not a licence to patch the first one: the
+    /// shape is resolved uniquely even here, so the ambiguity surfaces instead of
+    /// a patch landing on whichever copy the scan reached first.
+    func testTwoRecorded27BodiesAreAmbiguousNotACandidate() {
+        var words = place(SEPSyntheticShape.didTimeout, at: 0x4C00)
+        words.merge(place(SEPSyntheticShape.didTimeout, at: 0x4C40)) { current, _ in current }
+        XCTAssertThrowsError(try KernelSEPSilenceResolver().resolve(in: fullImage(extraWords: words))) { error in
+            guard case let .ambiguousCandidate(name, offsets) = error as? PatchfinderError else {
+                return XCTFail("expected ambiguousCandidate, got \(error)")
+            }
+            XCTAssertEqual(name, "AppleSEPManager::_didTimeout")
+            XCTAssertEqual(offsets, [0x4C00, 0x4C40])
+        }
     }
 
     /// Axis (b): the shape is gone but `_didTimeout`'s own handhold - the
@@ -409,7 +455,7 @@ final class KernelSEPA12VariantTests: XCTestCase {
         let image = fullImage()
         let layout = try MachOLayout(image: image)
         XCTAssertThrowsError(
-            try KernelSEPSilenceResolver().verifyAbsences(
+            try KernelSEPSilenceResolver().deriveAbsences(
                 ["sepPanicCheck", "AppleSEPManager::_didTimeout"],
                 in: image,
                 layout: layout

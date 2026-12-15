@@ -128,6 +128,18 @@ has exercised. Each carries the smallest test that would discriminate.
    reachability over USB/SSH. A dark panel with working SSH is a display
    handoff issue, not a boot failure; a dark panel without SSH is a boot
    failure.
+6. **The `boot-jit` plan carries no code-signing relaxation on this build.**
+   It is `boot-public` plus exactly one record,
+   `kernel.exception-port.behavior-enforcement` (130 vs 129). No 11417 variant
+   registers `kernel-codesign-invalid`, so the plan contains no
+   `ppl-allow-invalid`, `vm-fault-cs-bypass` or `vm-map-protect` record. A
+   resolver that emits records is not evidence that runtime patching works:
+   the first tweak that rewrites a signed page is expected to kill its process
+   with `CODESIGNING / Invalid page`.
+   *Smallest test:* after `finalize`, hook one instruction with
+   `MSHookFunction` in a trivial process and observe whether it survives. A
+   kill with that message confirms the gap; survival means the 22H390 kernel
+   does not enforce that page on this path, so the coverage claim may say so.
 
 ## After a run
 
