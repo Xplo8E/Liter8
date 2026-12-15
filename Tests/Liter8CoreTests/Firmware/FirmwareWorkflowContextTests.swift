@@ -56,9 +56,11 @@ struct FirmwareWorkflowContextTests {
         let bootPlan = try #require(document["bootPlan"] as? [String: Any])
         #expect(bootPlan["optionalPassthroughFirmware"] as? [String]
             == ["Ap,SecurePageTableMonitor", "PMP"])
-        // The reviewed defaults stay false for this profile: nothing in 22H390
-        // was measured to need compressed IM4P, a static trust cache or tfp0.
-        #expect(bootPlan["preservesIM4PCompression"] as? Bool == false)
+        // Measured on hardware (2026-12-16): d331 iBoot refused the re-encoded
+        // uncompressed iBEC while the still-compressed patched iBSS booted, so
+        // this profile keeps the shipped LZFSE. The static trust cache and
+        // tfp0 remain unmeasured on 22H390 and stay false.
+        #expect(bootPlan["preservesIM4PCompression"] as? Bool == true)
         #expect(bootPlan["normalBootUsesStaticTrustCache"] as? Bool == false)
         #expect(bootPlan["supportsTFP0KernelTaskPort"] as? Bool == false)
 

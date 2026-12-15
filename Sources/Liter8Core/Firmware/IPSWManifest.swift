@@ -128,6 +128,8 @@ public struct DeviceBootPlan: Codable, Equatable, Sendable {
     /// Re-encode patched IM4P payloads in their shipped compression instead
     /// of uncompressed. n104 boots uncompressed images; the j171aap iBoot
     /// rejects them and only accepts restricted LZFSE (see FirmwareArtifact).
+    /// d331 iBoot refuses a re-encoded uncompressed iBEC too (measured on
+    /// hardware, 2026-12-16: patched iBSS booted, uncompressed iBEC refused).
     public let preservesIM4PCompression: Bool
     /// Send StaticTrustCache instead of RestoreTrustCache on normal boot.
     /// n104 boots both modes with the restore cache; j171aap's normal boot
@@ -918,6 +920,7 @@ public enum DeviceWorkflowRegistry {
             bootPlan: DeviceBootPlan(
                 normalIBSSAdditionalPlans: [],
                 restoreIBSSAdditionalPlans: [],
+                preservesIM4PCompression: true,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
         ),
@@ -939,6 +942,7 @@ public enum DeviceWorkflowRegistry {
             bootPlan: DeviceBootPlan(
                 normalIBSSAdditionalPlans: [],
                 restoreIBSSAdditionalPlans: [],
+                preservesIM4PCompression: true,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
         ),
