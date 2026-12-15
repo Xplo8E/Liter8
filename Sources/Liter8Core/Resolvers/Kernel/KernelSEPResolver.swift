@@ -12,7 +12,12 @@ public struct KernelAKSResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let startCall = try Self.aksStartCall.uniqueMatch(in: image, layout: layout)
+        let startCall = try uniqueMatch(
+            Self.aksStartCall,
+            then: [Self.aksStartCallA12],
+            in: image,
+            layout: layout
+        )
         let externalMethod = try uniqueMatch(
             Self.externalMethod,
             then: [Self.externalMethodA12],
@@ -352,6 +357,38 @@ extension KernelAKSResolver {
         [
             0xFF00_001F, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000,
             0xFC00_0000, 0xFFFF_FFFF, 0xFFF8_001F,
+        ]
+    )
+
+    // The SEP call inside AKSUserClient::start. Located on 11417 through the
+    // class's own vtable, not by proximity: AppleKeyStoreUserClient is the AKS
+    // user client (its metaclass is constructed with the name
+    // "AppleKeyStoreUserClient", classSize 0x118, and its allocator installs the
+    // same vtable this pattern's containing function is a slot of).
+    //
+    //   vtable   0xfffffff007c5b858 (file 0xc57858)
+    //   slot 86  0xfffffff0093593c4  start
+    //   slot 168 0xfffffff009363984  externalMethod
+    //
+    // The block below is slot 86's endpoint-open path at 0xfffffff00935962c
+    // (file 0x235562c). The 27 shape's words are reproduced verbatim except for
+    // two measured changes: the flag bit moved 4 -> 3, and the register
+    // allocation of the authenticated call moved X8/X16 -> X9/X17.
+    static let aksStartCallA12 = pattern(
+        "AKSUserClient::start SEP call (xnu-11417 / A12)",
+        [
+            0xD73F_0931, // BLRAA X9,X17 - authenticated indirect call; 27 uses X8,X16
+            0x7941_E268, // LDRH W8,[X19,#0xf0] - 16-bit capability flags of this client
+            0x3718_0008, // TBNZ W8,#3,<target> - 27 tests bit 4 (0x37200008); imm14 relinked
+            0xF940_6E60, // LDR X0,[X19,#0xd8] - the SEP endpoint this function stored at +0xd8
+            0xB400_0000, // CBZ X0,<target> - no endpoint, nothing to open
+            0x9400_0000, // BL <target> - the SEP-dependent call this plan NOPs
+            0x7941_E268, // LDRH W8,[X19,#0xf0] - reload the flags after the call
+            0x321D_0109, // ORR W9,W8,#8 - 27 sets bit 4 (0x321c0109); bit 3 here
+        ],
+        [
+            0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFF8_001F, 0xFFFF_FFFF,
+            0xFF00_001F, 0xFC00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF,
         ]
     )
 

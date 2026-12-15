@@ -138,6 +138,57 @@ final class KernelSEPA12VariantTests: XCTestCase {
         }
     }
 
+    // MARK: - AKSUserClient::start SEP call
+
+    func testAksStartCallA12ResolvesAtItsSingleSite() throws {
+        let offset = try match(
+            KernelAKSResolver.aksStartCallA12,
+            place(KernelAKSResolver.aksStartCallA12.values, at: 0x4C00)
+        )
+        XCTAssertEqual(offset, 0x4C00)
+    }
+
+    /// The plan NOPs the pattern's first word, so it must be the authenticated
+    /// call and not, say, the flag reload: word 0 is BLRAA and word 5 is the
+    /// relinked BL that follows the endpoint load.
+    func testAksStartCallA12BindsTheCallThatThePlanNops() throws {
+        let words = place(KernelAKSResolver.aksStartCallA12.values, at: 0x4C00)
+        XCTAssertEqual(words[0x4C00], 0xD73F_0931) // BLRAA X9,X17 - the NOPped word
+        XCTAssertEqual(words[0x4C14]! & 0xFC00_0000, 0x9400_0000) // BL at +0x14
+    }
+
+    /// 11417 tests and sets flag bit 3 where the 27 build used bit 4. The 27
+    /// spelling must not be accepted as an alternative here.
+    func testAksStartCallA12DoesNotMatchTheA27FlagBit() throws {
+        var words = place(KernelAKSResolver.aksStartCallA12.values, at: 0x4C00)
+        words[0x4C08] = 0x3720_0008 // TBNZ W8,#4, the 27 bit test
+        let image = try syntheticKernel(words: words)
+        let layout = try MachOLayout(image: image)
+        XCTAssertThrowsError(
+            try KernelAKSResolver.aksStartCallA12.uniqueMatch(in: image, layout: layout)
+        ) { error in
+            guard case PatchfinderError.noCandidate = error else {
+                return XCTFail("expected noCandidate, got \(error)")
+            }
+        }
+    }
+
+    /// Already-applied state: the plan replaced word 0 with a NOP, so a second
+    /// resolution pass over patched bytes must fail instead of re-deriving it.
+    func testAksStartCallA12DoesNotMatchAnAlreadyAppliedSite() throws {
+        var words = place(KernelAKSResolver.aksStartCallA12.values, at: 0x4C00)
+        words[0x4C00] = 0xD503_201F // ARM64.nop
+        let image = try syntheticKernel(words: words)
+        let layout = try MachOLayout(image: image)
+        XCTAssertThrowsError(
+            try KernelAKSResolver.aksStartCallA12.uniqueMatch(in: image, layout: layout)
+        ) { error in
+            guard case PatchfinderError.noCandidate = error else {
+                return XCTFail("expected noCandidate, got \(error)")
+            }
+        }
+    }
+
     // MARK: - Selection rule
 
     /// Two exact copies are ambiguous, never "the first one".
@@ -161,6 +212,10 @@ final class KernelSEPA12VariantTests: XCTestCase {
         XCTAssertEqual(KernelAKSResolver.externalMethodA12.values.count, 12)
         XCTAssertEqual(KernelAKSResolver.setPowerA12.values.count, 9)
         XCTAssertEqual(KernelAKSResolver.notifyActiveA12.values.count, 7)
+        XCTAssertEqual(KernelAKSResolver.aksStartCallA12.values.count, 8)
+        // The start-call variant keeps the 27 word count: only the flag bit and
+        // the call's registers changed, not the sequence length.
+        XCTAssertEqual(KernelAKSResolver.aksStartCall.values.count, 8)
         // The 27 primaries stay shorter or differently shaped: the setPowerState
         // gate gained a CMP+B.NE pair and the notifyOSActive gate lost both.
         XCTAssertEqual(KernelAKSResolver.setPowerA.values.count, 8)
