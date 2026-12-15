@@ -62,6 +62,11 @@ integration: build test-host-files
 	# The per-boot helper: SSH PATH links in a world-writable /tmp and the
 	# lhook auto-enable opt-in, compiled for the host with redirected paths.
 	python3 Tests/l8boot-tests.py
+	# Both launchd load-command shapes: the append the reference builds use, and
+	# the metadata reclaim iOS 18.7.12's 16-byte slack forces. Boot-critical and
+	# otherwise uncovered; point L18_LAUNCHD at a 22H390 /sbin/launchd to repeat
+	# the chain on the real binary.
+	python3 Tests/launchd-patch-tests.py
 	# Scoped help and per-action option isolation. Needs no firmware: the checks
 	# that want one skip unless MACHO, KERNEL and IM4P are exported.
 	zsh Tests/cli_assert.sh .build/debug/liter8

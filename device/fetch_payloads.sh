@@ -313,8 +313,14 @@ if wants injection; then
     cp launchdhook/lhookctl "$OUT/lhookctl"
 
     cp "$STOCK" "$WORK/launchd.orig"
+    # --reclaim-metadata is what makes iOS 18 usable at all here. 22H390's
+    # launchd has 16 bytes of load-command slack and a 40-byte weak load for
+    # /usr/lib/lhook needs 40, so without reclaiming the two optional metadata
+    # commands the patcher refuses and this step takes the whole run down before
+    # Dropbear is installed. On a build that already has the slack (iOS 27, 48
+    # bytes) the flag changes nothing: it only reclaims when it has to.
     python3 launchdhook/patch_launchd.py "$WORK/launchd.orig" \
-        -o "$WORK/launchd.hooked" --apply >/dev/null \
+        -o "$WORK/launchd.hooked" --reclaim-metadata --apply >/dev/null \
         || die "could not append the weak lhook load command"
     python3 launchdhook/resign_pagehashes.py "$WORK/launchd.hooked" --apply >/dev/null \
         || die "could not repair launchd page hashes"
