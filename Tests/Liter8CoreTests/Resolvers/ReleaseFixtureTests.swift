@@ -339,6 +339,16 @@ final class ReleaseFixtureTests: XCTestCase {
 final class Release22H390FixtureTests: XCTestCase {
     private var packageRoot: URL { liter8PackageRoot(from: #filePath) }
 
+    /// Same guard as `ReleaseFixtureTests` and for the same reason: a separate
+    /// `XCTestCase` does not inherit the sibling's `setUp`, and these manifests
+    /// also pin the **default** boot-argument literals. Without this, an
+    /// exported `LITER8_SERIAL=1` changes the literal the resolver derives and
+    /// a regeneration run would pin `serial=3` into the committed oracle.
+    override func setUp() {
+        super.setUp()
+        unsetenv(SerialConsole.environmentKey)
+    }
+
     private func binary(_ name: String, build: String) -> URL {
         liter8PrivateFixtureRoot(from: #filePath)
             .appendingPathComponent("offsets/\(build)/\(name)")

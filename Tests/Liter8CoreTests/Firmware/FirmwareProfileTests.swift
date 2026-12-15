@@ -732,12 +732,16 @@ final class FirmwareProfileTests: XCTestCase {
             }
         }
 
+        // `productTypes` is driven by the parameter rather than fixed to the
+        // IPSW's full three-phone list, so the `productTypes.contains(productType)`
+        // half of `supports()` is actually exercised: with the full list every
+        // row matches on product type alone and only deviceClass/boardID decide.
         func identity(board: String, chip: UInt64, boardID: UInt64, productType: String)
             -> IPSWIdentity {
             IPSWIdentity(
                 productVersion: "18.7.12",
                 build: "22H390",
-                productTypes: ["iPhone11,2", "iPhone11,4", "iPhone11,6"],
+                productTypes: [productType],
                 buildIdentities: [
                     .init(deviceClass: board, chipID: chip, boardID: boardID)
                 ]
@@ -751,6 +755,15 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertTrue(ap.supports(apIdentity))
         XCTAssertFalse(pap.supports(apIdentity))
         XCTAssertFalse(ap.supports(papIdentity))
+        // The product-type half is load-bearing, not decorative: the same
+        // supported board presented under its sibling's product type must be
+        // refused, which a wrong `productType` on either row would break.
+        XCTAssertFalse(pap.supports(
+            identity(board: "d331pap", chip: 0x8020, boardID: 0x1A, productType: "iPhone11,4")
+        ))
+        XCTAssertFalse(ap.supports(
+            identity(board: "d331ap", chip: 0x8020, boardID: 0x0A, productType: "iPhone11,6")
+        ))
         // The third board in the same IPSW has no profile in this wave; the
         // other two must not adopt it on a chip-ID match alone.
         for entry in [pap, ap] {

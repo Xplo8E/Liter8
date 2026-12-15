@@ -35,6 +35,7 @@ from boot_artifacts import (  # noqa: E402
     has_txm,
     normal_boot_plans,
     publish_directory,
+    selected_passthrough,
     ticket_from_environment,
     write_boot_manifest,
 )
@@ -408,6 +409,71 @@ class ContextTests(unittest.TestCase):
                 context.repack_im4p(target, self.work / "raw", self.work / "out.im4p")
             self.assertEqual([command[-1] for command in commands],
                              ["--preserve-compression"] * 2)
+        finally:
+            os.chdir(previous)
+
+    def test_carries_a_non_empty_optional_passthrough_list_into_the_boot_chain(self):
+        """The d331 profiles are the registry's first non-empty optional list.
+
+        Every older profile carries `[]`, so an encoder or loader that dropped
+        the field would still pass every existing test. This loads the literal
+        two names the Swift side writes, checks the empty default through the
+        same loader, and then feeds each loaded value to the boot chain: the
+        two names must be omitted from a d331-shaped identity, and the empty
+        set must be refused naming both.
+        """
+        document = json.loads(self.context_file.read_text())
+        document["bootPlan"]["optionalPassthroughFirmware"] = [
+            "Ap,SecurePageTableMonitor",
+            "PMP",
+        ]
+        self.context_file.write_text(json.dumps(document))
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            with patch.dict(os.environ, self.environment, clear=True):
+                d331_context = Context.load()
+                self.assertEqual(
+                    d331_context.optional_passthrough_firmware,
+                    frozenset({"Ap,SecurePageTableMonitor", "PMP"}),
+                )
+                document["bootPlan"]["optionalPassthroughFirmware"] = []
+                self.context_file.write_text(json.dumps(document))
+                empty_context = Context.load()
+            self.assertEqual(empty_context.optional_passthrough_firmware, frozenset())
+            d331 = {
+                name: f"Firmware/{name}.im4p" for name in (
+                    "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
+                    "RestoreTrustCache", "SIO", "WCHFirmwareUpdater", "SEP",
+                )
+            }
+            selected = [
+                name for name, _, _ in selected_firmware_sequence(
+                    d331, "normal",
+                    optional_firmware=d331_context.optional_passthrough_firmware,
+                )
+            ]
+            # 10 passthrough images are selected from this identity; 9 reach the
+            # uploaded chain because SEP is sent separately after DeviceTree.
+            self.assertEqual(
+                len(selected_passthrough(
+                    d331, "normal",
+                    optional_firmware=d331_context.optional_passthrough_firmware,
+                )),
+                10,
+            )
+            self.assertEqual(len(selected), 9)
+            self.assertIn("WCH.img4", selected)
+            self.assertNotIn("SPTM.img4", selected)
+            self.assertNotIn("PMP.img4", selected)
+            with self.assertRaisesRegex(
+                WorkflowError,
+                "missing required boot firmware: Ap,SecurePageTableMonitor, PMP",
+            ):
+                selected_firmware_sequence(
+                    d331, "normal",
+                    optional_firmware=empty_context.optional_passthrough_firmware,
+                )
         finally:
             os.chdir(previous)
 

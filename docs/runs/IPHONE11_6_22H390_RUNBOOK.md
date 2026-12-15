@@ -49,13 +49,13 @@ from the measured input sizes. They are not measurements of this build.
 | 6 | `liter8 fw capture-ticket --work-dir <work> --board d331pap --experimental` | the restore debug log | no | <1 min |
 | 7 | `liter8 fw get-rd --work-dir <work> --board d331pap --experimental [--ticket apticket.im4m] [--sshrd-payload <ssh.tar.gz>] [--serial]` | APTicket at `<work>/apticket.im4m` (or `--ticket`); no network | no (replaces `<work>/Ramdisk` atomically, keeps `.Ramdisk.previous`) | 5–15 min |
 | 8 | `liter8 fw boot-rd --work-dir <work> --board d331pap --experimental [--irecovery <path>]` | `usbliter8ctl` + `irecovery` on PATH; pwned DFU; consumes `liter8-boot.json` mode `restore` | no, but **this is the first point a wrong artifact reaches the phone** | 5–15 min |
-| 9 | `liter8 fw bootstrap --work-dir <work> --board d331pap --experimental --check` | live SSHRD | no | 5–15 min |
+| 9 | `liter8 fw bootstrap --work-dir <work> --board d331pap --experimental --check` (report only), then the same command **without** `--check` to install | live SSHRD | no, but the mutating form writes the 103 MB Procursus rootless bootstrap into `/var/jb` (`/mnt2/jb` from SSHRD): 6529 entries, 1151 symlinks, 8 setuid binaries, **files only** — `prep_bootstrap.sh` still needs a booted device (step 15) | 5–15 min |
 | 10 | `liter8 fw prepare-rootfs --work-dir <work> --board d331pap --experimental` | **~8.3 GB free**; `ipsw` + `aea`; network only if the local AEA key table lacks 22H390; mounts the image and writes `<work>/rootfs/rootfs.json` | no | **20–45 min** |
 | 11 | `liter8 fw provision --work-dir <work> --board d331pap --experimental [--rootfs <dir>]` | live SSHRD **and** the rootfs mounted by step 10; enforces the four measured guards (launchd `e2323c09…`, cache `e1a88838…`, 628 daemons, 58 Setup controllers) | no (per-daemon verification, `--check`) | 15–30 min |
 | 12 | `liter8 fw unmount-rootfs --work-dir <work> --board d331pap --experimental` | — | no | <1 min |
 | 13 | `liter8 fw get-boot --work-dir <work> --board d331pap --experimental [--serial]` | APTicket; no network | no (publishes `Ramdisk` atomically) | 5–15 min |
 | 14 | `liter8 fw boot --work-dir <work> --board d331pap --experimental [--irecovery <path>]` | pwned DFU; `liter8-boot.json` mode `normal` | no, but a bad boot plan can cost another DFU cycle | 5–15 min + ~5 min before calling a black screen a failure |
-| 15 | `liter8 fw finalize --work-dir <work> --board d331pap --experimental --check` | booted, SSH reachable | no (`--check` reports only) | 5–15 min |
+| 15 | `liter8 fw finalize --work-dir <work> --board d331pap --experimental --check` (report only), then the same command **without** `--check` to finish | booted, SSH reachable (refuses SSHRD) | no, but the mutating form runs `prep_bootstrap.sh`, the shell and app registration once; `uicache -a` is guarded to that one run and must never become a per-boot repair | 5–15 min |
 | 16 | optional: `liter8 fw setup-shell …`, `liter8 fw setup-debugger …` | booted, SSH | no | 2–5 min each |
 
 ### Sequence hazard
