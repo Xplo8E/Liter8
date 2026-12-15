@@ -92,16 +92,22 @@ by `survey`/`inspect`).
 | kernel boot-tfp0 | refused: profile `unidentified` unsupported | missing (no KernelResolverProfile for xnu-11417) |
 | kernel credential-manager | refused: profile `unidentified` unsupported | missing (profile; ACM variant work in Phase B) |
 | kernel ppl-trust-cache | refused: profile `unidentified` unsupported | missing (profile-gated) |
-| kernel ppl-allow-invalid | no candidate: `PPL pmap allow-invalid producer` | signature drift or missing (A12 has no PPL; likely missing — verify in Phase B) |
+| kernel ppl-allow-invalid | no candidate: `PPL pmap allow-invalid producer` | signature drift (PPL is PRESENT — see correction below) |
 | kernel exception-port | no candidate: `kernel-exception-port enforcement byte load` | signature drift or missing |
 | kernel sandbox | no candidate: `current_thread_ro` | signature drift or missing |
 | kernel valeria | no candidate: `IOUSBDeviceInterface class-command callback owner check` | signature drift or missing |
 | kernel vm-map-protect | no candidate: `vm_map_protect execute-downgrade gate` | signature drift or missing |
 
 The `boot-policy`-family failures (`spawn_validate_persona`) are expected to
-need new signature work for XNU 11417; the PPL-family failures may be
-**missing by design** on A12 (no PPL hardware) — Phase B must decide per
-anchor, not guess.
+need new signature work for XNU 11417.
+
+**Correction (Phase B, measured):** the Phase A hypothesis that "A12 has no
+PPL, so the PPL family is missing by design" is **false** for this kernel.
+The 22H390 kernelcache contains `pmap_ppl_lockdown_page_with_prot`,
+`pmap_ppl_unlockdown_page_locked` and the `pmap_ppl_interface.c` log string
+(k-anchors report, Ruling 1). The PPL family is therefore a real open resolver
+gap (signature drift), not a measured absence. It is opt-in and not on the
+`boot-public` composition path, but it must never be recorded as absent.
 
 ## iBoot / iBSS / iBEC baseline (slice 3a, explicit d331 inputs)
 
