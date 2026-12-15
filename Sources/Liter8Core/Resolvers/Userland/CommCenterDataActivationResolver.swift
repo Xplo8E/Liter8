@@ -99,26 +99,37 @@ import Foundation
 /// FatalActivationBlocker path uses to reach the shared tail of the same block.
 ///
 /// The outer gate is anchored the same way, on its own reason string, and then
-/// on the exact three-instruction shape that precedes it:
+/// on the shape of the block that precedes it:
 ///
 ///     cmn   w8, #2                              <- required
 ///     b.ne  <evaluation>                         <- patch this
-///     mov   w8, #-3                             <- required
+///     ...                                        <- the -3 store, MOVN W8,#2
 ///     adrp  x9, "context is not assigned"       <- the anchor
 ///
 /// Requiring the `CMN` as well as the `MOVN` is what makes this unambiguous
 /// without an offset: `CommCenter` holds ten of these reason strings in one
 /// table and each is referenced from exactly one site, but only this one is
-/// reached by a comparison against `-2`.
+/// reached by a comparison against `-2`. The two constants are found inside a
+/// bounded window instead of at fixed deltas from the string, because the
+/// compiler decides where the `-3` store lands: between the branch and the
+/// string on 24B5099f, hoisted above the string materialisation on 22H390.
 public struct CommCenterDataActivationResolver: Sendable {
     public static let name = "commcenter-data-activation"
     private static let anchor = "ActivationStatus failed in DataSettings"
     private static let contextAnchor = "context is not assigned"
-    /// The whole stored literal, including the `activateDataSettings: ` prefix
-    /// that every log line in that function shares. The substring on its own
-    /// is not nul-terminated and so is not findable as a literal.
-    private static let basebandStateAnchor =
-        "activateDataSettings: can not activate with current baseband activated state"
+    /// The whole message body of the refusal, without its log prefix. 24B5099f
+    /// stores it as `activateDataSettings: can not ...`; 22H390 reformatted the
+    /// line into a printf template, `#I %s: can not ...`, that takes the
+    /// function name as an argument. The body is stable across both, the prefix
+    /// is not, so the prefix is treated as optional and the body is matched as a
+    /// NUL-terminated tail (`basebandStateLiteral(in:)`).
+    static let basebandStateMessage =
+        "can not activate with current baseband activated state"
+
+    /// How far back a log prefix may extend before the message body. `#I %s: `
+    /// is 7 bytes and `activateDataSettings: ` is 22; the margin is for the next
+    /// reformatting, not for unbounded scanning.
+    private static let logPrefixSearchBytes = 64
 
     /// `MOVN W8, #2`, i.e. `MOV W8, #-3`: the status stored by the failure
     /// block, and therefore its first instruction.
@@ -138,6 +149,13 @@ public struct CommCenterDataActivationResolver: Sendable {
     /// letting an unrelated constant elsewhere in the function match.
     private static let failureBlockSearchWords = 6
 
+    /// How far back from the context-gate reason string the `CMN`/`B.NE`/`MOVN`
+    /// triple may sit. The compiler is free to hoist the `-3` store above the
+    /// string materialisation (22H390, `MOVN` three words ahead) or to leave it
+    /// between the branch and the string (24B5099f, one word ahead), so the
+    /// constants are located by shape inside this window and never by delta.
+    private static let contextGateSearchWords = 10
+
     /// `TBZ W0, #0, <label>`: 32-bit form, bit 0, Rt = W0. The displacement is
     /// masked out so only the tested register and bit are compared.
     private static let testBranchMask: UInt32 = 0xFFF8_001F
@@ -148,17 +166,26 @@ public struct CommCenterDataActivationResolver: Sendable {
     private static let blraaMask: UInt32 = 0xFFFF_FC00
     private static let blraaOpcode: UInt32 = 0xD73F_0800
 
-    /// `MOV X17, #0x4C0`, the vtable byte offset materialised immediately before
-    /// the authenticated call. `0x4C0` is 1216, the `ActivationStatus` virtual,
-    /// and pinning it is what ties the third gate to the same slot as the
-    /// second rather than to any nearby virtual call.
-    private static let movX17ActivationSlot: UInt32 = 0xD280_9811
+    /// `MOV X17, #0x4C0` on 24B5099f, `MOV X17, #0x488` on 22H390: the vtable
+    /// byte offset materialised before an authenticated gate call.
+    /// The value is no longer a constant here; only its encoding is, so the
+    /// expected slot can be derived from gate two's own prologue and required
+    /// of gate three (`activationSlot(before:in:)`). The mask leaves `imm16`
+    /// (bits 20-5) variable and fixes bits 22-21, the `hw` shift field, to 0 —
+    /// that is what rejects `MOVZ X17,#imm,lsl #16`, since a shifted immediate
+    /// is not a vtable byte offset.
+    private static let movZX17Mask: UInt32 = 0xFFE0_001F
+    private static let movZX17Opcode: UInt32 = 0xD280_0011 // MOVZ X17,#imm16
+    /// `ADD X16, X16, X17`: folds the slot offset into the vtable base.
+    /// Rd=16, Rn=16, Rm=17, imm6=0: `0x8B00_0000 | 17 << 16 | 16 << 5 | 16`.
+    private static let addX16X16X17: UInt32 = 0x8B11_0210
+    /// `LDR X8, [X16]`: loads the virtual out of the slotted table entry.
+    private static let ldrX8X16: UInt32 = 0xF940_0208
 
     /// How far back from the `BLRAA` the slot constant may sit. It is five
     /// instructions in `activateDataSettings` and seven in
     /// `canActivateDataSettings`, the difference being one extra argument move.
     private static let slotSearchWords = 10
-
     /// How far the `TBZ` may jump backwards to reach the block that logs the
     /// refusal. The string reference is eight instructions into that block on
     /// 24B5099f.
@@ -168,11 +195,16 @@ public struct CommCenterDataActivationResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        return try [
-            resolveContextGate(in: image, layout: layout),
-            resolveActivationStatusGate(in: image, layout: layout),
-            resolveActivateBasebandStateGate(in: image, layout: layout),
-        ]
+        let context = try resolveContextGate(in: image, layout: layout)
+        let activation = try resolveActivationStatusGate(in: image, layout: layout)
+        // Gate three asks the same virtual as gate two, so its expected slot is
+        // gate two's, read off gate two's own prologue rather than assumed.
+        let basebandState = try resolveActivateBasebandStateGate(
+            in: image,
+            layout: layout,
+            activationStatusSlot: activation.slot
+        )
+        return [context, activation.record, basebandState]
     }
 
     /// The third gate, in `activateDataSettings`, which asks the **same**
@@ -203,16 +235,19 @@ public struct CommCenterDataActivationResolver: Sendable {
     /// calls arrive only with WiFi Calling on.
     ///
     /// Anchored on the refusal string, which is unique, then on the `TBZ W0,#0`
-    /// that jumps *backwards* into the block containing that string, which must
-    /// be preceded by a `BLRAA` and have `MOV X17,#0x4C0` in front of that. The
-    /// slot constant is the important one: it pins this to vtable slot 1216 and
-    /// so to the same `ActivationStatus` virtual as gate two, rather than to
-    /// whichever virtual call happens to sit nearest the string.
+    /// that jumps *backwards* into the block containing that string and must be
+    /// preceded by a `BLRAA`. Which virtual that call dispatches is not assumed:
+    /// the slot is read from the nearest gate-two-shaped prologue triplet
+    /// (`activationSlot(before:in:)`) and required to equal gate two's. Naming a
+    /// constant would pin nothing — the immediate itself moved from `0x4C0` to
+    /// `0x488` between these two builds — and a constant could never prove the
+    /// two gates ask the same virtual, which is the property that matters.
     private func resolveActivateBasebandStateGate(
         in image: BinaryImage,
-        layout: MachOLayout
+        layout: MachOLayout,
+        activationStatusSlot: UInt32
     ) throws -> PatchRecord {
-        let anchorOffset = try uniqueLiteral(Self.basebandStateAnchor, in: image)
+        let anchorOffset = try Self.basebandStateLiteral(in: image)
         let reference = try uniqueReference(
             toFileOffset: anchorOffset,
             layout: layout,
@@ -223,6 +258,10 @@ public struct CommCenterDataActivationResolver: Sendable {
         }
 
         var candidates: [UInt64] = []
+        // A `TBZ` after a `BLRAA` whose prologue carries a slot, but a different
+        // one, is not this gate. It is recorded so the refusal names the slot as
+        // the discriminator instead of reporting only that nothing matched.
+        var slotMismatches: [UInt64] = []
         for range in layout.executableFileRanges {
             var offset = (range.lowerBound + 3) & ~UInt64(3)
             while offset + 4 <= range.upperBound {
@@ -244,7 +283,11 @@ public struct CommCenterDataActivationResolver: Sendable {
                 guard try image.readUInt32(at: offset - 4) & Self.blraaMask == Self.blraaOpcode
                 else { continue }
 
-                guard try Self.materialisesActivationSlot(before: offset - 4, in: image) else {
+                guard let slot = try Self.activationSlot(before: offset - 4, in: image) else {
+                    continue
+                }
+                guard slot == activationStatusSlot else {
+                    slotMismatches.append(offset)
                     continue
                 }
                 candidates.append(offset)
@@ -252,6 +295,11 @@ public struct CommCenterDataActivationResolver: Sendable {
         }
 
         guard let patchOffset = candidates.only else {
+            if candidates.isEmpty, !slotMismatches.isEmpty {
+                throw PatchfinderError.noCandidate(
+                    "\(Self.name) baseband-state gate vtable slot"
+                )
+            }
             if candidates.isEmpty {
                 throw PatchfinderError.noCandidate("\(Self.name) baseband-state gate")
             }
@@ -269,26 +317,64 @@ public struct CommCenterDataActivationResolver: Sendable {
             replacement: ARM64.nop,
             summary: "Stop activateDataSettings refusing the activation it was just told it could do",
             evidence: [
-                "unique \"\(Self.basebandStateAnchor)\" literal at \(anchorOffset.hex)",
+                "single NUL-terminated \"\(Self.basebandStateMessage)\" literal at \(anchorOffset.hex)",
                 "unique ADRP+ADD reference at \(reference.adrpOffset.hex)",
                 "single TBZ W0,#0 branching back into that block, preceded by BLRAA",
-                "MOV X17,#0x4C0 pins it to vtable slot 1216, the same virtual as gate two",
+                "MOV X17,#\(activationStatusSlot.hex) pins it to the same virtual as gate two",
             ]
         )
     }
 
-    /// Whether `MOV X17, #0x4C0` sits within the search window ending at
-    /// `callOffset`, which is the vtable slot the authenticated call dispatches.
-    private static func materialisesActivationSlot(
+    /// The vtable byte offset the authenticated call at `callOffset` dispatches,
+    /// decoded from the prologue that sets it up:
+    ///
+    ///     mov  x17, #imm           <- the slot, returned here
+    ///     ...
+    ///     add  x16, x16, x17
+    ///     ...
+    ///     ldr  x8, [x16]
+    ///
+    /// The three are matched by *order* inside the `slotSearchWords` window in
+    /// front of the call, never by fixed spacing, and both gates use this one
+    /// rule. A build may schedule unrelated work into either gap without
+    /// changing which virtual is dispatched, so requiring adjacency would refuse
+    /// a prologue that is merely laid out differently. Order is the whole rule:
+    /// an `add` or `ldr` that precedes the `movz` is a different prologue and
+    /// yields no slot rather than a wrong one.
+    ///
+    /// This is what ties gate three to gate two. A constant set cannot: the slot
+    /// moved from `0x4C0` on 24B5099f to `0x488` on 22H390, and a set would have
+    /// to be re-measured on every build while also accepting a pair of gates
+    /// that dispatch different virtuals. Reading gate two's own immediate makes
+    /// "the same virtual as gate two" checkable instead of asserted.
+    static func activationSlot(
         before callOffset: UInt64,
         in image: BinaryImage
-    ) throws -> Bool {
-        for step in 1...slotSearchWords {
-            let candidate = callOffset - UInt64(step * 4)
-            guard candidate + 4 <= callOffset else { return false }
-            if try image.readUInt32(at: candidate) == movX17ActivationSlot { return true }
+    ) throws -> UInt32? {
+        // Bounds are settled before any read: the lowest word the rules may
+        // touch is the `movz`, two slots below the `ldr`.
+        guard callOffset >= 8 else { return nil }
+        let windowStart = callOffset >= UInt64(slotSearchWords * 4)
+            ? callOffset - UInt64(slotSearchWords * 4)
+            : 0
+
+        // Nearest `ldr` first, so a function that sets up two slots resolves its
+        // own: the triplet closest to the call wins, not the first in the window.
+        var load = (callOffset - 4) & ~UInt64(3)
+        while load >= windowStart + 8 {
+            defer { load -= 4 }
+            guard try image.readUInt32(at: load) == ldrX8X16 else { continue }
+
+            for add in stride(from: load - 4, through: windowStart, by: -4)
+            where (try image.readUInt32(at: add)) == addX16X16X17 {
+                for move in stride(from: add - 4, through: windowStart, by: -4) {
+                    let word = try image.readUInt32(at: move)
+                    guard word & movZX17Mask == movZX17Opcode else { continue }
+                    return (word >> 5) & 0xFFFF
+                }
+            }
         }
-        return false
+        return nil
     }
 
     /// The outer gate: stop `canActivateWithoutOverrides` returning before it
@@ -304,25 +390,58 @@ public struct CommCenterDataActivationResolver: Sendable {
             describedAs: "\(Self.name) context message xref"
         )
 
-        // The anchor is the reason string, so the patch site is three
-        // instructions ahead of it and all three are checked.
-        guard reference.adrpOffset >= 12 else {
-            throw PatchfinderError.noCandidate("\(Self.name) context gate window")
-        }
-        let branchOffset = reference.adrpOffset - 8
-        guard try image.readUInt32(at: reference.adrpOffset - 4) == Self.movnW8Three else {
-            throw PatchfinderError.noCandidate("\(Self.name) context gate status store")
-        }
-        guard try image.readUInt32(at: reference.adrpOffset - 12) == Self.cmnW8Two else {
-            throw PatchfinderError.noCandidate("\(Self.name) context gate sentinel compare")
+        // The anchor is the reason string. The failure block ends with it, but
+        // the compiler decides where the `-3` store goes: 24B5099f keeps it
+        // between the branch and the string (`CMN; B.NE; MOVN; ADRP`), 22H390
+        // hoists it above the string materialisation (`CMN; B.NE; MOVN; STR;
+        // ADRP` puts the branch two words earlier). So the three constants are
+        // located by shape inside a bounded window rather than by fixed deltas.
+        //
+        //   cmn  w8, #2      <- the sentinel compare, immediately before...
+        //   b.ne <evaluate>  <- ...the branch being patched
+        //   ...
+        //   mov  w8, #-3     <- the -3 status stored by the failure block
+        let windowStart = reference.adrpOffset >= UInt64(Self.contextGateSearchWords * 4)
+            ? reference.adrpOffset - UInt64(Self.contextGateSearchWords * 4)
+            : 0
+        var candidates: [UInt64] = []
+        for compareOffset in stride(from: windowStart, to: reference.adrpOffset, by: 4) {
+            guard try image.readUInt32(at: compareOffset) == Self.cmnW8Two else { continue }
+
+            // `CMN` feeds the flags and the branch consumes them, so the branch
+            // is the next instruction and no other shape is acceptable.
+            let branchOffset = compareOffset + 4
+            guard branchOffset + 4 <= reference.adrpOffset else { continue }
+            let branch = try image.readUInt32(at: branchOffset)
+            guard branch & Self.conditionalBranchMask == Self.conditionalBranchOpcode,
+                  branch & 0xF == Self.conditionNotEqual
+            else { continue }
+
+            // The status store has to sit between the branch and the string, so
+            // a `MOVN W8,#2` anywhere else in the function cannot stand in. It
+            // is corroboration only, not identity: identity is the unique
+            // ADRP+ADD reference to the reason string plus the `CMN`/`B.NE`
+            // adjacency, exactly as the predecessor's terminator is for `ctkd`.
+            var stores = false
+            for storeOffset in stride(from: branchOffset + 4, to: reference.adrpOffset, by: 4)
+                where (try image.readUInt32(at: storeOffset)) == Self.movnW8Three {
+                stores = true
+                break
+            }
+            guard stores else { continue }
+            candidates.append(branchOffset)
         }
 
-        let branch = try image.readUInt32(at: branchOffset)
-        guard branch & Self.conditionalBranchMask == Self.conditionalBranchOpcode,
-              branch & 0xF == Self.conditionNotEqual
-        else {
-            throw PatchfinderError.noCandidate("\(Self.name) context gate branch")
+        guard candidates.count == 1, let branchOffset = candidates.first else {
+            if candidates.isEmpty {
+                throw PatchfinderError.noCandidate("\(Self.name) context gate")
+            }
+            throw PatchfinderError.ambiguousCandidate(
+                "\(Self.name) context gate",
+                offsets: candidates
+            )
         }
+        let branch = try image.readUInt32(at: branchOffset)
 
         // The target has to be code, not merely mappable. encodeDirectBranch
         // only needs both addresses to resolve, so a branch drifted to point
@@ -353,7 +472,8 @@ public struct CommCenterDataActivationResolver: Sendable {
             evidence: [
                 "unique \"\(Self.contextAnchor)\" literal at \(anchorOffset.hex)",
                 "unique ADRP+ADD reference at \(reference.adrpOffset.hex)",
-                "preceded by CMN W8,#2 and MOVN W8,#2",
+                "preceded by CMN W8,#2 and followed by MOVN W8,#2 "
+                    + "within \(Self.contextGateSearchWords) words of the reason string",
                 "B.NE retargeted to its own destination \(target.hex) unconditionally",
             ]
         )
@@ -364,7 +484,7 @@ public struct CommCenterDataActivationResolver: Sendable {
     private func resolveActivationStatusGate(
         in image: BinaryImage,
         layout: MachOLayout
-    ) throws -> PatchRecord {
+    ) throws -> (record: PatchRecord, slot: UInt32) {
         let anchorOffset = try uniqueLiteral(Self.anchor, in: image)
         let reference = try uniqueReference(
             toFileOffset: anchorOffset,
@@ -420,7 +540,12 @@ public struct CommCenterDataActivationResolver: Sendable {
             throw PatchfinderError.ambiguousCandidate(Self.name, offsets: candidates)
         }
 
-        return PatchRecord(
+        // The slot gate three must match, read off this gate's own call setup.
+        guard let slot = try Self.activationSlot(before: patchOffset - 4, in: image) else {
+            throw PatchfinderError.noCandidate("\(Self.name) activation-status vtable slot")
+        }
+
+        let record = PatchRecord(
             id: "commcenter.data-settings.activation-status",
             component: "CommCenter",
             offset: patchOffset,
@@ -434,6 +559,56 @@ public struct CommCenterDataActivationResolver: Sendable {
                 "single TBZ W0,#0 to that block preceded by BLRAA",
             ]
         )
+        return (record, slot)
+    }
+
+    /// Locate the one NUL-terminated literal whose text ends with the refusal
+    /// message and whose prefix, if any, is a log prefix ending in `": "`.
+    ///
+    /// The message body on its own is not NUL-terminated in either build, so a
+    /// plain substring search finds it inside the longer literal and yields an
+    /// offset no ADRP+ADD reference names. Requiring the match to end a literal
+    /// keeps this a full-string match, and the optional prefix is what lets the
+    /// same rule cover `activateDataSettings: <body>` and the printf template
+    /// `#I %s: <body>` that replaced it on 22H390.
+    static func basebandStateLiteral(in image: BinaryImage) throws -> UInt64 {
+        let body = Data(basebandStateMessage.utf8)
+        var literals: [UInt64] = []
+        for match in image.findAll(body) {
+            let tail = match + UInt64(body.count)
+            guard tail < UInt64(image.count),
+                  try image.bytes(at: tail, count: 1) == Data([0])
+            else { continue }
+
+            // Walk back to the start of the literal this body terminates.
+            var start = match
+            while start > 0, match - start < UInt64(logPrefixSearchBytes) {
+                guard try image.bytes(at: start - 1, count: 1) != Data([0]) else { break }
+                start -= 1
+            }
+            guard start > 0, try image.bytes(at: start - 1, count: 1) == Data([0]) else {
+                continue
+            }
+
+            // A prefix must be absent or a log prefix closing with ": ".
+            let prefixLength = match - start
+            let closesLogPrefix: Bool
+            if prefixLength == 0 {
+                closesLogPrefix = true
+            } else if prefixLength >= 2 {
+                closesLogPrefix = try image.bytes(at: match - 2, count: 2) == Data(": ".utf8)
+            } else {
+                closesLogPrefix = false
+            }
+            guard closesLogPrefix else { continue }
+            literals.append(start)
+        }
+
+        guard let literal = literals.only else {
+            if literals.isEmpty { throw PatchfinderError.missingAnchor(basebandStateMessage) }
+            throw PatchfinderError.ambiguousAnchor(basebandStateMessage, count: literals.count)
+        }
+        return literal
     }
 
     private func uniqueLiteral(_ literal: String, in image: BinaryImage) throws -> UInt64 {

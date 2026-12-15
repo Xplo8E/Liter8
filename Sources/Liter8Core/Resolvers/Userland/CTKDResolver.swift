@@ -22,11 +22,19 @@ public struct CTKDResolver: Sendable {
         let landingPad = try image.readUInt32(at: entry)
         let stackFrame = try image.readUInt32(at: entry + 4)
 
-        // PACIBSP identifies a real arm64e function entry. Requiring the word
-        // before it to be RETAB and the next word to allocate a stack frame
-        // prevents a coincidental relative-method decode from becoming a patch.
+        // PACIBSP identifies a real arm64e function entry, and requiring the
+        // next word to allocate a stack frame confirms it starts a function
+        // rather than sitting mid-body. Both are properties of *this*
+        // function's entry.
+        //
+        // The word before the entry belongs to the PREVIOUS function, so it is
+        // corroboration rather than identity: any decoded return terminator is
+        // acceptable. Pinning it to RETAB alone cost a whole build (22H390
+        // ends the predecessor of this same method in plain RET, 17 of the 66
+        // PACIBSP entries there do), and RET is not weaker evidence that a
+        // function boundary just ended.
         guard entry >= 4,
-              try image.readUInt32(at: entry - 4) == 0xD65F_0FFF, // RETAB
+              ARM64.isReturn(try image.readUInt32(at: entry - 4)), // RET/RETAA/RETAB
               landingPad == 0xD503_237F, // PACIBSP
               stackFrame & 0xFFC0_03FF == 0xD100_03FF // SUB SP,SP,#imm
         else {
@@ -39,7 +47,7 @@ public struct CTKDResolver: Sendable {
         let evidence = [
             "unique Objective-C selector serverAttributesOfKey:error:",
             "relative method entry at \(method.entryOffset.hex) resolves to \(entry.hex)",
-            "RETAB / PACIBSP / SUB SP,SP entry boundary",
+            "return terminator / PACIBSP / SUB SP,SP entry boundary",
         ]
         return [
             PatchRecord(

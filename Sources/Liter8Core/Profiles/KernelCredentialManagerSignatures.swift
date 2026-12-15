@@ -42,6 +42,25 @@ struct KernelFunctionSignatureDescriptor: Sendable {
 struct KernelCredentialManagerSignatureVariant: Sendable {
     let id: String
     let functions: [KernelFunctionSignatureDescriptor]
+    /// Methods of the class this build does not contain at all, by recorded
+    /// name. Empty for every family that carries all twenty-six.
+    ///
+    /// A name here is a measured property of the class, not a hole in the
+    /// table: the resolver refuses the claim unless the reference body for that
+    /// method has no match anywhere in the image (see
+    /// `KernelCredentialManagerSignatures.referenceShape(of:)`), so an absence
+    /// can never be asserted into a silently smaller patch plan.
+    let absent: [String]
+
+    init(
+        id: String,
+        functions: [KernelFunctionSignatureDescriptor],
+        absent: [String] = []
+    ) {
+        self.id = id
+        self.functions = functions
+        self.absent = absent
+    }
 }
 
 /// Build-family-specific locator data for AppleCredentialManager.
@@ -727,6 +746,127 @@ enum KernelCredentialManagerSignatures {
         ]
     )
 
+    /// iOS 18.7.12 (`22H390`), XNU 11417 / T8020, `AppleSEPCredentialManager`.
+    ///
+    /// Recovered from that kernelcache's own kext metadata, not from iOS 27
+    /// offsets: entry addresses come from the kext's `LC_FUNCTION_STARTS`,
+    /// identity from the method's own `__func__` string where it logs one, and
+    /// the iOS 27 shapes were used only afterwards, to confirm the result.
+    /// Every one of these shapes has exactly one site in the 36 MB executable
+    /// range, so no entry needs scoring.
+    ///
+    /// Three measured differences from every iOS 27 family:
+    ///
+    /// - **`updateAnalytics` is absent.** The name occurs zero times in the
+    ///   image, no `Analytic*` `__func__` name is referenced by the kext, the
+    ///   masked body of the iOS 27 copy has no twin here, and the address gap
+    ///   between `scheduleDblClickDeferredAck` and `performSCRDInitialization`
+    ///   (where iOS 27 places it) is empty. This is recorded as an absence
+    ///   rather than a short table, and the resolver re-proves it against the
+    ///   image on both axes (reference shape absent, name absent) before
+    ///   emitting records.
+    /// - **`cmdContextV2` is `cmdContextLegacy` and `cmdContextV3` is
+    ///   `cmdContext`** on this build. Renames only: same slot order, same
+    ///   12-byte context copy, same `ldrb w1,[x4,#12]` + gated dispatch. The
+    ///   recorded names are kept so the family stays comparable to the others.
+    /// - **Twenty-four entries carry a bare `PACIBSP` with no `BTI C` pad**
+    ///   (measured: 0 of 24 have a BTI word before the entry), unlike iOS 27 RC
+    ///   where every method did. **One entry is itself a `BTI C` landing pad:**
+    ///   `performLoggingLevelQueryGated` starts with `BTI C` and its second word
+    ///   is `cbz`, not `PACIBSP`, so `ARM64.stubStart` cannot skip the pad and
+    ///   the stub overwrites it. That is the same bounded residual risk the RC
+    ///   notes record (`docs/plans/IOS_27_24A435_RC_PATCHES.md`: 52 records, 1
+    ///   overwrites a pad); nothing here widens it past this one entry.
+    ///   `acm-return-success-v1` still lands correctly: every method returns its
+    ///   status in `w0` and none returns a struct in `x8`.
+    ///
+    /// The neighbour-bounded scored path is untested on this build because no
+    /// entry needs scoring; there is no 11417 evidence for it either way.
+    static let release22H390V1 = KernelCredentialManagerSignatureVariant(
+        id: "ios18_7_12-22H390-acm-v1",
+        functions: [
+            // 22H390 file offset 0x2331cb4; shape only, the kext logs no __func__
+            // for this one. pacibsp; sub sp,#64; stp x29,x30,[sp,#48]; add x29,sp,#48;
+            // ldr x0,[x0,#152]; ldr x16,[x0]; mov x17,x0; movk x17,#52641,lsl#48;
+            // autda x16,x17; ldr x8,[x16,#232]!
+            .init("sepManagerMatchedThreadCallHandler", words: "d503237f d10103ff a9037bfd 9100c3fd f9404c00 f9400010 aa0003f1 f2f9b431 dac11a30 f84e8e08 aa1003e9 d0000030"),
+            // 0x23321c0; __func__ string. Seven-argument spill, then adrp x8 page.
+            .init("callPlatformFunction", words: "d503237f d10183ff a90167fa a9025ff8 a90357f6 a9044ff4 a9057bfd 910143fd aa0603f3 aa0503f4 aa0403f5 aa0303f6 aa0203f7 aa0103f9 aa0003f8 d00095e8"),
+            // 0x23323b8; __func__ = "cmdContextLegacy". cbz x4; ldr w8,[x4]; stur; ldr x8,[x4,#8];
+            // stur; sturb wzr,[x29,#-20]; 12-byte context copy.
+            .init("cmdContextV2", words: "d503237f d101c3ff a90457f6 a9054ff4 a9067bfd 910183fd b4000524 aa0303f3 aa0203f4 aa0103f5 aa0003f6 b9400088 b90033e8 f9400488 f80343e8 3900f3ff"),
+            // 0x23324b4; __func__ = "cmdContext". mov x23,x0..mov x20,x4; ldrb w1,[x4,#12]; bl.
+            .init("cmdContextV3", words: "d503237f d101c3ff a9035ff8 a90457f6 a9054ff4 a9067bfd 910183fd b40004a4 aa0403f3 aa0303f4 aa0203f5 aa0103f6 aa0003f7 39403081 94000033 f9404ee0"),
+            // 0x23326d4; __func__ string. Largest frame in the class (sp,#832).
+            .init("performCommandGated", words: "d503237f d10343ff a9076ffc a90867fa a9095ff8 a90a57f6 a90b4ff4 a90c7bfd 910303fd aa0403fb aa0303f5 aa0203f6 aa0103fc aa0003f3 b9006bff f90033ff"),
+            // 0x23331a4; __func__ string. adrp x26 page ends the prologue.
+            .init("_performKernelControl", words: "d503237f d10243ff a9036ffc a90467fa a9055ff8 a90657f6 a9074ff4 a9087bfd 910203fd aa0503f5 aa0403f6 aa0303f7 aa0203f8 aa0103f4 aa0003f3 b00095fa"),
+            // 0x2333578; __func__ string.
+            .init("_performCommand", words: "d503237f d102c3ff a9056ffc a90667fa a9075ff8 a90857f6 a9094ff4 a90a7bfd 910283fd aa0603f8 aa0503f9 aa0403f4 aa0303f7 aa0203f3 aa0103f5 aa0003f6"),
+            // 0x23337b8; __func__ string. The gated-0xa -> vtable path this class uses.
+            .init("processSCRDResponsePayload", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd aa0103f4 aa0003f3 b00095f5 395782a8 7100291f 54000348 39423268 7100051f 540001e1 f9400270"),
+            // 0x2333a6c; __func__ string. On 22H390 the gap after this one is empty:
+            // updateAnalytics does not follow it here as it does on iOS 27.
+            .init("scheduleDblClickDeferredAck", words: "d503237f d10143ff a9034ff4 a9047bfd 910103fd aa0003f3 52800001 94000f50 f9408a60 f9400010 aa0003f1 f2f9b431 dac11a30 f84b0e08 aa1003e9 aa0903f1"),
+            // 0x2333bbc; __func__ string. Immediately follows scheduleDblClickDeferredAck.
+            .init("performSCRDInitialization", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd aa0003f3 b00095f5 395782a8 b0ff1074 912e3a94 7100291f 54000308 39423268 7100051f 540001e1"),
+            // 0x2333dd8; __func__ string. 32-word shape, unique in __TEXT_EXEC.
+            .init("sendSEPCommand", words: "d503237f d10483ff a90c6ffc a90d67fa a90e5ff8 a90f57f6 a9104ff4 a9117bfd 910443fd aa0703f6 aa0603f9 f90047e5 aa0403f8 aa0303fa aa0203fc aa0103f4 aa0003f3 f0ff48e8 f9401908 f9400108 f81a03a8 f81903a4 b00095e8 39578108 7100291f 54000348 39423268 7100051f 540001e1 f9400270 aa1303f1 f2f9b431"),
+            // 0x23347d0; shape, 16/16 iOS 27 words: this body is byte-identical at the entry.
+            .init("_setPropertiesGated", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0103f3 aa0003f4 b0ff48e8 f947e108 f9400101 aa1303e0 97c4a531 b40017c0"),
+            // 0x2334c88; shape, 16/16 iOS 27 words. Self-zeroing x0..x6, then scoped call.
+            .init("performDoubleClickQueryGated", words: "d503237f d10143ff a9034ff4 a9047bfd 910103fd b4000261 aa0103f3 a9007fff 52800041 52800002 d2800003 d2800004 d2800005 d2800006 52800027 97fffc45"),
+            // 0x2334d78; shape, 16/16 iOS 27 words. The class's one BTI C leaf:
+            // the entry word IS the landing pad (cbz x1; mov w0,#0; ret follows),
+            // so stubStart cannot skip it and the pair overwrites the pad.
+            .init("performLoggingLevelQueryGated", words: "d503245f b40000c1 52800000 900095e8 39578108 f9000028 d65f03c0 d503237f d10103ff a9037bfd"),
+            // 0x2334f5c; __func__ string. 12-word shape.
+            .init("lockItem", words: "d503237f d101c3ff a9035ff8 a90457f6 a9054ff4 a9067bfd 910183fd aa0203f3 aa0103f5 aa0003f4 900095f7 395782e8"),
+            // 0x23351b0; __func__ string. 32-word shape, unique: on this build the
+            // iOS 27 updateAnalytics/unlockItem copy-paste pair is one function, and
+            // the iOS 27 updateAnalytics shape matches here only 12/32 words.
+            .init("unlockItem", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd aa0103f4 aa0003f3 f00095d6 395782c8 f0ff1055 913852b5 7100291f 54000308 39423268 7100051f 540001e1 f9400270 aa1303f1 f2f9b431 dac11a30 d2803d11 8b110210 f9400208 aa1003e9 aa1303e0 d2800001 aa0903f1 f2e19391 d73f0911 14000003 f0ff1040"),
+            // 0x23356cc; __func__ string. Message tag in x24, command id masked out of x25.
+            .init("handleSEPMessage", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0103f4 aa0003f3 f9400058 d360ff19 f00095d7 395782e8 d3507f15 f0ff1056"),
+            // 0x23359e8; shape, 16/16 iOS 27 words, confirmed by the _recvBuf field it loads.
+            .init("readFromSEPBuffer", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd aa0203f4 aa0103f3 aa0003f5 f940a000 b50000a0 aa1503e0 94000253 f940a2a0 b4000820 f9400010"),
+            // 0x2335b60; __func__ string.
+            .init("writeToSEPBuffer", words: "d503237f d10243ff a9036ffc a90467fa a9055ff8 a90657f6 a9074ff4 a9087bfd 910203fd aa0503f4 aa0403f5 aa0303f6 aa0203f7 aa0103f8 aa0003f3 f00095dc"),
+            // 0x2335f28; __func__ string.
+            .init("sendSEPMessage", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0403f7 aa0303f5 aa0203f6 aa0103f4 aa0003f3 f90017ff f00095d9 39578328"),
+            // 0x233618c; shape: cbz x1; autda through the vtable; ldr x8,[x16,#120].
+            .init("clearSEPBuffer", words: "d503237f d10143ff a9034ff4 a9047bfd 910103fd b4000ae1 aa0203f3 aa0103f4 f9400030 aa0103f1 f2f9b431 dac11a30 f8478e08 aa1003e9 aa0103e0 aa0903f1"),
+            // 0x2336364; __func__ string.
+            .init("getSEPEndpoint", words: "d503237f d10243ff a9036ffc a90467fa a9055ff8 a90657f6 a9074ff4 a9087bfd 910203fd aa0003f3 d00095db 39578368 7100291f 54000348 39423268 7100051f"),
+            // 0x2337134; __func__ string. Gated at level 0xa like its iOS 27 counterpart.
+            .init("powerOffActionGated", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0003f3 b00095d9 39578328 7100a11f 54000348 39423268 7100051f 540001e1"),
+            // 0x2337428; __func__ string. Same gated-0xa prologue, own log page.
+            .init("sepManagerMatchedGated", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0003f3 b00095c8 39578108 7100a11f 54000348 39423268 7100051f 540001e1"),
+            // 0x2342fd0; __func__ string. 32-word shape, unique in __TEXT_EXEC.
+            .init("setPowerStateGated", words: "d503237f d101c3ff a9035ff8 a90457f6 a9054ff4 a9067bfd 910183fd aa0103f4 aa0003f3 d0009578 39578308 d0ff0ff7 91355ef7 7100a11f 540001e8 97ffd2b0 540003c1 97ffd2b4 f2f9b431 dac11a30 d2803d11 8b110210 f9400208 aa1003e9 97ffd2aa aa0903f1 f2e19391 d73f0911 14000014 b5000354 5280cb28 b0ff0fe9"),
+        ],
+        absent: ["updateAnalytics"]
+    )
+
+    /// The recorded body for `name` in the iOS 27 RC family.
+    ///
+    /// Every recorded family describes the same twenty-six methods, so one
+    /// family's table is enough to answer "what does this method look like?"
+    /// for a build that claims the method is missing. Used only to verify an
+    /// `absent` claim; never as a locator.
+    ///
+    /// What an absence check can prove: the recorded shape occurs nowhere in the
+    /// image, and (checked separately by the resolver and the probe) the recorded
+    /// name occurs nowhere either. What it cannot prove: that the class lacks the
+    /// method. A method renamed AND reshaped matches neither axis, so a clean
+    /// check is evidence about this recording, not a proof of absence. Matching
+    /// is also stricter here than the scored presence path (exact words versus
+    /// 23-of-32 similarity), which is why the name axis exists at all: a body
+    /// that drifted by one fixed word would otherwise still read as absent.
+    static func referenceShape(of name: String) -> KernelFunctionSignatureDescriptor? {
+        release24A435V1.functions.first { $0.name == name }
+    }
+
     static func variant(named id: String) -> KernelCredentialManagerSignatureVariant? {
         switch id {
         case earlyBetaV1.id: return earlyBetaV1
@@ -737,6 +877,7 @@ enum KernelCredentialManagerSignatures {
         case release24B5110aV1.id: return release24B5110aV1
         case release24B119V1.id: return release24B119V1
         case release24C5037iV1.id: return release24C5037iV1
+        case release22H390V1.id: return release22H390V1
         default: return nil
         }
     }

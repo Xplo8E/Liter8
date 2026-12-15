@@ -153,10 +153,12 @@ public struct KernelBootPolicyResolver: Sendable {
     /// the function releases the persona it looked up and only then writes the
     /// accepted result:
     ///
-    ///     0x13110e0  ldr  w8, [x20, #8]      ; pspi_uid
-    ///     0x13110e4  cbz  w8,  0x13110a0     ; deny
-    ///     0x13110e8  ldr  w8, [x20, #0xc]    ; pspi_gid
+    ///     0x13110e0  ldr  w8, [x21, #0x18]   ; sibling gate (kauth_cred_issuser)
+    ///     0x13110e4  cbz  w8,  0x13110f8     ; allow
+    ///     0x13110e8  ldr  w8, [x20, #8]      ; pspi_uid
     ///     0x13110ec  cbz  w8,  0x13110a0     ; deny
+    ///     0x13110f0  ldr  w8, [x20, #0xc]    ; pspi_gid
+    ///     0x13110f4  cbz  w8,  0x13110a0     ; deny
     ///     0x13110f8  mov  x8, #0            ; release tail (persona refcount)
     ///     ...                                               persona_put
     ///     0x1311114  mov  w0, #0            ; accepted result
@@ -183,6 +185,7 @@ public struct KernelBootPolicyResolver: Sendable {
             let word = try image.readUInt32(at: cursor)
             let next = try image.readUInt32(at: cursor + 4)
             if word == 0x5280_0000 | resultRegister,
+               next & 0xFC00_0000 == 0x1400_0000,   // plain B only: BL (0x9400_0000) is a call, not a shared exit
                let source = layout.virtualAddress(forFileOffset: cursor + 4),
                let target = ARM64.directBranchTarget(instruction: next, at: source),
                target == epilogueAddress
