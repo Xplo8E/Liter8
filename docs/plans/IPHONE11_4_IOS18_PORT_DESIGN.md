@@ -6,33 +6,39 @@ per the agent execution boundary in `AGENTS.md`.
 
 ## Intent and why
 
-Bring a China iPhone XS Max (`iPhone11,4`) to the same end state the repo
-ships for iPhone 11: erase restore of patched CFW, SSH ramdisk provisioning,
-rootless bootstrap with Sileo and tweak injection, and a repeatable tethered
-normal boot from pwn DFU. Target firmware: iOS 18.7.12 build `22H390`, the
-last line for A12 and still signed at the time of writing.
+Bring an iPhone XS Max — the operator's **global** `iPhone11,6` (in hand,
+`d331pap`, BDID `0x1A`, confirmed live from the pwned-DFU serial) and the
+China `iPhone11,4` variant (`d331ap`, BDID `0x0A`) targeted alongside — to
+the same end state the repo ships for iPhone 11: erase restore of patched
+cFW, SSH ramdisk provisioning, rootless bootstrap with Sileo and tweak
+injection, and a repeatable tethered normal boot from pwn DFU. Target
+firmware: iOS 18.7.12 build `22H390`, the last line for A12 and still signed
+at the time of writing.
 
-Why this target: the operator owns an `iPhone11,4` and an RP2040 board; the
-22H390 signing window is the only real clock. The exploit side (usbliter8
-T8020) is ready; the firmware side is the work.
+Why this target: the operator owns the hardware and the 22H390 signing
+window is the only real clock. The exploit side (usbliter8 T8020) is ready;
+the firmware side is the work. Both boards share one IPSW, one kernelcache
+and one root filesystem; they get separate measured profiles and separate
+DeviceTree evidence. Hardware validation runs on `iPhone11,6` (the device
+in hand); `iPhone11,4` advances through the evidence ladder as far as its
+hardware allows.
 
 ## Reference and target
 
 | Field | Reference (validated) | Target |
 | --- | --- | --- |
-| Product type | `iPhone12,1` | `iPhone11,4` |
-| Device class | `n104ap` | `d331ap` |
+| Product type | `iPhone12,1` | `iPhone11,4` + `iPhone11,6` |
+| Device class | `n104ap` | `d331ap` + `d331pap` |
 | Chip | T8030 (A13), `0x8030` | T8020 (A12), `0x8020` |
-| Board ID | `0x04` | `0x0A` |
+| Board ID | `0x04` | `0x0A` (d331ap) + `0x1A` (d331pap) |
 | Firmware | iOS 27 (`24A435` et al.) | iOS 18.7.12 (`22H390`) |
 | Kernel | XNU 27-era | XNU `11417.140.69.706.66~1` (`RELEASE_ARM64_T8020`, Darwin 24.6.0) |
 
 Notes:
 - The `22H390` IPSW is one archive for three devices (`iPhone11,2`,
-  `iPhone11,4`, `iPhone11,6`). The workflow profile pins the exact
-  `d331ap`/`0x8020`/`0x0A` identity; an ambiguous match must fail and
-  require `--board`, never silently select. `iPhone11,6` (`d331pap`) may be
-  added later with its own measured profile; it is out of scope here.
+  `iPhone11,4`, `iPhone11,6`). Each workflow profile pins its exact
+  `d331ap`/`0x8020`/`0x0A` or `d331pap`/`0x8020`/`0x1A` identity; an
+  ambiguous match must fail and require `--board`, never silently select.
 - The 22H390 kernelcache is already staged outside the repo
   (`kernelcache.release.iPhone11,2_4_6`, unencrypted arm64e) for resolver
   research. Clean binaries stay research-private and out of commits.
@@ -160,14 +166,14 @@ Notes:
 ```markdown
 ## Current state
 
-- Target: iPhone11,4 / d331ap / 22H390 (iOS 18.7.12)
+- Target: iPhone11,4 (d331ap, BDID 0x0A) + iPhone11,6 (d331pap, BDID 0x1A) / 22H390 (iOS 18.7.12); operator hardware in hand: iPhone11,6 (d331pap)
 - Clean inputs: staged and hashed (IPSW sha256 52b81bed…; all d331ap component hashes in IPHONE11_4_22H390_PHASE_A.md); `fw prepare` is extraction-only
 - Resolvers: 38/42 plans measured in Phase A (12 unchanged-rule records across 4 plans fully resolving; signature-drift/missing rows recorded per plan); 4 OS-volume userland plans not measured (AEA decrypt path verified)
 - Guards: measurement blocked — iOS 18 Setup `controllerNeedsToRun` shape incompatible with `device/patch_setup.py` discovery (verbatim error in Phase A doc); no guard copied from n104
 - Fixtures: none (Phase A forbids)
 - Workflow profile: not created (Phase E)
-- Device validation: not started; Phase 0 runbook written for the operator (IPHONE11_4_PHASE0_RUNBOOK.md)
-- Open risk: RP2350 transport validation pending on hardware (Phase 0 pending operator); 22H390 signing window; survey per-board component auto-selection (d331 vs d321) needs review; TXM/SPTM absent on A12/iOS 18 (measured) — plan composition must not depend on TXM
+- Device validation: Phase 0 attempt 1 PASSED (RP2350 pwn, PWND confirmed, iPhone11,6/d331pap, BDID 0x1A measured live); bar needs 2 more consecutive passes; Phase 0 runbook written for the operator (IPHONE11_4_PHASE0_RUNBOOK.md)
+- Open risk: RP2350 transport repeatable-pwn bar incomplete (1/3); Phase A DeviceTree evidence measured on d331ap — d331pap rows need the same pass; 22H390 signing window; survey per-board component auto-selection (d331 vs d321) needs review; TXM/SPTM absent on A12/iOS 18 (measured) — plan composition must not depend on TXM
 - Next action: Phase B resolver planning (kernel xnu-11417 profile + anchor re-derivation; ibss-validate-asn1; Setup guard discovery variant; OS-volume userland measurement)
 ```
 

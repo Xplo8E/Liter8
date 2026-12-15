@@ -21,8 +21,10 @@ Hardware and software:
 - Lightning-to-USB-A cable wired to the board's PIO USB pins (GPIO12 = D+,
   GPIO13 = D- by default). Do NOT use USB-C cables. On the Waveshare RP2350
   USB-A, the R13 resistor may need removal for host mode (upstream-documented).
-- China iPhone XS Max (`iPhone11,4`, `d331ap`, CPID `0x8020`, BDID `0x0A`),
-  iOS 18.7.12 (22H390)
+- Global iPhone XS Max (`iPhone11,6`, `d331pap`, CPID `0x8020`, BDID `0x1A`,
+  the operator's device — confirmed live), iOS 18.7.12 (22H390). The China
+  `iPhone11,4` variant is a port target too but is not part of this runbook's
+  hardware run.
 - Mac with `irecovery` (`/opt/homebrew/bin/irecovery`). `picotool` is optional — the BOOTSEL mass-storage method (below) needs no host tool.
 
 Verify host tools (expected output shown):
@@ -49,7 +51,7 @@ If the hash differs, STOP and re-verify the branch
 before proceeding.
 
 Operator consent line (fill in and keep with the run log):
-"I, the operator, direct a Phase 0 recon on iPhone11,4 (d331ap), build
+"I, the operator, direct a Phase 0 recon on iPhone11,6 (d331pap), build
 22H390: RP2350 transport pwn to Pwned DFU and read-only iBoot queries.
 Expected data loss: none (DFU/pwn is volatile; the phone's storage and OS
 are untouched)."
@@ -160,8 +162,9 @@ irecovery -v        # iBoot/iBSS version and mode queries as supported
 
 Expected for a pwned phone:
 
-- `irecovery -q` exit 0; the serial line contains `PWND:[usbliter8]` and
-  `CPID: 8020`; `BDID: 0x0A` is reported for iPhone11,4.
+- `irecovery -q` exit 0; the serial line contains `PWND:` and `CPID: 0x8020`;
+  `BDID: 0x1A` and `MODEL: d331pap` are reported for the operator's
+  iPhone11,6 (attempt 1 already confirmed exactly this, 2026-12-06).
 - The iBoot/iBSS versions reported should be the 22H390 chain
   (iBoot family `iBoot-11881.140.96.700.4` per the Phase A manifest
   evidence). Record exactly what is printed; differences from the
