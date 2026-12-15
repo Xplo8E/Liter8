@@ -167,14 +167,16 @@ Notes:
 ## Current state
 
 - Target: iPhone11,4 (d331ap, BDID 0x0A) + iPhone11,6 (d331pap, BDID 0x1A) / 22H390 (iOS 18.7.12); operator hardware in hand: iPhone11,6 (d331pap)
-- Clean inputs: staged and hashed (IPSW sha256 52b81bed…; all d331ap component hashes in IPHONE11_4_22H390_PHASE_A.md); `fw prepare` is extraction-only
-- Resolvers: 38/42 plans measured in Phase A (12 unchanged-rule records across 4 plans fully resolving; signature-drift/missing rows recorded per plan); 4 OS-volume userland plans not measured (AEA decrypt path verified)
-- Guards: measurement blocked — iOS 18 Setup `controllerNeedsToRun` shape incompatible with `device/patch_setup.py` discovery (verbatim error in Phase A doc); no guard copied from n104
-- Fixtures: none (Phase A forbids)
-- Workflow profile: not created (Phase E)
-- Device validation: Phase 0 attempt 1 PASSED (RP2350 pwn, PWND confirmed, iPhone11,6/d331pap, BDID 0x1A measured live); bar needs 2 more consecutive passes; Phase 0 runbook written for the operator (IPHONE11_4_PHASE0_RUNBOOK.md)
-- Open risk: RP2350 transport repeatable-pwn bar incomplete (1/3); Phase A DeviceTree evidence measured on d331ap — d331pap rows need the same pass; 22H390 signing window; survey per-board component auto-selection (d331 vs d321) needs review; TXM/SPTM absent on A12/iOS 18 (measured) — plan composition must not depend on TXM
-- Next action: Phase B resolver planning (kernel xnu-11417 profile + anchor re-derivation; ibss-validate-asn1; Setup guard discovery variant; OS-volume userland measurement)
+- Clean inputs: staged and hashed (IPSW sha256 52b81bed…; kernelcache 18189365…). iBoot-stage payloads: d331p 53f5171f…, d331 7d989b87… — NOT the same binary, so per-board evidence is required.
+- Resolvers (main 9f6b18f, measured by the controller on the real kernelcache, `make release` exit 0): iBoot stage complete on d331p and d331 (A12 fall-through variant, 0dff9e4). Kernel profile `ios18_7_12-22H390-d331`: boot-public 129 records, boot-jit 130, aks 22, sep 29, sep-silence 7, diagnostic 42, valeria 15, restore 20, boot-policy 4, credential-manager 50, sandbox-public 11, exception-port 1 — all exit 0. Userland: restored-external, asr, ctkd, CommCenter, coreauthd, mobileactivationd. DeviceTree: both plans.
+- Recorded absences on xnu-11417 (two-axis verified; overridable by the operator): AppleSEPCredentialManager `updateAnalytics`; AppleSEPManager `_didTimeout`; the PRNG-reseed gate.
+- Guards: all four MEASURED on the real 22H390 rootfs (launchd e2323c09…, cache e1a88838…, 628 daemons, 58 Setup controllers). They differ from every n104 profile and were never copied.
+- Fixtures: 23 oracles under fixtures/22H390/d331pap/ (+ d331ap). `make test-fixtures`: 3/3 pass, 0 skipped. boot-jit `apply` output equals the fixture `expectedOutputSHA256` (c8217bbc…).
+- Workflow profiles: `iphone11,6-d331pap-22H390` and `iphone11,4-d331ap-22H390`, both `.experimental` — every device step requires `--experimental`.
+- Test tiers (controller-run on main): `make release` 0; `make test` 250 run / 61 skipped / 0 failed. Orchestrator-run: `test-full` 268/73/0; `test-e2e` 2 SKIPPED (proves nothing); `integration` exit 2 on the pre-existing, BASE-identical `rootfs-cleanup` /var failure. Every n104 tier NOT RUN (private binaries absent): the iOS 27 reference path is restored by construction and unit test, not by a fixture run.
+- Device validation: NONE. No d331 device has run any workflow step. Phase 0 pwn PASSED once on the iPhone11,6 (`PWND: usbliter8`, `CPID: 0x8020`, `BDID: 0x1a`, `MODEL: d331pap`); the 3-consecutive-pass bar was WAIVED by the operator after attempt 1, not met, so transport repeatability is unmeasured. `docs/runs/IPHONE11_6_22H390_RUNBOOK.md` is a runbook, not a run record.
+- Open risks: (1) boot-jit carries NO code-signing relaxation on this build (no 11417 variant for `kernel-codesign-invalid`) — tweaks that rewrite signed pages are expected to die with `CODESIGNING / Invalid page`, so ElleKit injection is unproven; (2) the launchd `--reclaim-metadata` shape is exercised only on a synthetic Mach-O — a wrong shape does not boot, the top device risk; (3) `preservesIM4PCompression: false` is an inference; (4) the SEP shim and the valeria `tbz #0` predicate were never evaluated on A12 hardware; (5) Summit display-init has no target — the panel may stay dark with working SSH; (6) the selector-8 dispatch trace never closed (valeria setter identity rests on vtable slot 16 + the slot-14 `stp`); (7) PPL family, `current_thread_ro`, `vm-map-protect` unresolved (opt-in, off the boot path); (8) the 22H390 signing window.
+- Next action: operator runs runbook steps 1–16 on the iPhone11,6 (step 5 is an ERASE and needs Apple's signing window open).
 ```
 
 ## What's left to the builder
