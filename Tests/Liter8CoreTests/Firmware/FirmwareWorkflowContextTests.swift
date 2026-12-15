@@ -24,6 +24,50 @@ struct FirmwareWorkflowContextTests {
         #expect(context.bootPlan.restoreIBSSAdditionalPlans == [.skipDisplayInitialization])
     }
 
+    /// The board's optional-firmware list has to survive the Swift -> Python
+    /// boundary, because Python is what decides the boot set from it. Schema 2
+    /// carries it as a plain array; a non-empty list is the case that has never
+    /// been exercised before the d331 profiles, and an encoding that dropped it
+    /// would turn into "every image is mandatory" and refuse to boot.
+    @Test func carriesOptionalPassthroughFirmwareThroughTheContext() throws {
+        let profile = try #require(DeviceWorkflowRegistry.profiles.first {
+            $0.id == "iphone11,6-d331pap-22H390"
+        })
+        let source = try firmwareDirectory(identities: [
+            identity(
+                variant: "Developer Erase Install (IPSW)",
+                ibss: "release/iBSS.d331p.RELEASE.im4p",
+                deviceClass: "d331pap",
+                chipID: "0x8020",
+                boardID: "0x1A"
+            ),
+        ])
+        defer { try? FileManager.default.removeItem(at: source) }
+
+        let context = try FirmwareWorkflowContext.load(profile: profile, sourceRoot: source)
+        #expect(context.bootPlan.optionalPassthroughFirmware
+            == ["Ap,SecurePageTableMonitor", "PMP"])
+
+        let url = source.appendingPathComponent("context.json")
+        try context.write(to: url)
+        let document = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        )
+        let bootPlan = try #require(document["bootPlan"] as? [String: Any])
+        #expect(bootPlan["optionalPassthroughFirmware"] as? [String]
+            == ["Ap,SecurePageTableMonitor", "PMP"])
+        // The reviewed defaults stay false for this profile: nothing in 22H390
+        // was measured to need compressed IM4P, a static trust cache or tfp0.
+        #expect(bootPlan["preservesIM4PCompression"] as? Bool == false)
+        #expect(bootPlan["normalBootUsesStaticTrustCache"] as? Bool == false)
+        #expect(bootPlan["supportsTFP0KernelTaskPort"] as? Bool == false)
+
+        let decoded = try JSONDecoder().decode(
+            FirmwareWorkflowContext.self, from: Data(contentsOf: url)
+        )
+        #expect(decoded.bootPlan == context.bootPlan)
+    }
+
     @Test func rejectsTraversalInManifestComponent() throws {
         let profile = try #require(DeviceWorkflowRegistry.profiles.first)
         let source = try firmwareDirectory(identities: [
@@ -50,11 +94,17 @@ struct FirmwareWorkflowContextTests {
         return directory
     }
 
-    private func identity(variant: String, ibss: String) -> [String: Any] {
+    private func identity(
+        variant: String,
+        ibss: String,
+        deviceClass: String = "n104ap",
+        chipID: String = "0x8030",
+        boardID: String = "0x04"
+    ) -> [String: Any] {
         [
-            "ApBoardID": "0x04",
-            "ApChipID": "0x8030",
-            "Info": ["DeviceClass": "n104ap", "Variant": variant],
+            "ApBoardID": boardID,
+            "ApChipID": chipID,
+            "Info": ["DeviceClass": deviceClass, "Variant": variant],
             "Manifest": [
                 "iBSS": entry(ibss),
                 "iBEC": entry("Firmware/dfu/iBEC.test.im4p"),

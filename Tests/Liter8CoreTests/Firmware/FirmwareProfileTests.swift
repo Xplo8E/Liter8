@@ -692,4 +692,104 @@ final class FirmwareProfileTests: XCTestCase {
             [profile.id]
         )
     }
+
+    /// 22H390 is one IPSW for three boards, all T8020. Each d331 entry claims
+    /// exactly one of them.
+    ///
+    /// `supports` keys on productVersion + build + productType + (deviceClass,
+    /// chipID, boardID), so the shared 0x8020 chip ID must not let the pap and
+    /// ap rows - or the third d321ap board - answer for each other. An
+    /// identity is built directly rather than parsed from a plist because the
+    /// question here is the profile predicate, not manifest extraction.
+    func testEachD331ProfileClaimsItsOwnBoardOnly() throws {
+        let pap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first {
+            $0.id == "iphone11,6-d331pap-22H390"
+        })
+        let ap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first {
+            $0.id == "iphone11,4-d331ap-22H390"
+        })
+        XCTAssertEqual(pap.validationState, .experimental)
+        XCTAssertEqual(ap.validationState, .experimental)
+        XCTAssertEqual(pap.boardID, 0x1A)
+        XCTAssertEqual(ap.boardID, 0x0A)
+        for entry in [pap, ap] {
+            XCTAssertEqual(entry.chipID, 0x8020)
+            XCTAssertEqual(entry.productVersion, "18.7.12")
+            XCTAssertEqual(entry.build, "22H390")
+            // One root filesystem serves all three boards, and the shared
+            // tree is the one an unprofiled `fw prepare` produced.
+            XCTAssertEqual(
+                entry.extractedDirectoryName,
+                "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore"
+            )
+            XCTAssertEqual(entry.launchdCacheDaemonCount, 628)
+            XCTAssertEqual(entry.setupControllerMethodCount, 58)
+            // Measured on this build, not carried over: no n104 entry has
+            // either digest.
+            for other in DeviceWorkflowRegistry.profiles where other.build != "22H390" {
+                XCTAssertNotEqual(entry.launchdSHA256, other.launchdSHA256)
+                XCTAssertNotEqual(entry.launchdCacheSHA256, other.launchdCacheSHA256)
+            }
+        }
+
+        func identity(board: String, chip: UInt64, boardID: UInt64, productType: String)
+            -> IPSWIdentity {
+            IPSWIdentity(
+                productVersion: "18.7.12",
+                build: "22H390",
+                productTypes: ["iPhone11,2", "iPhone11,4", "iPhone11,6"],
+                buildIdentities: [
+                    .init(deviceClass: board, chipID: chip, boardID: boardID)
+                ]
+            )
+        }
+        let papIdentity = identity(board: "d331pap", chip: 0x8020, boardID: 0x1A, productType: "iPhone11,6")
+        let apIdentity = identity(board: "d331ap", chip: 0x8020, boardID: 0x0A, productType: "iPhone11,4")
+        let xsIdentity = identity(board: "d321ap", chip: 0x8020, boardID: 0x0E, productType: "iPhone11,2")
+
+        XCTAssertTrue(pap.supports(papIdentity))
+        XCTAssertTrue(ap.supports(apIdentity))
+        XCTAssertFalse(pap.supports(apIdentity))
+        XCTAssertFalse(ap.supports(papIdentity))
+        // The third board in the same IPSW has no profile in this wave; the
+        // other two must not adopt it on a chip-ID match alone.
+        for entry in [pap, ap] {
+            XCTAssertFalse(entry.supports(xsIdentity))
+        }
+        // A d331 identity cannot be claimed by any n104 entry, and the d331
+        // rows are the only ones this build offers.
+        for other in DeviceWorkflowRegistry.profiles where other.build != "22H390" {
+            XCTAssertFalse(other.supports(papIdentity))
+            XCTAssertFalse(other.supports(apIdentity))
+        }
+        XCTAssertEqual(
+            DeviceWorkflowRegistry.profiles.filter { $0.build == "22H390" }.map(\.deviceClass).sorted(),
+            ["d331ap", "d331pap"]
+        )
+
+        // The IPSW is ambiguous, both rows are experimental, and `--board` is
+        // the only way to select one - the same contract n104 and the Pro
+        // boards already follow.
+        let whole = IPSWIdentity(
+            productVersion: "18.7.12",
+            build: "22H390",
+            productTypes: ["iPhone11,2", "iPhone11,4", "iPhone11,6"],
+            buildIdentities: [papIdentity, apIdentity, xsIdentity].flatMap(\.buildIdentities)
+        )
+        XCTAssertTrue(DeviceWorkflowRegistry.matchingProfiles(for: whole).isEmpty)
+        XCTAssertNil(DeviceWorkflowRegistry.profile(for: whole, includeExperimental: true))
+        for board in ["d331pap", "d331ap"] {
+            let offered = DeviceWorkflowRegistry.matchingProfiles(
+                for: whole, includeExperimental: true, board: board
+            )
+            XCTAssertEqual(offered.count, 1)
+            XCTAssertEqual(offered.first?.deviceClass, board)
+        }
+        XCTAssertTrue(
+            DeviceWorkflowRegistry.matchingProfiles(
+                for: whole, includeExperimental: true, board: "d321ap"
+            ).isEmpty,
+            "no profile registers the iPhone XS board yet"
+        )
+    }
 }

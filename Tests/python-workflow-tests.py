@@ -1674,6 +1674,51 @@ class ContextTests(unittest.TestCase):
                 ):
                     selected_firmware_sequence(partial, "restore")
 
+    def test_d331_optional_list_is_exactly_sptm_and_pmp(self):
+        """22H390 d331 ships no SPTM and no PMP, but it does ship WirelessPower.
+
+        The two d331 profiles declare exactly the two absent images. The empty
+        list is what every older profile carries and is refused here, and WCH
+        must stay out of the list: naming it makes selected_passthrough omit
+        WCH.img4 from a chain that needs it, which is the silent incompleteness
+        the list exists to prevent.
+        """
+        d331 = {
+            name: f"Firmware/{name}.im4p" for name in (
+                "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
+                "RestoreTrustCache", "SIO", "WCHFirmwareUpdater", "SEP",
+            )
+        }
+        d331_optional = frozenset({"Ap,SecurePageTableMonitor", "PMP"})
+        for mode in ("normal", "restore"):
+            selected = [name for name, _, _ in selected_firmware_sequence(
+                d331, mode, optional_firmware=d331_optional)]
+            self.assertIn("WCH.img4", selected)
+            self.assertIn("RestoreTrustCache.img4", selected)
+            self.assertNotIn("SPTM.img4", selected)
+            self.assertNotIn("PMP.img4", selected)
+            self.assertFalse(has_txm(d331, mode))
+        with self.assertRaisesRegex(
+            WorkflowError,
+            "missing required boot firmware: Ap,SecurePageTableMonitor, PMP",
+        ):
+            selected_firmware_sequence(d331, "normal")
+        widened = d331_optional | {"WCHFirmwareUpdater"}
+        # Naming WCH optional is the hazard recorded in the integration report:
+        # on an identity that lacks it the chain quietly omits WirelessPower.
+        # This profile must never carry that name, and the real identity shows
+        # why - with the reviewed list, its absence is refused.
+        without_wch = {k: v for k, v in d331.items() if k != "WCHFirmwareUpdater"}
+        self.assertNotIn(
+            "WCH.img4",
+            [name for name, _, _ in selected_firmware_sequence(
+                without_wch, "normal", optional_firmware=widened)],
+        )
+        with self.assertRaisesRegex(
+            WorkflowError, "missing required boot firmware: WCHFirmwareUpdater"
+        ):
+            selected_firmware_sequence(without_wch, "normal", optional_firmware=d331_optional)
+
     def test_rejects_an_optional_list_naming_firmware_that_is_not_passthrough(self):
         """A typo in a profile must fail loudly rather than widen nothing."""
         components = {name: name for name, _, _ in PASSTHROUGH_IMG4}
