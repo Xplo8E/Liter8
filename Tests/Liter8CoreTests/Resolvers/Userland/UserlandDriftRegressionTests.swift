@@ -38,6 +38,9 @@ final class UserlandDriftRegressionTests: XCTestCase {
         let authenticated = try CTKDResolver().resolve(in: ctkdImage(predecessor: retab))
         let plain = try CTKDResolver().resolve(in: ctkdImage(predecessor: ret))
 
+        // Asserted literally, not only against each other: two empty record sets
+        // would otherwise satisfy a pure comparison.
+        XCTAssertEqual(authenticated.map(\.offset), [0x204, 0x208])
         XCTAssertEqual(authenticated.map(\.offset), plain.map(\.offset))
         XCTAssertEqual(authenticated.map(\.originalWord), plain.map(\.originalWord))
         XCTAssertEqual(authenticated.map(\.replacementWord), plain.map(\.replacementWord))
@@ -76,6 +79,17 @@ final class UserlandDriftRegressionTests: XCTestCase {
         )
     }
 
+    func testBasebandStateLiteralAcceptsAnUnprefixedLiteral() throws {
+        // The body may be a whole literal on its own, with no log prefix. That
+        // is the `prefixLength == 0` path, which must not be read as a fragment.
+        let image = BinaryImage(data: Data("\u{0}".utf8)
+            + Data(CommCenterDataActivationResolver.basebandStateMessage.utf8)
+            + Data([0]))
+        XCTAssertEqual(
+            try CommCenterDataActivationResolver.basebandStateLiteral(in: image), 1
+        )
+    }
+
     func testBasebandStateLiteralRejectsASecondReaderOfThePhrase() throws {
         let body = CommCenterDataActivationResolver.basebandStateMessage
         let image = BinaryImage(data: Data("\u{0}#I %s: ".utf8) + Data(body.utf8) + Data([0, 0])
@@ -105,6 +119,41 @@ final class UserlandDriftRegressionTests: XCTestCase {
                 return XCTFail("expected missingAnchor, got \($0)")
             }
         }
+    }
+
+    // MARK: - CommCenter vtable-slot prologue
+
+    func testActivationSlotIdentifiesTheTripletByOrderNotSpacing() throws {
+        // The rule fixes the ORDER of movz -> add -> ldr inside the window and
+        // nothing else. One unrelated instruction in each gap is still the same
+        // prologue and must yield the same slot.
+        let slot: UInt32 = 0x488
+        let movz = 0xD280_0000 | (slot << 5) | 17 // movz x17, #0x488
+        let image = prologueImage([
+            (0xE8, movz),
+            (0xEC, nop), // gap between the movz and the add
+            (0xF0, 0x8B11_0210), // add x16, x16, x17
+            (0xF4, nop), // gap between the add and the ldr
+            (0xF8, 0xF940_0208), // ldr x8, [x16]
+        ])
+        XCTAssertEqual(
+            try CommCenterDataActivationResolver.activationSlot(before: 0xFC, in: image),
+            slot
+        )
+    }
+
+    func testActivationSlotRejectsATripletOutOfOrder() throws {
+        // The same three instructions in the wrong order are a different
+        // prologue, not this call's slot setup, and must yield nothing rather
+        // than a slot of the right shape.
+        let image = prologueImage([
+            (0xE0, 0xF940_0208), // ldr x8, [x16]
+            (0xE4, 0xD280_9811), // movz x17, #0x4c0
+            (0xE8, 0x8B11_0210), // add x16, x16, x17
+        ])
+        XCTAssertNil(
+            try CommCenterDataActivationResolver.activationSlot(before: 0xEC, in: image)
+        )
     }
 
     // MARK: - CommCenter, whole binary (22H390)
@@ -147,6 +196,32 @@ final class UserlandDriftRegressionTests: XCTestCase {
         // context sentinel. Removing it must not fall back to a looser match.
         let image = try commCenterImage(mutating: 0x804264, to: nop)
         XCTAssertThrowsError(try CommCenterDataActivationResolver().resolve(in: image)) { error in
+            guard case .noCandidate(let name) = error as? PatchfinderError else {
+                return XCTFail("expected noCandidate, got \(error)")
+            }
+            XCTAssertTrue(name.contains("context gate"), name)
+        }
+    }
+
+    func testCommCenterRejectsCMNThatIsNotImmediatelyBeforeTheBranch() throws {
+        // `CMN` feeds the flags and the branch consumes them, so the compare is
+        // the word before the branch and no other. A `CMN W8,#2` one
+        // instruction earlier is a different comparison and must not stand in.
+        var data = try commCenterImage().data
+        let words: [(UInt64, UInt32)] = [
+            (0x804260, 0x3100_091F), // cmn w8, #2, one word too early
+            (0x804264, nop), // where the real compare was
+        ]
+        for (offset, word) in words {
+            data.replaceSubrange(
+                Int(offset)..<(Int(offset) + 4),
+                with: withUnsafeBytes(of: word.littleEndian, Array.init)
+            )
+        }
+
+        XCTAssertThrowsError(
+            try CommCenterDataActivationResolver().resolve(in: BinaryImage(data: data))
+        ) { error in
             guard case .noCandidate(let name) = error as? PatchfinderError else {
                 return XCTFail("expected noCandidate, got \(error)")
             }
@@ -233,6 +308,16 @@ final class UserlandDriftRegressionTests: XCTestCase {
             Int(offset)..<(Int(offset) + 4),
             with: withUnsafeBytes(of: word.littleEndian, Array.init)
         )
+        return BinaryImage(data: data)
+    }
+
+    /// A flat blob of the given words, for asserting prologue rules on bytes the
+    /// operator does not need to supply.
+    private func prologueImage(_ words: [(UInt64, UInt32)]) -> BinaryImage {
+        var data = Data(count: 0x100)
+        for (offset, word) in words {
+            setWord(word, at: offset, in: &data)
+        }
         return BinaryImage(data: data)
     }
 

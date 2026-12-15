@@ -167,10 +167,13 @@ public struct CommCenterDataActivationResolver: Sendable {
     private static let blraaOpcode: UInt32 = 0xD73F_0800
 
     /// `MOV X17, #0x4C0` on 24B5099f, `MOV X17, #0x488` on 22H390: the vtable
-    /// byte offset materialised immediately before an authenticated gate call.
+    /// byte offset materialised before an authenticated gate call.
     /// The value is no longer a constant here; only its encoding is, so the
     /// expected slot can be derived from gate two's own prologue and required
-    /// of gate three (`activationSlot(before:in:)`).
+    /// of gate three (`activationSlot(before:in:)`). The mask leaves `imm16`
+    /// (bits 20-5) variable and fixes bits 22-21, the `hw` shift field, to 0 —
+    /// that is what rejects `MOVZ X17,#imm,lsl #16`, since a shifted immediate
+    /// is not a vtable byte offset.
     private static let movZX17Mask: UInt32 = 0xFFE0_001F
     private static let movZX17Opcode: UInt32 = 0xD280_0011 // MOVZ X17,#imm16
     /// `ADD X16, X16, X17`: folds the slot offset into the vtable base.
@@ -232,11 +235,13 @@ public struct CommCenterDataActivationResolver: Sendable {
     /// calls arrive only with WiFi Calling on.
     ///
     /// Anchored on the refusal string, which is unique, then on the `TBZ W0,#0`
-    /// that jumps *backwards* into the block containing that string, which must
-    /// be preceded by a `BLRAA` and have `MOV X17,#0x4C0` in front of that. The
-    /// slot constant is the important one: it pins this to vtable slot 1216 and
-    /// so to the same `ActivationStatus` virtual as gate two, rather than to
-    /// whichever virtual call happens to sit nearest the string.
+    /// that jumps *backwards* into the block containing that string and must be
+    /// preceded by a `BLRAA`. Which virtual that call dispatches is not assumed:
+    /// the slot is read from the nearest gate-two-shaped prologue triplet
+    /// (`activationSlot(before:in:)`) and required to equal gate two's. Naming a
+    /// constant would pin nothing — the immediate itself moved from `0x4C0` to
+    /// `0x488` between these two builds — and a constant could never prove the
+    /// two gates ask the same virtual, which is the property that matters.
     private func resolveActivateBasebandStateGate(
         in image: BinaryImage,
         layout: MachOLayout,
@@ -253,6 +258,10 @@ public struct CommCenterDataActivationResolver: Sendable {
         }
 
         var candidates: [UInt64] = []
+        // A `TBZ` after a `BLRAA` whose prologue carries a slot, but a different
+        // one, is not this gate. It is recorded so the refusal names the slot as
+        // the discriminator instead of reporting only that nothing matched.
+        var slotMismatches: [UInt64] = []
         for range in layout.executableFileRanges {
             var offset = (range.lowerBound + 3) & ~UInt64(3)
             while offset + 4 <= range.upperBound {
@@ -274,14 +283,23 @@ public struct CommCenterDataActivationResolver: Sendable {
                 guard try image.readUInt32(at: offset - 4) & Self.blraaMask == Self.blraaOpcode
                 else { continue }
 
-                guard let slot = try Self.activationSlot(before: offset - 4, in: image),
-                      slot == activationStatusSlot
-                else { continue }
+                guard let slot = try Self.activationSlot(before: offset - 4, in: image) else {
+                    continue
+                }
+                guard slot == activationStatusSlot else {
+                    slotMismatches.append(offset)
+                    continue
+                }
                 candidates.append(offset)
             }
         }
 
         guard let patchOffset = candidates.only else {
+            if candidates.isEmpty, !slotMismatches.isEmpty {
+                throw PatchfinderError.noCandidate(
+                    "\(Self.name) baseband-state gate vtable slot"
+                )
+            }
             if candidates.isEmpty {
                 throw PatchfinderError.noCandidate("\(Self.name) baseband-state gate")
             }
@@ -311,26 +329,50 @@ public struct CommCenterDataActivationResolver: Sendable {
     /// decoded from the prologue that sets it up:
     ///
     ///     mov  x17, #imm           <- the slot, returned here
+    ///     ...
     ///     add  x16, x16, x17
+    ///     ...
     ///     ldr  x8, [x16]
+    ///
+    /// The three are matched by *order* inside the `slotSearchWords` window in
+    /// front of the call, never by fixed spacing, and both gates use this one
+    /// rule. A build may schedule unrelated work into either gap without
+    /// changing which virtual is dispatched, so requiring adjacency would refuse
+    /// a prologue that is merely laid out differently. Order is the whole rule:
+    /// an `add` or `ldr` that precedes the `movz` is a different prologue and
+    /// yields no slot rather than a wrong one.
     ///
     /// This is what ties gate three to gate two. A constant set cannot: the slot
     /// moved from `0x4C0` on 24B5099f to `0x488` on 22H390, and a set would have
     /// to be re-measured on every build while also accepting a pair of gates
     /// that dispatch different virtuals. Reading gate two's own immediate makes
     /// "the same virtual as gate two" checkable instead of asserted.
-    private static func activationSlot(
+    static func activationSlot(
         before callOffset: UInt64,
         in image: BinaryImage
     ) throws -> UInt32? {
-        for step in 1...slotSearchWords {
-            guard callOffset >= UInt64(step * 4) else { return nil }
-            let load = callOffset - UInt64(step * 4)
-            guard try image.readUInt32(at: load) == ldrX8X16, load >= 8 else { continue }
-            guard try image.readUInt32(at: load - 4) == addX16X16X17 else { continue }
-            let move = try image.readUInt32(at: load - 8)
-            guard move & movZX17Mask == movZX17Opcode else { continue }
-            return (move >> 5) & 0xFFFF
+        // Bounds are settled before any read: the lowest word the rules may
+        // touch is the `movz`, two slots below the `ldr`.
+        guard callOffset >= 8 else { return nil }
+        let windowStart = callOffset >= UInt64(slotSearchWords * 4)
+            ? callOffset - UInt64(slotSearchWords * 4)
+            : 0
+
+        // Nearest `ldr` first, so a function that sets up two slots resolves its
+        // own: the triplet closest to the call wins, not the first in the window.
+        var load = (callOffset - 4) & ~UInt64(3)
+        while load >= windowStart + 8 {
+            defer { load -= 4 }
+            guard try image.readUInt32(at: load) == ldrX8X16 else { continue }
+
+            for add in stride(from: load - 4, through: windowStart, by: -4)
+            where (try image.readUInt32(at: add)) == addX16X16X17 {
+                for move in stride(from: add - 4, through: windowStart, by: -4) {
+                    let word = try image.readUInt32(at: move)
+                    guard word & movZX17Mask == movZX17Opcode else { continue }
+                    return (word >> 5) & 0xFFFF
+                }
+            }
         }
         return nil
     }
@@ -376,7 +418,10 @@ public struct CommCenterDataActivationResolver: Sendable {
             else { continue }
 
             // The status store has to sit between the branch and the string, so
-            // a `MOVN W8,#2` anywhere else in the function cannot stand in.
+            // a `MOVN W8,#2` anywhere else in the function cannot stand in. It
+            // is corroboration only, not identity: identity is the unique
+            // ADRP+ADD reference to the reason string plus the `CMN`/`B.NE`
+            // adjacency, exactly as the predecessor's terminator is for `ctkd`.
             var stores = false
             for storeOffset in stride(from: branchOffset + 4, to: reference.adrpOffset, by: 4)
                 where (try image.readUInt32(at: storeOffset)) == Self.movnW8Three {
