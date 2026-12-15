@@ -28,6 +28,9 @@ public struct KernelExceptionPortResolver: Sendable {
     public static let name = "kernel-exception-port"
     static let anchor = "com.apple.security.only-one-exception-port"
 
+    /// Boot-arg tunable that replaces the entitlement path before xnu-12377.
+    static let tunableName = "thid_should_crash"
+
     /// MOVZ W2,#6: the guard flavor argument.
     private static let movW2Flavor6: UInt32 = 0x5280_00C2
 
@@ -35,6 +38,28 @@ public struct KernelExceptionPortResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
+        do {
+            return try entitlementPolicy(in: image, layout: layout)
+        } catch PatchfinderError.noCandidate, PatchfinderError.missingAnchor {
+            // On xnu-11417 and earlier the entitlement string may exist as data
+            // with nothing referencing it: the policy lives behind the
+            // `thid_should_crash` boot-arg tunable instead. Try that shape only
+            // when the entitlement path found no anchor or no candidate at all,
+            // and keep both diagnoses if neither works.
+            do {
+                return try resolveTunablePolicy(in: image, layout: layout)
+            } catch PatchfinderError.noCandidate(let tunable) {
+                throw PatchfinderError.noCandidate(
+                    "\(Self.name): \(Self.anchor) policy or \(tunable)"
+                )
+            }
+        }
+    }
+
+    private func entitlementPolicy(
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> [PatchRecord] {
         let anchors = image.findAll(Data([0]) + Data(Self.anchor.utf8) + Data([0]))
         guard let anchor = anchors.only else {
             if anchors.isEmpty { throw PatchfinderError.missingAnchor(Self.anchor) }
@@ -105,6 +130,186 @@ public struct KernelExceptionPortResolver: Sendable {
                 ]
             ),
         ]
+    }
+
+    /// xnu-11417 and earlier declare the same enforcement decision as a
+    /// boot-arg tunable rather than an entitlement check.
+    ///
+    /// Source (`osfmk/kern/ipc_tt.c`, xnu-11417.140.69):
+    ///
+    ///     TUNABLE(bool, thid_should_crash, "thid_should_crash", true);
+    ///     static boolean_t set_exception_behavior_violation(task_t t, mask_t m) {
+    ///             if (thid_should_crash) mach_port_guard_exception(0, 0, 6);
+    ///             send_set_exception_telemetry(t, m);
+    ///             return !thid_should_crash;    /* ignore the violation */
+    ///     }
+    ///
+    /// The macro also emits a `struct startup_tunable_spec` in startup data:
+    ///
+    ///     +0x00  const char *name        (signed pointer to the boot-arg name)
+    ///     +0x08  void     *var_addr      (signed pointer to the storage)
+    ///     +0x10  uint32    var_len       (1 for a bool)
+    ///     +0x14  uint8     var_is_bool
+    ///
+    /// so the storage address is readable without scanning code, and the code
+    /// side then proves the byte is the crash decision: the only reference is
+    /// an ADRP+LDRB whose function tests it and returns `!byte`. Clearing it
+    /// makes the violation ignorable, which is what this patch states.
+    ///
+    /// Measured on 22H390 (xnu-11417.140.69, T8020): name 0x33a8b00, spec
+    /// 0x33a8b18, storage 0x9d2b20 (__DATA_CONST, value 1), single reference
+    /// 0xe9d96c in the function at 0xe9d948:
+    ///     0xe9d96c  ldrb w8,[x23,#0xb20]     ; thid_should_crash
+    ///     0xe9d970  cmp  w8, #1
+    ///     0xe9d974  b.ne +0x1c               ; skip the guard call
+    ///     0xe9da0c  ldrb w8,[x23,#0xb20]
+    ///     0xe9da10  eor  w0, w8, #1          ; return !thid_should_crash
+    private func resolveTunablePolicy(
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> [PatchRecord] {
+        let names = image.findAll(Data(Self.tunableName.utf8) + Data([0]))
+        guard let name = names.only else {
+            if names.isEmpty { throw PatchfinderError.missingAnchor("kernel-exception-port \(Self.tunableName)") }
+            throw PatchfinderError.ambiguousAnchor("kernel-exception-port \(Self.tunableName)", count: names.count)
+        }
+
+        // Startup data stores these pointers unslid, so the low 32 bits are the
+        // referenced object's file offset. Searching for that is what ties the
+        // name to its descriptor; the field checks below reject a coincidental
+        // match.
+        var specs: [UInt64] = []
+        var pointerOffset: UInt64 = 0
+        while pointerOffset + 0x18 <= UInt64(image.count) {
+            let value = try image.readUInt64(at: pointerOffset)
+            if UInt64(UInt32(truncatingIfNeeded: value)) == name {
+                specs.append(pointerOffset)
+            }
+            pointerOffset += 8
+        }
+        guard let spec = specs.only else {
+            if specs.isEmpty { throw PatchfinderError.noCandidate("kernel-exception-port \(Self.tunableName) tunable record") }
+            throw PatchfinderError.ambiguousCandidate(
+                "kernel-exception-port \(Self.tunableName) tunable record",
+                offsets: specs
+            )
+        }
+
+        let storage = UInt64(UInt32(truncatingIfNeeded: try image.readUInt64(at: spec + 8)))
+        let length = try image.readUInt32(at: spec + 0x10)
+        let isBoolean = try image.readUInt32(at: spec + 0x14)
+        guard length == 1, isBoolean == 1 else {
+            throw PatchfinderError.invalidFixture(
+                "\(Self.tunableName) descriptor at \(spec.hex) is not a one-byte boolean"
+            )
+        }
+        guard storage + 1 <= UInt64(image.count),
+              let segment = layout.segments.first(where: { $0.fileRange.contains(storage) }),
+              !segment.isExecutable
+        else {
+            throw PatchfinderError.invalidPatch(
+                id: Self.name,
+                reason: "tunable storage \(storage.hex) is not in a data segment"
+            )
+        }
+
+        // The byte must be decided by code, and that code must be the crash
+        // policy: it tests the byte and returns its inverse.
+        var loads: [(offset: UInt64, rt: UInt32)] = []
+        for range in layout.executableFileRanges {
+            var cursor = (range.lowerBound + 3) & ~UInt64(3)
+            while cursor + 8 <= range.upperBound {
+                let adrp = try image.readUInt32(at: cursor)
+                let next = try image.readUInt32(at: cursor + 4)
+                if let load = try byteLoad(adrp: adrp, at: cursor, next: next, layout: layout),
+                   load.target == storage
+                {
+                    loads.append((cursor, load.rt))
+                }
+                cursor += 4
+            }
+        }
+        guard let load = loads.only else {
+            if loads.isEmpty { throw PatchfinderError.noCandidate("kernel-exception-port \(Self.tunableName) reader") }
+            throw PatchfinderError.ambiguousCandidate(
+                "kernel-exception-port \(Self.tunableName) reader",
+                offsets: loads.map(\.offset)
+            )
+        }
+        guard let start = ARM64.functionStart(beforeOrAt: load.offset, in: image, layout: layout) else {
+            throw PatchfinderError.noCandidate("kernel-exception-port \(Self.tunableName) policy function")
+        }
+        let end = ARM64.nextFunctionStart(after: start, in: image, layout: layout)
+        guard try testsLoadedByte(load: load, start: start, end: end, image: image) else {
+            throw PatchfinderError.noCandidate(
+                "kernel-exception-port \(Self.tunableName) byte test"
+            )
+        }
+        guard try negatesLoadedByte(load: load, start: start, end: end, image: image) else {
+            throw PatchfinderError.noCandidate(
+                "kernel-exception-port \(Self.tunableName) inverted result"
+            )
+        }
+
+        let current = try image.bytes(at: storage, count: 1)
+        guard current == Data([1]) || current == Data([0]) else {
+            throw PatchfinderError.invalidPatch(
+                id: Self.name,
+                reason: "enforcement byte \(storage.hex) is \(String(format: "%02x", current.first ?? 0)), expected 01"
+            )
+        }
+
+        return [
+            PatchRecord(
+                id: "kernel.exception-port.behavior-enforcement",
+                component: "kernelcache",
+                offset: storage,
+                originalBytes: Data([1]),
+                replacementBytes: Data([0]),
+                summary: "Ignore non-identity-protected exception-port registrations instead of killing the caller",
+                evidence: [
+                    "'\(Self.tunableName)' declared once at \(name.hex)",
+                    "single startup tunable record at \(spec.hex) names it and stores a one-byte boolean at \(storage.hex) (\(segment.name), value 1)",
+                    "single ADRP+LDRB reader at \(load.offset.hex) in the function at \(start.hex)",
+                    "that function tests the byte and returns its inverse (EOR W0,W\(load.rt),#1)",
+                ]
+            ),
+        ]
+    }
+
+    /// `CMP Wt,#1` (or a zero test of the same register) within six words of the
+    /// load: this is the `if (thid_should_crash)` decision.
+    private func testsLoadedByte(
+        load: (offset: UInt64, rt: UInt32),
+        start: UInt64,
+        end: UInt64,
+        image: BinaryImage
+    ) throws -> Bool {
+        var cursor = load.offset + 4
+        let limit = min(load.offset + 24, end)
+        while cursor + 4 <= limit {
+            let word = try image.readUInt32(at: cursor)
+            if word == 0x7100_041F | (load.rt << 5) { return true }   // CMP Wt,#1
+            if word & 0xFF00_001F == 0x3400_0000 | load.rt { return true } // CBZ/CBNZ Wt
+            if word & 0xFFF8_001F == 0x3600_0000 | load.rt { return true } // TBZ/TBNZ Wt
+            cursor += 4
+        }
+        return false
+    }
+
+    /// `EOR W0,Wt,#1` inside the same function: `return !thid_should_crash`.
+    private func negatesLoadedByte(
+        load: (offset: UInt64, rt: UInt32),
+        start: UInt64,
+        end: UInt64,
+        image: BinaryImage
+    ) throws -> Bool {
+        var cursor = start
+        while cursor + 4 <= end {
+            if try image.readUInt32(at: cursor) == 0x5200_0000 | (load.rt << 5) { return true }
+            cursor += 4
+        }
+        return false
     }
 
     /// ADRP Xd,page followed by LDRB Wt,[Xd,#imm] (unsigned offset, fixed

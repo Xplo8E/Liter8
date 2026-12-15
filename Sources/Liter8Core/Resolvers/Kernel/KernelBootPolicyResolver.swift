@@ -9,12 +9,20 @@ import Foundation
 public struct KernelBootPolicyResolver: Sendable {
     public static let name = "kernel-boot-policy"
 
-    public init() {}
+    /// The USB restore-mode predicate is a separate family in the same plan.
+    /// It is resolved from the `rd`/`rootdev` boot-argument string cluster, so a
+    /// caller that only wants the persona guards (unit tests, focused
+    /// diagnosis) can leave it out. Production composition always includes it.
+    private let includeRestoreMode: Bool
+
+    public init(includeRestoreMode: Bool = true) {
+        self.includeRestoreMode = includeRestoreMode
+    }
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
         return try personaGuards(in: image, layout: layout)
-            + restoreModeStub(in: image, layout: layout)
+            + (includeRestoreMode ? restoreModeStub(in: image, layout: layout) : [])
     }
 
     // MARK: - spawn_validate_persona
@@ -22,19 +30,26 @@ public struct KernelBootPolicyResolver: Sendable {
     /// Find the narrow non-root UID/GID rejection at the end of
     /// `spawn_validate_persona`.
     ///
-    /// Source-level shape:
+    /// Source-level shape (xnu-11417 `bsd/kern/kern_exec.c`):
     ///
     ///     load sibling field at +0x18; CBZ continue
     ///     load persona UID at +0x08; CBZ deny
     ///     load persona GID at +0x0c; CBZ deny
-    ///     fallthrough: result = 0
+    ///     fallthrough: the release tail
     ///     deny:        result = 1
+    ///     accept:      result = 0
     ///
     /// Both patched branches must test the register just loaded, use the same
     /// base object, and land on the same `mov wN,#1` deny block. This avoids
     /// turning a generic pair of nearby CBZ instructions into a patch.
+    ///
+    /// The accept result is matched either immediately after the second branch
+    /// (the iOS 27 codegen, where `mov wN,#0` falls through into the deny block)
+    /// or at the end of the release tail that branches back into the deny
+    /// block's own epilogue (the iOS 18 / A12 codegen, see
+    /// `acceptResultAfterReleaseTail`).
     private func personaGuards(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
-        var matches: [(uid: UInt64, gid: UInt64)] = []
+        var matches: [(uid: UInt64, gid: UInt64, accept: String)] = []
 
         for range in layout.executableFileRanges {
             var offset = (range.lowerBound + 3) & ~UInt64(3)
@@ -71,20 +86,28 @@ public struct KernelBootPolicyResolver: Sendable {
                     continue
                 }
 
-                // The fallthrough accepts the request with result zero; the
-                // common branch target rejects it with result one. Require the
-                // same destination register so the CFG meaning is explicit.
-                let accept = try image.readUInt32(at: offset + 24)
+                // The deny block rejects the request with result one. Both the
+                // accepted and the rejected path must produce the same register,
+                // so the CFG meaning is explicit.
                 let deny = try image.readUInt32(at: denyOffset)
-                let resultRegister = accept & 0x1F
-                guard accept & 0xFFFF_FFE0 == 0x5280_0000, // MOV Wn,#0
-                      deny == 0x5280_0020 | resultRegister // MOV Wn,#1
-                else {
+                let resultRegister = deny & 0x1F
+                guard deny == 0x5280_0020 | resultRegister else {
                     offset += 4
                     continue
                 }
 
-                matches.append((offset + 12, offset + 20))
+                let accept = try image.readUInt32(at: offset + 24)
+                if accept == 0x5280_0000 | resultRegister {
+                    matches.append((offset + 12, offset + 20, "falls through into the deny block"))
+                } else if let acceptSite = try acceptResultAfterReleaseTail(
+                    in: image,
+                    layout: layout,
+                    from: offset + 24,
+                    resultRegister: resultRegister,
+                    epilogueAddress: uidTargetAddress + 4
+                ) {
+                    matches.append((offset + 12, offset + 20, "branches to the deny block epilogue from \(acceptSite.hex)"))
+                }
                 offset += 4
             }
         }
@@ -105,6 +128,7 @@ public struct KernelBootPolicyResolver: Sendable {
                 evidence: [
                     "LDR Wn,[persona,#8] followed by CBZ Wn",
                     "UID and GID branches share the same result-one deny block",
+                    "accept result \(match.accept)",
                 ],
                 image: image
             ),
@@ -115,11 +139,84 @@ public struct KernelBootPolicyResolver: Sendable {
                 summary: "Allow the persona GID override to be zero",
                 evidence: [
                     "LDR Wn,[persona,#0xc] followed by CBZ Wn",
-                    "fallthrough writes result zero while the shared target writes result one",
+                    "shared target writes result one while the accepted path writes result zero in the same register",
                 ],
                 image: image
             ),
         ]
+    }
+
+    /// iOS 18 / A12 codegen: the accepted path is not the word after the
+    /// second branch.
+    ///
+    /// Measured on 22H390 (xnu-11417.140.69) at 0x13110e0: after the two CBZs
+    /// the function releases the persona it looked up and only then writes the
+    /// accepted result:
+    ///
+    ///     0x13110e0  ldr  w8, [x20, #8]      ; pspi_uid
+    ///     0x13110e4  cbz  w8,  0x13110a0     ; deny
+    ///     0x13110e8  ldr  w8, [x20, #0xc]    ; pspi_gid
+    ///     0x13110ec  cbz  w8,  0x13110a0     ; deny
+    ///     0x13110f8  mov  x8, #0            ; release tail (persona refcount)
+    ///     ...                                               persona_put
+    ///     0x1311114  mov  w0, #0            ; accepted result
+    ///     0x1311118  b    0x13110a4         ; the deny block's own epilogue
+    ///
+    /// So the accept site is identified by its destination register and by the
+    /// fact that it branches to exactly the instruction after `mov wN,#1`, the
+    /// shared frame restore. The window is bounded, the epilogue must really be
+    /// an epilogue, and the site must be unique.
+    private func acceptResultAfterReleaseTail(
+        in image: BinaryImage,
+        layout: MachOLayout,
+        from start: UInt64,
+        resultRegister: UInt32,
+        epilogueAddress: UInt64
+    ) throws -> UInt64? {
+        guard let epilogueOffset = layout.fileOffset(forVirtualAddress: epilogueAddress),
+              try returnsWithoutBranch(from: epilogueOffset, in: image)
+        else { return nil }
+
+        var sites: [UInt64] = []
+        var cursor = start
+        while cursor + 8 <= UInt64(image.count) && cursor < start + 0x100 {
+            let word = try image.readUInt32(at: cursor)
+            let next = try image.readUInt32(at: cursor + 4)
+            if word == 0x5280_0000 | resultRegister,
+               let source = layout.virtualAddress(forFileOffset: cursor + 4),
+               let target = ARM64.directBranchTarget(instruction: next, at: source),
+               target == epilogueAddress
+            {
+                sites.append(cursor)
+            }
+            cursor += 4
+        }
+        return sites.only
+    }
+
+    /// Straight-line run of at most twelve words that reaches an authenticated
+    /// return without branching. This is what makes the deny block's successor
+    /// the shared function epilogue rather than arbitrary code.
+    private func returnsWithoutBranch(from offset: UInt64, in image: BinaryImage) throws -> Bool {
+        var cursor = offset
+        for _ in 0..<12 {
+            guard cursor + 4 <= UInt64(image.count) else { return false }
+            let word = try image.readUInt32(at: cursor)
+            if word == 0xD65F_0FFF || word == 0xD65F_03C0 || word == 0xD65F_0BFF {
+                return true
+            }
+            if isBranchLike(word) { return false }
+            cursor += 4
+        }
+        return false
+    }
+
+    private func isBranchLike(_ word: UInt32) -> Bool {
+        word & 0x7C00_0000 == 0x1400_0000        // B / BL
+            || word & 0xFF00_0010 == 0x5400_0000  // B.cond
+            || word & 0x7C00_0000 == 0x3400_0000  // CBZ / CBNZ
+            || word & 0x7C00_0000 == 0x3600_0000  // TBZ / TBNZ
+            || word & 0xFE00_0000 == 0xD600_0000  // BR / BLR / RET family
     }
 
     // MARK: - isDeviceInRestoreMode
