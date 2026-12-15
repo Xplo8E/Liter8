@@ -57,8 +57,8 @@ Expected data loss: none (DFU/pwn is volatile; the phone's storage and OS
 are untouched)."
 
 Known risk (hardware-behavior UNVERIFIED until this runbook executes): the
-RP2350 is upstream's supported, tested transport, but this specific XS Max
-+ cable + board combination is unproven until the bar below is met. The
+RP2350 is upstream's supported, tested transport, but this specific
+XS Max/cable/board combination is unproven until the bar below is met. The
 builds carry the board-agnostic stability fixes (sequence-tagged FIFO
 results, IRQ-locked race loop, transient-identify retry with bus resets)
 from the `rp2040-stability` branch, commit `c69e8a6`.
@@ -134,7 +134,7 @@ screen /dev/tty.usbmodemXXXXXX1 115200
 
 Expected log content (from `exploit.c`/`main.c`): bus reset and identify
 lines, CPID decode (`CPID: 8020`), the exploit progress, then either
-"success, rebooting in 5 seconds" (pwnd serial now contains ` PWND:[`) or
+"success, rebooting in 5 seconds" (pwnd serial now contains `PWND:`) or
 "fatal failure, rebooting in 3 seconds". Exit `screen` with `Ctrl-A k`.
 
 LED meanings (RGB boards, from `led.c`): blinking orange = booting (~2 s);
