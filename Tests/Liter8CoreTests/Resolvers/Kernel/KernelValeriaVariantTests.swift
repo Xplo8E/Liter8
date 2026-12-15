@@ -173,8 +173,10 @@ final class KernelValeriaVariantTests: XCTestCase {
         XCTAssertEqual(records[1].offset, expectedCave)
     }
 
-    /// Shim word 6 reads the owner's `IOService` state word. This pins the
-    /// derived offset to the encoded instruction instead of to a bare literal.
+    /// Shim word 6 reads the owner's `IOService` state word. The emitted word is
+    /// encoded from `KernelValeriaResolver.ownerStateWordOffset`, so this test
+    /// compares the two and never a copied literal: re-deriving the constant is
+    /// the only way to move the emitted load.
     func testValeriaShimReadsTheDerivedStateWord() throws {
         let records = try resolved(valeriaImage())
         let stateWord = try XCTUnwrap(records.first { $0.id == "kernel.valeria.registration-shim.6" })
@@ -184,9 +186,19 @@ final class KernelValeriaVariantTests: XCTestCase {
         XCTAssertEqual(instruction & 0xFFC0_0000, 0xB940_0000)
         XCTAssertEqual((instruction >> 5) & 0x1F, 8)
         XCTAssertEqual(instruction & 0x1F, 9)
-        // imm12 is scaled by the access width, so the byte offset is 4x the field.
-        // 0x48 here is the value derived for 22H390, not the 27 literal.
-        XCTAssertEqual(((instruction >> 10) & 0xFFF) * 4, 0x48)
+        // imm12 is scaled by the access width; re-encode it here from the
+        // constant so the emitted word and the derived value must agree.
+        let expected = 0xB940_0000
+            | ((KernelValeriaResolver.ownerStateWordOffset / 4) << 10)
+            | (8 << 5)
+            | 9
+        XCTAssertEqual(instruction, expected)
+        XCTAssertEqual(((instruction >> 10) & 0xFFF) * 4, KernelValeriaResolver.ownerStateWordOffset)
+
+        // Separately: the 22H390 derivation table (§0.1/§0.2 of the slice
+        // report) records `IOService::_state` at 0x48. A re-derivation on a new
+        // build must change this expectation together with the constant.
+        XCTAssertEqual(KernelValeriaResolver.ownerStateWordOffset, 0x48)
     }
 
     /// The direct-clear routine is the shim's call target; a branch there must
@@ -199,6 +211,87 @@ final class KernelValeriaVariantTests: XCTestCase {
         let target = try XCTUnwrap(ARM64.directBranchTarget(instruction: instruction, at: source))
 
         XCTAssertEqual(target, virtualAddress(directClear))
+    }
+
+    // MARK: - The 27 reservation path
+
+    /// The same reviewed function tail the scoped Sandbox shim appends to.
+    private let cavePredecessorTail: [UInt32] = [
+        0xF940_07EF, 0xF82D_798F, 0x1400_0000, 0x9100_43FF, 0xD65F_03C0,
+    ]
+
+    /// 5-word tail plus the 33 words `KernelSandboxResolver` reserves, so the
+    /// shim starts 0x98 bytes past the tail.
+    private let reservationAfterTail: UInt64 = 0x98
+
+    private var predecessorTail: UInt64 { execFileBase &+ 0x2000 }
+
+    private func imageWithPredecessorTail(
+        at tail: UInt64? = nil,
+        mutate: ((inout [UInt64: UInt32]) -> Void)? = nil
+    ) -> BinaryImage {
+        let base = tail ?? predecessorTail
+        return valeriaImage { words in
+            for (index, word) in self.cavePredecessorTail.enumerated() {
+                words[base &+ UInt64(index * 4)] = word
+            }
+            mutate?(&words)
+        }
+    }
+
+    /// A healthy predecessor keeps the shim immediately after the reservation
+    /// this plan shares with the scoped Sandbox shim.
+    func testValeriaReclaimsTheReservationBehindThePredecessorTail() throws {
+        let records = try resolved(imageWithPredecessorTail())
+
+        XCTAssertEqual(records.count, 15)
+        XCTAssertEqual(records.first?.offset, ownerCheck)
+        XCTAssertEqual(records[1].offset, predecessorTail &+ reservationAfterTail)
+        XCTAssertTrue(records.dropFirst().allSatisfy { $0.originalBytes.allSatisfy { $0 == 0 } })
+    }
+
+    /// A predecessor whose reservation is not zero-filled is refused. Relocating
+    /// the shim to unrelated padding here would silently abandon the shared
+    /// reservation the 27 plan depends on.
+    func testValeriaRejectsANonZeroReservationBehindThePredecessorTail() throws {
+        let image = imageWithPredecessorTail { words in
+            words[self.predecessorTail &+ 0x80] = 0xD503_201F  // nop inside the reservation
+        }
+        XCTAssertThrowsError(try resolved(image)) { error in
+            XCTAssertEqual(
+                error as? PatchfinderError,
+                .noCandidate("zero-filled Valeria cave after Sandbox reservation")
+            )
+        }
+    }
+
+    /// A predecessor whose reservation leaves the executable segment is refused
+    /// for the same reason: the padding fallback is for an absent tail only.
+    func testValeriaRejectsAReservationOutsideExecutableMemory() throws {
+        // Tail at 0x7f40 puts the shim past the 0x8000 end of __TEXT_EXEC.
+        let image = imageWithPredecessorTail(at: execFileBase &+ 0x3F40)
+        XCTAssertThrowsError(try resolved(image)) { error in
+            XCTAssertEqual(
+                error as? PatchfinderError,
+                .noCandidate("file-backed executable Valeria cave")
+            )
+        }
+    }
+
+    /// A conditional branch into the padding run disproves that it is
+    /// unclaimed. Without the `anyConditionalTarget` sweep this image resolves.
+    func testValeriaRejectsAConditionalBranchIntoThePaddingCave() throws {
+        // b.eq paddingGuardHead+4 from the guard word itself: imm19 = 1.
+        let branch: UInt32 = 0x5400_0000 | (1 << 5)
+        let image = valeriaImage { words in
+            words[self.paddingGuardHead] = branch
+        }
+        XCTAssertThrowsError(try resolved(image)) { error in
+            XCTAssertEqual(
+                error as? PatchfinderError,
+                .noCandidate("unreferenced zero-filled executable padding for the Valeria shim")
+            )
+        }
     }
 
     // MARK: - Variant selection

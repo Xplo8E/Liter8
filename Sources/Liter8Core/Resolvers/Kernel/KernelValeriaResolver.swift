@@ -19,6 +19,47 @@ public struct KernelValeriaResolver: Sendable {
 
     public init() {}
 
+    /// Offset of `IOService::_state` inside an `IOService` (or subclass)
+    /// instance, derived on 22H390 from that one kernelcache. The 27 resolver
+    /// uses the same number, but nothing here was copied from it: the value
+    /// below is what the derivation produced, and re-deriving it on another
+    /// build is mandatory before the shim is reused.
+    ///
+    /// 1. Owning class and range. `OSMetaClass::OSMetaClass(OSMetaClass *,
+    ///    const char *, const OSMetaClass *, unsigned int)` is at file
+    ///    `0x145db0c` (it stores its `classSize` argument at metaclass `+0x20`).
+    ///    Its call sites in this image give `OSObject` 0x10, `IORegistryEntry`
+    ///    0x28, `IOService` 0x88 and `IOUserClient` 0xd8; `IOService`'s call at
+    ///    `0x14ff83c` names "IOService", stores its metaclass at
+    ///    `0xfffffff00a42b7b8`, and names `&IORegistryEntry::metaClass`
+    ///    (`0xfffffff00a429820`) as its superclass slot, while `IOUserClient`
+    ///    names `0xfffffff00a42b7b8` as its superclass. So `IORegistryEntry`
+    ///    occupies `0x10...0x27` and anything an `IOService` instance reads or
+    ///    writes between 0x28 and 0x87 is an `IOService` field.
+    /// 2. Reader. File `0x14f899c` is the out-of-line accessor
+    ///    `ldr w0,[x0,#0x48]; ret` — `IOService::getState()`, a 32-bit field.
+    /// 3. Writer. File `0x14e4cf4` sets bit 1 with
+    ///    `ldr w8,[x19,#0x48]; orr w8,w8,#2; str w8,[x19,#0x48]`
+    ///    (`kIOServiceRegisteredState`), and file `0x14e4eb0` clears bit 0 while
+    ///    testing the pre-value (`and w8,w20,#0xfffffffe; str w8,[x0,#0x48];
+    ///    tbz w20,#0`), which is `kIOServiceInactiveState`.
+    /// 4. Cross-check. File `0x14f1330` sets bit 31 on the same word and then
+    ///    tests bit 0; files `0x14f75a0` and `0x14f662c` mask a requested option
+    ///    set against the same word and test bit 0 — the `requestTerminate`
+    ///    guard. All five sites sit in the `IOService.cpp` cluster localised by
+    ///    the `"%s[0x%qx]::terminatePhase1(%08llx)"` (file 0x9f8fe) and
+    ///    `"...::requestTerminate(...)"` (file 0x9f96a) kprintf literals.
+    /// 5. Not a look-alike. `+0x48` is also a field of `lck_grp_t` (the zeroing
+    ///    stores at files `0x150178c` and `0x16286d8`), of `task`-shaped objects
+    ///    and of several stack frames; the sites above are distinguished by the
+    ///    `IOService` class range in step 1 and by the registered/inactive bit
+    ///    semantics in steps 3 and 4.
+    ///
+    /// Shim word 6 (`ldr w9,[x8,#_state]`) is encoded from this constant in
+    /// `buildRegistrationShim`; the template stores no instruction of its own,
+    /// so the emitted word cannot disagree with the value derived here.
+    static let ownerStateWordOffset: UInt32 = 0x48
+
     /// Records for the composite boot plans. A kernel profile may omit this
     /// family; its cave follows the scoped Sandbox shim's predecessor, which
     /// not every kernel has. `resolve` itself never skips.
@@ -124,18 +165,24 @@ public struct KernelValeriaResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> UInt64 {
+        let tail: UInt64
         do {
-            return try resolvePredecessorCave(in: image, layout: layout)
+            tail = try Self.cavePredecessor.uniqueMatch(in: image, layout: layout)
         } catch PatchfinderError.noCandidate {
+            // Only an absent predecessor tail selects the padding fallback. A
+            // tail that resolves but whose reservation is non-executable or
+            // not zero-filled is a defect in this image, not a reason to move
+            // the shim somewhere unreviewed, so those guards stay fail-closed.
             return try resolvePaddingCave(in: image, layout: layout)
         }
+        return try resolvePredecessorCave(behind: tail, in: image, layout: layout)
     }
 
     private func resolvePredecessorCave(
+        behind tail: UInt64,
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> UInt64 {
-        let tail = try Self.cavePredecessor.uniqueMatch(in: image, layout: layout)
         let sandboxCave = tail + UInt64(Self.cavePredecessor.values.count * 4)
         let cave = sandboxCave + UInt64(Self.sandboxReservedWords * 4)
         let completeRange = sandboxCave..<(cave
@@ -291,6 +338,16 @@ public struct KernelValeriaResolver: Sendable {
         layout: MachOLayout
     ) throws -> [(word: UInt32, summary: String)] {
         var shim = Self.registrationShimTemplate
+        guard let stateLoad = ARM64.encodeLoadWordUnsigned(
+            destination: 9,
+            base: 8,
+            byteOffset: Self.ownerStateWordOffset
+        ) else {
+            throw PatchfinderError.noCandidate(
+                "owner state word offset \(Self.ownerStateWordOffset.hex) as an unsigned LDR immediate"
+            )
+        }
+        shim[6].word = stateLoad
         shim[9].word = try encodeBranch(
             link: true,
             from: cave + 36,
@@ -481,54 +538,15 @@ private extension KernelValeriaResolver {
 
     static let sandboxReservedWords = 33
 
-    /// Offset of `IOService::_state` inside an `IOService` (or subclass)
-    /// instance, derived on 22H390 from that one kernelcache. The 27 resolver
-    /// uses the same number, but nothing here was copied from it: the value
-    /// below is what the derivation produced, and re-deriving it on another
-    /// build is mandatory before the shim is reused.
-    ///
-    /// 1. Owning class and range. `OSMetaClass::OSMetaClass(OSMetaClass *,
-    ///    const char *, const OSMetaClass *, unsigned int)` is at file
-    ///    `0x145db0c` (it stores its `classSize` argument at metaclass `+0x20`).
-    ///    Its call sites in this image give `OSObject` 0x10, `IORegistryEntry`
-    ///    0x28, `IOService` 0x88 and `IOUserClient` 0xd8; `IOService`'s call at
-    ///    `0x14ff83c` names "IOService", stores its metaclass at
-    ///    `0xfffffff00a42b7b8`, and names `&IORegistryEntry::metaClass`
-    ///    (`0xfffffff00a429820`) as its superclass slot, while `IOUserClient`
-    ///    names `0xfffffff00a42b7b8` as its superclass. So `IORegistryEntry`
-    ///    occupies `0x10...0x27` and anything an `IOService` instance reads or
-    ///    writes between 0x28 and 0x87 is an `IOService` field.
-    /// 2. Reader. File `0x14f899c` is the out-of-line accessor
-    ///    `ldr w0,[x0,#0x48]; ret` — `IOService::getState()`, a 32-bit field.
-    /// 3. Writer. File `0x14e4cf4` sets bit 1 with
-    ///    `ldr w8,[x19,#0x48]; orr w8,w8,#2; str w8,[x19,#0x48]`
-    ///    (`kIOServiceRegisteredState`), and file `0x14e4eb0` clears bit 0 while
-    ///    testing the pre-value (`and w8,w20,#0xfffffffe; str w8,[x0,#0x48];
-    ///    tbz w20,#0`), which is `kIOServiceInactiveState`.
-    /// 4. Cross-check. File `0x14f1330` sets bit 31 on the same word and then
-    ///    tests bit 0; files `0x14f75a0` and `0x14f662c` mask a requested option
-    ///    set against the same word and test bit 0 — the `requestTerminate`
-    ///    guard. All five sites sit in the `IOService.cpp` cluster localised by
-    ///    the `"%s[0x%qx]::terminatePhase1(%08llx)"` (file 0x9f8fe) and
-    ///    `"...::requestTerminate(...)"` (file 0x9f96a) kprintf literals.
-    /// 5. Not a look-alike. `+0x48` is also a field of `lck_grp_t` (the zeroing
-    ///    stores at files `0x150178c` and `0x16286d8`), of `task`-shaped objects
-    ///    and of several stack frames; the sites above are distinguished by the
-    ///    `IOService` class range in step 1 and by the registered/inactive bit
-    ///    semantics in steps 3 and 4.
-    ///
-    /// Shim word 6 encodes this offset as `B940_4909` = `ldr w9,[x8,#0x48]`.
-    static let ownerStateWordOffset: UInt32 = 0x48
-
     // The patched instruction originally loads callbackOwner into X8. The shim
     // reproduces that result for null and live owners. For an inactive owner,
     // it clears the retained owner while already on the provider command gate,
     // restores the replacement user client in X1, and returns X8 == 0 so the
     // existing CBZ enters the stock registration path.
     //
-    // Shim word 6 is `B940_4909` = `ldr w9,[x8,#0x48]`, the owner's IOService
-    // state word. `ownerStateWordOffset` above records how 0x48 was derived on
-    // this kernel; a different build must re-derive it before this word is reused.
+    // Word 6 is the owner's IOService state-word load and word 9 the clear
+    // call; both are placeholders here and are encoded from
+    // `ownerStateWordOffset` and the resolved routine in `buildRegistrationShim`.
     static let registrationShimTemplate: [(word: UInt32, summary: String)] = [
         (0xD503_245F, "BTI C - indirect-call landing pad"),
         (0xD503_237F, "PACIBSP - sign LR before making nested calls"),
@@ -536,7 +554,7 @@ private extension KernelValeriaResolver {
         (0xAA01_03F5, "MOV X21,X1 - retain the replacement user client"),
         (0xF940_6A68, "LDR X8,[X19,#0xd0] - reproduce the displaced owner load"),
         (0xB400_00C8, "CBZ X8,restore - preserve the stock null-owner path"),
-        (0xB940_4909, "LDR W9,[X8,#0x48] - read the exact IOService state word"),
+        (0, "LDR W9,[X8,#owner state] - read the exact IOService state word"),
         (0x3600_0089, "TBZ W9,#0,restore - keep a live owner busy"),
         (0xAA13_03E0, "MOV X0,X19 - pass the provider to direct clear"),
         (0, "BL direct-clear - release and zero the inactive owner"),
