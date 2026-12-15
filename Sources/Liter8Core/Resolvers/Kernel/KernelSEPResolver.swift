@@ -200,9 +200,7 @@ public struct KernelSEPResolver: Sendable {
 
 // MARK: - Relocation-masked semantic patterns
 
-// Internal rather than private so the focused variant tests can pin each shape
-// without composing a full nine-anchor synthetic image.
-extension KernelAKSResolver {
+private extension KernelAKSResolver {
     // Each value array below is a reference ARM64 instruction sequence. Branch
     // destinations and other build-dependent fields are cleared by the paired
     // mask array: a 1 bit must match, while a 0 bit is deliberately ignored.
@@ -403,7 +401,11 @@ extension KernelAKSResolver {
 /// An ambiguous primary stays an error: a second match is never a licence to
 /// narrow the search or to prefer a neighbouring variant. Only the zero-hit
 /// case falls through, which is the case the variant exists for.
-private func uniqueMatch(
+///
+/// Internal rather than private so the gate itself is covered: the rule above
+/// is otherwise only proven by inspection, because a resolver that aborts on
+/// its first anchor can never exercise it end to end.
+func uniqueMatch(
     _ primary: MaskedInstructionPattern,
     then variants: [MaskedInstructionPattern],
     in image: BinaryImage,
