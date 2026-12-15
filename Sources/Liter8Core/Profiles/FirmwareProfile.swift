@@ -96,6 +96,28 @@ private let tfp0Variant = ResolverVariantProfile(
 public enum KernelResolverProfileRegistry {
     public static let profiles: [KernelResolverProfile] = [
         KernelResolverProfile(
+            // First A12 (T8020) profile. Deliberately carries no
+            // resolverVariants: the credential-manager and tfp0 families are
+            // opt-in plans whose iOS 27 shapes have not been recovered for
+            // XNU 11417, so they must stay refused rather than be guessed
+            // from a neighbouring build. Naming one here would also make
+            // `acm-probe` report a match it never measured.
+            //
+            // Validation state: static resolution only. Nothing on this build
+            // has been restored, provisioned or booted.
+            id: "ios18_7_12-22H390-d331",
+            productVersion: "18.7.12",
+            builds: ["22H390"],
+            // One kernelcache serves all three iPhone 11 devices of the IPSW
+            // (iPhone11,2/iPhone11,4/iPhone11,6). The boards are listed here
+            // because the artifact cannot split them, not because each was
+            // measured: components differ, the kernel does not.
+            boards: ["d331ap", "d331pap"],
+            component: "kernelcache.release.iphone11",
+            embeddedFingerprint: "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020",
+            resolverVariants: [:]
+        ),
+        KernelResolverProfile(
             id: "ios27-beta2-24A5370h-d421ap",
             productVersion: "27.0 beta 2",
             builds: ["24A5370h"],

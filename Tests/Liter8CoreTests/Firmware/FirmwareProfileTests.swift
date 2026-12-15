@@ -607,4 +607,69 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(n104.launchdSHA256, previous.launchdSHA256)
         XCTAssertNotEqual(n104.launchdCacheSHA256, previous.launchdCacheSHA256)
     }
+
+    /// The first A12 (T8020) kernel profile is selected by its own fingerprint
+    /// and by nothing else.
+    ///
+    /// `detect` is a whole-string match, so a same-version string on a
+    /// different SoC (T8103) must not select it: T8020 and T8103 kernels are
+    /// different binaries with different resolvers. Conversely every 27.x
+    /// kernel must keep selecting its own profile, because a fingerprint
+    /// prefix collision here would move ACM/TFP0 variant selection onto a
+    /// kernel that never had those shapes.
+    func testA12KernelProfileIsSelectedByItsOwnFingerprintOnly() throws {
+        let profile = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.covers(build: "22H390") }
+        )
+        XCTAssertEqual(profile.id, "ios18_7_12-22H390-d331")
+        XCTAssertEqual(profile.productVersion, "18.7.12")
+        XCTAssertEqual(profile.boards.sorted(), ["d331ap", "d331pap"])
+        XCTAssertEqual(profile.component, "kernelcache.release.iphone11")
+        XCTAssertEqual(
+            profile.embeddedFingerprint,
+            "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020"
+        )
+        // No opt-in family is claimed for this build.
+        XCTAssertTrue(profile.resolverVariants.isEmpty)
+
+        // Selected by the fingerprint alone, surrounded by unrelated bytes as
+        // in a real kernelcache.
+        let matching = Data([0x00, 0x11])
+            + Data(profile.embeddedFingerprint.utf8)
+            + Data([0x22, 0x00])
+        XCTAssertEqual(
+            KernelResolverProfileRegistry.detect(in: BinaryImage(data: matching))?.id,
+            profile.id
+        )
+        // Same XNU version, different SoC: a different kernel, so no profile.
+        let otherSoC = BinaryImage(
+            data: Data("xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8103".utf8)
+        )
+        XCTAssertNil(KernelResolverProfileRegistry.detect(in: otherSoC))
+
+        // Every iOS 27 xnu-13432 fingerprint still selects its own profile.
+        // The registry carries at least the nine xnu-13432 profiles present
+        // when this was written (twelve build IDs, since a point release joins
+        // its base build's entry); the count is a floor, not a census, so a
+        // later 27.x profile does not break this test for the wrong reason.
+        let ios27 = KernelResolverProfileRegistry.profiles.filter {
+            $0.embeddedFingerprint.hasPrefix("xnu-13432")
+        }
+        XCTAssertGreaterThanOrEqual(ios27.count, 9)
+        for expected in ios27 {
+            let detected = KernelResolverProfileRegistry.detect(
+                in: BinaryImage(data: Data(expected.embeddedFingerprint.utf8))
+            )
+            XCTAssertEqual(detected?.id, expected.id)
+            XCTAssertNotEqual(detected?.id, profile.id)
+        }
+
+        // One profile claims the build ID.
+        XCTAssertEqual(
+            KernelResolverProfileRegistry.profiles
+                .filter { $0.covers(build: "22H390") }
+                .map(\.id),
+            [profile.id]
+        )
+    }
 }
