@@ -13,7 +13,12 @@ public struct KernelAKSResolver: Sendable {
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
         let startCall = try Self.aksStartCall.uniqueMatch(in: image, layout: layout)
-        let externalMethod = try Self.externalMethod.uniqueMatch(in: image, layout: layout)
+        let externalMethod = try uniqueMatch(
+            Self.externalMethod,
+            then: [Self.externalMethodA12],
+            in: image,
+            layout: layout
+        )
         let logCall = try Self.externalMethodLog.uniqueMatch(in: image, layout: layout)
 
         var patches: [PatchRecord] = [
@@ -90,8 +95,18 @@ public struct KernelSEPSilenceResolver: Sendable {
         let panicCheck = try KernelAKSResolver.sepPanicCheck.uniqueMatch(in: image, layout: layout)
         let didTimeout = try KernelAKSResolver.didTimeout.uniqueMatch(in: image, layout: layout)
         let powerNotification = try powerChangeNotification(in: image, layout: layout)
-        let setPowerA = try KernelAKSResolver.setPowerA.uniqueMatch(in: image, layout: layout)
-        let notifyActive = try KernelAKSResolver.notifyActive.uniqueMatch(in: image, layout: layout)
+        let setPowerA = try uniqueMatch(
+            KernelAKSResolver.setPowerA,
+            then: [KernelAKSResolver.setPowerA12],
+            in: image,
+            layout: layout
+        )
+        let notifyActive = try uniqueMatch(
+            KernelAKSResolver.notifyActive,
+            then: [KernelAKSResolver.notifyActiveA12],
+            in: image,
+            layout: layout
+        )
         let setPowerB = try KernelAKSResolver.setPowerB.uniqueMatch(in: image, layout: layout)
         let reseed = try KernelAKSResolver.prngReseed.uniqueMatch(in: image, layout: layout)
 
@@ -180,7 +195,9 @@ public struct KernelSEPResolver: Sendable {
 
 // MARK: - Relocation-masked semantic patterns
 
-private extension KernelAKSResolver {
+// Internal rather than private so the focused variant tests can pin each shape
+// without composing a full nine-anchor synthetic image.
+extension KernelAKSResolver {
     // Each value array below is a reference ARM64 instruction sequence. Branch
     // destinations and other build-dependent fields are cleared by the paired
     // mask array: a 1 bit must match, while a 0 bit is deliberately ignored.
@@ -261,8 +278,113 @@ private extension KernelAKSResolver {
         [0xFF00001F, 0xFFFFFFFF, 0xFC000000, 0xFFFFFFFF, 0xFFFFFFFF, 0xFC000000, 0xFFF8001F, 0xFFFFFFFF]
     )
 
+    // MARK: - xnu-11417 / A12 (iOS 18.7.12, 22H390) shapes
+    //
+    // Measured on kernelcache.release.iPhone11,2_4_6, SHA-256
+    // 181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782.
+    // Each primary shape above has zero hits on that image; these variants are
+    // tried only after the primary reports no candidate at all.
+
+    // Unchanged from the 27 shape except for the stack frame: 11417 allocates
+    // 0x190 and saves from 0x130, where the 27 build allocates 0x1a0 and saves
+    // from 0x140. The three argument moves are identical.
+    //
+    // The selector-7 shim is unaffected by that drift: it overwrites the whole
+    // prologue from +4, allocates no frame of its own, and every exit is a
+    // RETAB taken against the entry stack pointer, so the recorded 0x1a0 frame
+    // is never allocated nor unwound. Entry +0 stays PACIBSP.
+    static let externalMethodA12 = pattern(
+        "AKSUserClient::externalMethod (xnu-11417 / A12)",
+        [
+            0xD503_237F, // PACIBSP - preserved entry, the shim starts at +4
+            0xD106_43FF, // SUB SP,SP,#0x190 - 27 uses #0x1a0
+            0xA913_6FFC, // STP X28,X27,[SP,#0x130] - 27 uses #0x140
+            0xA914_67FA, // STP X26,X25,[SP,#0x140] - 27 uses #0x150
+            0xA915_5FF8, // STP X24,X23,[SP,#0x150] - 27 uses #0x160
+            0xA916_57F6, // STP X22,X21,[SP,#0x160] - 27 uses #0x170
+            0xA917_4FF4, // STP X20,X19,[SP,#0x170] - 27 uses #0x180
+            0xA918_7BFD, // STP X29,X30,[SP,#0x180] - 27 uses #0x190
+            0x9106_03FD, // ADD X29,SP,#0x180 - 27 uses #0x190
+            0xAA02_03F5, // MOV X21,X2 - arguments pointer
+            0xAA01_03F4, // MOV X20,X1 - selector
+            0xAA00_03F6, // MOV X22,X0 - self
+        ],
+        Array(repeating: 0xFFFF_FFFF, count: 12)
+    )
+
+    // The first setPowerState gate. 11417 writes the state test as
+    // CMP W8,#1; B.NE instead of the 27 build's TBZ W8,#0 (equivalent for a
+    // 0/1 flag), and the two object fields moved 0xcc -> 0xc8 and
+    // 0xa5a -> 0xa52, so the recorded 8-word shape cannot match.
+    static let setPowerA12 = pattern(
+        "AppleSEPManager::_setPowerState first failure gate (xnu-11417 / A12)",
+        [
+            0xB400_0000, // CBZ X0,<failure> - the word this plan NOPs
+            0x3943_2268, // LDRB W8,[X19,#0xc8] - 27 reads #0xcc
+            0x7100_051F, // CMP W8,#1 - 27 uses TBZ W8,#0
+            0x5400_0001, // B.NE <past the two calls> - displacement relinked
+            0xAA13_03E0, // MOV X0,X19 - self
+            0x5287_5301, // MOV W1,#15000 - 15 s SEP timeout
+            0x9400_0000, // BL <wait for SEP> - relinked
+            0x9400_0000, // BL <second step> - relinked
+            0x3969_4A68, // LDRB W8,[X19,#0xa52] - 27 reads #0xa5a
+        ],
+        [
+            0xFF00_001F, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFF00_001F,
+            0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000, 0xFC00_0000, 0xFFFF_FFFF,
+        ]
+    )
+
+    // The notifyOSActive gate. The 11417 site keeps the same five-word
+    // "wait 15000, then confirm" core but tests a byte flag bit instead of
+    // comparing a word field against 2: LDRB W8,[X20,#0x210]; TBNZ W8,#0.
+    static let notifyActiveA12 = pattern(
+        "AppleSEPManager::_notifyOSActiveGated failure gate (xnu-11417 / A12)",
+        [
+            0xB400_0000, // CBZ X0,<failure> - the word this plan NOPs
+            0xAA14_03E0, // MOV X0,X20 - self
+            0x5287_5301, // MOV W1,#15000 - 15 s SEP timeout
+            0x9400_0000, // BL <wait for SEP> - relinked
+            0x9400_0000, // BL <second step> - relinked
+            0x3948_4288, // LDRB W8,[X20,#0x210] - 27 reads W8 at #0xc8
+            0x3700_0008, // TBNZ W8,#0,<armed> - 27 uses CMP W8,#2; B.NE
+        ],
+        [
+            0xFF00_001F, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000,
+            0xFC00_0000, 0xFFFF_FFFF, 0xFFF8_001F,
+        ]
+    )
+
     static func pattern(_ name: String, _ values: [UInt32], _ masks: [UInt32]) -> MaskedInstructionPattern {
         MaskedInstructionPattern(name: name, values: values, masks: masks)
+    }
+}
+
+/// Tries the iOS 27 shape first and accepts a measured xnu-11417 shape only
+/// when the primary has no candidate anywhere in the image.
+///
+/// An ambiguous primary stays an error: a second match is never a licence to
+/// narrow the search or to prefer a neighbouring variant. Only the zero-hit
+/// case falls through, which is the case the variant exists for.
+private func uniqueMatch(
+    _ primary: MaskedInstructionPattern,
+    then variants: [MaskedInstructionPattern],
+    in image: BinaryImage,
+    layout: MachOLayout
+) throws -> UInt64 {
+    do {
+        return try primary.uniqueMatch(in: image, layout: layout)
+    } catch PatchfinderError.noCandidate {
+        for variant in variants {
+            do {
+                return try variant.uniqueMatch(in: image, layout: layout)
+            } catch PatchfinderError.noCandidate {
+                continue
+            }
+        }
+        throw PatchfinderError.noCandidate(
+            ([primary] + variants).map(\.name).joined(separator: " or ")
+        )
     }
 }
 
