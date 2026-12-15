@@ -44,8 +44,10 @@ public struct KernelExceptionPortResolver: Sendable {
             // On xnu-11417 and earlier the entitlement string may exist as data
             // with nothing referencing it: the policy lives behind the
             // `thid_should_crash` boot-arg tunable instead. Try that shape only
-            // when the entitlement path found no anchor or no candidate at all,
-            // and keep both diagnoses if neither works.
+            // when the entitlement path found no anchor, try that shape. If
+            // the tunable path also fails with no candidate, the thrown error
+            // names both shapes; any other tunable-path diagnosis (ambiguous,
+            // invalid patch) is more specific and is propagated unchanged.
             do {
                 return try resolveTunablePolicy(in: image, layout: layout)
             } catch PatchfinderError.noCandidate(let tunable) {
@@ -290,8 +292,8 @@ public struct KernelExceptionPortResolver: Sendable {
         while cursor + 4 <= limit {
             let word = try image.readUInt32(at: cursor)
             if word == 0x7100_041F | (load.rt << 5) { return true }   // CMP Wt,#1
-            if word & 0xFF00_001F == 0x3400_0000 | load.rt { return true } // CBZ/CBNZ Wt
-            if word & 0xFFF8_001F == 0x3600_0000 | load.rt { return true } // TBZ/TBNZ Wt
+            if word & 0xFF00_001F == 0x3400_0000 | load.rt { return true } // CBZ Wt only
+            if word & 0xFFF8_001F == 0x3600_0000 | load.rt { return true } // TBZ Wt only
             cursor += 4
         }
         return false

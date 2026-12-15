@@ -648,13 +648,14 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertNil(KernelResolverProfileRegistry.detect(in: otherSoC))
 
         // Every iOS 27 xnu-13432 fingerprint still selects its own profile.
-        // Nine profiles carry those fingerprints (twelve build IDs, since a
-        // point release joins its base build's entry); the brief's "ten"
-        // counted build IDs, not profiles.
+        // The registry carries at least the nine xnu-13432 profiles present
+        // when this was written (twelve build IDs, since a point release joins
+        // its base build's entry); the count is a floor, not a census, so a
+        // later 27.x profile does not break this test for the wrong reason.
         let ios27 = KernelResolverProfileRegistry.profiles.filter {
             $0.embeddedFingerprint.hasPrefix("xnu-13432")
         }
-        XCTAssertEqual(ios27.count, 9)
+        XCTAssertGreaterThanOrEqual(ios27.count, 9)
         for expected in ios27 {
             let detected = KernelResolverProfileRegistry.detect(
                 in: BinaryImage(data: Data(expected.embeddedFingerprint.utf8))

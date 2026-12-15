@@ -137,6 +137,17 @@ final class KernelXnu11417VariantTests: XCTestCase {
         return instruction | register
     }
 
+    /// `B.cond` with a virtual-address relative displacement; condition 1 is NE.
+    private func conditionalBranch(from: UInt64, to: UInt64, condition: UInt32 = 1) -> UInt32? {
+        let delta = Int64(bitPattern: virtualAddress(to)) - Int64(bitPattern: virtualAddress(from))
+        guard delta.isMultiple(of: 4) else { return nil }
+        let words = delta / 4
+        guard words >= -(1 << 18), words < (1 << 18) else { return nil }
+        return 0x5400_0000
+            | ((UInt32(truncatingIfNeeded: words) & 0x7_FFFF) << 5)
+            | condition
+    }
+
     // MARK: - spawn_validate_persona: the release tail owns the accept result
 
     /// The iOS 18 / A12 layout measured at 0x13110e0 on 22H390: the accepted
@@ -150,7 +161,7 @@ final class KernelXnu11417VariantTests: XCTestCase {
         var words: [UInt64: UInt32] = [:]
 
         func guardPair(at base: UInt64, deny: UInt64, accept: UInt64) {
-            words[base] = 0xB940_1A88                      // ldr w8,[x20,#0x18]
+            words[base] = 0xB940_1AA8                      // ldr w8,[x21,#0x18]
             encode(compareBranchZero(from: base + 4, to: base + 0x100, register: 8), at: base + 4, into: &words)
             words[base + 8] = 0xB940_0A88                  // ldr w8,[x20,#0x8]
             encode(compareBranchZero(from: base + 12, to: deny, register: 8), at: base + 12, into: &words)
@@ -228,6 +239,28 @@ final class KernelXnu11417VariantTests: XCTestCase {
         }
     }
 
+    /// A call into the epilogue is not a shared exit. Only a plain `B` may be
+    /// the accept-tail branch; a `BL` there is some other call and must not be
+    /// read as the accepted path.
+    func testPersonaGuardsRejectAnAcceptTailThatCallsInsteadOfBranches() throws {
+        let image = personaImage { words in
+            let accept = self.execFileBase + 0x130
+            words[accept + 4] = ARM64.encodeDirectBranch(
+                link: true,
+                instructionOffset: self.virtualAddress(accept + 4),
+                target: self.virtualAddress(self.execFileBase + 0x144)
+            )
+        }
+        XCTAssertThrowsError(
+            try KernelBootPolicyResolver(includeRestoreMode: false).resolve(in: image)
+        ) { error in
+            XCTAssertEqual(
+                error as? PatchfinderError,
+                .noCandidate("spawn_validate_persona sibling guards")
+            )
+        }
+    }
+
     func testPersonaGuardsRejectTwoMatchingPairs() throws {
         let image = personaImage(secondCopy: true)
         XCTAssertThrowsError(
@@ -289,10 +322,9 @@ final class KernelXnu11417VariantTests: XCTestCase {
             // adrp x23, page(data); ldrb w8,[x23,#0x300]
             words[base + 8] = 0x394C_02E8
             words[base + 12] = 0x7100_051F                           // cmp w8,#1
-            encode(ARM64.encodeDirectBranch(
-                link: false,
-                instructionOffset: virtualAddress(base + 16),
-                target: virtualAddress(execFileBase + 0x3C0)
+            encode(conditionalBranch(
+                from: base + 16,
+                to: execFileBase + 0x3C0
             ), at: base + 16, into: &words)                          // b.ne skip
             words[base + 20] = invert ? 0x5200_0100 : 0x5200_0120    // eor w0,w8,#1
             words[base + 24] = 0xD65F_0FFF                           // retab
