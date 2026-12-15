@@ -75,25 +75,38 @@ final class FirmwareProfileTests: XCTestCase {
 
     /// Every registered ACM signature variant must name 26 methods, in one order.
     ///
-    /// The resolver scores four bodies against the entries either side of them,
-    /// so a family that dropped or reordered an entry would still resolve and
-    /// would silently patch the wrong function.
+    /// A family may record a method as absent, but never silently.
+    ///
+    /// The resolver scores bodies against the entries either side of them, so a
+    /// family that dropped or reordered an entry would still resolve and would
+    /// silently patch the wrong function. Twenty-six names is the class's method
+    /// set; 18.7.12 has no `updateAnalytics`, so its 25 functions plus that one
+    /// recorded absence have to account for the same set in the same order.
     func testEveryACMVariantDescribesTheSameTwentySixMethods() throws {
         let ids = KernelResolverProfileRegistry.profiles.compactMap {
             $0.variants(for: KernelCredentialManagerResolver.name)?.signature
         }
         XCTAssertFalse(ids.isEmpty)
 
-        var reference: [String]?
+        let reference = KernelCredentialManagerSignatures.release24A435V1.functions.map(\.name)
+        XCTAssertEqual(reference.count, 26)
         for id in ids {
             let variant = try XCTUnwrap(KernelCredentialManagerSignatures.variant(named: id))
             let names = variant.functions.map(\.name)
-            XCTAssertEqual(names.count, 26, "\(id) must describe 26 methods")
-            if let reference {
-                XCTAssertEqual(names, reference, "\(id) must keep the shared method order")
-            } else {
-                reference = names
-            }
+            XCTAssertEqual(
+                names.count + variant.absent.count,
+                26,
+                "\(id) must account for 26 methods"
+            )
+            XCTAssertTrue(
+                Set(names).isDisjoint(with: Set(variant.absent)),
+                "\(id) must not record a method both present and absent"
+            )
+            XCTAssertEqual(
+                names,
+                reference.filter { !variant.absent.contains($0) },
+                "\(id) must keep the shared method order"
+            )
         }
     }
 
@@ -629,8 +642,15 @@ final class FirmwareProfileTests: XCTestCase {
             profile.embeddedFingerprint,
             "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020"
         )
-        // No opt-in family is claimed for this build.
-        XCTAssertTrue(profile.resolverVariants.isEmpty)
+        // The credential-manager family is recovered from this build's own kext
+        // metadata and is named here. tfp0 is not: its iOS 27 shape has not been
+        // recovered for XNU 11417, so it stays unnamed and refused rather than
+        // guessed from a neighbouring build.
+        XCTAssertEqual(Set(profile.resolverVariants.keys), [KernelCredentialManagerResolver.name])
+        let acm = try XCTUnwrap(profile.variants(for: KernelCredentialManagerResolver.name))
+        XCTAssertEqual(acm.signature, "ios18_7_12-22H390-acm-v1")
+        XCTAssertEqual(acm.payload, "acm-return-success-v1")
+        XCTAssertEqual(acm.support, .supported)
 
         // Selected by the fingerprint alone, surrounded by unrelated bytes as
         // in a real kernelcache.

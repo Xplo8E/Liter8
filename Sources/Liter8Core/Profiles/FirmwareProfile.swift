@@ -96,12 +96,13 @@ private let tfp0Variant = ResolverVariantProfile(
 public enum KernelResolverProfileRegistry {
     public static let profiles: [KernelResolverProfile] = [
         KernelResolverProfile(
-            // First A12 (T8020) profile. Deliberately carries no
-            // resolverVariants: the credential-manager and tfp0 families are
-            // opt-in plans whose iOS 27 shapes have not been recovered for
-            // XNU 11417, so they must stay refused rather than be guessed
-            // from a neighbouring build. Naming one here would also make
-            // `acm-probe` report a match it never measured.
+            // First A12 (T8020) profile. The credential-manager family is
+            // recovered from this build's own kext metadata, so it is named
+            // here; `acm-probe` of `ios18_7_12-22H390-acm-v1` against the
+            // clean kernelcache matches 25 of 25 recorded entries exactly and
+            // confirms `updateAnalytics` absent. tfp0 stays unnamed on purpose:
+            // its iOS 27 shape has not been recovered for XNU 11417, so it must
+            // stay refused rather than be guessed from a neighbouring build.
             //
             // Validation state: static resolution only. Nothing on this build
             // has been restored, provisioned or booted.
@@ -115,7 +116,18 @@ public enum KernelResolverProfileRegistry {
             boards: ["d331ap", "d331pap"],
             component: "kernelcache.release.iphone11",
             embeddedFingerprint: "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020",
-            resolverVariants: [:]
+            resolverVariants: [
+                // Twenty-five methods, not twenty-six: `updateAnalytics` was
+                // added to AppleSEPCredentialManager after 18.7.12 and is
+                // recorded absent, which the resolver re-proves against the
+                // image. The payload is unchanged - every method still returns
+                // its status in w0. See KernelCredentialManagerSignatures.
+                // See KernelCredentialManagerSignatures.release22H390V1.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios18_7_12-22H390-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+            ]
         ),
         KernelResolverProfile(
             id: "ios27-beta2-24A5370h-d421ap",

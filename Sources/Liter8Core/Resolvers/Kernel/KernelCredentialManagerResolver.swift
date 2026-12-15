@@ -1,15 +1,20 @@
 import Foundation
 
-/// Resolves the 26 AppleCredentialManager entry points patched by the normal
-/// boot kernel plan. Every resolved function becomes `mov w0, #0; ret`, for a
-/// total of 52 guarded patch records.
+/// Resolves every AppleCredentialManager entry point the selected family
+/// records for the normal boot kernel plan. Every resolved function becomes
+/// `mov w0, #0; ret`, two guarded patch records each, so a family of twenty-six
+/// methods yields 52 records and a family that records one method absent yields
+/// 50. Families record absent methods explicitly; nothing here assumes a count.
 ///
-/// There are deliberately two resolution paths:
+/// There are deliberately three resolution paths:
 ///
-/// 1. Twenty-two bodies retain a unique relocation-masked instruction shape.
-/// 2. Four bodies changed enough that exact matching would be dishonest. Their
+/// 1. Bodies that retain a unique relocation-masked instruction shape.
+/// 2. Bodies that changed enough that exact matching would be dishonest. Their
 ///    real function entries are ranked inside the interval established by the
 ///    exact functions immediately around them.
+/// 3. A method the build's class does not contain at all. That is a measured
+///    property of the build, so it is recorded per family and re-proved against
+///    the image below, never assumed from a shorter table.
 ///
 /// The known beta-4 offsets live only in the fixture. Nothing below can fall
 /// back to one of those offsets when semantic resolution fails.
@@ -46,6 +51,21 @@ public struct KernelCredentialManagerResolver: Sendable {
         let layout = try MachOLayout(image: image)
         let functions = signatures.functions
         var resolved: [Int: UInt64] = [:]
+
+        // A recorded absence is usable only once the image agrees on both axes:
+        // the recorded reference body matches nowhere, and the method's own name
+        // occurs nowhere. The name matters because matching is deliberately
+        // stricter than presence (32 exact words here, 23-of-32 similarity for a
+        // scored entry), so a body that drifted by one fixed word - a frame size
+        // is enough - would pass a shape-only absence check while the method is
+        // still live. Testing both axes removes that fail-open direction.
+        //
+        // What this proves, exactly: the recorded shape is not present and the
+        // recorded name is not present. It does not prove the class lacks the
+        // method - a method that was BOTH renamed and reshaped is invisible to
+        // both axes - so a contradicting name is refused and a clean pair is
+        // still a claim about this recording, not a proof of absence.
+        try verifyAbsences(signatures, in: image, layout: layout)
 
         // Resolve the strict signatures first. Besides being independently
         // useful evidence, they become the ordering rails for the four bodies
@@ -105,6 +125,43 @@ public struct KernelCredentialManagerResolver: Sendable {
             ))
         }
         return patches
+    }
+
+    private func verifyAbsences(
+        _ signatures: KernelCredentialManagerSignatureVariant,
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws {
+        for name in signatures.absent {
+            guard !signatures.functions.contains(where: { $0.name == name }) else {
+                // Unreachable from a shipped family: no recorded variant lists a
+                // name in both arrays. Kept because the tables are hand-written.
+                throw PatchfinderError.invalidFixture(
+                    "\(name) is recorded both present and absent for \(signatures.id)"
+                )
+            }
+            guard let reference = KernelCredentialManagerSignatures.referenceShape(of: name) else {
+                // Unreachable from a shipped family: release24A435V1 records all
+                // twenty-six methods, so every recorded absent name has a shape.
+                throw PatchfinderError.invalidFixture(
+                    "no recorded reference shape to verify absent method \(name)"
+                )
+            }
+            if let hit = try reference.pattern.firstMatch(in: image, layout: layout) {
+                throw PatchfinderError.invalidPatch(
+                    id: Self.name,
+                    reason: "\(name) is recorded absent for \(signatures.id)"
+                        + " but its shape matches at \(hit.hex)"
+                )
+            }
+            if let hit = image.findAll(utf8: name).first {
+                throw PatchfinderError.invalidPatch(
+                    id: Self.name,
+                    reason: "\(name) is recorded absent for \(signatures.id)"
+                        + " but its name occurs at \(hit.hex)"
+                )
+            }
+        }
     }
 
     /// Rank genuine arm64e function entries in a semantically bounded window.
