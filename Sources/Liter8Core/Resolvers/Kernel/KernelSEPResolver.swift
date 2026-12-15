@@ -283,7 +283,7 @@ public struct KernelSEPResolver: Sendable {
 
 // MARK: - Relocation-masked semantic patterns
 
-extension KernelAKSResolver {
+private extension KernelAKSResolver {
     // Each value array below is a reference ARM64 instruction sequence. Branch
     // destinations and other build-dependent fields are cleared by the paired
     // mask array: a 1 bit must match, while a 0 bit is deliberately ignored.
@@ -447,6 +447,12 @@ extension KernelAKSResolver {
     // "AppleKeyStoreUserClient", classSize 0x118, and its allocator installs the
     // same vtable this pattern's containing function is a slot of).
     //
+    //   name     "AppleKeyStoreUserClient" at file 0x547bf3 (corrected in
+    //            Round 4: cited as 0x754bf3, which holds no such string)
+    //   ctor     0x235fd00..0x235fd38: ADRP+ADD+ADD -> 0xc57858, MOV W3,#0x118,
+    //            PACDA, STR X16,[X0] (corrected in Round 4: cited as
+    //            0x235fc60..0x235fd3c, whose thunk at 0x235fc80 resolves
+    //            "AppleKeyStoreCommand" with W3 = 0x28 - a different class)
     //   vtable   0xfffffff007c5b858 (file 0xc57858)
     //   slot 86  0xfffffff0093593c4  start
     //   slot 168 0xfffffff009363984  externalMethod

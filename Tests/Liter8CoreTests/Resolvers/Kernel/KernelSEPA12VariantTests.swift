@@ -356,6 +356,17 @@ final class KernelSEPA12VariantTests: XCTestCase {
         )
     }
 
+    /// Axis (a) alone: the recorded reseed body is back in its recorded shape
+    /// and none of its messages are present, so only the reference-shape check
+    /// can refuse it. Without this case, deleting that check leaves the suite
+    /// green because the `_didTimeout` body carries axis (b)'s own handhold.
+    func testRecordedAbsenceIsRefusedWhenTheReseedShapeIsPresent() {
+        assertInvalidPatch(
+            fullImage(extraWords: place(SEPSyntheticShape.prngReseed, at: 0x4C00)),
+            contains: "AppleSEPManager PRNG reseed failure gate"
+        )
+    }
+
     /// Axis (b): the shape is gone but `_didTimeout`'s own handhold - the
     /// pre-index load form it opens with - is not.
     func testRecordedAbsenceIsRefusedWhenTheHandholdWordIsPresent() {
