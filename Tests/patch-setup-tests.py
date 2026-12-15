@@ -60,14 +60,18 @@ def align(value, boundary=8):
     return (value + boundary - 1) // boundary * boundary
 
 
-def build(classes):
+def build(classes, omit=()):
     """Assemble a thin arm64e Mach-O holding the given classes.
 
     `classes` is a list of dicts with `name` and `types`, where `types` names
     where that method's encoding points: `methtype`, `cstring`, `wrong` (a
     different encoding inside __cstring), `methname` (a real selector string in
     an unaccepted section), or `unmapped` (no section at all).
+
+    `omit` names sections to leave out of the image, for testing which of them
+    the patcher requires.
     """
+    sections = tuple(s for s in SECTIONS if s[1] not in omit)
     names = [spec["name"] for spec in classes]
     sizes = {
         "__text": 8 * len(classes),
@@ -79,14 +83,14 @@ def build(classes):
         "__objc_data": CLASS_STRIDE * len(classes),
     }
     segments = []
-    for segment, _ in SECTIONS:
+    for segment, _ in sections:
         if segment not in segments:
             segments.append(segment)
-    counts = {s: sum(1 for seg, _ in SECTIONS if seg == s) for s in segments}
+    counts = {s: sum(1 for seg, _ in sections if seg == s) for s in segments}
 
     offsets = {}
     cursor = align(32 + sum(72 + 80 * counts[s] for s in segments), 16)
-    for _, name in SECTIONS:
+    for _, name in sections:
         offsets[name] = cursor
         cursor = align(cursor + sizes[name])
 
@@ -117,13 +121,16 @@ def build(classes):
         implementation_va = BASE + offsets["__text"] + 8 * index
 
         kind = spec["types"]
-        types_va = {
-            "methtype": va("__objc_methtype"),
-            "cstring": va("__cstring"),
-            "wrong": va("__cstring", len(ENCODING) + 1),
-            "methname": va("__objc_methname"),
-            "unmapped": BASE + 0x9000000,
+        # Resolved lazily: a `methtype` class in an image built with
+        # omit=("__objc_methtype",) has no such section to point at.
+        target = {
+            "methtype": ("__objc_methtype", 0),
+            "cstring": ("__cstring", 0),
+            "wrong": ("__cstring", len(ENCODING) + 1),
+            "methname": ("__objc_methname", 0),
+            "unmapped": None,
         }[kind]
+        types_va = BASE + 0x9000000 if target is None else va(*target)
 
         flags = spec.get("flags", 0x8000000C)
         struct.pack_into("<II", methlist, list_offset, flags, spec.get("count", 1))
@@ -158,7 +165,7 @@ def build(classes):
     struct.pack_into("<IiiII", image, 0, 0xFEEDFACF, 0x0100000C, 0, 2, len(segments))
     command = 32
     for segment in segments:
-        members = [(seg, name) for seg, name in SECTIONS if seg == segment]
+        members = [(seg, name) for seg, name in sections if seg == segment]
         start = min(offsets[name] for _, name in members)
         end = max(offsets[name] + len(blobs[name]) for _, name in members)
         size = 72 + 80 * len(members)
@@ -187,7 +194,8 @@ def build(classes):
             section_offset += 80
         command += size
     for name, blob in blobs.items():
-        image[offsets[name]:offsets[name] + len(blob)] = blob
+        if name in offsets:
+            image[offsets[name]:offsets[name] + len(blob)] = blob
     return bytes(image)
 
 
@@ -252,6 +260,18 @@ class RejectsThirdShapes(unittest.TestCase):
         with self.assertRaises(ValueError) as raised:
             discover_targets(build([{"name": "Odd", "types": "unmapped"}]))
         self.assertIn("unexpected types None", str(raised.exception))
+
+    def test_image_without_objc_methtype_raises(self):
+        """__cstring is a fallback, not a substitute for the measured shape.
+
+        A build that drops __objc_methtype must be refused outright rather
+        than discovered through a __cstring-only path nothing has measured.
+        """
+        with self.assertRaises(ValueError) as raised:
+            discover_targets(
+                build([{"name": "Odd", "types": "cstring"}], omit=("__objc_methtype",))
+            )
+        self.assertIn("__objc_methtype", str(raised.exception))
 
     def test_method_list_that_is_not_relative_raises(self):
         with self.assertRaises(ValueError) as raised:

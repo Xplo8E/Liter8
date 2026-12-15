@@ -163,15 +163,12 @@ def discover_targets(data):
     method_lists = section("__TEXT", "__objc_methlist")
     method_names = section("__TEXT", "__objc_methname")
     text = section("__TEXT", "__text")
-    # Kept in TYPE_ENCODING_SECTIONS order so __objc_methtype stays the primary
-    # shape and the Swift one is a fallback, never a widening of the first.
-    type_sections = [
-        found for found in (optional_section(segment, name)
-                            for segment, name in TYPE_ENCODING_SECTIONS)
-        if found is not None
-    ]
-    if not type_sections:
-        raise ValueError("no section can hold a method type encoding in this image")
+    # __objc_methtype is the measured shape and stays required; only the
+    # Swift-only __cstring fallback is optional. Kept in
+    # TYPE_ENCODING_SECTIONS order so the methtype match is tried first.
+    method_types = section("__TEXT", "__objc_methtype")
+    cstring_section = optional_section("__TEXT", "__cstring")
+    type_sections = [method_types] + ([cstring_section] if cstring_section else [])
 
     def method_type_encoding(entry_va, types_delta):
         """Resolve a relative types pointer to its encoding string.
