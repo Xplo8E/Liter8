@@ -327,7 +327,7 @@ class Context:
                 command.append("--preserve-compression")
             run(command)
             os.replace(temporary_path, target)
-            if temporary_records_path is not None:
+            if temporary_records_path is not None and records_path is not None:
                 # Publish the matching evidence only after the patched target
                 # occupies its final path. A failure before this point keeps
                 # both the old target and any old record file intact.
