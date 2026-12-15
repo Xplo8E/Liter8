@@ -24,6 +24,7 @@ final class KernelCredentialManagerVariantTests: XCTestCase {
     /// see only the planted shapes inside the executable range.
     private func kernel(
         words: [UInt64: UInt32] = [:],
+        strings: [String] = [],
         fingerprint: String? = nil
     ) -> BinaryImage {
         var data = Data(count: Int(textFileOffset + textByteCount))
@@ -55,6 +56,12 @@ final class KernelCredentialManagerVariantTests: XCTestCase {
         for (offset, word) in words {
             store(word, at: offset)
         }
+        // Planted outside the executable range, so a name can be present without
+        // any instruction shape changing.
+        for string in strings {
+            data.append(Data(string.utf8))
+            data.append(0)
+        }
         // Detection scans the whole image; resolvers scan only __TEXT_EXEC.
         if let fingerprint {
             data.append(Data(fingerprint.utf8))
@@ -70,6 +77,7 @@ final class KernelCredentialManagerVariantTests: XCTestCase {
     private func plantedImage(
         omitting: Set<String> = [],
         extra: [String] = [],
+        strings: [String] = [],
         fingerprint: String? = KernelResolverProfileRegistry.profiles
             .first { $0.covers(build: "22H390") }?.embeddedFingerprint
     ) -> (image: BinaryImage, entries: [String: UInt64]) {
@@ -93,7 +101,7 @@ final class KernelCredentialManagerVariantTests: XCTestCase {
                 plant(reference.pattern.values)
             }
         }
-        return (kernel(words: words, fingerprint: fingerprint), entries)
+        return (kernel(words: words, strings: strings, fingerprint: fingerprint), entries)
     }
 
     func testTheFamilyIsSelectedByTheXnu11417FingerprintOnly() throws {
@@ -165,6 +173,44 @@ final class KernelCredentialManagerVariantTests: XCTestCase {
             )
             XCTAssertTrue(reason.contains("matches at"), reason)
         }
+    }
+
+    /// The recorded absence must be re-proved against the name as well. Every
+    /// recorded family has `updateAnalytics` on the scored path, so a body that
+    /// drifted by one fixed word would still match well enough to be live while
+    /// the strict reference shape matches nowhere. A name hit is the remaining
+    /// evidence that the method is there, so it refuses the plan.
+    func testRecordedAbsenceIsRefusedWhenOnlyTheNameStillOccurs() throws {
+        let image = plantedImage(strings: ["updateAnalytics"]).image
+
+        // The reference shape really is absent here: the refusal must come from
+        // the name axis, not from the shape axis it is meant to complement.
+        let reference = try XCTUnwrap(
+            KernelCredentialManagerSignatures.referenceShape(of: "updateAnalytics")
+        )
+        XCTAssertNil(
+            try reference.pattern.firstMatch(in: image, layout: try MachOLayout(image: image))
+        )
+
+        XCTAssertThrowsError(try KernelCredentialManagerResolver().resolve(in: image)) { error in
+            guard case .invalidPatch(_, let reason) =
+                (error as? PatchfinderError) ?? .invalidFixture("")
+            else {
+                return XCTFail("expected an invalid patch, got \(error)")
+            }
+            XCTAssertTrue(
+                reason.contains("updateAnalytics is recorded absent for \(family.id)"),
+                reason
+            )
+            XCTAssertTrue(reason.contains("name occurs at"), reason)
+        }
+    }
+
+    /// Both axes clean is the only state that resolves the family. An unrelated
+    /// `Analytic` string elsewhere in the image must not be read as the name.
+    func testRecordedAbsenceResolvesWhenNeitherShapeNorNameOccurs() throws {
+        let image = plantedImage(strings: ["Analytic"]).image
+        XCTAssertEqual(try KernelCredentialManagerResolver().resolve(in: image).count, 50)
     }
 
     /// Twenty-four of twenty-five is a half family: refuse it rather than patch

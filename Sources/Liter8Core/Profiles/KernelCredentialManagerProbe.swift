@@ -31,15 +31,20 @@ public enum KernelCredentialManagerProbe: Sendable {
 
     /// How one method the family records as absent fared against the image.
     ///
-    /// A family may only claim a method is missing when the recorded iOS 27 body
-    /// for it occurs nowhere; `referenceHit` is where it still occurs, if it
-    /// does, so the claim can be read as evidence rather than taken on trust.
+    /// A family may only claim a method is missing when the image agrees on both
+    /// axes the resolver checks: the recorded iOS 27 body occurs nowhere
+    /// (`referenceHit`), and the method's own name occurs nowhere (`nameHit`).
+    /// Both are reported as evidence rather than taken on trust, and the name
+    /// axis is what catches a body that drifted by a fixed word while the method
+    /// is still live. Neither axis can see a method that was renamed AND
+    /// reshaped; a confirmed absence is a statement about this recording.
     public struct AbsenceReport: Sendable {
         public let name: String
         public let referenceHit: UInt64?
+        public let nameHit: UInt64?
 
-        /// Confirmed: the reference body has no match at all in this image.
-        public var isConfirmed: Bool { referenceHit == nil }
+        /// Confirmed: neither the reference body nor the name occurs in this image.
+        public var isConfirmed: Bool { referenceHit == nil && nameHit == nil }
     }
 
     /// One family against one image: present methods, then absent ones.
@@ -81,7 +86,8 @@ public enum KernelCredentialManagerProbe: Sendable {
                 }
                 return AbsenceReport(
                     name: name,
-                    referenceHit: try reference.pattern.firstMatch(in: image, layout: layout)
+                    referenceHit: try reference.pattern.firstMatch(in: image, layout: layout),
+                    nameHit: image.findAll(utf8: name).first
                 )
             }
         )

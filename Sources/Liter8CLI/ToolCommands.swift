@@ -283,15 +283,25 @@ struct ACMProbe: ParsableCommand {
         print("\(report.exactCount)/\(report.functions.count) usable as recorded")
         guard !report.absences.isEmpty else { return }
         print("")
-        print("RECORDED ABSENT                              RESULT")
+        print("RECORDED ABSENT                              RESULT (shape / name)")
         for absence in report.absences {
-            let result = if let hit = absence.referenceHit {
-                "CONTRADICTED: reference shape still matches at 0x\(String(hit, radix: 16))"
-            } else {
-                "confirmed absent: reference shape occurs nowhere"
-            }
-            print("\(absence.name.padding(toLength: 44, withPad: " ", startingAt: 0))\(result)")
+            print("\(absence.name.padding(toLength: 44, withPad: " ", startingAt: 0))"
+                + Self.absenceResult(absence))
         }
+    }
+
+    /// Both absence axes, reported separately: a contradicting name matters when
+    /// the recorded reference shape has already drifted out of this build.
+    private static func absenceResult(
+        _ absence: KernelCredentialManagerProbe.AbsenceReport
+    ) -> String {
+        if let hit = absence.referenceHit {
+            return "CONTRADICTED: reference shape still matches at 0x\(String(hit, radix: 16))"
+        }
+        if let hit = absence.nameHit {
+            return "CONTRADICTED: name still occurs at 0x\(String(hit, radix: 16))"
+        }
+        return "confirmed absent: reference shape and name both occur nowhere"
     }
 }
 

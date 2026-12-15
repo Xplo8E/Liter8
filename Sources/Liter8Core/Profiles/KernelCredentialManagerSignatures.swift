@@ -757,19 +757,26 @@ enum KernelCredentialManagerSignatures {
     ///
     /// Three measured differences from every iOS 27 family:
     ///
-    /// - **`updateAnalytics` is absent.** The string occurs zero times in the
+    /// - **`updateAnalytics` is absent.** The name occurs zero times in the
     ///   image, no `Analytic*` `__func__` name is referenced by the kext, the
     ///   masked body of the iOS 27 copy has no twin here, and the address gap
     ///   between `scheduleDblClickDeferredAck` and `performSCRDInitialization`
     ///   (where iOS 27 places it) is empty. This is recorded as an absence
     ///   rather than a short table, and the resolver re-proves it against the
-    ///   image before emitting records.
+    ///   image on both axes (reference shape absent, name absent) before
+    ///   emitting records.
     /// - **`cmdContextV2` is `cmdContextLegacy` and `cmdContextV3` is
     ///   `cmdContext`** on this build. Renames only: same slot order, same
     ///   12-byte context copy, same `ldrb w1,[x4,#12]` + gated dispatch. The
     ///   recorded names are kept so the family stays comparable to the others.
-    /// - **Entries carry `PACIBSP` and no `BTI C` pad** (measured: 0 of 25 have
-    ///   a BTI word before the entry), unlike iOS 27 RC where every method did.
+    /// - **Twenty-four entries carry a bare `PACIBSP` with no `BTI C` pad**
+    ///   (measured: 0 of 24 have a BTI word before the entry), unlike iOS 27 RC
+    ///   where every method did. **One entry is itself a `BTI C` landing pad:**
+    ///   `performLoggingLevelQueryGated` starts with `BTI C` and its second word
+    ///   is `cbz`, not `PACIBSP`, so `ARM64.stubStart` cannot skip the pad and
+    ///   the stub overwrites it. That is the same bounded residual risk the RC
+    ///   notes record (`docs/plans/IOS_27_24A435_RC_PATCHES.md`: 52 records, 1
+    ///   overwrites a pad); nothing here widens it past this one entry.
     ///   `acm-return-success-v1` still lands correctly: every method returns its
     ///   status in `w0` and none returns a struct in `x8`.
     ///
@@ -809,7 +816,9 @@ enum KernelCredentialManagerSignatures {
             .init("_setPropertiesGated", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0103f3 aa0003f4 b0ff48e8 f947e108 f9400101 aa1303e0 97c4a531 b40017c0"),
             // 0x2334c88; shape, 16/16 iOS 27 words. Self-zeroing x0..x6, then scoped call.
             .init("performDoubleClickQueryGated", words: "d503237f d10143ff a9034ff4 a9047bfd 910103fd b4000261 aa0103f3 a9007fff 52800041 52800002 d2800003 d2800004 d2800005 d2800006 52800027 97fffc45"),
-            // 0x2334d78; shape, 16/16 iOS 27 words. The class's one BTI C leaf: cbz x1; mov w0,#0; ret.
+            // 0x2334d78; shape, 16/16 iOS 27 words. The class's one BTI C leaf:
+            // the entry word IS the landing pad (cbz x1; mov w0,#0; ret follows),
+            // so stubStart cannot skip it and the pair overwrites the pad.
             .init("performLoggingLevelQueryGated", words: "d503245f b40000c1 52800000 900095e8 39578108 f9000028 d65f03c0 d503237f d10103ff a9037bfd"),
             // 0x2334f5c; __func__ string. 12-word shape.
             .init("lockItem", words: "d503237f d101c3ff a9035ff8 a90457f6 a9054ff4 a9067bfd 910183fd aa0203f3 aa0103f5 aa0003f4 900095f7 395782e8"),
@@ -845,6 +854,15 @@ enum KernelCredentialManagerSignatures {
     /// family's table is enough to answer "what does this method look like?"
     /// for a build that claims the method is missing. Used only to verify an
     /// `absent` claim; never as a locator.
+    ///
+    /// What an absence check can prove: the recorded shape occurs nowhere in the
+    /// image, and (checked separately by the resolver and the probe) the recorded
+    /// name occurs nowhere either. What it cannot prove: that the class lacks the
+    /// method. A method renamed AND reshaped matches neither axis, so a clean
+    /// check is evidence about this recording, not a proof of absence. Matching
+    /// is also stricter here than the scored presence path (exact words versus
+    /// 23-of-32 similarity), which is why the name axis exists at all: a body
+    /// that drifted by one fixed word would otherwise still read as absent.
     static func referenceShape(of name: String) -> KernelFunctionSignatureDescriptor? {
         release24A435V1.functions.first { $0.name == name }
     }

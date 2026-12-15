@@ -82,9 +82,6 @@ struct MaskedInstructionPattern: Sendable {
         return hit
     }
 
-    /// Count matching instructions without imposing a pass/fail threshold.
-    /// This is used only after exact neighboring functions have bounded a
-    /// drifted function to a small ordered window.
     /// The first offset where the complete recorded shape occurs, or nil.
     ///
     /// `uniqueMatch` treats zero hits as an error, because a resolver must never
@@ -104,6 +101,9 @@ struct MaskedInstructionPattern: Sendable {
         return nil
     }
 
+    /// Count matching instructions without imposing a pass/fail threshold.
+    /// This is used only after exact neighboring functions have bounded a
+    /// drifted function to a small ordered window.
     func matchingWordCount(in image: BinaryImage, at offset: UInt64) throws -> Int {
         var count = 0
         for index in values.indices {

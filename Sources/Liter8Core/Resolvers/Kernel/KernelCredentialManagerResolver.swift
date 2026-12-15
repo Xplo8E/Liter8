@@ -52,29 +52,20 @@ public struct KernelCredentialManagerResolver: Sendable {
         let functions = signatures.functions
         var resolved: [Int: UInt64] = [:]
 
-        // A recorded absence is usable only once the image agrees. Requiring the
-        // reference body to match nowhere keeps `absent` from becoming a way to
-        // hide a resolver gap behind a smaller record count: if the method is
-        // really there, the family is wrong and the whole plan is refused.
-        for name in signatures.absent {
-            guard !functions.contains(where: { $0.name == name }) else {
-                throw PatchfinderError.invalidFixture(
-                    "\(name) is recorded both present and absent for \(signatures.id)"
-                )
-            }
-            guard let reference = KernelCredentialManagerSignatures.referenceShape(of: name) else {
-                throw PatchfinderError.invalidFixture(
-                    "no recorded reference shape to verify absent method \(name)"
-                )
-            }
-            if let hit = try reference.pattern.firstMatch(in: image, layout: layout) {
-                throw PatchfinderError.invalidPatch(
-                    id: Self.name,
-                    reason: "\(name) is recorded absent for \(signatures.id)"
-                        + " but its shape matches at \(hit.hex)"
-                )
-            }
-        }
+        // A recorded absence is usable only once the image agrees on both axes:
+        // the recorded reference body matches nowhere, and the method's own name
+        // occurs nowhere. The name matters because matching is deliberately
+        // stricter than presence (32 exact words here, 23-of-32 similarity for a
+        // scored entry), so a body that drifted by one fixed word - a frame size
+        // is enough - would pass a shape-only absence check while the method is
+        // still live. Testing both axes removes that fail-open direction.
+        //
+        // What this proves, exactly: the recorded shape is not present and the
+        // recorded name is not present. It does not prove the class lacks the
+        // method - a method that was BOTH renamed and reshaped is invisible to
+        // both axes - so a contradicting name is refused and a clean pair is
+        // still a claim about this recording, not a proof of absence.
+        try verifyAbsences(signatures, in: image, layout: layout)
 
         // Resolve the strict signatures first. Besides being independently
         // useful evidence, they become the ordering rails for the four bodies
@@ -134,6 +125,43 @@ public struct KernelCredentialManagerResolver: Sendable {
             ))
         }
         return patches
+    }
+
+    private func verifyAbsences(
+        _ signatures: KernelCredentialManagerSignatureVariant,
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws {
+        for name in signatures.absent {
+            guard !signatures.functions.contains(where: { $0.name == name }) else {
+                // Unreachable from a shipped family: no recorded variant lists a
+                // name in both arrays. Kept because the tables are hand-written.
+                throw PatchfinderError.invalidFixture(
+                    "\(name) is recorded both present and absent for \(signatures.id)"
+                )
+            }
+            guard let reference = KernelCredentialManagerSignatures.referenceShape(of: name) else {
+                // Unreachable from a shipped family: release24A435V1 records all
+                // twenty-six methods, so every recorded absent name has a shape.
+                throw PatchfinderError.invalidFixture(
+                    "no recorded reference shape to verify absent method \(name)"
+                )
+            }
+            if let hit = try reference.pattern.firstMatch(in: image, layout: layout) {
+                throw PatchfinderError.invalidPatch(
+                    id: Self.name,
+                    reason: "\(name) is recorded absent for \(signatures.id)"
+                        + " but its shape matches at \(hit.hex)"
+                )
+            }
+            if let hit = image.findAll(utf8: name).first {
+                throw PatchfinderError.invalidPatch(
+                    id: Self.name,
+                    reason: "\(name) is recorded absent for \(signatures.id)"
+                        + " but its name occurs at \(hit.hex)"
+                )
+            }
+        }
     }
 
     /// Rank genuine arm64e function entries in a semantically bounded window.

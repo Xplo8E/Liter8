@@ -122,7 +122,7 @@ public enum KernelResolverProfileRegistry {
                 // recorded absent, which the resolver re-proves against the
                 // image. The payload is unchanged - every method still returns
                 // its status in w0. See KernelCredentialManagerSignatures.
-                // ios18_7_12H390V1.
+                // See KernelCredentialManagerSignatures.release22H390V1.
                 "kernel-credential-manager": ResolverVariantProfile(
                     signature: "ios18_7_12-22H390-acm-v1",
                     payload: "acm-return-success-v1"
