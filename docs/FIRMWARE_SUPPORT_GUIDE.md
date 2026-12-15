@@ -136,6 +136,8 @@ Add an experimental `DeviceWorkflowProfile` using the BuildManifest identity, me
 
 `liter8 survey <extracted-dir> --guards` prints that profile with the identity and the four guards already filled in. It leaves `bootPlan` empty and `validationState` experimental on purpose: neither is measurable from the firmware files.
 
+Add `--board <device-class>` when the tree holds more than one board. `survey` identifies components by fourcc, so an IPSW that ships one iBSS/iBEC per board (22H390 ships three) reports each of those ambiguous until a board is named; the kernelcache is shared and unaffected.
+
 The device operator controls DFU transitions, destructive restore, sudo authorization and recovery. Record the exact command and output for each step.
 
 ### Phase F: device evidence
@@ -395,7 +397,7 @@ The current schema selects additional iBSS operations only. If the new device ne
 
 Measure the new board's stock launchd hash, service-cache hash and daemon count, Setup method count, component paths and any hardware-specific pre-boot input. Do not reuse values merely because the iOS build is the same.
 
-`liter8 survey <extracted-dir> --guards` reads the four pre-boot guards off the root filesystem and prints a profile per board. That is measurement, not reuse: a dual-device IPSW ships one root filesystem, so its boards share these values by construction rather than by assumption.
+`liter8 survey <extracted-dir> --guards [--board <device-class>]` reads the four pre-boot guards off the root filesystem and prints a profile per board. On a multi-board tree, pass `--board` to scope component resolution to one board. That is measurement, not reuse: a dual-device IPSW ships one root filesystem, so its boards share these values by construction rather than by assumption.
 
 Then follow the fixture, test and exact-device sequence from Case 1.
 
