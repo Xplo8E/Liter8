@@ -13,7 +13,9 @@ trusted:
   * every kept command keeps its bytes, and every command stays 8-byte aligned
   * file size is unchanged, and the tail after the block is zero padding again
   * the rehash fixes page 0 and the byte-diff proof accepts the result
-  * the byte-diff proof still rejects a single stray byte
+  * the byte-diff proof still rejects a single stray byte outside every
+    permitted region on a freshly hashed image, and a stale page hash is
+    reported as such
 
 codesign is deliberately not used: a synthetic image has no requirements or CMS
 blob to validate. The properties that matter for the device are the page hashes
@@ -194,13 +196,36 @@ def main():
         assert "stale page hashes:     0" in verified.stdout
 
         # 4. ...and still rejects one stray byte outside the permitted regions.
-        tampered = bytearray((work / "reclaimed").read_bytes())
-        tampered[-100] ^= 0xFF
-        (work / "tampered").write_bytes(bytes(tampered))
-        rejected = run(VERIFY, work / "stock", work / "tampered")
+        # The byte goes a full page into __text, so it is neither in page 0
+        # (whose ncmds/sizeofcmds change is permitted) nor in the signature;
+        # the page hash is repaired first, so the byte diff is the only check
+        # left that can catch it.
+        fresh = bytearray((work / "reclaimed").read_bytes())
+        text_start = patch_launchd.first_text_section_offset(
+            fresh, struct.unpack_from("<I", fresh, 16)[0])
+        stray = text_start + PAGE
+        fresh[stray] ^= 0xFF
+        (work / "stray").write_bytes(bytes(fresh))
+        assert run(RESIGN, work / "stray", "--apply").returncode == 0, \
+            "could not repair the page hash of the tampered image"
+        rejected = run(VERIFY, work / "stock", work / "stray")
+        rejected_output = rejected.stdout + rejected.stderr
         assert rejected.returncode != 0, "a stray byte outside every region was accepted"
+        assert "unexpected changed region(s)" in rejected_output, \
+            f"rejected for another reason than the byte diff:\n{rejected_output}"
+        assert "page hashes do not match" not in rejected_output, \
+            f"the page hash, not the byte diff, rejected this:\n{rejected_output}"
 
-        # 5. Slack that already fits is left alone: no metadata is discarded.
+        # 5. A stale page hash is still a failure on its own.
+        stale = bytearray((work / "reclaimed").read_bytes())
+        stale[stray] ^= 0xFF
+        (work / "stale").write_bytes(bytes(stale))
+        stale_result = run(VERIFY, work / "stock", work / "stale")
+        assert stale_result.returncode != 0, "a stale page hash was accepted"
+        assert "stale page hashes:     1" in stale_result.stdout, \
+            f"the tampered page was not reported stale:\n{stale_result.stdout}"
+
+        # 6. Slack that already fits is left alone: no metadata is discarded.
         roomy = synthetic_macho(slack=128)
         (work / "roomy").write_bytes(roomy)
         assert patch(work / "roomy", work / "roomy-hooked",

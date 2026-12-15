@@ -2385,7 +2385,13 @@ if [ -f payload/launchd.orig ] && [ -f payload/launchd.hooked ] && \
 
         injection_launchd=STALE-REF
         if [ -s payload/.work/verify.launchd.bak ]; then
+            # --reclaim-metadata: this re-derives the expected image from the
+            # device's own backup, so it must produce the same bytes the
+            # deploy did. 22H390 has 16 bytes of slack and needs 40; without
+            # the flag the patcher refuses, the healthy device reports
+            # MISMATCH and the run ends INCOMPLETE. A no-op where it fits.
             python3 launchdhook/patch_launchd.py payload/.work/verify.launchd.bak \
+                --reclaim-metadata \
                 -o payload/.work/verify.launchd.expected --apply >/dev/null 2>&1 \
                 && python3 launchdhook/resign_pagehashes.py payload/.work/verify.launchd.expected --apply >/dev/null 2>&1 \
                 && sh_dev 'cat /mnt1/sbin/launchd' > payload/.work/verify.launchd 2>/dev/null \
