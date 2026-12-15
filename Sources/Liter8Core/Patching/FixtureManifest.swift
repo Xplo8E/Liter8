@@ -137,6 +137,11 @@ public struct FixtureManifest: Codable, Sendable {
         switch resolver {
         case IBSSValidateResolver.name:
             return try IBSSValidateResolver().resolve(in: image)
+        case IBSSBootArgsResolver.name:
+            // The literal is a resolver argument, not part of the plan. The
+            // pinned form is the reviewed normal-boot literal, which is what
+            // every workflow path passes when it does not override it.
+            return try IBSSBootArgsResolver().resolve(in: image)
         case IBSSNormalResolver.name:
             return try IBSSNormalResolver().resolve(in: image)
         case IBSSRestoreResolver.name:

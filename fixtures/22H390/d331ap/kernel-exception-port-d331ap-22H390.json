@@ -1,0 +1,20 @@
+{
+  "expectedOutputSHA256" : "38ae8a3f96b9807d7093c2133365ddaf7da1ac3bcf5c5a8007b4fcb6904168eb",
+  "expectedPatches" : [
+    {
+      "id" : "kernel.exception-port.behavior-enforcement",
+      "offset" : 10300192,
+      "originalBytes" : "01",
+      "replacementBytes" : "00"
+    }
+  ],
+  "expectedSize" : 58114048,
+  "resolver" : "kernel-exception-port",
+  "sha256" : "181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "kernelcache.release.iphone11",
+    "device" : "iPhone XS"
+  }
+}

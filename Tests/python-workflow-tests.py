@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Focused tests for the generic Python/Swift workflow boundary."""
 
+# The workflow modules live in scripts/ and are imported after the
+# sys.path.insert below, so only the interpreter can resolve them.
+# pyright: reportMissingImports=false
+
 import copy
 import json
 import re
@@ -511,6 +515,7 @@ class ContextTests(unittest.TestCase):
             )
 
         self.assertIsNotNone(applied_output)
+        assert applied_output is not None
         self.assertTrue(applied_output.name.startswith(".DeviceTree.im4p.liter8-"))
         self.assertFalse(applied_output.name.startswith(".."))
 
@@ -730,6 +735,7 @@ class ContextTests(unittest.TestCase):
             resources=SCRIPTS.parent,
         )
 
+        pid = None
         with self.assertRaisesRegex(RuntimeError, "simulated restore failure"):
             with redirect_stdout(io.StringIO()):
                 with managed_tss_proxy(context) as url:
@@ -739,6 +745,7 @@ class ContextTests(unittest.TestCase):
                     os.kill(pid, 0)
                     raise RuntimeError("simulated restore failure")
         self.assertFalse((self.work / "tss-proxy.pid").exists())
+        assert pid is not None
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
@@ -1308,6 +1315,7 @@ class ContextTests(unittest.TestCase):
         for name in ("securityd_uid", "keychain_master_state"):
             match = re.search(rf"^{name}\(\) {{\n.*?^}}\n", provisioner, re.M | re.S)
             self.assertIsNotNone(match, f"{name}() is no longer defined in sshrd_provision.sh")
+            assert match is not None
             bodies.append(match.group(0))
         helpers = "\n".join(bodies)
         uid = os.getuid()
@@ -1482,6 +1490,7 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn('note "oslog reader"', provisioner)
         report = re.search(r"^report\(\) \{\n(.*?)^\}", provisioner, re.M | re.S)
         self.assertIsNotNone(report, "the report helper is missing")
+        assert report is not None
         self.assertNotIn("FAIL=1", report.group(1))
 
         # The host helper reads the device's log through the same path.
@@ -1502,6 +1511,7 @@ class ContextTests(unittest.TestCase):
             re.M,
         )
         self.assertIsNotNone(resolution, "the reader resolution is missing")
+        assert resolution is not None
 
         def resolved(base: Path) -> Path:
             result = subprocess.run(

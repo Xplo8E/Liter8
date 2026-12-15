@@ -1,0 +1,161 @@
+# 22H390 (iOS 18.7.12) fixture oracles — iPhone XS Max / iPhone XS
+
+Exact-build oracles for the two d331 boards of
+`iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore.ipsw`. Each manifest
+binds the clean input size and SHA-256, every resolved record (id, offset,
+original bytes, replacement bytes) and the SHA-256 of the complete patched
+output. Verification runs the resolver first and compares afterwards, so a
+moved site fails as `missing patch <id>` rather than passing silently.
+
+These fixtures are **oracles, not runtime offsets**: nothing here is read by a
+workflow. A resolver must rediscover every site from the input binary.
+
+Apple binaries are not in this repository. Point the suite at a private tree:
+
+```bash
+LITER8_FIXTURE_ROOT=/path/to/private/22H390/fixture-root make test-fixtures
+```
+
+Layout expected by the loader (`offsets/<build>/<binary>` beside
+`fixtures/<build>/<board>/`):
+
+| file under `offsets/22H390/` | size | SHA-256 (input of every manifest that uses it) |
+| --- | --- | --- |
+| `kernelcache.release.iphone11.bin` | 58,114,048 | `181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782` |
+| `iBSS.d331p.RELEASE.bin` | 2,192,904 | `53f5171fa86a0953065ec16b971bd0e861497cf042e071801d55d83ef275c22c` |
+| `iBSS.d331.RELEASE.bin` | 2,192,912 | `7d989b879cbcc25336b97320115f1c66da36669a19636058b54343f931ca6639` |
+| `restored_external` | 3,351,056 | `4d40d853b6254a219f2c565b936acf70207eb45d57c795e2e55c72ec43aa75b6` |
+| `asr` | 396,864 | `d97dd831ed5f4bb2cfff7fdcc7269c4c0ac3b41cc6f09e22caf82644e4704eed` |
+| `coreauthd` | 351,072 | `d479cb7f9de2531e85c5af0edd7d91ed9f4a29fea7e192565f7754f1440b22d7` |
+| `ctkd` | 199,808 | `97c328e8a85248c0b3b0471a92aa0f13bebdc8a7730f1a43014dbeaf214e8657` |
+| `mobileactivationd` | 3,018,768 | `17076de71a65e1096c74ee87ee6d4460748f2dfc7ffb9760ba4cf8439bfbb26e` |
+| `CommCenter` | 31,113,088 | `77ef543a172aa293c1cbc43829789a8b83acafb468bf558b20b57dc2a7d8c44e` |
+| `DeviceTree.d331pap.im4p` | — | `5766fb0ac2f8e18294c475dea652b155b96e798ca5dd618ce669b22092d89ab7` |
+| `DeviceTree.d331ap.im4p` | — | `3351aa7271f2200598d781b1dbd31fbaf96cf89565c52862961bc94f1a7d9cca` |
+
+`kernelcache.release.iphone11` in the extraction tree is the 18,958,489-byte
+IM4P container; the manifest pins the 58,114,048-byte decompressed payload, the
+same form the n104 suite stores. `restored_external` and `asr` come from
+`RestoreRamDisk` (`094-32147-046.dmg`, itself an IM4P whose payload is the
+disk image). One kernelcache, one root filesystem and one restore ramdisk serve
+all three boards of this IPSW; only the iBoot payload differs.
+
+Every record count, offset and digest below was produced by
+`.build/release/liter8 fixture <component> <plan> <input> <manifest>` on these
+exact inputs. `iBSS.<board>.RELEASE.bin` is both the iBSS and the iBEC payload:
+on each board the two components are byte-identical, so one stored binary
+serves all six iBoot plans (`ibec-restore` still names its own component in
+`target.component`).
+
+## Patch-ID sets: 22H390 d331pap ↔ 22H390 d331ap ↔ n104 24A435
+
+Kernel plans (`jq -r '.expectedPatches[].id' | sort`):
+
+| plan | d331pap | d331ap | n104 24A435 | note |
+| --- | --- | --- | --- | --- |
+| `kernel/restore` | 20 | 20 | 20 | identical ID set on all three |
+| `kernel/boot-policy` | 4 | 4 | 4 | identical ID set |
+| `kernel/exception-port` | 1 | 1 | — | not fixtured on 24A435; resolves there only inside `boot-jit` |
+| `kernel/credential-manager` | 50 | 50 | 52 | −2 records, see (1) |
+| `kernel/sandbox-public` | 11 | 11 | — | 24A435 fixtures the opt-in `sandbox` family (46) instead |
+| `kernel/vm-fault-cs-bypass` | 1 | 1 | — | not fixtured on 24A435 |
+| `kernel/aks` | 22 | 22 | — | not fixtured on 24A435 |
+| `kernel/sep` | 29 | 29 | 32 | −3 records, see (2) |
+| `kernel/sep-silence` | 7 | 7 | — | the 24A435 count would be 10, see (2) |
+| `kernel/valeria` | 15 | 15 | 15 | identical ID set |
+| `kernel/diagnostic` | 42 | 42 | — | not fixtured on 24A435 |
+| `kernel/boot-jit` | 130 | 130 | — | first composed boot-plan fixture; the plan `fw get-boot` applies |
+
+iBoot plans, each on its own board's payload (ID sets equal, offsets and one
+replacement word differ — see (5)):
+
+| plan | d331pap | d331ap |
+| --- | --- | --- |
+| `iboot/ibss-validate` | 2 | 2 |
+| `iboot/ibss-bootargs` | 3 | 3 |
+| `iboot/ibss-normal` | 5 | 5 |
+| `iboot/ibss-restore` | 5 | 5 |
+| `iboot/ibss-ramdisk` | 5 | 5 |
+| `iboot/ibec-restore` | 6 | 6 |
+
+Userland plans, one root filesystem and one restore ramdisk for both boards:
+
+| plan | d331pap | d331ap | n104 24A435 |
+| --- | --- | --- | --- |
+| `userland/restored-fdr` | 1 | 1 | 1 |
+| `userland/asr` | 1 | 1 | 1 |
+| `userland/coreauthd` | 1 | 1 | 1 |
+| `userland/ctkd` | 2 | 2 | 2 |
+| `userland/mobileactivationd` | 5 | 5 | 5 |
+| `userland/commcenter` | 3 | 3 | — |
+
+Per board: **371 records** — 332 kernel, 26 iBoot, 13 userland. The suite
+asserts 742 across the pair, so a dropped record fails on a count as well as on
+the missing id.
+
+## One line per difference
+
+1. **`credential-manager` is 50, not 52.** `AppleCredentialManager::updateAnalytics`
+   is **measured absent** on xnu-11417 for this build: zero hits for its name
+   string and zero hits for its method shape. The two missing records are
+   `kernel.credential-manager.updateanalytics.result` / `.return`. The other 25
+   present ACM methods and their family signature are unchanged. This is not
+   "unnecessary": the operation does not exist in this binary.
+2. **`sep` is 29, not 32; `sep-silence` is 7, not 10.** Two operations are
+   **measured absent** here by a two-axis guard (name string *and* method
+   shape): `AppleSEPManager::_didTimeout` (2 records) and the PRNG-reseed
+   failure gate (1 record). The guard is what turns "I could not find it" into
+   "it is not in this image"; the plans emit fewer records because the measured
+   operations are absent, not because coverage was dropped.
+3. **No `txm/restore` and no `txm/boot` counterpart.** Neither d331 erase
+   identity carries `Ap,TrustedExecutionMonitor`,
+   `Ap,RestoreTrustedExecutionMonitor` or `Ap,SecurePageTableMonitor`
+   (measured from `BuildManifest.plist`), so there is no TXM input to pin. Both
+   profiles therefore declare `optionalPassthroughFirmware:
+   ["Ap,SecurePageTableMonitor", "PMP"]`; `WCHFirmwareUpdater` *is* present and
+   stays mandatory.
+4. **No `ibss-skip-display-init` and no `ibec-ignore-pinot-failure`
+   counterpart.** Both resolvers produce no candidate on iBoot 11881.140.96
+   (measured: exit 1, `resolver produced no candidate`). A fixture here would
+   pin a failure, not an output, so both boot plans are empty.
+5. **`ibss.boot-args.add` is board-specific: `42002791` on d331p, `42403191` on
+   d331.** The word encodes the distance from the ADRP to the relocated
+   boot-args page, which differs because the two iBoot binaries lay that page
+   out differently (`ibss.boot-args.string` sits at 1,362,368 vs 1,363,024).
+   Both values are *derived* from their own binary; neither is drift and neither
+   may be copied to the other board. The three `ibss.validate-asn1` sites are
+   likewise 12 bytes earlier on d331 (182,636 vs 182,648).
+6. **`ibss-bootargs` has no `FixtureManifest` resolver on the n104 side.** The
+   generator used to write a correct manifest and then fail its own read-back
+   with `unknown resolver ibss-bootargs`; the fixture switch now names the
+   resolver and pins the reviewed normal-boot literal.
+
+## DeviceTree: a whole-artifact oracle, not a `FixtureManifest`
+
+DeviceTree plans emit structural changes, not `PatchRecord`s, so they cannot be
+represented by a manifest. Their oracle is the artifact: the digest of the IM4P
+`liter8 apply devicetree <plan> <in> <out>` writes, which is the same call
+`make_cfw.py` and `boot_artifacts.py` make.
+
+| board | plan | input IM4P SHA-256 | output IM4P SHA-256 | payload delta | changes |
+| --- | --- | --- | --- | --- | --- |
+| d331pap | restore | `5766fb0a…9ab7` | `84eb96969eea7d3755eff963bc7f94cd0aca52ed0a5dbd8b9568f848f92b50f3` | −36 | `del-prop /defaults/content-protect` |
+| d331pap | normal | `5766fb0a…9ab7` | `ca37f18714ec04911e9e6114849ccfb790c22334ad7a0c91d7856e8cc4c9c88e` | +44 | the four normal-boot changes |
+| d331ap | restore | `3351aa72…cca` | `3a085b5a94e91a5f7335cac53d817fb2a64c329d208bc8b916c4007796334b5d` | −36 | same single change |
+| d331ap | normal | `3351aa72…cca` | `3fe6858c1416b9c8bcf8ef1639beeb6961617ebb4cbfe47a92a6d97c492a6c29` | +44 | same four changes |
+
+`Release22H390FixtureTests.testEvery22H390DeviceTreeArtifactReproducesItsOutputDigest`
+re-applies each plan twice from the same input and compares both outputs against
+these digests, so a resolver or serializer change, or a non-deterministic
+encoder, fails even though no patch ID moved.
+
+## What is not covered here
+
+- The opt-in kernel families that do not resolve on this build (`ppl-*`,
+  `vm-map-protect`, `current_thread_ro` for `sandbox`) have no fixture: they
+  fail before producing records. They are off the `boot-jit` path. A skip in
+  `survey` is a composition decision, not evidence about the binary.
+- `kernel-tfp0` / `boot-tfp0`: `boot-tfp0` refuses this profile with
+  `signature variant unregistered`, and the profile does not opt in.
+- Nothing in this directory is device evidence. No d331 hardware run exists yet
+  (`docs/runs/IPHONE11_6_22H390_RUNBOOK.md` lists what remains unverified).
