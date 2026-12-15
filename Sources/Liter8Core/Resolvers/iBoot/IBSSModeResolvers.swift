@@ -117,7 +117,17 @@ public struct IBECRestoreResolver: Sendable {
                 "uncached path calls the generator and stores both nonce halves",
             ]
         )
-        return try IBSSRestoreResolver().resolve(in: image) + [nonceRecord]
+        // Deliberately no boot-argument record on iBEC. iBSS is handed to the
+        // device as a raw payload with no host-set arguments, so its format
+        // string must be baked in. iBEC is always followed by the host's own
+        // `setenv boot-args ...` immediately before bootx (idevicerestore does
+        // this in recovery_send_kernelcache), so a baked copy is redundant, and
+        // redirecting iBEC's format pointer was measured fatal on d331: the
+        // device never re-enumerates after the upload while Apple's unmodified
+        // iBEC proceeds into restore mode normally.
+        var records = try IBSSValidateResolver().resolve(in: image)
+        records.append(nonceRecord)
+        return records
     }
 }
 

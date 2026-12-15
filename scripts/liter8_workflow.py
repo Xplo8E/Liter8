@@ -104,6 +104,7 @@ class Context:
     normal_ibss_additional_plans: tuple[str, ...] = ()
     restore_ibss_additional_plans: tuple[str, ...] = ()
     preserve_im4p_compression: bool = False
+    patches_restore_ibec: bool = True
     normal_boot_static_trust_cache: bool = False
     optional_passthrough_firmware: frozenset[str] = frozenset()
 
@@ -132,6 +133,13 @@ class Context:
         static_trust_cache = boot_plan.get("normalBootUsesStaticTrustCache")
         if not isinstance(static_trust_cache, bool):
             raise WorkflowError("Liter8 context boot plan has no normal-boot trust cache policy")
+        # A build whose iBoot refuses any modified iBEC keeps the shipped
+        # container. Required, not defaulted: an absent key means an old launcher
+        # produced this file, and silently patching iBEC would build a restore
+        # image that cannot leave iBSS.
+        patches_restore_ibec = boot_plan.get("patchesRestoreIBEC")
+        if not isinstance(patches_restore_ibec, bool):
+            raise WorkflowError("Liter8 context boot plan has no restore iBEC patch policy")
         # Which passthrough firmware this board may legitimately lack. Required
         # for the same reason as the arrays above: an absent key means an old
         # launcher wrote this file, not that every image is optional. The empty
@@ -159,6 +167,7 @@ class Context:
             normal_ibss_additional_plans=normal_plans,
             restore_ibss_additional_plans=restore_plans,
             preserve_im4p_compression=preserve_compression,
+            patches_restore_ibec=patches_restore_ibec,
             normal_boot_static_trust_cache=static_trust_cache,
             optional_passthrough_firmware=frozenset(optional_firmware),
         )

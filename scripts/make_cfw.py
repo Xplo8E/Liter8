@@ -27,7 +27,14 @@ def build() -> None:
     print("[*] CFW component 2/6: restore iBEC", flush=True)
     ibec = context.component("iBEC", in_cfw=True)
     context.reset_to_pristine(ibec)
-    context.apply("iboot", "ibec-restore", ibec, record_name="ibec-restore")
+    if context.patches_restore_ibec:
+        context.apply("iboot", "ibec-restore", ibec, record_name="ibec-restore")
+    else:
+        # This profile's iBoot halts on every modified iBEC, so the restore
+        # keeps Apple's container byte for byte. iBEC needs no patch here: the
+        # host sets boot-args before bootx and TSS signs every component.
+        print("[*] iBEC kept as shipped (profile refuses a patched iBEC)", flush=True)
+        context.record_hash(ibec, "ibec-restore")
 
     print("[*] CFW component 3/6: restore DeviceTree", flush=True)
     devicetree = context.component("RestoreDeviceTree", in_cfw=True)

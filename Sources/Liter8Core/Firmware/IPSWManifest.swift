@@ -131,6 +131,17 @@ public struct DeviceBootPlan: Codable, Equatable, Sendable {
     /// d331 iBoot refuses a re-encoded uncompressed iBEC too (measured on
     /// hardware, 2026-12-16: patched iBSS booted, uncompressed iBEC refused).
     public let preservesIM4PCompression: Bool
+    /// Whether `fw make-cfw` patches the restore iBEC at all.
+    ///
+    /// iBSS is handed to the device as a raw payload with no host-set
+    /// arguments, so its boot-argument record has to be baked in. iBEC never
+    /// needs one: the host sends `setenv boot-args ...` immediately before
+    /// bootx. d331 refuses any modified iBEC at load (measured on hardware,
+    /// 2026-12-16: Apple's unmodified iBEC reaches restore mode, while a repack
+    /// carrying only the boot-argument record, only the ASN.1 and nonce
+    /// records, or the complete plan all halt before re-enumeration), so its
+    /// CFW keeps the shipped container byte for byte.
+    public let patchesRestoreIBEC: Bool
     /// Send StaticTrustCache instead of RestoreTrustCache on normal boot.
     /// n104 boots both modes with the restore cache; j171aap's normal boot
     /// needs the System-volume cache. SSHRD always uses the restore cache.
@@ -152,6 +163,7 @@ public struct DeviceBootPlan: Codable, Equatable, Sendable {
         normalIBSSAdditionalPlans: [DeviceIBSSAdditionalPlan],
         restoreIBSSAdditionalPlans: [DeviceIBSSAdditionalPlan],
         preservesIM4PCompression: Bool = false,
+        patchesRestoreIBEC: Bool = true,
         normalBootUsesStaticTrustCache: Bool = false,
         supportsTFP0KernelTaskPort: Bool = false,
         optionalPassthroughFirmware: [String] = []
@@ -159,6 +171,7 @@ public struct DeviceBootPlan: Codable, Equatable, Sendable {
         self.normalIBSSAdditionalPlans = normalIBSSAdditionalPlans
         self.restoreIBSSAdditionalPlans = restoreIBSSAdditionalPlans
         self.preservesIM4PCompression = preservesIM4PCompression
+        self.patchesRestoreIBEC = patchesRestoreIBEC
         self.normalBootUsesStaticTrustCache = normalBootUsesStaticTrustCache
         self.supportsTFP0KernelTaskPort = supportsTFP0KernelTaskPort
         self.optionalPassthroughFirmware = optionalPassthroughFirmware
@@ -921,6 +934,7 @@ public enum DeviceWorkflowRegistry {
                 normalIBSSAdditionalPlans: [],
                 restoreIBSSAdditionalPlans: [],
                 preservesIM4PCompression: true,
+                patchesRestoreIBEC: false,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
         ),
@@ -943,6 +957,7 @@ public enum DeviceWorkflowRegistry {
                 normalIBSSAdditionalPlans: [],
                 restoreIBSSAdditionalPlans: [],
                 preservesIM4PCompression: true,
+                patchesRestoreIBEC: false,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
         ),
