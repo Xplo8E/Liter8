@@ -23,8 +23,10 @@ identity and safety checks, not patch offsets.
 `survey --guards` measures all four and prints a profile to paste:
 
 ```sh
-liter8 survey <extracted-firmware-directory> --guards
+liter8 survey <extracted-firmware-directory> --guards --board <device-class>
 ```
+
+`--board` is required when the tree holds more than one board's iBSS/iBEC: `survey` identifies components by fourcc, so those report ambiguous rather than being guessed. The kernelcache is shared across boards and is not affected.
 
 It decrypts and mounts the root filesystem to read them, so it takes a few
 minutes and needs about 9 GB free. No `sudo`. One IPSW ships one root

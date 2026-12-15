@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Focused tests for the generic Python/Swift workflow boundary."""
 
+# The workflow modules live in scripts/ and are imported after the
+# sys.path.insert below, so only the interpreter can resolve them.
+# pyright: reportMissingImports=false
+
 import copy
 import json
 import re
@@ -31,6 +35,7 @@ from boot_artifacts import (  # noqa: E402
     has_txm,
     normal_boot_plans,
     publish_directory,
+    selected_passthrough,
     ticket_from_environment,
     write_boot_manifest,
 )
@@ -407,6 +412,71 @@ class ContextTests(unittest.TestCase):
         finally:
             os.chdir(previous)
 
+    def test_carries_a_non_empty_optional_passthrough_list_into_the_boot_chain(self):
+        """The d331 profiles are the registry's first non-empty optional list.
+
+        Every older profile carries `[]`, so an encoder or loader that dropped
+        the field would still pass every existing test. This loads the literal
+        two names the Swift side writes, checks the empty default through the
+        same loader, and then feeds each loaded value to the boot chain: the
+        two names must be omitted from a d331-shaped identity, and the empty
+        set must be refused naming both.
+        """
+        document = json.loads(self.context_file.read_text())
+        document["bootPlan"]["optionalPassthroughFirmware"] = [
+            "Ap,SecurePageTableMonitor",
+            "PMP",
+        ]
+        self.context_file.write_text(json.dumps(document))
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            with patch.dict(os.environ, self.environment, clear=True):
+                d331_context = Context.load()
+                self.assertEqual(
+                    d331_context.optional_passthrough_firmware,
+                    frozenset({"Ap,SecurePageTableMonitor", "PMP"}),
+                )
+                document["bootPlan"]["optionalPassthroughFirmware"] = []
+                self.context_file.write_text(json.dumps(document))
+                empty_context = Context.load()
+            self.assertEqual(empty_context.optional_passthrough_firmware, frozenset())
+            d331 = {
+                name: f"Firmware/{name}.im4p" for name in (
+                    "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
+                    "RestoreTrustCache", "SIO", "WCHFirmwareUpdater", "SEP",
+                )
+            }
+            selected = [
+                name for name, _, _ in selected_firmware_sequence(
+                    d331, "normal",
+                    optional_firmware=d331_context.optional_passthrough_firmware,
+                )
+            ]
+            # 10 passthrough images are selected from this identity; 9 reach the
+            # uploaded chain because SEP is sent separately after DeviceTree.
+            self.assertEqual(
+                len(selected_passthrough(
+                    d331, "normal",
+                    optional_firmware=d331_context.optional_passthrough_firmware,
+                )),
+                10,
+            )
+            self.assertEqual(len(selected), 9)
+            self.assertIn("WCH.img4", selected)
+            self.assertNotIn("SPTM.img4", selected)
+            self.assertNotIn("PMP.img4", selected)
+            with self.assertRaisesRegex(
+                WorkflowError,
+                "missing required boot firmware: Ap,SecurePageTableMonitor, PMP",
+            ):
+                selected_firmware_sequence(
+                    d331, "normal",
+                    optional_firmware=empty_context.optional_passthrough_firmware,
+                )
+        finally:
+            os.chdir(previous)
+
     def test_rejects_unknown_hardware_boot_plan(self):
         document = json.loads(self.context_file.read_text())
         document["bootPlan"]["normalIBSSAdditionalPlans"] = ["unknown-board-patch"]
@@ -511,6 +581,7 @@ class ContextTests(unittest.TestCase):
             )
 
         self.assertIsNotNone(applied_output)
+        assert applied_output is not None
         self.assertTrue(applied_output.name.startswith(".DeviceTree.im4p.liter8-"))
         self.assertFalse(applied_output.name.startswith(".."))
 
@@ -730,6 +801,7 @@ class ContextTests(unittest.TestCase):
             resources=SCRIPTS.parent,
         )
 
+        pid = None
         with self.assertRaisesRegex(RuntimeError, "simulated restore failure"):
             with redirect_stdout(io.StringIO()):
                 with managed_tss_proxy(context) as url:
@@ -739,6 +811,7 @@ class ContextTests(unittest.TestCase):
                     os.kill(pid, 0)
                     raise RuntimeError("simulated restore failure")
         self.assertFalse((self.work / "tss-proxy.pid").exists())
+        assert pid is not None
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
@@ -1308,6 +1381,7 @@ class ContextTests(unittest.TestCase):
         for name in ("securityd_uid", "keychain_master_state"):
             match = re.search(rf"^{name}\(\) {{\n.*?^}}\n", provisioner, re.M | re.S)
             self.assertIsNotNone(match, f"{name}() is no longer defined in sshrd_provision.sh")
+            assert match is not None
             bodies.append(match.group(0))
         helpers = "\n".join(bodies)
         uid = os.getuid()
@@ -1482,6 +1556,7 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn('note "oslog reader"', provisioner)
         report = re.search(r"^report\(\) \{\n(.*?)^\}", provisioner, re.M | re.S)
         self.assertIsNotNone(report, "the report helper is missing")
+        assert report is not None
         self.assertNotIn("FAIL=1", report.group(1))
 
         # The host helper reads the device's log through the same path.
@@ -1502,6 +1577,7 @@ class ContextTests(unittest.TestCase):
             re.M,
         )
         self.assertIsNotNone(resolution, "the reader resolution is missing")
+        assert resolution is not None
 
         def resolved(base: Path) -> Path:
             result = subprocess.run(
@@ -1673,6 +1749,51 @@ class ContextTests(unittest.TestCase):
                     WorkflowError, f"missing required boot firmware: .*{re.escape(dropped[0])}"
                 ):
                     selected_firmware_sequence(partial, "restore")
+
+    def test_d331_optional_list_is_exactly_sptm_and_pmp(self):
+        """22H390 d331 ships no SPTM and no PMP, but it does ship WirelessPower.
+
+        The two d331 profiles declare exactly the two absent images. The empty
+        list is what every older profile carries and is refused here, and WCH
+        must stay out of the list: naming it makes selected_passthrough omit
+        WCH.img4 from a chain that needs it, which is the silent incompleteness
+        the list exists to prevent.
+        """
+        d331 = {
+            name: f"Firmware/{name}.im4p" for name in (
+                "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
+                "RestoreTrustCache", "SIO", "WCHFirmwareUpdater", "SEP",
+            )
+        }
+        d331_optional = frozenset({"Ap,SecurePageTableMonitor", "PMP"})
+        for mode in ("normal", "restore"):
+            selected = [name for name, _, _ in selected_firmware_sequence(
+                d331, mode, optional_firmware=d331_optional)]
+            self.assertIn("WCH.img4", selected)
+            self.assertIn("RestoreTrustCache.img4", selected)
+            self.assertNotIn("SPTM.img4", selected)
+            self.assertNotIn("PMP.img4", selected)
+            self.assertFalse(has_txm(d331, mode))
+        with self.assertRaisesRegex(
+            WorkflowError,
+            "missing required boot firmware: Ap,SecurePageTableMonitor, PMP",
+        ):
+            selected_firmware_sequence(d331, "normal")
+        widened = d331_optional | {"WCHFirmwareUpdater"}
+        # Naming WCH optional is the hazard recorded in the integration report:
+        # on an identity that lacks it the chain quietly omits WirelessPower.
+        # This profile must never carry that name, and the real identity shows
+        # why - with the reviewed list, its absence is refused.
+        without_wch = {k: v for k, v in d331.items() if k != "WCHFirmwareUpdater"}
+        self.assertNotIn(
+            "WCH.img4",
+            [name for name, _, _ in selected_firmware_sequence(
+                without_wch, "normal", optional_firmware=widened)],
+        )
+        with self.assertRaisesRegex(
+            WorkflowError, "missing required boot firmware: WCHFirmwareUpdater"
+        ):
+            selected_firmware_sequence(without_wch, "normal", optional_firmware=d331_optional)
 
     def test_rejects_an_optional_list_naming_firmware_that_is_not_passthrough(self):
         """A typo in a profile must fail loudly rather than widen nothing."""

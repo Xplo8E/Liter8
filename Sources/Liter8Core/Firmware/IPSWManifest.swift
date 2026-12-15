@@ -890,6 +890,58 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: []
             )
         ),
+        // iPhone XS Max on 18.7.12 (22H390), resolver-verified, no device run.
+        // One row per board: supports() compares boardID and CFW preparation
+        // refuses another profile's build. One kernelcache, one rootfs and one
+        // restore ramdisk are shared, so the four guards are shared and were
+        // measured here (XNU 11417: its own launchd, its own launchd.plist, 58
+        // Setup controllers where n104 has 64+). The boot plan is empty because
+        // neither display plan has a target in iBoot 11881.140.96.
+        // optionalPassthroughFirmware is exact: no SPTM and no PMP, so an empty
+        // list is refused by selected_passthrough, while WCHFirmwareUpdater
+        // ships and stays mandatory - do not generalise the j171aap note above
+        // to "A12".
+        DeviceWorkflowProfile(
+            id: "iphone11,6-d331pap-22H390",
+            productVersion: "18.7.12",
+            build: "22H390",
+            productType: "iPhone11,6",
+            deviceClass: "d331pap",
+            chipID: 0x8020,
+            boardID: 0x1A,
+            extractedDirectoryName: "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore",
+            validationState: .experimental,
+            launchdSHA256: "e2323c09df447b6d57bc3d9132be82f7186af167a656921212ca9880e29dea06",
+            launchdCacheSHA256: "e1a888384a0f465b033634022eb98de76a735bf268c001a7dc2fd2c7557871ae",
+            launchdCacheDaemonCount: 628,
+            setupControllerMethodCount: 58,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: [],
+                optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
+            )
+        ),
+        // iPhone XS (iPhone11,4), same IPSW: identical guards, own iBoot payload.
+        DeviceWorkflowProfile(
+            id: "iphone11,4-d331ap-22H390",
+            productVersion: "18.7.12",
+            build: "22H390",
+            productType: "iPhone11,4",
+            deviceClass: "d331ap",
+            chipID: 0x8020,
+            boardID: 0x0A,
+            extractedDirectoryName: "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore",
+            validationState: .experimental,
+            launchdSHA256: "e2323c09df447b6d57bc3d9132be82f7186af167a656921212ca9880e29dea06",
+            launchdCacheSHA256: "e1a888384a0f465b033634022eb98de76a735bf268c001a7dc2fd2c7557871ae",
+            launchdCacheDaemonCount: 628,
+            setupControllerMethodCount: 58,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: [],
+                optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
+            )
+        ),
     ]
 
     /// Every profile this IPSW could be restored with.

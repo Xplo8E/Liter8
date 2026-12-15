@@ -449,13 +449,22 @@ private extension KernelAKSResolver {
     //
     //   name     "AppleKeyStoreUserClient" at file 0x547bf3 (corrected in
     //            Round 4: cited as 0x754bf3, which holds no such string)
-    //   ctor     0x235fd00..0x235fd38: ADRP+ADD+ADD -> 0xc57858, MOV W3,#0x118,
-    //            PACDA, STR X16,[X0] (corrected in Round 4: cited as
+    //   ctor     0x235fcf8..0x235fd38: ADRP+ADD -> 0xfffffff00a5f7270 (the
+    //            metaclass storage), ADRP+ADD -> 0x547bf3 (the name),
+    //            ADRP+LDR -> superclass, MOV W3,#0x118, BL <init>, then
+    //            ADRP+ADD+ADD -> 0xfffffff007c5be40 (file 0xc57e40), PACDA,
+    //            STR X16,[X0]. (Range corrected twice: Round 4 cited
     //            0x235fc60..0x235fd3c, whose thunk at 0x235fc80 resolves
-    //            "AppleKeyStoreCommand" with W3 = 0x28 - a different class)
-    //   vtable   0xfffffff007c5b858 (file 0xc57858)
-    //   slot 86  0xfffffff0093593c4  start
-    //   slot 168 0xfffffff009363984  externalMethod
+    //            "AppleKeyStoreCommand" with W3 = 0x28 - a different class;
+    //            the 0x235fd00 start missed the metaclass store at 0x235fcf8.)
+    //            The ctor installs 0xc57e40, NOT 0xc57858: 0xc57858 is what
+    //            the *allocator* installs at 0x23552e8, and that allocator
+    //            table is the one whose slots are cited below.
+    //   vtable   0xfffffff007c5b858 (file 0xc57858) - allocator-installed;
+    //            this is the table the pattern's containing function is a slot
+    //            of, so the slot numbers below index 0xc57858, not 0xc57e40
+    //   slot 86  0xfffffff0093593c4  start (file 0x23553c4)
+    //   slot 168 0xfffffff009363984  externalMethod (file 0x235f984)
     //
     // The block below is slot 86's endpoint-open path at 0xfffffff00935962c
     // (file 0x235562c). The 27 shape's words are reproduced verbatim except for

@@ -1,0 +1,38 @@
+{
+  "expectedOutputSHA256" : "aba6a4aeac2fb04230a2e9d392806b0978e81519298cb7538786113df0572f2e",
+  "expectedPatches" : [
+    {
+      "id" : "kernel.persona.uid-zero",
+      "offset" : 19992812,
+      "originalBytes" : "a8fdff34",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.persona.gid-zero",
+      "offset" : 19992820,
+      "originalBytes" : "68fdff34",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.usb.restore-mode-result",
+      "offset" : 43584672,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "200080d2"
+    },
+    {
+      "id" : "kernel.usb.restore-mode-return",
+      "offset" : 43584676,
+      "originalBytes" : "ff4301d1",
+      "replacementBytes" : "c0035fd6"
+    }
+  ],
+  "expectedSize" : 58114048,
+  "resolver" : "kernel-boot-policy",
+  "sha256" : "181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782",
+  "target" : {
+    "board" : "d331pap",
+    "build" : "22H390",
+    "component" : "kernelcache.release.iphone11",
+    "device" : "iPhone XS Max"
+  }
+}

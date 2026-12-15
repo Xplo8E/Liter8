@@ -33,9 +33,17 @@ final class ReleaseFixtureTests: XCTestCase {
             .appendingPathComponent("offsets/\(build)/\(name)")
     }
 
-    private func manifest(_ name: String, build: String = "24A435") throws -> FixtureManifest {
+    /// `board` defaults to n104ap so every existing call keeps its meaning; a
+    /// second board is named explicitly rather than inferred from `build`,
+    /// because 22H390 is one IPSW for three boards and the manifests live in
+    /// one directory each.
+    private func manifest(
+        _ name: String,
+        build: String = "24A435",
+        board: String = "n104ap"
+    ) throws -> FixtureManifest {
         try FixtureManifest.load(
-            from: packageRoot.appendingPathComponent("fixtures/\(build)/n104ap/\(name)")
+            from: packageRoot.appendingPathComponent("fixtures/\(build)/\(board)/\(name)")
         )
     }
 
@@ -318,6 +326,290 @@ final class ReleaseFixtureTests: XCTestCase {
                 release.sha256, beta.sha256,
                 "\(release.resolver) release input must not be the beta-4 binary"
             )
+        }
+    }
+}
+
+/// 22H390 (iOS 18.7.12) exact-build oracles for the two d331 boards.
+///
+/// Separate from `ReleaseFixtureTests` only to keep each class small; it uses
+/// the same loader layout (`fixtures/<build>/<board>/`, binaries under
+/// `offsets/<build>/`) and the same `FixtureManifest` verification chain.
+/// See `fixtures/22H390/README.md` for the patch-ID diff against n104 24A435.
+final class Release22H390FixtureTests: XCTestCase {
+    private var packageRoot: URL { liter8PackageRoot(from: #filePath) }
+
+    /// Same guard as `ReleaseFixtureTests` and for the same reason: a separate
+    /// `XCTestCase` does not inherit the sibling's `setUp`, and these manifests
+    /// also pin the **default** boot-argument literals. Without this, an
+    /// exported `LITER8_SERIAL=1` changes the literal the resolver derives and
+    /// a regeneration run would pin `serial=3` into the committed oracle.
+    override func setUp() {
+        super.setUp()
+        unsetenv(SerialConsole.environmentKey)
+    }
+
+    private func binary(_ name: String, build: String) -> URL {
+        liter8PrivateFixtureRoot(from: #filePath)
+            .appendingPathComponent("offsets/\(build)/\(name)")
+    }
+
+    private func manifest(_ name: String, build: String, board: String) throws -> FixtureManifest {
+        try FixtureManifest.load(
+            from: packageRoot.appendingPathComponent("fixtures/\(build)/\(board)/\(name)")
+        )
+    }
+
+    // MARK: - 22H390 (iOS 18.7.12, iPhone11,6 / iPhone11,4)
+
+    /// One board's 22H390 fixture set.
+    ///
+    /// Both d331 boards carry the same plan names in their own directory tree,
+    /// but only the kernel and userland inputs are shared: the iBoot payloads
+    /// are different binaries with different offsets (see
+    /// `testTheTwoD331BoardsShareOneKernelcacheAndDifferInIBoot`).
+    private struct BoardFixtureSet {
+        let board: String
+        let build: String
+        let device: String
+        let kernelBinary: String
+        let iBootBinary: String
+        /// (fixture file, cached kernel plan, expected record count)
+        let kernel: [(file: String, plan: KernelFixturePlan, records: Int)]
+        /// (fixture file, payload under `offsets/<build>/`, expected count)
+        let other: [(file: String, binary: String, records: Int)]
+    }
+
+    private static func board(
+        _ board: String, device: String, iBoot: String
+    ) -> BoardFixtureSet {
+        let name: (String) -> String = { "\($0)-\(board)-22H390.json" }
+        return BoardFixtureSet(
+            board: board,
+            build: "22H390",
+            device: device,
+            kernelBinary: "kernelcache.release.iphone11.bin",
+            iBootBinary: iBoot,
+            kernel: [
+                (name("kernel-restore"), .restore, 20),
+                (name("kernel-boot-policy"), .bootPolicy, 4),
+                (name("kernel-exception-port"), .exceptionPort, 1),
+                (name("kernel-credential-manager"), .credentialManager, 50),
+                (name("kernel-sandbox-public"), .compatibilitySandbox, 11),
+                (name("kernel-vm-fault-cs-bypass"), .vmFaultCSBypass, 1),
+                (name("kernel-aks"), .aks, 22),
+                (name("kernel-sep"), .sep, 29),
+                (name("kernel-sep-silence"), .sepSilence, 7),
+                (name("kernel-valeria"), .valeria, 15),
+                (name("kernel-diagnostic"), .diagnostic, 42),
+                (name("kernel-boot-jit"), .bootJIT, 130),
+            ],
+            other: [
+                (name("ibss-validate"), iBoot, 2),
+                (name("ibss-bootargs"), iBoot, 3),
+                (name("ibss-normal"), iBoot, 5),
+                (name("ibss-restore"), iBoot, 5),
+                (name("ibss-ramdisk"), iBoot, 5),
+                (name("ibec-restore"), iBoot, 6),
+                (name("restored-external"), "restored_external", 1),
+                (name("asr"), "asr", 1),
+                (name("coreauthd"), "coreauthd", 1),
+                (name("ctkd"), "ctkd", 2),
+                (name("mobileactivationd"), "mobileactivationd", 5),
+                (name("commcenter"), "CommCenter", 3),
+            ]
+        )
+    }
+
+    private static let boards22H390 = [
+        board("d331pap", device: "iPhone XS Max", iBoot: "iBSS.d331p.RELEASE.bin"),
+        board("d331ap", device: "iPhone XS", iBoot: "iBSS.d331.RELEASE.bin"),
+    ]
+
+    /// The same oracle chain the n104 tiers use, on the 18.7.12 inputs.
+    ///
+    /// The kernel templates share one 58 MB scan: `KernelFixtureStore` keys on
+    /// (build, board, path), and both d331 boards read the same kernelcache
+    /// file, so the key names the build's kernel profile rather than a board.
+    func testEvery22H390FixtureRediscoversItsSitesAndOutput() async throws {
+        let kernelURL = binary("kernelcache.release.iphone11.bin", build: "22H390")
+        guard FileManager.default.fileExists(atPath: kernelURL.path) else {
+            throw XCTSkip("local 22H390 fixture binaries are absent")
+        }
+        // One kernelcache serves all three boards of this IPSW; the kernel
+        // resolver profile for the build is named d331 for that reason.
+        let identity = KernelFixtureIdentity(
+            build: "22H390", board: "d331", binaryPath: kernelURL.path
+        )
+        let snapshot = try await KernelFixtureStore.shared.snapshot(for: identity)
+        var checked = 0
+        for set in Self.boards22H390 {
+            for row in set.kernel {
+                let records = try await KernelFixtureStore.shared.records(
+                    for: row.plan, fixture: identity
+                )
+                try manifest(row.file, build: set.build, board: set.board)
+                    .verify(resolved: records, in: snapshot.image)
+                XCTAssertEqual(records.count, row.records, row.file)
+                checked += records.count
+            }
+            for row in set.other {
+                let url = binary(row.binary, build: set.build)
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    XCTFail("missing 22H390 fixture binary \(row.binary)")
+                    continue
+                }
+                let records = try manifest(row.file, build: set.build, board: set.board)
+                    .verify(binaryAt: url)
+                XCTAssertEqual(records.count, row.records, row.file)
+                checked += records.count
+            }
+        }
+        XCTAssertEqual(checked, 742, "every 22H390 record must be covered")
+    }
+
+    /// One kernelcache, two iBoot payloads - asserted, not assumed.
+    ///
+    /// The kernel, the root filesystem and the restore ramdisk are shared by
+    /// both d331 boards, so those manifests must agree byte for byte apart from
+    /// the board and device they name. The iBoot payloads are different
+    /// binaries (d331p vs d331, one word of the boot-args `add` replacement and
+    /// twelve bytes of layout apart), so their manifests must not agree - that
+    /// is why the two fixture directories exist and why neither may be copied
+    /// from the other.
+    func testTheTwoD331BoardsShareOneKernelcacheAndDifferInIBoot() throws {
+        let fileManager = FileManager.default
+        let papRoot = packageRoot.appendingPathComponent("fixtures/22H390/d331pap")
+        let apRoot = packageRoot.appendingPathComponent("fixtures/22H390/d331ap")
+
+        func planFiles(_ root: URL) throws -> [String] {
+            try fileManager.contentsOfDirectory(atPath: root.path)
+                .filter { $0.hasSuffix(".json") }
+                .sorted()
+        }
+        let papFiles = try planFiles(papRoot)
+        let apFiles = try planFiles(apRoot)
+        XCTAssertFalse(papFiles.isEmpty, "the 22H390 fixture set is missing")
+        // The file name carries the board, so compare the plan it names.
+        func plan(_ file: String, board: String) -> String {
+            file.replacingOccurrences(of: "-\(board)-22H390.json", with: "")
+        }
+        XCTAssertEqual(
+            papFiles.map { plan($0, board: "d331pap") },
+            apFiles.map { plan($0, board: "d331ap") },
+            "both boards must carry the same plan set"
+        )
+
+        for (papFile, apFile) in zip(papFiles, apFiles) {
+            let file = plan(papFile, board: "d331pap")
+            let pap = try FixtureManifest.load(from: papRoot.appendingPathComponent(papFile))
+            let ap = try FixtureManifest.load(from: apRoot.appendingPathComponent(apFile))
+            XCTAssertEqual(pap.target.build, "22H390", file)
+            XCTAssertEqual(ap.target.build, "22H390", file)
+            XCTAssertEqual(pap.target.board, "d331pap", file)
+            XCTAssertEqual(ap.target.board, "d331ap", file)
+            // iPhone11,6 is the XS Max and iPhone11,4 the XS: a shared device
+            // string would mislabel one of them.
+            XCTAssertEqual(pap.target.device, "iPhone XS Max", file)
+            XCTAssertEqual(ap.target.device, "iPhone XS", file)
+
+            if file.hasPrefix("ibss-") || file.hasPrefix("ibec-") {
+                XCTAssertNotEqual(
+                    pap.sha256, ap.sha256,
+                    "\(file): the two boards ship different iBoot binaries"
+                )
+                XCTAssertNotEqual(
+                    pap.expectedOutputSHA256, ap.expectedOutputSHA256,
+                    "\(file): different input, different output"
+                )
+                continue
+            }
+
+            XCTAssertEqual(pap.sha256, ap.sha256, "\(file): shared input bytes")
+            XCTAssertEqual(pap.expectedSize, ap.expectedSize, file)
+            XCTAssertEqual(pap.resolver, ap.resolver, file)
+            XCTAssertEqual(pap.expectedOutputSHA256, ap.expectedOutputSHA256, file)
+            XCTAssertEqual(
+                pap.expectedPatches.map(\.id), ap.expectedPatches.map(\.id), file
+            )
+            XCTAssertEqual(
+                pap.expectedPatches.map(\.offset), ap.expectedPatches.map(\.offset), file
+            )
+            XCTAssertEqual(
+                pap.expectedPatches.map(\.originalBytes),
+                ap.expectedPatches.map(\.originalBytes),
+                file
+            )
+            XCTAssertEqual(
+                pap.expectedPatches.map(\.replacementBytes),
+                ap.expectedPatches.map(\.replacementBytes),
+                file
+            )
+        }
+    }
+
+    /// The DeviceTree plans have no `FixtureManifest` record model, so their
+    /// oracle is the whole artifact.
+    ///
+    /// These four digests are what `liter8 apply devicetree <plan> <in> <out>`
+    /// writes, which is the same call `make_cfw.py` and `boot_artifacts.py`
+    /// make. Binding input IM4P digest to output IM4P digest catches a
+    /// resolver or serializer change that leaves the property list intact but
+    /// moves a byte, which no patch-ID list would see. Applying twice from the
+    /// same input is also asserted, so a non-deterministic serializer fails.
+    private struct DeviceTreeOracle {
+        let board: String
+        let plan: DeviceTreePatchPlan
+        let inputSHA256: String
+        let outputSHA256: String
+    }
+
+    private static let deviceTreeOracle = [
+        DeviceTreeOracle(
+            board: "d331pap", plan: .restore,
+            inputSHA256: "5766fb0ac2f8e18294c475dea652b155b96e798ca5dd618ce669b22092d89ab7",
+            outputSHA256: "84eb96969eea7d3755eff963bc7f94cd0aca52ed0a5dbd8b9568f848f92b50f3"
+        ),
+        DeviceTreeOracle(
+            board: "d331pap", plan: .normal,
+            inputSHA256: "5766fb0ac2f8e18294c475dea652b155b96e798ca5dd618ce669b22092d89ab7",
+            outputSHA256: "ca37f18714ec04911e9e6114849ccfb790c22334ad7a0c91d7856e8cc4c9c88e"
+        ),
+        DeviceTreeOracle(
+            board: "d331ap", plan: .restore,
+            inputSHA256: "3351aa7271f2200598d781b1dbd31fbaf96cf89565c52862961bc94f1a7d9cca",
+            outputSHA256: "3a085b5a94e91a5f7335cac53d817fb2a64c329d208bc8b916c4007796334b5d"
+        ),
+        DeviceTreeOracle(
+            board: "d331ap", plan: .normal,
+            inputSHA256: "3351aa7271f2200598d781b1dbd31fbaf96cf89565c52862961bc94f1a7d9cca",
+            outputSHA256: "3fe6858c1416b9c8bcf8ef1639beeb6961617ebb4cbfe47a92a6d97c492a6c29"
+        ),
+    ]
+
+    func testEvery22H390DeviceTreeArtifactReproducesItsOutputDigest() throws {
+        for row in Self.deviceTreeOracle {
+            let url = binary("DeviceTree.\(row.board).im4p", build: "22H390")
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw XCTSkip("local 22H390 DeviceTree \(row.board) is absent")
+            }
+            let artifact = try FirmwareArtifact(contentsOf: url)
+            XCTAssertEqual(
+                FixtureManifest.digest(of: try Data(contentsOf: url)), row.inputSHA256, row.board
+            )
+            for attempt in 1...2 {
+                let result = try DeviceTreePatcher.patch(
+                    artifact.payload, plan: row.plan
+                )
+                let encoded = try artifact.encoded(
+                    replacingPayloadWith: result.data,
+                    preservingCompression: false
+                )
+                XCTAssertEqual(
+                    FixtureManifest.digest(of: encoded), row.outputSHA256,
+                    "\(row.board) \(row.plan.rawValue) attempt \(attempt)"
+                )
+            }
         }
     }
 }

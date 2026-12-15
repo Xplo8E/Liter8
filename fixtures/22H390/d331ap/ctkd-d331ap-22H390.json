@@ -1,0 +1,26 @@
+{
+  "expectedOutputSHA256" : "c8f511105db2d3bba3fc65170d45d8ed4bc669e3dac7ef92575e521c161349bd",
+  "expectedPatches" : [
+    {
+      "id" : "ctkd.sep-key-server.return-nil",
+      "offset" : 27856,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "ctkd.sep-key-server.return",
+      "offset" : 27860,
+      "originalBytes" : "ff0303d1",
+      "replacementBytes" : "c0035fd6"
+    }
+  ],
+  "expectedSize" : 199808,
+  "resolver" : "ctkd",
+  "sha256" : "97c328e8a85248c0b3b0471a92aa0f13bebdc8a7730f1a43014dbeaf214e8657",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "ctkd",
+    "device" : "iPhone XS"
+  }
+}
