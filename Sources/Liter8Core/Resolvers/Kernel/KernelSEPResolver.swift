@@ -88,45 +88,70 @@ public struct KernelAKSResolver: Sendable {
     }
 }
 
-/// Ten additional SEP failure-silencing records used by the normal-boot plan.
+/// The SEP failure-silencing records used by the normal-boot plan.
 /// Diagnostic kernels intentionally omit these so an unhandled SEP failure can
 /// still panic and leave a useful crash report.
+///
+/// Two of the 27 operations this plan was derived from are absent from
+/// xnu-11417 - see `absent` - so this build emits seven records, not ten.
 public struct KernelSEPSilenceResolver: Sendable {
     public static let name = "kernel-sep-silence"
+
+    /// Methods this build does not contain at all, by recorded pattern name.
+    ///
+    /// A name here is a measured property of xnu-11417, not a hole in the plan:
+    /// `verifyAbsences` refuses the claim unless two independent axes agree, so
+    /// an absence can never be asserted into a silently smaller patch plan. The
+    /// skipped members contribute no record, and every emitted record names the
+    /// absences so a reader of the patch stream can see why the count is 7.
+    ///
+    /// Do not read this as "a shape that did not match". Forcing
+    /// `_waitOSActiveGated` to return success would make every SEP waiter stop
+    /// waiting, and inventing a reseed loop would patch an operation that is
+    /// not here; both are plan changes, not derivations.
+    static let absent: [String] = [
+        KernelAKSResolver.didTimeout.name,
+        KernelAKSResolver.prngReseed.name,
+    ]
+
     public init() {}
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let panicCheck = try KernelAKSResolver.sepPanicCheck.uniqueMatch(in: image, layout: layout)
-        let didTimeout = try KernelAKSResolver.didTimeout.uniqueMatch(in: image, layout: layout)
+        try verifyAbsences(Self.absent, in: image, layout: layout)
+
+        let absent = Self.absent
+        let panicCheck = try member(KernelAKSResolver.sepPanicCheck, absent: absent, in: image, layout: layout)
         let powerNotification = try powerChangeNotification(in: image, layout: layout)
-        let setPowerA = try uniqueMatch(
+        let setPowerA = try member(
             KernelAKSResolver.setPowerA,
             then: [KernelAKSResolver.setPowerA12],
+            absent: absent,
             in: image,
             layout: layout
         )
-        let notifyActive = try uniqueMatch(
+        let notifyActive = try member(
             KernelAKSResolver.notifyActive,
             then: [KernelAKSResolver.notifyActiveA12],
+            absent: absent,
             in: image,
             layout: layout
         )
-        let setPowerB = try KernelAKSResolver.setPowerB.uniqueMatch(in: image, layout: layout)
-        let reseed = try KernelAKSResolver.prngReseed.uniqueMatch(in: image, layout: layout)
+        let setPowerB = try member(KernelAKSResolver.setPowerB, absent: absent, in: image, layout: layout)
+        let absenceEvidence = "absent on this build, so not patched: \(absent.joined(separator: ", "))"
 
         var patches: [PatchRecord] = []
-        for (id, start, summary) in [
+        let entryMembers: [(String, UInt64?, String)] = [
             ("panic-check", panicCheck, "Return success from sepPanicCheck"),
-            ("did-timeout", didTimeout, "Report that the SEP command did not time out"),
             ("power-notification", powerNotification, "Return success from the paging-off notification handler"),
-        ] {
+        ]
+        for case let (id, start?, summary) in entryMembers {
             patches.append(try wordPatch(
                 id: "kernel.sep.\(id).result",
                 offset: start,
                 replacement: ARM64.movX0Zero,
                 summary: summary,
-                evidence: ["semantic SEP function entry resolved without a target offset"],
+                evidence: ["semantic SEP function entry resolved without a target offset", absenceEvidence],
                 image: image
             ))
             patches.append(try wordPatch(
@@ -134,26 +159,84 @@ public struct KernelSEPSilenceResolver: Sendable {
                 offset: start + 4,
                 replacement: ARM64.ret,
                 summary: "Return the forced SEP result",
-                evidence: ["paired entry-point stub"],
+                evidence: ["paired entry-point stub", absenceEvidence],
                 image: image
             ))
         }
-        for (id, offset, summary) in [
+        let nopMembers: [(String, UInt64?, String)] = [
             ("set-power-a", setPowerA, "Do not enter the first setPowerState SEP failure path"),
             ("notify-active", notifyActive, "Do not enter the notifyOSActiveGated SEP failure path"),
             ("set-power-b", setPowerB, "Do not enter the second setPowerState SEP failure path"),
-            ("prng-reseed", reseed, "Do not enter the PRNG reseed failure path"),
-        ] {
+        ]
+        for case let (id, offset?, summary) in nopMembers {
             patches.append(try wordPatch(
                 id: "kernel.sep.\(id)",
                 offset: offset,
                 replacement: ARM64.nop,
                 summary: summary,
-                evidence: ["unique relocation-masked local failure-path sequence"],
+                evidence: ["unique relocation-masked local failure-path sequence", absenceEvidence],
                 image: image
             ))
         }
         return patches
+    }
+
+    /// Resolve a plan member unless `absent` records this build does not have it.
+    private func member(
+        _ primary: MaskedInstructionPattern,
+        then variants: [MaskedInstructionPattern] = [],
+        absent: [String],
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> UInt64? {
+        guard !absent.contains(primary.name) else { return nil }
+        return try uniqueMatch(primary, then: variants, in: image, layout: layout)
+    }
+
+    /// Refuse a recorded absence that the image contradicts.
+    ///
+    /// Two axes, because one is not enough. Axis (a) is the recorded 27 body
+    /// matching nowhere, which alone is exactly the check that fails open: a
+    /// body that drifted by one fixed word - a frame size is enough - matches no
+    /// reference shape while the method is still live. Axis (b) is the
+    /// operation's own handhold: the pre-index load form `_didTimeout` opens
+    /// with, the method name itself, and for the reseed gate the two strings the
+    /// arc logs. Either axis finding a hit is `invalidPatch` naming the family,
+    /// the method and the first offset.
+    ///
+    /// This proves the recorded shape is not present and the recorded handhold is
+    /// not present. It cannot prove a method that is renamed AND reshaped AND
+    /// re-stringed: that one is invisible to both axes.
+    func verifyAbsences(
+        _ absent: [String],
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws {
+        for name in absent {
+            guard let reference = KernelAKSResolver.referenceShape(of: name) else {
+                // Unreachable from the shipped list: it names only the two
+                // methods whose 27 bodies are still recorded in this file. Kept
+                // because the list is hand-written, and a name that no recorded
+                // absence covers must never silently shrink the plan.
+                throw PatchfinderError.invalidFixture(
+                    "no recorded reference shape to verify absent method \(name) for \(Self.name)"
+                )
+            }
+            if let hit = try reference.firstMatch(in: image, layout: layout) {
+                throw PatchfinderError.invalidPatch(
+                    id: Self.name,
+                    reason: "\(name) is recorded absent but its 27 shape matches at \(hit.hex)"
+                )
+            }
+            for handhold in KernelAKSResolver.absenceHandholds[name] ?? [] {
+                if let hit = try handhold.firstHit(in: image, layout: layout) {
+                    throw PatchfinderError.invalidPatch(
+                        id: Self.name,
+                        reason: "\(name) is recorded absent but \(handhold.note) occurs at \(hit.hex)"
+                    )
+                }
+            }
+        }
     }
 
     /// This function changed its stack frame between beta 2 and beta 4, so a
@@ -200,7 +283,7 @@ public struct KernelSEPResolver: Sendable {
 
 // MARK: - Relocation-masked semantic patterns
 
-private extension KernelAKSResolver {
+extension KernelAKSResolver {
     // Each value array below is a reference ARM64 instruction sequence. Branch
     // destinations and other build-dependent fields are cleared by the paired
     // mask array: a 1 bit must match, while a 0 bit is deliberately ignored.
@@ -392,6 +475,73 @@ private extension KernelAKSResolver {
 
     static func pattern(_ name: String, _ values: [UInt32], _ masks: [UInt32]) -> MaskedInstructionPattern {
         MaskedInstructionPattern(name: name, values: values, masks: masks)
+    }
+
+    // MARK: - Recorded absences
+
+    /// The 27 body recorded for a method this build does not implement.
+    ///
+    /// Returns nil for every other name, including the methods this resolver
+    /// still patches: only a method this file records as absent has a reference
+    /// shape, so an absent list that names a present method is a fixture error
+    /// rather than a silently dropped patch.
+    static func referenceShape(of name: String) -> MaskedInstructionPattern? {
+        [didTimeout, prngReseed].first { $0.name == name }
+    }
+
+    /// The independent second witness for each recorded absence.
+    static let absenceHandholds: [String: [SEPAbsenceHandhold]] = [
+        didTimeout.name: [
+            .word(0xB84DCD09, note: "the pre-index LDR W9,[X8,#0xdc]! the 27 body opens with"),
+            .string("_didTimeout", note: "the method name"),
+        ],
+        prngReseed.name: [
+            .string("failed to add entropy to kernel prng", note: "the reseed failure message"),
+            .string("re-seeded prng with %u bytes", note: "the reseed success message"),
+        ],
+    ]
+}
+
+/// A second, independent witness that a recorded-absent operation is gone from
+/// the build rather than merely re-spelled in the one shape the reference body
+/// records.
+///
+/// Absence is proven by zero hits on both axes; the limit is that a method which
+/// is renamed AND reshaped AND re-stringed leaves no witness on either.
+enum SEPAbsenceHandhold {
+    /// A complete instruction word, matched byte for byte anywhere in the image.
+    case word(UInt32, note: String)
+    /// A literal string that nothing references: no ADRP+ADD xref and no raw
+    /// pointer to its address, so the message path is unreachable from code.
+    case string(String, note: String)
+
+    var note: String {
+        switch self {
+        case let .word(_, note):
+            note
+        case let .string(text, note):
+            "\(note) \"\(text)\""
+        }
+    }
+
+    func firstHit(in image: BinaryImage, layout: MachOLayout) throws -> UInt64? {
+        switch self {
+        case let .word(word, _):
+            var bytes = word.littleEndian
+            return image.findAll(withUnsafeBytes(of: &bytes) { Data($0) }).first
+        case let .string(text, _):
+            for hit in image.findAll(utf8: text) {
+                guard let address = layout.virtualAddress(forFileOffset: hit) else { continue }
+                if let reference = try layout.adrpAddReferences(toFileOffset: hit).first {
+                    return reference.adrpOffset
+                }
+                var pointer = address.littleEndian
+                if let slot = image.findAll(withUnsafeBytes(of: &pointer) { Data($0) }).first {
+                    return slot
+                }
+            }
+            return nil
+        }
     }
 }
 

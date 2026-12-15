@@ -200,9 +200,7 @@ final class KernelSEPA12VariantTests: XCTestCase {
         let setPowerA: UInt64 = 0x4A00
         let notifyActive: UInt64 = 0x4A40
         let setPowerB: UInt64 = 0x4A80
-        let didTimeout: UInt64 = 0x4AC0
-        let prngReseed: UInt64 = 0x4B40
-        let pagingOffFunction: UInt64 = 0x4C00
+        let pagingOffFunction: UInt64 = 0x4B00
         let reseedMessageAddress: UInt64 = 0xC100
     }
 
@@ -218,8 +216,6 @@ final class KernelSEPA12VariantTests: XCTestCase {
         words.merge(place(SEPSyntheticShape.setPowerA, at: sites.setPowerA)) { current, _ in current }
         words.merge(place(SEPSyntheticShape.notifyActive, at: sites.notifyActive)) { current, _ in current }
         words.merge(place(SEPSyntheticShape.setPowerB, at: sites.setPowerB)) { current, _ in current }
-        words.merge(place(SEPSyntheticShape.didTimeout, at: sites.didTimeout)) { current, _ in current }
-        words.merge(place(SEPSyntheticShape.prngReseed, at: sites.prngReseed)) { current, _ in current }
 
         // The paging-off handler: PACIBSP, then ADRP+ADD to its diagnostic
         // literal, which is the only anchor that is not a bare word pattern.
@@ -302,20 +298,17 @@ final class KernelSEPA12VariantTests: XCTestCase {
 
     // MARK: - SEP silence plan, driven end to end
 
-    func testSEPSilencePlanEmitsTenRecordsAndNopsTheMaskedCBZ() throws {
+    func testSEPSilencePlanEmitsSevenRecordsAndNopsTheMaskedCBZ() throws {
         let records = try KernelSEPSilenceResolver().resolve(in: fullImage())
 
         XCTAssertEqual(records.map(\.id), [
             "kernel.sep.panic-check.result",
             "kernel.sep.panic-check.return",
-            "kernel.sep.did-timeout.result",
-            "kernel.sep.did-timeout.return",
             "kernel.sep.power-notification.result",
             "kernel.sep.power-notification.return",
             "kernel.sep.set-power-a",
             "kernel.sep.notify-active",
             "kernel.sep.set-power-b",
-            "kernel.sep.prng-reseed",
         ])
 
         // Both NOPs bind to the resolved gate word, and that word really is the
@@ -327,14 +320,95 @@ final class KernelSEPA12VariantTests: XCTestCase {
             XCTAssertEqual(record.originalWord! & 0xFF00_001F, 0xB400_0000, id)
             XCTAssertEqual(record.replacementWord, ARM64.nop, id)
         }
-        XCTAssertEqual(records[6].originalWord, 0xB400_19C0)
-        XCTAssertEqual(records[7].originalWord, 0xB400_1320)
+        XCTAssertEqual(records[4].originalWord, 0xB400_19C0)
+        XCTAssertEqual(records[5].originalWord, 0xB400_1320)
+
+        // An absent method contributes no record and is named in the stream.
+        XCTAssertFalse(records.contains { $0.id.contains("did-timeout") || $0.id.contains("prng-reseed") })
+        XCTAssertTrue(records.allSatisfy { $0.evidence.contains { $0.contains("absent on this build") } })
     }
 
-    func testSEPPlanEmitsThirtyTwoRecords() throws {
+    func testSEPPlanEmitsTwentyNineRecords() throws {
         let records = try resolveSEPRecords()
-        XCTAssertEqual(records.count, 32)
+        XCTAssertEqual(records.count, 29)
         XCTAssertEqual(records.filter { $0.id.contains("external-method.selector7") }.count, 20)
+    }
+
+    // MARK: - Recorded absences
+
+    private func assertInvalidPatch(_ image: BinaryImage, contains fragment: String) {
+        XCTAssertThrowsError(try KernelSEPSilenceResolver().resolve(in: image)) { error in
+            guard case let .invalidPatch(id, reason) = error as? PatchfinderError else {
+                return XCTFail("expected invalidPatch, got \(error)")
+            }
+            XCTAssertEqual(id, KernelSEPSilenceResolver.name)
+            XCTAssertTrue(reason.contains(fragment), reason)
+            XCTAssertTrue(reason.contains("AppleSEPManager"), reason)
+        }
+    }
+
+    /// Axis (a): the recorded 27 body is present, so the absence claim is false
+    /// even though the plan would have skipped the method.
+    func testRecordedAbsenceIsRefusedWhenThe27ShapeIsPresent() {
+        assertInvalidPatch(
+            fullImage(extraWords: place(SEPSyntheticShape.didTimeout, at: 0x4C00)),
+            contains: "_didTimeout"
+        )
+    }
+
+    /// Axis (b): the shape is gone but `_didTimeout`'s own handhold - the
+    /// pre-index load form it opens with - is not.
+    func testRecordedAbsenceIsRefusedWhenTheHandholdWordIsPresent() {
+        assertInvalidPatch(
+            fullImage(extraWords: [0x4C00: 0xB84D_CD09]),
+            contains: "LDR W9,[X8,#0xdc]!"
+        )
+    }
+
+    /// Axis (b): the reseed reference body is gone but a reseed message is
+    /// reachable from code, so the operation is still live in some spelling.
+    func testRecordedAbsenceIsRefusedWhenAReseedMessageIsReferenced() {
+        let sites = Sites()
+        var words: [UInt64: UInt32] = [0x4C00: 0xD503_237F]
+        words[0x4C04] = ARM64.encodeADRP(
+            register: 23,
+            instructionOffset: virtualAddress(0x4C04),
+            target: virtualAddress(0xC100)
+        )!
+        words[0x4C08] = ARM64.encodeAddImmediate(destination: 23, source: 23, immediate: 0x100)!
+        assertInvalidPatch(
+            fullImage(sites: sites, strings: [0xC100: SEPSyntheticShape.reseedFailure], extraWords: words),
+            contains: "failed to add entropy to kernel prng"
+        )
+    }
+
+    /// The same messages with nothing pointing at them are not a handhold: the
+    /// real xnu-11417 image carries both strings and must still resolve.
+    func testUnreferencedReseedMessagesAreNotAHandhold() throws {
+        let records = try KernelSEPSilenceResolver().resolve(
+            in: fullImage(strings: [0xC100: SEPSyntheticShape.reseedFailure, 0xC140: SEPSyntheticShape.reseedSuccess])
+        )
+        XCTAssertEqual(records.count, 7)
+    }
+
+    /// An absent list that names a method this resolver still patches must never
+    /// silently drop that patch: it has no recorded absence body, so it is a
+    /// fixture error, not an absence.
+    func testAbsentListNamingAPresentMethodIsAFixtureError() throws {
+        let image = fullImage()
+        let layout = try MachOLayout(image: image)
+        XCTAssertThrowsError(
+            try KernelSEPSilenceResolver().verifyAbsences(
+                ["sepPanicCheck", "AppleSEPManager::_didTimeout"],
+                in: image,
+                layout: layout
+            )
+        ) { error in
+            guard case let .invalidFixture(message) = error as? PatchfinderError else {
+                return XCTFail("expected invalidFixture, got \(error)")
+            }
+            XCTAssertTrue(message.contains("sepPanicCheck"), message)
+        }
     }
 
     // MARK: - The primary/variant gate
