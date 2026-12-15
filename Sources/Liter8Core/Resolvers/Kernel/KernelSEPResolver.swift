@@ -93,16 +93,23 @@ public struct KernelAKSResolver: Sendable {
 /// still panic and leave a useful crash report.
 ///
 /// Two of the 27 operations this plan was derived from are absent from
-/// xnu-11417 - see `absent` - so this build emits seven records, not ten.
+/// xnu-11417 - see `absent` - so that build emits seven records, not ten. The
+/// absence is derived from the image being resolved, so a build that still has
+/// the operation emits the ten-record plan it always did.
 public struct KernelSEPSilenceResolver: Sendable {
     public static let name = "kernel-sep-silence"
 
-    /// Methods this build does not contain at all, by recorded pattern name.
+    /// Methods measured absent from xnu-11417, by recorded pattern name.
     ///
-    /// A name here is a measured property of xnu-11417, not a hole in the plan:
-    /// `verifyAbsences` refuses the claim unless two independent axes agree, so
-    /// an absence can never be asserted into a silently smaller patch plan. The
-    /// skipped members contribute no record, and every emitted record names the
+    /// This is the list the resolver *checks*, not the list it skips: a name is
+    /// treated as absent for one image only when both independent axes are
+    /// empty on that image - the recorded 27 body matches nowhere and the
+    /// operation's own handhold matches nowhere. On any build where the shape is
+    /// present the member resolves and patches exactly as the 27 plan patched
+    /// it, so the reference build cannot regress, and an absence is a property
+    /// of the image rather than of this resolver. A handhold with no shape is
+    /// still `invalidPatch`, the renamed-but-still-here refusal. The skipped
+    /// members contribute no record, and every emitted record names the
     /// absences so a reader of the patch stream can see why the count is 7.
     ///
     /// Do not read this as "a shape that did not match". Forcing
@@ -118,9 +125,9 @@ public struct KernelSEPSilenceResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        try verifyAbsences(Self.absent, in: image, layout: layout)
+        let derived = try deriveAbsences(Self.absent, in: image, layout: layout)
 
-        let absent = Self.absent
+        let absent = derived.absent
         let panicCheck = try member(KernelAKSResolver.sepPanicCheck, absent: absent, in: image, layout: layout)
         let powerNotification = try powerChangeNotification(in: image, layout: layout)
         let setPowerA = try member(
@@ -138,20 +145,28 @@ public struct KernelSEPSilenceResolver: Sendable {
             layout: layout
         )
         let setPowerB = try member(KernelAKSResolver.setPowerB, absent: absent, in: image, layout: layout)
-        let absenceEvidence = "absent on this build, so not patched: \(absent.joined(separator: ", "))"
+        let absenceEvidence = absent.isEmpty
+            ? []
+            : ["absent on this build, so not patched: \(absent.joined(separator: ", "))"]
 
         var patches: [PatchRecord] = []
-        let entryMembers: [(String, UInt64?, String)] = [
+        var entryMembers: [(String, UInt64?, String)] = [
             ("panic-check", panicCheck, "Return success from sepPanicCheck"),
-            ("power-notification", powerNotification, "Return success from the paging-off notification handler"),
         ]
+        // The 27 plan patched `_didTimeout` between the other two entries. A
+        // build that still has it gets the same two-record stub, in the same
+        // place; a build without it emits nothing here and says so in evidence.
+        if let didTimeout = derived.present[KernelAKSResolver.didTimeout.name] {
+            entryMembers.append(("did-timeout", didTimeout, "Report that the SEP command did not time out"))
+        }
+        entryMembers.append(("power-notification", powerNotification, "Return success from the paging-off notification handler"))
         for case let (id, start?, summary) in entryMembers {
             patches.append(try wordPatch(
                 id: "kernel.sep.\(id).result",
                 offset: start,
                 replacement: ARM64.movX0Zero,
                 summary: summary,
-                evidence: ["semantic SEP function entry resolved without a target offset", absenceEvidence],
+                evidence: ["semantic SEP function entry resolved without a target offset"] + absenceEvidence,
                 image: image
             ))
             patches.append(try wordPatch(
@@ -159,22 +174,25 @@ public struct KernelSEPSilenceResolver: Sendable {
                 offset: start + 4,
                 replacement: ARM64.ret,
                 summary: "Return the forced SEP result",
-                evidence: ["paired entry-point stub", absenceEvidence],
+                evidence: ["paired entry-point stub"] + absenceEvidence,
                 image: image
             ))
         }
-        let nopMembers: [(String, UInt64?, String)] = [
+        var nopMembers: [(String, UInt64?, String)] = [
             ("set-power-a", setPowerA, "Do not enter the first setPowerState SEP failure path"),
             ("notify-active", notifyActive, "Do not enter the notifyOSActiveGated SEP failure path"),
             ("set-power-b", setPowerB, "Do not enter the second setPowerState SEP failure path"),
         ]
+        if let prngReseed = derived.present[KernelAKSResolver.prngReseed.name] {
+            nopMembers.append(("prng-reseed", prngReseed, "Do not enter the PRNG reseed failure path"))
+        }
         for case let (id, offset?, summary) in nopMembers {
             patches.append(try wordPatch(
                 id: "kernel.sep.\(id)",
                 offset: offset,
                 replacement: ARM64.nop,
                 summary: summary,
-                evidence: ["unique relocation-masked local failure-path sequence", absenceEvidence],
+                evidence: ["unique relocation-masked local failure-path sequence"] + absenceEvidence,
                 image: image
             ))
         }
@@ -193,40 +211,52 @@ public struct KernelSEPSilenceResolver: Sendable {
         return try uniqueMatch(primary, then: variants, in: image, layout: layout)
     }
 
-    /// Refuse a recorded absence that the image contradicts.
+    /// Derive which recorded absences this image actually has.
     ///
-    /// Two axes, because one is not enough. Axis (a) is the recorded 27 body
-    /// matching nowhere, which alone is exactly the check that fails open: a
-    /// body that drifted by one fixed word - a frame size is enough - matches no
-    /// reference shape while the method is still live. Axis (b) is the
-    /// operation's own handhold: the pre-index load form `_didTimeout` opens
-    /// with, the method name itself, and for the reseed gate the two strings the
-    /// arc logs. Either axis finding a hit is `invalidPatch` naming the family,
-    /// the method and the first offset.
+    /// Two axes, because one is not enough. Axis (a) is the recorded 27 body,
+    /// which alone is exactly the check that fails open: a body that drifted by
+    /// one fixed word - a frame size is enough - matches no reference shape while
+    /// the method is still live. Axis (b) is the operation's own handhold: the
+    /// pre-index load form `_didTimeout` opens with, the method name itself, and
+    /// for the reseed gate the two strings the arc logs.
+    ///
+    /// A shape hit means this build still implements the method, so the member is
+    /// returned as present with its recorded offset and is patched exactly as the
+    /// 27 plan patched it. A duplicated body stays `ambiguousCandidate`: two hits
+    /// are never a licence to patch the first one. Otherwise a handhold hit is
+    /// `invalidPatch` naming the family, the method and the first offset: the
+    /// operation was renamed or re-spelled, not removed. Only both axes empty is
+    /// an absence.
     ///
     /// This proves the recorded shape is not present and the recorded handhold is
     /// not present. It cannot prove a method that is renamed AND reshaped AND
     /// re-stringed: that one is invisible to both axes.
-    func verifyAbsences(
-        _ absent: [String],
+    func deriveAbsences(
+        _ recorded: [String],
         in image: BinaryImage,
         layout: MachOLayout
-    ) throws {
-        for name in absent {
+    ) throws -> (absent: [String], present: [String: UInt64]) {
+        var absent: [String] = []
+        var present: [String: UInt64] = [:]
+        for name in recorded {
             guard let reference = KernelAKSResolver.referenceShape(of: name) else {
                 // Unreachable from the shipped list: it names only the two
                 // methods whose 27 bodies are still recorded in this file. Kept
                 // because the list is hand-written, and a name that no recorded
                 // absence covers must never silently shrink the plan.
                 throw PatchfinderError.invalidFixture(
-                    "no recorded reference shape to verify absent method \(name) for \(Self.name)"
+                    "no recorded reference shape to derive absence of method \(name) for \(Self.name)"
                 )
             }
-            if let hit = try reference.firstMatch(in: image, layout: layout) {
-                throw PatchfinderError.invalidPatch(
-                    id: Self.name,
-                    reason: "\(name) is recorded absent but its 27 shape matches at \(hit.hex)"
-                )
+            let shape: UInt64?
+            do {
+                shape = try reference.uniqueMatch(in: image, layout: layout)
+            } catch PatchfinderError.noCandidate {
+                shape = nil
+            }
+            if let hit = shape {
+                present[name] = hit
+                continue
             }
             for handhold in KernelAKSResolver.absenceHandholds[name] ?? [] {
                 if let hit = try handhold.firstHit(in: image, layout: layout) {
@@ -236,7 +266,9 @@ public struct KernelSEPSilenceResolver: Sendable {
                     )
                 }
             }
+            absent.append(name)
         }
+        return (absent, present)
     }
 
     /// This function changed its stack frame between beta 2 and beta 4, so a
@@ -270,7 +302,8 @@ public struct KernelSEPSilenceResolver: Sendable {
     }
 }
 
-/// Complete 32-record normal-boot SEP plan.
+/// Complete normal-boot SEP plan: 32 records on xnu-27, 29 on xnu-11417,
+/// whichever the image itself supports.
 public struct KernelSEPResolver: Sendable {
     public static let name = "kernel-sep"
     public init() {}

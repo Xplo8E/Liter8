@@ -286,6 +286,11 @@ public struct KernelValeriaResolver: Sendable {
         }
 
         candidates.sort { $0.words == $1.words ? $0.offset < $1.offset : $0.words < $1.words }
+        // Only the first `shimWords` of the winning run is reserved below, which
+        // is fine while this resolver is its only consumer.
+        // shortcut: one consumer; a second padding-cave family must reserve the
+        // whole run or salt the tie-break with its name - GuardedPatchApplier's
+        // overlap preflight is the backstop.
         for candidate in candidates {
             let reserved = candidate.offset..<(candidate.offset + shimWords * 4)
             if try isUnreferenced(reserved, in: image, layout: layout) { return candidate.offset }

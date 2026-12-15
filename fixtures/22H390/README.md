@@ -155,6 +155,14 @@ encoder, fails even though no patch ID moved.
   `vm-map-protect`, `current_thread_ro` for `sandbox`) have no fixture: they
   fail before producing records. They are off the `boot-jit` path. A skip in
   `survey` is a composition decision, not evidence about the binary.
+  Concretely, `boot-jit` on this build is `boot-public` plus one record,
+  `kernel.exception-port.behavior-enforcement` (130 vs 129). It does **not**
+  carry a code-signing relaxation: no 11417 variant registers
+  `kernel-codesign-invalid`, so there is no `ppl-allow-invalid`,
+  `vm-fault-cs-bypass` or `vm-map-protect` record. Runtime patching of a signed
+  page is expected to kill that process with `CODESIGNING / Invalid page`; the
+  pinned 130 records are a plan, not evidence otherwise.
+  `docs/runs/IPHONE11_6_22H390_RUNBOOK.md` lists this as unverified on hardware.
 - `kernel-tfp0` / `boot-tfp0`: `boot-tfp0` refuses this profile with
   `signature variant unregistered`, and the profile does not opt in.
 - Nothing in this directory is device evidence. No d331 hardware run exists yet
