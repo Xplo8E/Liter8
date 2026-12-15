@@ -46,6 +46,16 @@ enum ARM64 {
         return 0x9100_0000 | (immediate << 10) | (source << 5) | destination
     }
 
+    /// Encode `LDR Wt,[Xn,#imm12]` (unsigned offset, scaled by the 4-byte
+    /// access width).
+    static func encodeLoadWordUnsigned(destination: UInt32, base: UInt32, byteOffset: UInt32) -> UInt32? {
+        guard destination < 32, base < 32, byteOffset % 4 == 0, byteOffset / 4 < 0x1000 else {
+            return nil
+        }
+        // 0xB9400000 is LDR Wt,[Xn,#imm12]; imm12 counts 4-byte words.
+        return 0xB940_0000 | ((byteOffset / 4) << 10) | (base << 5) | destination
+    }
+
     /// Retarget a CBZ/CBNZ while preserving its width, sense and tested
     /// register. Useful when the existing branch has exactly the right
     /// predicate but the desired outcome is a different local basic block.
