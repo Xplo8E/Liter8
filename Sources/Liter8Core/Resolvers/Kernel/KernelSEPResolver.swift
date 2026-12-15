@@ -12,8 +12,18 @@ public struct KernelAKSResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let startCall = try Self.aksStartCall.uniqueMatch(in: image, layout: layout)
-        let externalMethod = try Self.externalMethod.uniqueMatch(in: image, layout: layout)
+        let startCall = try uniqueMatch(
+            Self.aksStartCall,
+            then: [Self.aksStartCallA12],
+            in: image,
+            layout: layout
+        )
+        let externalMethod = try uniqueMatch(
+            Self.externalMethod,
+            then: [Self.externalMethodA12],
+            in: image,
+            layout: layout
+        )
         let logCall = try Self.externalMethodLog.uniqueMatch(in: image, layout: layout)
 
         var patches: [PatchRecord] = [
@@ -78,35 +88,70 @@ public struct KernelAKSResolver: Sendable {
     }
 }
 
-/// Ten additional SEP failure-silencing records used by the normal-boot plan.
+/// The SEP failure-silencing records used by the normal-boot plan.
 /// Diagnostic kernels intentionally omit these so an unhandled SEP failure can
 /// still panic and leave a useful crash report.
+///
+/// Two of the 27 operations this plan was derived from are absent from
+/// xnu-11417 - see `absent` - so this build emits seven records, not ten.
 public struct KernelSEPSilenceResolver: Sendable {
     public static let name = "kernel-sep-silence"
+
+    /// Methods this build does not contain at all, by recorded pattern name.
+    ///
+    /// A name here is a measured property of xnu-11417, not a hole in the plan:
+    /// `verifyAbsences` refuses the claim unless two independent axes agree, so
+    /// an absence can never be asserted into a silently smaller patch plan. The
+    /// skipped members contribute no record, and every emitted record names the
+    /// absences so a reader of the patch stream can see why the count is 7.
+    ///
+    /// Do not read this as "a shape that did not match". Forcing
+    /// `_waitOSActiveGated` to return success would make every SEP waiter stop
+    /// waiting, and inventing a reseed loop would patch an operation that is
+    /// not here; both are plan changes, not derivations.
+    static let absent: [String] = [
+        KernelAKSResolver.didTimeout.name,
+        KernelAKSResolver.prngReseed.name,
+    ]
+
     public init() {}
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let panicCheck = try KernelAKSResolver.sepPanicCheck.uniqueMatch(in: image, layout: layout)
-        let didTimeout = try KernelAKSResolver.didTimeout.uniqueMatch(in: image, layout: layout)
+        try verifyAbsences(Self.absent, in: image, layout: layout)
+
+        let absent = Self.absent
+        let panicCheck = try member(KernelAKSResolver.sepPanicCheck, absent: absent, in: image, layout: layout)
         let powerNotification = try powerChangeNotification(in: image, layout: layout)
-        let setPowerA = try KernelAKSResolver.setPowerA.uniqueMatch(in: image, layout: layout)
-        let notifyActive = try KernelAKSResolver.notifyActive.uniqueMatch(in: image, layout: layout)
-        let setPowerB = try KernelAKSResolver.setPowerB.uniqueMatch(in: image, layout: layout)
-        let reseed = try KernelAKSResolver.prngReseed.uniqueMatch(in: image, layout: layout)
+        let setPowerA = try member(
+            KernelAKSResolver.setPowerA,
+            then: [KernelAKSResolver.setPowerA12],
+            absent: absent,
+            in: image,
+            layout: layout
+        )
+        let notifyActive = try member(
+            KernelAKSResolver.notifyActive,
+            then: [KernelAKSResolver.notifyActiveA12],
+            absent: absent,
+            in: image,
+            layout: layout
+        )
+        let setPowerB = try member(KernelAKSResolver.setPowerB, absent: absent, in: image, layout: layout)
+        let absenceEvidence = "absent on this build, so not patched: \(absent.joined(separator: ", "))"
 
         var patches: [PatchRecord] = []
-        for (id, start, summary) in [
+        let entryMembers: [(String, UInt64?, String)] = [
             ("panic-check", panicCheck, "Return success from sepPanicCheck"),
-            ("did-timeout", didTimeout, "Report that the SEP command did not time out"),
             ("power-notification", powerNotification, "Return success from the paging-off notification handler"),
-        ] {
+        ]
+        for case let (id, start?, summary) in entryMembers {
             patches.append(try wordPatch(
                 id: "kernel.sep.\(id).result",
                 offset: start,
                 replacement: ARM64.movX0Zero,
                 summary: summary,
-                evidence: ["semantic SEP function entry resolved without a target offset"],
+                evidence: ["semantic SEP function entry resolved without a target offset", absenceEvidence],
                 image: image
             ))
             patches.append(try wordPatch(
@@ -114,26 +159,84 @@ public struct KernelSEPSilenceResolver: Sendable {
                 offset: start + 4,
                 replacement: ARM64.ret,
                 summary: "Return the forced SEP result",
-                evidence: ["paired entry-point stub"],
+                evidence: ["paired entry-point stub", absenceEvidence],
                 image: image
             ))
         }
-        for (id, offset, summary) in [
+        let nopMembers: [(String, UInt64?, String)] = [
             ("set-power-a", setPowerA, "Do not enter the first setPowerState SEP failure path"),
             ("notify-active", notifyActive, "Do not enter the notifyOSActiveGated SEP failure path"),
             ("set-power-b", setPowerB, "Do not enter the second setPowerState SEP failure path"),
-            ("prng-reseed", reseed, "Do not enter the PRNG reseed failure path"),
-        ] {
+        ]
+        for case let (id, offset?, summary) in nopMembers {
             patches.append(try wordPatch(
                 id: "kernel.sep.\(id)",
                 offset: offset,
                 replacement: ARM64.nop,
                 summary: summary,
-                evidence: ["unique relocation-masked local failure-path sequence"],
+                evidence: ["unique relocation-masked local failure-path sequence", absenceEvidence],
                 image: image
             ))
         }
         return patches
+    }
+
+    /// Resolve a plan member unless `absent` records this build does not have it.
+    private func member(
+        _ primary: MaskedInstructionPattern,
+        then variants: [MaskedInstructionPattern] = [],
+        absent: [String],
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> UInt64? {
+        guard !absent.contains(primary.name) else { return nil }
+        return try uniqueMatch(primary, then: variants, in: image, layout: layout)
+    }
+
+    /// Refuse a recorded absence that the image contradicts.
+    ///
+    /// Two axes, because one is not enough. Axis (a) is the recorded 27 body
+    /// matching nowhere, which alone is exactly the check that fails open: a
+    /// body that drifted by one fixed word - a frame size is enough - matches no
+    /// reference shape while the method is still live. Axis (b) is the
+    /// operation's own handhold: the pre-index load form `_didTimeout` opens
+    /// with, the method name itself, and for the reseed gate the two strings the
+    /// arc logs. Either axis finding a hit is `invalidPatch` naming the family,
+    /// the method and the first offset.
+    ///
+    /// This proves the recorded shape is not present and the recorded handhold is
+    /// not present. It cannot prove a method that is renamed AND reshaped AND
+    /// re-stringed: that one is invisible to both axes.
+    func verifyAbsences(
+        _ absent: [String],
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws {
+        for name in absent {
+            guard let reference = KernelAKSResolver.referenceShape(of: name) else {
+                // Unreachable from the shipped list: it names only the two
+                // methods whose 27 bodies are still recorded in this file. Kept
+                // because the list is hand-written, and a name that no recorded
+                // absence covers must never silently shrink the plan.
+                throw PatchfinderError.invalidFixture(
+                    "no recorded reference shape to verify absent method \(name) for \(Self.name)"
+                )
+            }
+            if let hit = try reference.firstMatch(in: image, layout: layout) {
+                throw PatchfinderError.invalidPatch(
+                    id: Self.name,
+                    reason: "\(name) is recorded absent but its 27 shape matches at \(hit.hex)"
+                )
+            }
+            for handhold in KernelAKSResolver.absenceHandholds[name] ?? [] {
+                if let hit = try handhold.firstHit(in: image, layout: layout) {
+                    throw PatchfinderError.invalidPatch(
+                        id: Self.name,
+                        reason: "\(name) is recorded absent but \(handhold.note) occurs at \(hit.hex)"
+                    )
+                }
+            }
+        }
     }
 
     /// This function changed its stack frame between beta 2 and beta 4, so a
@@ -261,8 +364,222 @@ private extension KernelAKSResolver {
         [0xFF00001F, 0xFFFFFFFF, 0xFC000000, 0xFFFFFFFF, 0xFFFFFFFF, 0xFC000000, 0xFFF8001F, 0xFFFFFFFF]
     )
 
+    // MARK: - xnu-11417 / A12 (iOS 18.7.12, 22H390) shapes
+    //
+    // Measured on kernelcache.release.iPhone11,2_4_6, SHA-256
+    // 181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782.
+    // Each primary shape above has zero hits on that image; these variants are
+    // tried only after the primary reports no candidate at all.
+
+    // Unchanged from the 27 shape except for the stack frame: 11417 allocates
+    // 0x190 and saves from 0x130, where the 27 build allocates 0x1a0 and saves
+    // from 0x140. The three argument moves are identical.
+    //
+    // The selector-7 shim is unaffected by that drift: it overwrites the whole
+    // prologue from +4, allocates no frame of its own, and every exit is a
+    // RETAB taken against the entry stack pointer, so the recorded 0x1a0 frame
+    // is never allocated nor unwound. Entry +0 stays PACIBSP.
+    static let externalMethodA12 = pattern(
+        "AKSUserClient::externalMethod (xnu-11417 / A12)",
+        [
+            0xD503_237F, // PACIBSP - preserved entry, the shim starts at +4
+            0xD106_43FF, // SUB SP,SP,#0x190 - 27 uses #0x1a0
+            0xA913_6FFC, // STP X28,X27,[SP,#0x130] - 27 uses #0x140
+            0xA914_67FA, // STP X26,X25,[SP,#0x140] - 27 uses #0x150
+            0xA915_5FF8, // STP X24,X23,[SP,#0x150] - 27 uses #0x160
+            0xA916_57F6, // STP X22,X21,[SP,#0x160] - 27 uses #0x170
+            0xA917_4FF4, // STP X20,X19,[SP,#0x170] - 27 uses #0x180
+            0xA918_7BFD, // STP X29,X30,[SP,#0x180] - 27 uses #0x190
+            0x9106_03FD, // ADD X29,SP,#0x180 - 27 uses #0x190
+            0xAA02_03F5, // MOV X21,X2 - arguments pointer
+            0xAA01_03F4, // MOV X20,X1 - selector
+            0xAA00_03F6, // MOV X22,X0 - self
+        ],
+        Array(repeating: 0xFFFF_FFFF, count: 12)
+    )
+
+    // The first setPowerState gate. 11417 writes the state test as
+    // CMP W8,#1; B.NE instead of the 27 build's TBZ W8,#0 (equivalent for a
+    // 0/1 flag), and the two object fields moved 0xcc -> 0xc8 and
+    // 0xa5a -> 0xa52, so the recorded 8-word shape cannot match.
+    static let setPowerA12 = pattern(
+        "AppleSEPManager::_setPowerState first failure gate (xnu-11417 / A12)",
+        [
+            0xB400_0000, // CBZ X0,<failure> - the word this plan NOPs
+            0x3943_2268, // LDRB W8,[X19,#0xc8] - 27 reads #0xcc
+            0x7100_051F, // CMP W8,#1 - 27 uses TBZ W8,#0
+            0x5400_0001, // B.NE <past the two calls> - displacement relinked
+            0xAA13_03E0, // MOV X0,X19 - self
+            0x5287_5301, // MOV W1,#15000 - 15 s SEP timeout
+            0x9400_0000, // BL <wait for SEP> - relinked
+            0x9400_0000, // BL <second step> - relinked
+            0x3969_4A68, // LDRB W8,[X19,#0xa52] - 27 reads #0xa5a
+        ],
+        [
+            0xFF00_001F, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFF00_001F,
+            0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000, 0xFC00_0000, 0xFFFF_FFFF,
+        ]
+    )
+
+    // The notifyOSActive gate. The 11417 site keeps the same five-word
+    // "wait 15000, then confirm" core but tests a byte flag bit instead of
+    // comparing a word field against 2: LDRB W8,[X20,#0x210]; TBNZ W8,#0.
+    static let notifyActiveA12 = pattern(
+        "AppleSEPManager::_notifyOSActiveGated failure gate (xnu-11417 / A12)",
+        [
+            0xB400_0000, // CBZ X0,<failure> - the word this plan NOPs
+            0xAA14_03E0, // MOV X0,X20 - self
+            0x5287_5301, // MOV W1,#15000 - 15 s SEP timeout
+            0x9400_0000, // BL <wait for SEP> - relinked
+            0x9400_0000, // BL <second step> - relinked
+            0x3948_4288, // LDRB W8,[X20,#0x210] - 27 reads W8 at #0xc8
+            0x3700_0008, // TBNZ W8,#0,<armed> - 27 uses CMP W8,#2; B.NE
+        ],
+        [
+            0xFF00_001F, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000,
+            0xFC00_0000, 0xFFFF_FFFF, 0xFFF8_001F,
+        ]
+    )
+
+    // The SEP call inside AKSUserClient::start. Located on 11417 through the
+    // class's own vtable, not by proximity: AppleKeyStoreUserClient is the AKS
+    // user client (its metaclass is constructed with the name
+    // "AppleKeyStoreUserClient", classSize 0x118, and its allocator installs the
+    // same vtable this pattern's containing function is a slot of).
+    //
+    //   name     "AppleKeyStoreUserClient" at file 0x547bf3 (corrected in
+    //            Round 4: cited as 0x754bf3, which holds no such string)
+    //   ctor     0x235fd00..0x235fd38: ADRP+ADD+ADD -> 0xc57858, MOV W3,#0x118,
+    //            PACDA, STR X16,[X0] (corrected in Round 4: cited as
+    //            0x235fc60..0x235fd3c, whose thunk at 0x235fc80 resolves
+    //            "AppleKeyStoreCommand" with W3 = 0x28 - a different class)
+    //   vtable   0xfffffff007c5b858 (file 0xc57858)
+    //   slot 86  0xfffffff0093593c4  start
+    //   slot 168 0xfffffff009363984  externalMethod
+    //
+    // The block below is slot 86's endpoint-open path at 0xfffffff00935962c
+    // (file 0x235562c). The 27 shape's words are reproduced verbatim except for
+    // two measured changes: the flag bit moved 4 -> 3, and the register
+    // allocation of the authenticated call moved X8/X16 -> X9/X17.
+    static let aksStartCallA12 = pattern(
+        "AKSUserClient::start SEP call (xnu-11417 / A12)",
+        [
+            0xD73F_0931, // BLRAA X9,X17 - authenticated indirect call; 27 uses X8,X16
+            0x7941_E268, // LDRH W8,[X19,#0xf0] - 16-bit capability flags of this client
+            0x3718_0008, // TBNZ W8,#3,<target> - 27 tests bit 4 (0x37200008); imm14 relinked
+            0xF940_6E60, // LDR X0,[X19,#0xd8] - the SEP endpoint this function stored at +0xd8
+            0xB400_0000, // CBZ X0,<target> - no endpoint, nothing to open
+            0x9400_0000, // BL <target> - the SEP-dependent call this plan NOPs
+            0x7941_E268, // LDRH W8,[X19,#0xf0] - reload the flags after the call
+            0x321D_0109, // ORR W9,W8,#8 - 27 sets bit 4 (0x321c0109); bit 3 here
+        ],
+        [
+            0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFF8_001F, 0xFFFF_FFFF,
+            0xFF00_001F, 0xFC00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF,
+        ]
+    )
+
     static func pattern(_ name: String, _ values: [UInt32], _ masks: [UInt32]) -> MaskedInstructionPattern {
         MaskedInstructionPattern(name: name, values: values, masks: masks)
+    }
+
+    // MARK: - Recorded absences
+
+    /// The 27 body recorded for a method this build does not implement.
+    ///
+    /// Returns nil for every other name, including the methods this resolver
+    /// still patches: only a method this file records as absent has a reference
+    /// shape, so an absent list that names a present method is a fixture error
+    /// rather than a silently dropped patch.
+    static func referenceShape(of name: String) -> MaskedInstructionPattern? {
+        [didTimeout, prngReseed].first { $0.name == name }
+    }
+
+    /// The independent second witness for each recorded absence.
+    static let absenceHandholds: [String: [SEPAbsenceHandhold]] = [
+        didTimeout.name: [
+            .word(0xB84DCD09, note: "the pre-index LDR W9,[X8,#0xdc]! the 27 body opens with"),
+            .string("_didTimeout", note: "the method name"),
+        ],
+        prngReseed.name: [
+            .string("failed to add entropy to kernel prng", note: "the reseed failure message"),
+            .string("re-seeded prng with %u bytes", note: "the reseed success message"),
+        ],
+    ]
+}
+
+/// A second, independent witness that a recorded-absent operation is gone from
+/// the build rather than merely re-spelled in the one shape the reference body
+/// records.
+///
+/// Absence is proven by zero hits on both axes; the limit is that a method which
+/// is renamed AND reshaped AND re-stringed leaves no witness on either.
+enum SEPAbsenceHandhold {
+    /// A complete instruction word, matched byte for byte anywhere in the image.
+    case word(UInt32, note: String)
+    /// A literal string that nothing references: no ADRP+ADD xref and no raw
+    /// pointer to its address, so the message path is unreachable from code.
+    case string(String, note: String)
+
+    var note: String {
+        switch self {
+        case let .word(_, note):
+            note
+        case let .string(text, note):
+            "\(note) \"\(text)\""
+        }
+    }
+
+    func firstHit(in image: BinaryImage, layout: MachOLayout) throws -> UInt64? {
+        switch self {
+        case let .word(word, _):
+            var bytes = word.littleEndian
+            return image.findAll(withUnsafeBytes(of: &bytes) { Data($0) }).first
+        case let .string(text, _):
+            for hit in image.findAll(utf8: text) {
+                guard let address = layout.virtualAddress(forFileOffset: hit) else { continue }
+                if let reference = try layout.adrpAddReferences(toFileOffset: hit).first {
+                    return reference.adrpOffset
+                }
+                var pointer = address.littleEndian
+                if let slot = image.findAll(withUnsafeBytes(of: &pointer) { Data($0) }).first {
+                    return slot
+                }
+            }
+            return nil
+        }
+    }
+}
+
+/// Tries the iOS 27 shape first and accepts a measured xnu-11417 shape only
+/// when the primary has no candidate anywhere in the image.
+///
+/// An ambiguous primary stays an error: a second match is never a licence to
+/// narrow the search or to prefer a neighbouring variant. Only the zero-hit
+/// case falls through, which is the case the variant exists for.
+///
+/// Internal rather than private so the gate itself is covered: the rule above
+/// is otherwise only proven by inspection, because a resolver that aborts on
+/// its first anchor can never exercise it end to end.
+func uniqueMatch(
+    _ primary: MaskedInstructionPattern,
+    then variants: [MaskedInstructionPattern],
+    in image: BinaryImage,
+    layout: MachOLayout
+) throws -> UInt64 {
+    do {
+        return try primary.uniqueMatch(in: image, layout: layout)
+    } catch PatchfinderError.noCandidate {
+        for variant in variants {
+            do {
+                return try variant.uniqueMatch(in: image, layout: layout)
+            } catch PatchfinderError.noCandidate {
+                continue
+            }
+        }
+        throw PatchfinderError.noCandidate(
+            ([primary] + variants).map(\.name).joined(separator: " or ")
+        )
     }
 }
 
