@@ -206,12 +206,23 @@ struct SurveyCommand: ParsableCommand {
         abstract: "Run every applicable plan against an extracted firmware directory.",
         discussion: """
         Identifies components by fourcc rather than filename, prints the kernel \
-        fingerprint, and exits non-zero if any plan failed.
+        fingerprint, and exits non-zero if any plan failed. A multi-device \
+        extraction tree needs --board: without it, a component shipped for more \
+        than one board is reported ambiguous rather than surveyed.
         """
     )
 
     @Argument(help: ArgumentHelp("Extracted firmware directory.", valueName: "directory"))
     var directory: String
+
+    @Option(
+        name: .customLong("board"),
+        help: """
+        Device class to survey, e.g. d331pap. Required when the tree holds more \
+        than one board's iBSS/iBEC; the kernelcache is shared and unaffected.
+        """
+    )
+    var board: String?
 
     @Flag(
         name: .customLong("guards"),
@@ -224,7 +235,7 @@ struct SurveyCommand: ParsableCommand {
 
     func run() throws {
         let url = URL(fileURLWithPath: directory).standardizedFileURL
-        let status = try Survey.run(directory: url)
+        let status = try Survey.run(directory: url, board: board)
         if guards {
             try Survey.measureGuards(directory: url, python: nil)
         }

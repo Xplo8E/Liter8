@@ -101,6 +101,7 @@ expect_help "im4p --help lists subcommands"          "repack" im4p --help
 expect_help "img4 --help lists subcommands"          "extract-manifest" img4 --help
 expect_help "fixture --help names --component-name"  "--component-name" fixture --help
 expect_help "survey --help names --guards"           "--guards" survey --help
+expect_help "survey --help names --board"           "--board" survey --help
 expect_help "verify --help names manifest"           "manifest" verify --help
 expect_help "setup --help names --resource-dir"      "--resource-dir" setup --help
 expect_help "preflight --help works"                 "OVERVIEW" preflight --help

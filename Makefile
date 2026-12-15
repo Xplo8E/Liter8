@@ -51,6 +51,13 @@ integration: build test-host-files
 	python3 Tests/ipsw-robustness-integration.py
 	python3 Tests/firmware-container-integration.py
 	python3 Tests/python-workflow-tests.py
+	# Which method type-encoding shapes the Setup patcher accepts. Assembles a
+	# synthetic Mach-O per shape (ObjC __objc_methtype, iOS 18 Swift __cstring)
+	# and pins that a third shape still fails rather than being patched.
+	python3 Tests/patch-setup-tests.py
+	# Board scoping in `survey`: a three-device extraction tree must not report
+	# one board's iBSS/iBEC as the tree's. Synthetic IM4P containers only.
+	python3 Tests/survey-board-tests.py .build/debug/liter8
 	# The session guard that decides whether launchd injects. Compiles the
 	# header's probe and exercises absent, legacy-empty, malformed, stale and
 	# current markers. Boot-critical and otherwise uncovered by any target.
