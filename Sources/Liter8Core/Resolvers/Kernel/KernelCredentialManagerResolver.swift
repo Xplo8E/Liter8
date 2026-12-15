@@ -1,15 +1,20 @@
 import Foundation
 
-/// Resolves the 26 AppleCredentialManager entry points patched by the normal
-/// boot kernel plan. Every resolved function becomes `mov w0, #0; ret`, for a
-/// total of 52 guarded patch records.
+/// Resolves every AppleCredentialManager entry point the selected family
+/// records for the normal boot kernel plan. Every resolved function becomes
+/// `mov w0, #0; ret`, two guarded patch records each, so a family of twenty-six
+/// methods yields 52 records and a family that records one method absent yields
+/// 50. Families record absent methods explicitly; nothing here assumes a count.
 ///
-/// There are deliberately two resolution paths:
+/// There are deliberately three resolution paths:
 ///
-/// 1. Twenty-two bodies retain a unique relocation-masked instruction shape.
-/// 2. Four bodies changed enough that exact matching would be dishonest. Their
+/// 1. Bodies that retain a unique relocation-masked instruction shape.
+/// 2. Bodies that changed enough that exact matching would be dishonest. Their
 ///    real function entries are ranked inside the interval established by the
 ///    exact functions immediately around them.
+/// 3. A method the build's class does not contain at all. That is a measured
+///    property of the build, so it is recorded per family and re-proved against
+///    the image below, never assumed from a shorter table.
 ///
 /// The known beta-4 offsets live only in the fixture. Nothing below can fall
 /// back to one of those offsets when semantic resolution fails.
@@ -46,6 +51,30 @@ public struct KernelCredentialManagerResolver: Sendable {
         let layout = try MachOLayout(image: image)
         let functions = signatures.functions
         var resolved: [Int: UInt64] = [:]
+
+        // A recorded absence is usable only once the image agrees. Requiring the
+        // reference body to match nowhere keeps `absent` from becoming a way to
+        // hide a resolver gap behind a smaller record count: if the method is
+        // really there, the family is wrong and the whole plan is refused.
+        for name in signatures.absent {
+            guard !functions.contains(where: { $0.name == name }) else {
+                throw PatchfinderError.invalidFixture(
+                    "\(name) is recorded both present and absent for \(signatures.id)"
+                )
+            }
+            guard let reference = KernelCredentialManagerSignatures.referenceShape(of: name) else {
+                throw PatchfinderError.invalidFixture(
+                    "no recorded reference shape to verify absent method \(name)"
+                )
+            }
+            if let hit = try reference.pattern.firstMatch(in: image, layout: layout) {
+                throw PatchfinderError.invalidPatch(
+                    id: Self.name,
+                    reason: "\(name) is recorded absent for \(signatures.id)"
+                        + " but its shape matches at \(hit.hex)"
+                )
+            }
+        }
 
         // Resolve the strict signatures first. Besides being independently
         // useful evidence, they become the ordering rails for the four bodies

@@ -257,14 +257,13 @@ struct ACMProbe: ParsableCommand {
 
     func run() throws {
         let artifact = try FirmwareArtifact(contentsOf: URL(fileURLWithPath: kernelcache))
-        let reports = try KernelCredentialManagerProbe.probe(
+        let report = try KernelCredentialManagerProbe.probe(
             image: BinaryImage(data: artifact.payload),
             variant: variant
         )
-        let exact = reports.filter(\.isExact).count
         print("FUNCTION                                     WORDS  RESULT")
         print("-------------------------------------------------------------------")
-        for report in reports {
+        for report in report.functions {
             let result: String
             if report.isExact {
                 result = "exact at 0x\(String(report.offsets[0], radix: 16))"
@@ -281,7 +280,18 @@ struct ACMProbe: ParsableCommand {
                 + "\(String(report.recordedWords).padding(toLength: 7, withPad: " ", startingAt: 0))\(result)")
         }
         print("-------------------------------------------------------------------")
-        print("\(exact)/\(reports.count) usable as recorded")
+        print("\(report.exactCount)/\(report.functions.count) usable as recorded")
+        guard !report.absences.isEmpty else { return }
+        print("")
+        print("RECORDED ABSENT                              RESULT")
+        for absence in report.absences {
+            let result = if let hit = absence.referenceHit {
+                "CONTRADICTED: reference shape still matches at 0x\(String(hit, radix: 16))"
+            } else {
+                "confirmed absent: reference shape occurs nowhere"
+            }
+            print("\(absence.name.padding(toLength: 44, withPad: " ", startingAt: 0))\(result)")
+        }
     }
 }
 

@@ -126,7 +126,7 @@ Agreement on an offset is weak evidence when both passes started from the same e
 
 ### Phase D: fixture generation
 
-After semantic review passes, generate fixtures for every required target plan from the reviewed clean binaries. Reload and verify every manifest. Compare its patch-ID set with the reference build and explain each difference. Do not modify resolver code during fixture generation or add a workflow profile yet.
+After semantic review passes, generate fixtures for every required target plan from the reviewed clean binaries. Reload and verify every manifest. Compare its patch-ID set with the reference build and explain each difference. A method the new build's class does not have at all is one such difference, and it belongs in the family's `absent` list rather than in an unexplained missing patch. Do not modify resolver code during fixture generation or add a workflow profile yet.
 
 If fixture generation exposes a resolver problem, return to Phase B. Do not edit the JSON until it agrees with the code.
 
@@ -249,6 +249,8 @@ payload: "acm-return-success-v1"
 ```
 
 The signature changed. The patch behavior did not. Copying the replacement bytes into a new build-specific resolver would duplicate the wrong layer.
+
+A family may also record a method the build's class does not contain, with `absent: ["…"]` instead of a shorter table. That is a measured property of the binary, and the resolver re-proves it before emitting records: the recorded iOS 27 body for that method must match nowhere in the image, or the whole plan is refused. `18.7.12`'s `AppleSEPCredentialManager` is the first such case (`updateAnalytics` was added later), so its family resolves 50 records rather than 52.
 
 #### A data-location rule that needed stronger evidence
 

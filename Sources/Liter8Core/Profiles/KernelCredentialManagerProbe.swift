@@ -29,6 +29,27 @@ public enum KernelCredentialManagerProbe: Sendable {
         public var isExact: Bool { matchedWords == recordedWords && offsets.count == 1 }
     }
 
+    /// How one method the family records as absent fared against the image.
+    ///
+    /// A family may only claim a method is missing when the recorded iOS 27 body
+    /// for it occurs nowhere; `referenceHit` is where it still occurs, if it
+    /// does, so the claim can be read as evidence rather than taken on trust.
+    public struct AbsenceReport: Sendable {
+        public let name: String
+        public let referenceHit: UInt64?
+
+        /// Confirmed: the reference body has no match at all in this image.
+        public var isConfirmed: Bool { referenceHit == nil }
+    }
+
+    /// One family against one image: present methods, then absent ones.
+    public struct FamilyReport: Sendable {
+        public let functions: [FunctionReport]
+        public let absences: [AbsenceReport]
+
+        public var exactCount: Int { functions.filter(\.isExact).count }
+    }
+
     /// Prefix lengths tried when the full signature fails, longest first.
     ///
     /// A shorter prefix is weaker evidence, so the point is not to accept one
@@ -44,44 +65,63 @@ public enum KernelCredentialManagerProbe: Sendable {
     public static func probe(
         image: BinaryImage,
         variant id: String
-    ) throws -> [FunctionReport] {
+    ) throws -> FamilyReport {
         guard let variant = KernelCredentialManagerSignatures.variant(named: id) else {
             throw PatchfinderError.invalidFixture("unknown ACM signature variant: \(id)")
         }
         let layout = try MachOLayout(image: image)
 
-        return try variant.functions.map { descriptor in
-            let pattern = descriptor.pattern
-            let total = pattern.values.count
-
-            for fraction in prefixFractions {
-                let count = max(4, Int((Double(total) * fraction).rounded(.down)))
-                guard count <= total else { continue }
-                let prefix = MaskedInstructionPattern(
-                    name: pattern.name,
-                    values: Array(pattern.values.prefix(count)),
-                    masks: Array(pattern.masks.prefix(count))
-                )
-                let hits = try allMatches(of: prefix, in: image, layout: layout)
-                // Keep searching with a shorter prefix only while nothing at
-                // all matched. A prefix that matches many places has still
-                // located the shape; the ambiguity is the finding.
-                if !hits.isEmpty {
-                    return FunctionReport(
-                        name: descriptor.name,
-                        recordedWords: total,
-                        matchedWords: count,
-                        offsets: hits
+        return FamilyReport(
+            functions: try variant.functions.map { try report(for: $0, in: image, layout: layout) },
+            absences: try variant.absent.map { name in
+                guard let reference = KernelCredentialManagerSignatures.referenceShape(of: name) else {
+                    throw PatchfinderError.invalidFixture(
+                        "no recorded reference shape to verify absent method \(name)"
                     )
                 }
+                return AbsenceReport(
+                    name: name,
+                    referenceHit: try reference.pattern.firstMatch(in: image, layout: layout)
+                )
             }
-            return FunctionReport(
-                name: descriptor.name,
-                recordedWords: total,
-                matchedWords: 0,
-                offsets: []
+        )
+    }
+
+    private static func report(
+        for descriptor: KernelFunctionSignatureDescriptor,
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> FunctionReport {
+        let pattern = descriptor.pattern
+        let total = pattern.values.count
+
+        for fraction in prefixFractions {
+            let count = max(4, Int((Double(total) * fraction).rounded(.down)))
+            guard count <= total else { continue }
+            let prefix = MaskedInstructionPattern(
+                name: pattern.name,
+                values: Array(pattern.values.prefix(count)),
+                masks: Array(pattern.masks.prefix(count))
             )
+            let hits = try allMatches(of: prefix, in: image, layout: layout)
+            // Keep searching with a shorter prefix only while nothing at
+            // all matched. A prefix that matches many places has still
+            // located the shape; the ambiguity is the finding.
+            if !hits.isEmpty {
+                return FunctionReport(
+                    name: descriptor.name,
+                    recordedWords: total,
+                    matchedWords: count,
+                    offsets: hits
+                )
+            }
         }
+        return FunctionReport(
+            name: descriptor.name,
+            recordedWords: total,
+            matchedWords: 0,
+            offsets: []
+        )
     }
 
     /// Every offset matching `pattern`, rather than requiring uniqueness.

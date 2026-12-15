@@ -85,6 +85,25 @@ struct MaskedInstructionPattern: Sendable {
     /// Count matching instructions without imposing a pass/fail threshold.
     /// This is used only after exact neighboring functions have bounded a
     /// drifted function to a small ordered window.
+    /// The first offset where the complete recorded shape occurs, or nil.
+    ///
+    /// `uniqueMatch` treats zero hits as an error, because a resolver must never
+    /// turn a missing anchor into a guess. Verifying a recorded *absence* is the
+    /// one caller for which zero hits is the answer, not the failure.
+    func firstMatch(in image: BinaryImage, layout: MachOLayout) throws -> UInt64? {
+        let byteCount = UInt64(values.count * 4)
+        for range in layout.executableFileRanges
+            where range.upperBound - range.lowerBound >= byteCount
+        {
+            var offset = (range.lowerBound + 3) & ~UInt64(3)
+            while offset + byteCount <= range.upperBound {
+                if try matches(in: image, at: offset) { return offset }
+                offset += 4
+            }
+        }
+        return nil
+    }
+
     func matchingWordCount(in image: BinaryImage, at offset: UInt64) throws -> Int {
         var count = 0
         for index in values.indices {
