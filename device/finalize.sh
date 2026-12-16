@@ -600,6 +600,45 @@ else
     fi
 fi
 
+say "apt bootstrap dependencies"
+# A fresh Procursus bootstrap leaves `essential` waiting for a dpkg-registered
+# package manager (Sileo.app is initially staged outside dpkg) and `libkrw0`
+# waiting for a `libkrw0-plugin`. Repairing them here when the device has
+# network unblocks Sileo and `apt install` immediately without making offline
+# finalization fail. `--no-remove` ensures a repair can only add packages.
+if sh_dev "$RPATH; apt-get check" < /dev/null >/dev/null 2>&1; then
+    ok "apt dependencies are satisfied"
+elif (( CHECK_ONLY )); then
+    skip "apt has unmet bootstrap dependencies; connect Wi-Fi and re-run fw finalize or 'apt --fix-broken install'"
+else
+    sh_dev "$RPATH; dpkg --configure --pending" < /dev/null >/dev/null 2>&1 || true
+    if sh_dev "$RPATH; apt-get check" < /dev/null >/dev/null 2>&1; then
+        ok "apt dependencies satisfied after finishing pending dpkg triggers"
+    elif ! sh_dev "$RPATH; apt-get update -o Acquire::Retries=1" < /dev/null >/dev/null 2>&1; then
+        skip "device is offline; connect Wi-Fi and run 'apt --fix-broken install' (or re-run fw finalize) before installing packages"
+    else
+        if sh_dev "$RPATH
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --fix-broken > /tmp/.liter8-apt.log 2>&1
+            rc=\$?
+            tail -6 /tmp/.liter8-apt.log
+            rm -f /tmp/.liter8-apt.log
+            exit \$rc" < /dev/null; then
+            sh_dev "$RPATH
+                if [ -f /var/jb/Applications/Sileo.app/giveMeRoot ]; then
+                    chown root:wheel /var/jb/Applications/Sileo.app/giveMeRoot
+                    chmod 4755 /var/jb/Applications/Sileo.app/giveMeRoot
+                fi" < /dev/null >/dev/null 2>&1 || true
+            if sh_dev "$RPATH; apt-get check" < /dev/null >/dev/null 2>&1; then
+                ok "broken bootstrap dependencies repaired"
+            else
+                skip "apt dependencies still need manual review ('apt --fix-broken install')"
+            fi
+        else
+            skip "apt could not repair dependencies without removals; run 'apt --fix-broken install' on the device to review"
+        fi
+    fi
+fi
+
 say "one-time System application registration"
 if sh_dev "$RPATH; [ -f '$REGISTRATION_MARKER' ]" >/dev/null 2>&1; then
     skip "already completed"
