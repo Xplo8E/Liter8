@@ -934,7 +934,6 @@ public enum DeviceWorkflowRegistry {
                 normalIBSSAdditionalPlans: [],
                 restoreIBSSAdditionalPlans: [],
                 preservesIM4PCompression: true,
-                patchesRestoreIBEC: false,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
         ),
@@ -957,7 +956,6 @@ public enum DeviceWorkflowRegistry {
                 normalIBSSAdditionalPlans: [],
                 restoreIBSSAdditionalPlans: [],
                 preservesIM4PCompression: true,
-                patchesRestoreIBEC: false,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
         ),

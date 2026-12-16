@@ -74,6 +74,13 @@ WIRE_IDENTITY_KEYS = (
     "Ap,Target", "Ap,TargetType", "Ap,Timestamp", "ApSecurityDomain",
     "NeRDEpoch", "PearlCertificationRootPub", "AllowNeRDBoot",
 )
+# BuildManifest.plist encodes several uint TSS fields as 0x-prefixed strings
+# (e.g. ApSecurityDomain: "0x01" on 22H390). libtatsu writes these as
+# PLIST_UINT (tss_request_add_common_tags src/tss.c:441, ap_img4 :343,:376),
+# so sending a <string> on the wire is a schema mismatch.
+WIRE_INTEGER_IDENTITY_KEYS = frozenset({
+    "ApSecurityDomain", "Ap,OSEnvironment", "NeRDEpoch",
+})
 
 
 # --- device reads ----------------------------------------------------------
@@ -451,7 +458,13 @@ def _request_body(
         request["SepNonce"] = sep_nonce
     for key in WIRE_IDENTITY_KEYS:
         if key in identity:
-            request[key] = identity[key]
+            if key in WIRE_INTEGER_IDENTITY_KEYS:
+                parsed = _integer(identity[key])
+                if parsed is None:
+                    raise WorkflowError(f"selected build identity has unusable {key}")
+                request[key] = parsed
+            else:
+                request[key] = identity[key]
     # libtatsu: a NeRDEpoch implies an empty PermitNeRDPivot (src/tss.c:284-285,
     # copied to the request at :379), and a UID-mode identity is asked to
     # confirm it is not in UID mode.

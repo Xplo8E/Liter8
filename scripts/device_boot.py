@@ -460,10 +460,10 @@ def boot() -> None:
         send(irecovery, upload_root, "iBEC.img4", "go")
         time.sleep(2)
 
-        # d331 runs Apple's unmodified iBEC, so the nonce is only settled once
-        # iBEC has taken over: idevicerestore re-requests TSS in the same
-        # situation for IMG3. Nothing beyond iBEC has been sent, so the unsent
-        # members can be re-signed for the new nonce.
+        # Re-read the nonce once iBEC has taken over: an iBEC without the
+        # cached-nonce patch can rotate NONC on handoff (idevicerestore
+        # re-requests TSS in the same situation). Nothing beyond iBEC has been
+        # sent, so the unsent members can be re-signed for the new nonce.
         if staging is not None and _signing_module().read_ap_nonce(irecovery) != ap_nonce:
             print(
                 "[*] iBEC presents a new nonce; re-minting the ticket for "

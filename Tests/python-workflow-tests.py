@@ -3770,6 +3770,33 @@ class FreshTicketTests(unittest.TestCase):
         self.assertEqual(posted[0]["ApNonce"], bytes.fromhex(self.NONCE))
         self.assertEqual(posted[0]["SepNonce"], bytes.fromhex(self.SEP_NONCE))
 
+    def test_integer_wire_identity_keys_are_parsed_from_hex_strings(self):
+        # Real Apple BuildManifest.plist files (including 22H390) encode
+        # ApSecurityDomain as "0x01" (str), while libtatsu writes PLIST_UINT.
+        identity = self.identity()
+        identity["ApSecurityDomain"] = "0x01"
+        identity["Ap,OSEnvironment"] = "0x2"
+        identity["NeRDEpoch"] = "0x3"
+
+        body = fresh_ticket._request_body(
+            identity, ecid=self.ECID,
+            nonce=bytes.fromhex(self.NONCE), sep_nonce=None,
+        )
+        self.assertIs(type(body["ApSecurityDomain"]), int)
+        self.assertEqual(body["ApSecurityDomain"], 1)
+        self.assertIs(type(body["Ap,OSEnvironment"]), int)
+        self.assertEqual(body["Ap,OSEnvironment"], 2)
+        self.assertIs(type(body["NeRDEpoch"]), int)
+        self.assertEqual(body["NeRDEpoch"], 3)
+
+        bad = self.identity()
+        bad["ApSecurityDomain"] = "not-a-number"
+        with self.assertRaisesRegex(WorkflowError, "ApSecurityDomain"):
+            fresh_ticket._request_body(
+                bad, ecid=self.ECID,
+                nonce=bytes.fromhex(self.NONCE), sep_nonce=None,
+            )
+
     def test_request_ticket_needs_an_ecid_and_a_usable_nonce(self):
         with self.assertRaises(WorkflowError):
             fresh_ticket.request_ticket(
