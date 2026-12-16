@@ -1,5 +1,5 @@
 {
-  "expectedOutputSHA256" : "54e621c4552bae8232247e0d2831f220ac8184b9387d48e3737c0eee7f9e8528",
+  "expectedOutputSHA256" : "ecff56f7a6a7e643b42ee5b19614e1e9b2fd4d1dc116f2849312fab4b4e8d3c1",
   "expectedPatches" : [
     {
       "id" : "kernel.identity.0",
@@ -68,15 +68,21 @@
       "replacementBytes" : "c0035fd6"
     },
     {
-      "id" : "kernel.amfi.launch-constraints.result",
+      "id" : "kernel.amfi.launch-constraints.landing",
       "offset" : 35173768,
       "originalBytes" : "7f2303d5",
+      "replacementBytes" : "5f2403d5"
+    },
+    {
+      "id" : "kernel.amfi.launch-constraints.result",
+      "offset" : 35173772,
+      "originalBytes" : "fc6fbaa9",
       "replacementBytes" : "00008052"
     },
     {
       "id" : "kernel.amfi.launch-constraints.return",
-      "offset" : 35173772,
-      "originalBytes" : "fc6fbaa9",
+      "offset" : 35173776,
+      "originalBytes" : "fa6701a9",
       "replacementBytes" : "c0035fd6"
     },
     {

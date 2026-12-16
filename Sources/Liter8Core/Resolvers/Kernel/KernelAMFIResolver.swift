@@ -103,6 +103,64 @@ struct KernelAMFIResolver: Sendable {
 
     // MARK: - Small entry-point stubs
 
+    /// One word of the launch-constraint stub, keyed from the function entry.
+    struct LaunchConstraintsWord: Equatable, Sendable {
+        let id: String
+        let delta: UInt64
+        let replacement: UInt32
+        let summary: String
+        var evidence: [String]
+    }
+
+    /// The words the launch-constraint stub writes, decided by the entry shape.
+    ///
+    /// This function has zero direct callers: it is entered only through a
+    /// `pacia`-signed `mac_policy_ops` slot (`blraa x20, x17`), so its first
+    /// instruction is its landing pad and the stub must leave one behind. When
+    /// the compiler emitted `bti c; pacibsp` the pad is already there and the
+    /// stub writes from the prologue, exactly as `ARM64.stubStart` computes.
+    /// When it emitted a bare `pacibsp` there is no pad to skip, so the stub
+    /// supplies one. A plain `RET` is the correct tail because `blraa` leaves
+    /// LR unsigned; `bti c` is a hint when `SCTLR_EL1.BT1` is 0 and a required
+    /// pad when it is 1. Returns nil for any other entry shape.
+    static func launchConstraintsWords(
+        entryFirst: UInt32,
+        entrySecond: UInt32
+    ) -> [LaunchConstraintsWord]? {
+        let tail = [
+            LaunchConstraintsWord(
+                id: "kernel.amfi.launch-constraints.result",
+                delta: 4,
+                replacement: ARM64.movW0Zero,
+                summary: "Return success from AMFI launch-constraint validation",
+                evidence: ["function uniquely owns the Validation Category diagnostic"]
+            ),
+            LaunchConstraintsWord(
+                id: "kernel.amfi.launch-constraints.return",
+                delta: 8,
+                replacement: ARM64.ret,
+                summary: "Return immediately after the launch-constraint result",
+                evidence: ["paired entry-point stub"]
+            ),
+        ]
+        if entryFirst == ARM64.btiC, entrySecond == ARM64.pacibsp { return tail }
+        guard entryFirst == ARM64.pacibsp else { return nil }
+        let bare = "entry is a bare PACIBSP reached only through a taken address, so the stub supplies the landing pad"
+        return [
+            LaunchConstraintsWord(
+                id: "kernel.amfi.launch-constraints.landing",
+                delta: 0,
+                replacement: ARM64.btiC,
+                summary: "Supply the BTI landing pad the launch-constraint stub would remove",
+                evidence: [bare]
+            ),
+        ] + tail.map { word in
+            var word = word
+            word.evidence.append(bare)
+            return word
+        }
+    }
+
     private func launchConstraintsStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         let reference = try uniqueStringReference(
             "AMFI: Validation Category info",
@@ -110,27 +168,22 @@ struct KernelAMFIResolver: Sendable {
             layout: layout
         )
         let entry = try functionStart(beforeOrAt: reference.adrpOffset, in: image, layout: layout)
-        // This function is reached only through a taken address on RC 24A435,
-        // so its landing pad has to survive the stub.
-        let start = ARM64.stubStart(atEntry: entry, in: image)
-        return try [
-            wordPatch(
-                id: "kernel.amfi.launch-constraints.result",
-                offset: start,
-                replacement: ARM64.movW0Zero,
-                summary: "Return success from AMFI launch-constraint validation",
-                evidence: ["function uniquely owns the Validation Category diagnostic"],
+        guard let words = Self.launchConstraintsWords(
+            entryFirst: try image.readUInt32(at: entry),
+            entrySecond: try image.readUInt32(at: entry + 4)
+        ) else {
+            throw PatchfinderError.noCandidate("AMFI launch-constraint entry point")
+        }
+        return try words.map {
+            try wordPatch(
+                id: $0.id,
+                offset: entry + $0.delta,
+                replacement: $0.replacement,
+                summary: $0.summary,
+                evidence: $0.evidence,
                 image: image
-            ),
-            wordPatch(
-                id: "kernel.amfi.launch-constraints.return",
-                offset: start + 4,
-                replacement: ARM64.ret,
-                summary: "Return immediately after the launch-constraint result",
-                evidence: ["paired entry-point stub"],
-                image: image
-            ),
-        ]
+            )
+        }
     }
 
     /// PE_i_can_has_debugger is tiny and has no stable string. Its durable
