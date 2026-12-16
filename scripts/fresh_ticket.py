@@ -436,10 +436,6 @@ def _request_body(
         "ApNonce": nonce,
         "ApSecurityMode": True,
         "ApProductionMode": True,
-        # libtatsu reads this from its parameters (not the request) to decide
-        # which manifest entries are image4-signable; idevicerestore sets it on
-        # every restore request, so it is sent explicitly here.
-        "ApSupportsImg4": True,
         "ApChipID": chip_id,
         "ApBoardID": board_id,
         "UniqueBuildID": unique_build_id,

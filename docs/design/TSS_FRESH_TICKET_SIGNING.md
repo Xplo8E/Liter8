@@ -110,7 +110,7 @@ manifest component:
   "ApSepNonce": <data>,        # from SNON, optional
   "ApSecurityMode": true,
   "ApProductionMode": true,
-  "ApSupportsImg4": true,
+  # NOT sent: ApSupportsImg4 is a client-side parameter, never a wire key
 
   "UniqueBuildID": <data>,
   "ApChipID": <uint>, "ApBoardID": <uint>, "ApSecurityDomain": <uint>,
@@ -161,7 +161,7 @@ Sources:
 | `@ApImg4Ticket` | `true` | `src/tss.c:358` |
 | `ApProductionMode` | `true` | `src/idevicerestore.c:2434` |
 | `ApSecurityMode` | `true` (`image4supported`) | `src/idevicerestore.c:2436` |
-| `ApSupportsImg4` | `true` | `src/idevicerestore.c:2437` |
+| `ApSupportsImg4` | **parameter only, never sent** — read by libtatsu as the IMG4 include-switch (`src/tss.c:484`, `:766`); `src/idevicerestore.c:2437` sets it on its parameter dict; `tss_request_add_common_tags`/`tss_request_add_ap_img4_tags` never copy it into the request | `src/tss.c:435-449`, `:336-397` |
 | `@HostPlatformInfo` | `"mac"` on macOS | `src/tss.c:120-126` |
 | `@VersionInfo` | libtatsu's `TSS_CLIENT_VERSION_STRING` | `src/tss.c:130` |
 | `@UUID` | fresh random GUID per request | `src/tss.c:99-116`, `:132-136` |
