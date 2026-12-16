@@ -53,14 +53,16 @@ public struct IBSSValidateResolver: Sendable {
     ///
     /// Cost of the 22H390 form: NOPing this `b.ne` removes the canary abort. An
     /// overflow past `[x29,#-0x58]` no longer reaches `__stack_chk_fail`, and the
-    /// function returns normally through `retab` instead of panicking. The frame
-    /// itself stays protected because `pacibsp` (function entry, 0x2bf20 on
-    /// d331p) and `retab` (0x2c87c) authenticate the saved LR independently of
-    /// the canary, and T8020 is ARMv8.3, so PAC is enforced. The branch is
-    /// patched only to keep control flowing into the record below, which is the
-    /// load-bearing one: `.result` sets `x0 = 0`, the success value this
-    /// callback's caller reads. NOPing the branch alone would still return the
-    /// fail tail's `-1`.
+    /// function returns normally through `retab` instead of panicking. PAC still
+    /// binds SP and the saved LR, so an overflow altering either is caught by
+    /// `pacibsp` (function entry, 0x2bf20 on d331p) and `retab` (0x2c87c), which
+    /// T8020 enforces as ARMv8.3; corruption confined to the locals the canary
+    /// guards is not. `.result` alone would suffice — gaster ships that single
+    /// word — and `.branch` is kept for plan-ID parity with n104, so the record
+    /// count per plan is unchanged. The branch is patched only to keep control
+    /// flowing into the record below, which is the load-bearing one: `.result`
+    /// sets `x0 = 0`, the success value this callback's caller reads. NOPing the
+    /// branch alone would still return the fail tail's `-1`.
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         // The diagnostic string is the stable semantic anchor. The known
         // beta-4 patch offset is intentionally absent from production code.
@@ -256,8 +258,10 @@ public struct IBSSValidateResolver: Sendable {
     ///
     /// The body is bounded by its own frame prologue — `pacibsp; sub sp,sp,#0xe0`
     /// — which must also save the `x29,x30` pair the epilogue reloads with
-    /// `ldp x29,x30,[sp,#0xd0]`. Measured distance on 22H390 is 0x924 bytes; the
-    /// 0x2000 cap only bounds the search when no prologue exists, and a missing
+    /// `ldp x29,x30,[sp,#0xd0]`. Measured distance on 22H390 is 0x924 bytes. The
+    /// 0x2000 cap bounds the backward walk for the prologue; the prologue,
+    /// proved to be the enclosing function's by the absence of any return or
+    /// nested prologue before `functionEnd`, delimits the body. A missing
     /// prologue fails closed.
     private func hasDefaultErrorStatus(inside functionEnd: UInt64, in image: BinaryImage) throws -> Bool {
         let cap: UInt64 = 0x2000
@@ -280,6 +284,16 @@ public struct IBSSValidateResolver: Sendable {
         var scan = prologue + 8
         while scan < functionEnd {
             let word = try image.readUInt32(at: scan)
+            // The body must be one uninterrupted function. The prologue search
+            // is nearest-match within the cap, so a decoy `pacibsp; sub
+            // sp,sp,#0xe0` earlier in the buffer could otherwise donate its body
+            // to a site whose real frame has another size. A return or a second
+            // entry before `functionEnd` proves this prologue does not enclose
+            // the site.
+            guard word != 0xD65F_0FFF,   // retab: return through the signed LR
+                  word != 0xD65F_03C0,   // ret: plain return
+                  word != 0xD503_237F    // pacibsp: another function's entry
+            else { return false }
             if word == 0xA90D_7BFD { savesFrame = true }        // stp x29,x30,[sp,#0xd0]
             if word == 0x1280_0014 { setsDefaultError = true }  // movn w20,#-1
             scan += 4

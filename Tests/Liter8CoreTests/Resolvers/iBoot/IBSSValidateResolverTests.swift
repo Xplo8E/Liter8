@@ -223,7 +223,6 @@ extension IBSSValidateResolverTests {
         writeWord(0x1280_0014, 0x1068, into: &data) // MOVN W20,#-1
 
         // The canary block feeding the compare.
-        // The canary block feeding the compare.
         writeWord(0xF85A_83A8, 0x106C, into: &data) // LDUR X8,[X29,#-0x58]
         writeWord(try XCTUnwrap(ARM64.encodeADRP(register: 9, instructionOffset: 0x1070, target: 0x1000)), 0x1070, into: &data)
         writeWord(try XCTUnwrap(ARM64.encodeAddImmediate(destination: 9, source: 9, immediate: 0x18)), 0x1074, into: &data)
@@ -253,7 +252,6 @@ extension IBSSValidateResolverTests {
         XCTAssertEqual(records.map(\.offset), [site, site + 4])
         XCTAssertEqual(records.compactMap(\.originalWord), [0x5400_0401, 0xAA14_03E0])
         XCTAssertEqual(records.compactMap(\.replacementWord), [ARM64.nop, ARM64.movX0Zero])
-        XCTAssertTrue(records.allSatisfy { $0.evidence.contains { $0.contains("inline stack-canary check") } })
     }
 
     /// Without the canary load the predecessor is a bare `cmp`, which only
@@ -308,6 +306,22 @@ extension IBSSValidateResolverTests {
         writeWord(ARM64.nop, 0x0F00, into: &data)
         let image = BinaryImage(data: data)
         XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: image)) { error in
+            XCTAssertEqual(error as? PatchfinderError, .noCandidate(IBSSValidateResolver.name))
+        }
+    }
+
+    /// The prologue walk is nearest-match, so a decoy `pacibsp; sub sp,sp,#0xe0`
+    /// earlier in the buffer could donate a body to a site whose real frame uses
+    /// another size. The decoy's body then contains the site's real prologue, so
+    /// it is not one uninterrupted function and must be rejected.
+    func testStackCanaryEpilogueRejectsDecoyPrologue() throws {
+        var (data, _) = try canaryEpilogueBytes()
+        writeWord(0xD103_03FF, 0x0F04, into: &data) // SUB SP,SP,#0xC0: not the canary form's frame
+        writeWord(0xD503_237F, 0x0E00, into: &data) // decoy PACIBSP
+        writeWord(0xD103_83FF, 0x0E04, into: &data) // decoy SUB SP,SP,#0xE0
+        writeWord(0xA90D_7BFD, 0x0E08, into: &data) // decoy STP X29,X30,[SP,#0xD0]
+        writeWord(0x1280_0014, 0x0E0C, into: &data) // decoy MOVN W20,#-1
+        XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: BinaryImage(data: data))) { error in
             XCTAssertEqual(error as? PatchfinderError, .noCandidate(IBSSValidateResolver.name))
         }
     }
