@@ -64,8 +64,11 @@ TYPE_ENCODING_SECTIONS = (("__TEXT", "__objc_methtype"), ("__TEXT", "__cstring")
 
 
 def parse_segs(d):
+    if len(d) < 20:
+        raise ValueError("Setup binary is truncated")
     magic, cput, cpus, ftype, ncmds = struct.unpack_from("<IiiII", d, 0)
-    assert magic == 0xFEEDFACF
+    if magic != 0xFEEDFACF:
+        raise ValueError(f"expected 64-bit Mach-O magic 0xfeedfacf, got {magic:#x}")
     off = 32
     segs = []
     for _ in range(ncmds):

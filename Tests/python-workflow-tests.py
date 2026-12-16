@@ -13,6 +13,7 @@ import io
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -49,6 +50,7 @@ from device_boot import (  # noqa: E402
     selected_firmware_sequence,
     validate_boot_set,
 )
+import device_provision  # noqa: E402
 from device_provision import (  # noqa: E402
     BOOTSTRAP_SHA256,
     OSLOG_SHA256,
@@ -111,6 +113,140 @@ def default_step_set(source: str, pattern: str) -> set[str]:
     if match is None:
         raise AssertionError(f"no default step assignment matching {pattern}")
     return set(match.group(1).split())
+
+
+def build_synthetic_setup_binary(method_count: int) -> bytes:
+    """Assemble a thin arm64e Mach-O with `method_count` Setup targets."""
+    base = 0x100000000
+    mov_w0_0 = 0x52800000
+    ret = 0xD65F03C0
+    class_stride = 0x58
+    selector = b"controllerNeedsToRun" if method_count > 0 else b"otherSelector"
+    encoding = b"B16@0:8"
+    class_count = max(method_count, 1)
+    names = [f"BuddyFixture{i}Controller".encode() for i in range(class_count)]
+
+    def align(value: int, boundary: int = 8) -> int:
+        return (value + boundary - 1) // boundary * boundary
+
+    methname_size = align(len(selector) + 1 + sum(len(name) + 1 for name in names))
+    sizes = {
+        "__text": 8 * class_count,
+        "__objc_methlist": 24 * class_count,
+        "__objc_methname": methname_size,
+        "__objc_methtype": 16,
+        "__objc_classlist": 8 * class_count,
+        "__objc_data": class_stride * class_count,
+    }
+    sections = (
+        ("__TEXT", "__text"),
+        ("__TEXT", "__objc_methlist"),
+        ("__TEXT", "__objc_methname"),
+        ("__TEXT", "__objc_methtype"),
+        ("__DATA_CONST", "__objc_classlist"),
+        ("__DATA_CONST", "__objc_data"),
+    )
+    segments = ("__TEXT", "__DATA_CONST")
+    counts = {"__TEXT": 4, "__DATA_CONST": 2}
+    offsets: dict[str, int] = {}
+    cursor = align(32 + sum(72 + 80 * counts[segment] for segment in segments), 16)
+    for _, name in sections:
+        offsets[name] = cursor
+        cursor = align(cursor + sizes[name])
+
+    methname = bytearray(sizes["__objc_methname"])
+    methname[: len(selector) + 1] = selector + b"\x00"
+    name_at: list[int] = []
+    slot = len(selector) + 1
+    for name in names:
+        name_at.append(slot)
+        methname[slot : slot + len(name) + 1] = name + b"\x00"
+        slot += len(name) + 1
+
+    text = struct.pack("<II", mov_w0_0, ret) * class_count
+    methlist = bytearray(sizes["__objc_methlist"])
+    classlist = bytearray(sizes["__objc_classlist"])
+    data = bytearray(sizes["__objc_data"])
+
+    for index in range(class_count):
+        list_offset = 24 * index
+        entry_va = base + offsets["__objc_methlist"] + list_offset + 8
+        selector_slot_va = base + offsets["__objc_data"] + class_stride * index + 0x50
+        implementation_va = base + offsets["__text"] + 8 * index
+        types_va = base + offsets["__objc_methtype"]
+
+        struct.pack_into("<II", methlist, list_offset, 0x8000000C, 1)
+        struct.pack_into(
+            "<iii",
+            methlist,
+            list_offset + 8,
+            selector_slot_va - entry_va,
+            types_va - (entry_va + 4),
+            implementation_va - (entry_va + 8),
+        )
+
+        class_va = base + offsets["__objc_data"] + class_stride * index
+        row = class_stride * index
+        struct.pack_into("<Q", data, row + 0x20, (class_va + 0x28) - base)
+        struct.pack_into(
+            "<Q",
+            data,
+            row + 0x28 + 0x18,
+            (base + offsets["__objc_methname"] + name_at[index]) - base,
+        )
+        struct.pack_into(
+            "<Q",
+            data,
+            row + 0x28 + 0x20,
+            (base + offsets["__objc_methlist"] + list_offset) - base,
+        )
+        struct.pack_into("<Q", data, row + 0x50, (base + offsets["__objc_methname"]) - base)
+        struct.pack_into("<Q", classlist, 8 * index, class_va - base)
+
+    blobs = {
+        "__text": text,
+        "__objc_methlist": bytes(methlist),
+        "__objc_methname": bytes(methname),
+        "__objc_methtype": encoding + b"\x00",
+        "__objc_classlist": bytes(classlist),
+        "__objc_data": bytes(data),
+    }
+
+    image = bytearray(cursor)
+    struct.pack_into("<IiiII", image, 0, 0xFEEDFACF, 0x0100000C, 0, 2, len(segments))
+    command = 32
+    for segment in segments:
+        members = [(seg, name) for seg, name in sections if seg == segment]
+        start = min(offsets[name] for _, name in members)
+        end = max(offsets[name] + len(blobs[name]) for _, name in members)
+        size = 72 + 80 * len(members)
+        struct.pack_into("<II", image, command, 0x19, size)
+        image[command + 8 : command + 24] = segment.encode().ljust(16, b"\x00")
+        struct.pack_into(
+            "<QQQQiiII",
+            image,
+            command + 24,
+            base + start,
+            end - start,
+            start,
+            end - start,
+            7,
+            5,
+            len(members),
+            0,
+        )
+        section_offset = command + 72
+        for _, name in members:
+            blob = blobs[name]
+            image[section_offset : section_offset + 16] = name.encode().ljust(16, b"\x00")[:16]
+            image[section_offset + 16 : section_offset + 32] = segment.encode().ljust(16, b"\x00")
+            struct.pack_into("<QQ", image, section_offset + 32, base + offsets[name], len(blob))
+            struct.pack_into("<IIIIII", image, section_offset + 48, offsets[name], 3, 0, 0, 0, 0)
+            section_offset += 80
+        command += size
+    for name, blob in blobs.items():
+        image[offsets[name] : offsets[name] + len(blob)] = blob
+    return bytes(image)
 
 
 class FakeSigner:
@@ -763,75 +899,283 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"previous output")
         self.assertFalse((self.work / "patch-records/kernel-restore.json").exists())
 
-    def test_rootfs_validation_binds_build_and_launchd(self):
-        """A mounted DMG is trusted only after build and launchd checks agree."""
-        mount = self.root / "rootfs-mount"
+    def _create_synthetic_rootfs(
+        self,
+        directory_name: str = "rootfs-mount",
+        *,
+        product_version: str = "27.0",
+        build: str = "24A5390f",
+        setup_methods: int = 58,
+        launchd_bytes: bytes = b"reviewed launchd",
+        daemon_count: int = 1,
+    ) -> tuple[Path, dict[str, str]]:
+        mount = self.root / directory_name
         version = mount / "System/Library/CoreServices/SystemVersion.plist"
         launchd = mount / "sbin/launchd"
         launchd_cache = mount / "System/Library/xpc/launchd.plist"
-        version.parent.mkdir(parents=True)
-        launchd.parent.mkdir(parents=True)
-        launchd_cache.parent.mkdir(parents=True)
+        setup = mount / "Applications/Setup.app/Setup"
+        version.parent.mkdir(parents=True, exist_ok=True)
+        launchd.parent.mkdir(parents=True, exist_ok=True)
+        launchd_cache.parent.mkdir(parents=True, exist_ok=True)
+        setup.parent.mkdir(parents=True, exist_ok=True)
         version.write_bytes(plistlib.dumps({
-            "ProductVersion": "27.0",
-            "ProductBuildVersion": "24A5390f",
+            "ProductVersion": product_version,
+            "ProductBuildVersion": build,
         }))
-        launchd.write_bytes(b"reviewed launchd")
-        launchd_cache.write_bytes(plistlib.dumps({"LaunchDaemons": {"fixture": {}}}))
-        expected = rootfs_workflow.sha256_file(launchd)
-        expected_cache = rootfs_workflow.sha256_file(launchd_cache)
-        context = Context(
+        launchd.write_bytes(launchd_bytes)
+        daemons = {f"com.example.daemon{i}": {} for i in range(daemon_count)}
+        launchd_cache.write_bytes(plistlib.dumps({"LaunchDaemons": daemons}))
+        setup.write_bytes(build_synthetic_setup_binary(setup_methods))
+        environment = {
+            "LITER8_LAUNCHD_SHA": rootfs_workflow.sha256_file(launchd),
+            "LITER8_LAUNCHD_CACHE_SHA": rootfs_workflow.sha256_file(launchd_cache),
+            "LITER8_LAUNCHD_CACHE_DAEMONS": str(daemon_count),
+            "LITER8_SETUP_METHODS": str(setup_methods),
+        }
+        return mount, environment
+
+    def _rootfs_context(
+        self,
+        *,
+        product_version: str = "27.0",
+        build: str = "24A5390f",
+        resources: Path | None = None,
+    ) -> Context:
+        return Context(
             profile_id="fixture-profile",
             work=self.work,
             source=self.source,
             cfw=self.work / "CFW",
             components={"OS": "OS.dmg.aea"},
             liter8=self.liter8,
-            resources=self.resources,
-            product_version="27.0",
-            build="24A5390f",
+            resources=SCRIPTS.parent if resources is None else resources,
+            product_version=product_version,
+            build=build,
         )
 
-        with patch.dict(os.environ, {
-            "LITER8_LAUNCHD_SHA": expected,
-            "LITER8_LAUNCHD_CACHE_SHA": expected_cache,
-            "LITER8_LAUNCHD_CACHE_DAEMONS": "1",
-        }):
+    def _write_provision_context(
+        self,
+        *,
+        product_version: str = "27.0",
+        build: str = "24A5390f",
+    ) -> dict[str, str]:
+        document = json.loads(self.context_file.read_text())
+        document["productVersion"] = product_version
+        document["build"] = build
+        document["components"]["OS"] = "OS.dmg.aea"
+        self.context_file.write_text(json.dumps(document))
+        return {
+            **self.environment,
+            "LITER8_RESOURCE_DIR": str(SCRIPTS.parent),
+            "LITER8_FW_ACTION": "provision",
+        }
+
+    def test_rootfs_validation_binds_build_and_launchd(self):
+        """A mounted DMG is trusted only after build, launchd, and Setup checks agree."""
+        mount, env = self._create_synthetic_rootfs(setup_methods=58)
+        context = self._rootfs_context()
+
+        with patch.dict(os.environ, env):
             details = rootfs_workflow.validate_rootfs(context, mount)
 
         self.assertEqual(details["build"], "24A5390f")
-        self.assertEqual(details["launchdSHA256"], expected)
-        self.assertEqual(details["launchdCacheSHA256"], expected_cache)
+        self.assertEqual(details["launchdSHA256"], env["LITER8_LAUNCHD_SHA"])
+        self.assertEqual(details["launchdCacheSHA256"], env["LITER8_LAUNCHD_CACHE_SHA"])
         self.assertEqual(details["launchdCacheDaemonCount"], "1")
+        self.assertEqual(details["setupControllerMethodCount"], "58")
 
     def test_rootfs_validation_rejects_another_build(self):
-        mount = self.root / "wrong-rootfs"
-        version = mount / "System/Library/CoreServices/SystemVersion.plist"
-        launchd = mount / "sbin/launchd"
-        launchd_cache = mount / "System/Library/xpc/launchd.plist"
-        version.parent.mkdir(parents=True)
-        launchd.parent.mkdir(parents=True)
-        launchd_cache.parent.mkdir(parents=True)
-        version.write_bytes(plistlib.dumps({
-            "ProductVersion": "27.0",
-            "ProductBuildVersion": "another-build",
-        }))
-        launchd.write_bytes(b"launchd")
-        launchd_cache.write_bytes(plistlib.dumps({"LaunchDaemons": {}}))
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=self.resources,
-            product_version="27.0",
-            build="24A5390f",
+        mount, env = self._create_synthetic_rootfs(
+            directory_name="wrong-rootfs",
+            build="another-build",
+            daemon_count=0,
+            setup_methods=58,
         )
+        context = self._rootfs_context()
 
         with self.assertRaisesRegex(WorkflowError, "expected 27.0.*24A5390f"):
-            rootfs_workflow.validate_rootfs(context, mount)
+            rootfs_workflow.validate_rootfs(context, mount, environment=env)
+
+    def test_rootfs_validation_enforces_exact_setup_method_count_across_builds(self):
+        mount_58, env_58 = self._create_synthetic_rootfs("rootfs-58", setup_methods=58)
+        mount_66, env_66 = self._create_synthetic_rootfs("rootfs-66", setup_methods=66)
+        context = self._rootfs_context()
+
+        details_58 = rootfs_workflow.validate_rootfs(context, mount_58, environment=env_58)
+        self.assertEqual(details_58["setupControllerMethodCount"], "58")
+        details_66 = rootfs_workflow.validate_rootfs(context, mount_66, environment=env_66)
+        self.assertEqual(details_66["setupControllerMethodCount"], "66")
+
+        with self.assertRaisesRegex(
+            WorkflowError,
+            "has 58 controllerNeedsToRun methods, expected 66",
+        ):
+            rootfs_workflow.validate_rootfs(
+                context, mount_58, environment={**env_58, "LITER8_SETUP_METHODS": "66"}
+            )
+        with self.assertRaisesRegex(
+            WorkflowError,
+            "has 66 controllerNeedsToRun methods, expected 58",
+        ):
+            rootfs_workflow.validate_rootfs(
+                context, mount_66, environment={**env_66, "LITER8_SETUP_METHODS": "58"}
+            )
+
+    def test_rootfs_validation_rejects_missing_and_invalid_setup_method_env(self):
+        mount, env = self._create_synthetic_rootfs("rootfs-env", setup_methods=58)
+        context = self._rootfs_context()
+
+        missing_env = dict(env)
+        del missing_env["LITER8_SETUP_METHODS"]
+        for bad_env, pattern in (
+            (missing_env, "no reviewed Setup method count"),
+            ({**env, "LITER8_SETUP_METHODS": ""}, "no reviewed Setup method count"),
+            ({**env, "LITER8_SETUP_METHODS": "abc"}, "invalid Setup method count"),
+            ({**env, "LITER8_SETUP_METHODS": "0"}, "invalid Setup method count"),
+            ({**env, "LITER8_SETUP_METHODS": "-1"}, "invalid Setup method count"),
+            ({**env, "LITER8_SETUP_METHODS": "058"}, "invalid Setup method count"),
+            ({**env, "LITER8_SETUP_METHODS": " 58"}, "invalid Setup method count"),
+            ({**env, "LITER8_SETUP_METHODS": "+58"}, "invalid Setup method count"),
+            ({**env, "LITER8_SETUP_METHODS": "58\n"}, "invalid Setup method count"),
+        ):
+            with self.subTest(value=bad_env.get("LITER8_SETUP_METHODS")):
+                with self.assertRaisesRegex(WorkflowError, pattern):
+                    rootfs_workflow.validate_rootfs(context, mount, environment=bad_env)
+
+    def test_rootfs_validation_rejects_bad_setup_binary_and_missing_patcher(self):
+        context = self._rootfs_context()
+
+        # Missing Setup binary
+        mount, env = self._create_synthetic_rootfs("missing-setup", setup_methods=58)
+        setup_path = mount / "Applications/Setup.app/Setup"
+        setup_path.unlink()
+        with self.assertRaisesRegex(WorkflowError, "missing Applications/Setup.app/Setup"):
+            rootfs_workflow.validate_rootfs(context, mount, environment=env)
+
+        # Symlinked Setup binary
+        real_setup = self.root / "external-setup"
+        real_setup.write_bytes(build_synthetic_setup_binary(58))
+        setup_path.symlink_to(real_setup)
+        with self.assertRaisesRegex(WorkflowError, "must not be a symbolic link"):
+            rootfs_workflow.validate_rootfs(context, mount, environment=env)
+
+        # Parent directory symlink escaping mountpoint
+        mount_escape, env_escape = self._create_synthetic_rootfs("escape-setup", setup_methods=58)
+        outside_app = self.root / "outside-apps"
+        (outside_app / "Setup.app").mkdir(parents=True)
+        (outside_app / "Setup.app/Setup").write_bytes(build_synthetic_setup_binary(58))
+        shutil.rmtree(mount_escape / "Applications")
+        (mount_escape / "Applications").symlink_to(outside_app)
+        with self.assertRaisesRegex(WorkflowError, "escapes root filesystem"):
+            rootfs_workflow.validate_rootfs(context, mount_escape, environment=env_escape)
+
+        # Malformed / truncated / non-Mach-O Setup binary
+        for label, payload in (
+            ("empty", b""),
+            ("truncated", b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"),
+            ("non-macho", b"not-a-macho" + b"\x00" * 32),
+        ):
+            with self.subTest(payload=label):
+                mount_bad, env_bad = self._create_synthetic_rootfs(f"bad-setup-{label}", setup_methods=58)
+                (mount_bad / "Applications/Setup.app/Setup").write_bytes(payload)
+                with self.assertRaisesRegex(WorkflowError, "malformed or unsupported metadata"):
+                    rootfs_workflow.validate_rootfs(context, mount_bad, environment=env_bad)
+
+        # Valid Mach-O with 0 controllerNeedsToRun methods
+        mount_zero, env_zero = self._create_synthetic_rootfs("zero-setup", setup_methods=0)
+        with self.assertRaisesRegex(
+            WorkflowError, "has 0 controllerNeedsToRun methods, expected 58"
+        ):
+            rootfs_workflow.validate_rootfs(
+                context, mount_zero, environment={**env_zero, "LITER8_SETUP_METHODS": "58"}
+            )
+
+        # Missing device/patch_setup.py under context.resources
+        mount_ok, env_ok = self._create_synthetic_rootfs("no-patcher", setup_methods=58)
+        empty_resources_context = self._rootfs_context(resources=self.resources)
+        with self.assertRaisesRegex(WorkflowError, "patch_setup.py is missing"):
+            rootfs_workflow.validate_rootfs(empty_resources_context, mount_ok, environment=env_ok)
+
+    def test_rootfs_validation_rejects_bad_mountpoint_context_and_plist(self):
+        mount, env = self._create_synthetic_rootfs("bad-meta", setup_methods=58)
+        context = self._rootfs_context()
+
+        with self.assertRaisesRegex(WorkflowError, "root filesystem directory does not exist"):
+            rootfs_workflow.validate_rootfs(context, self.root / "does-not-exist", environment=env)
+
+        with self.assertRaisesRegex(WorkflowError, "no reviewed product version or build"):
+            rootfs_workflow.validate_rootfs(
+                self._rootfs_context(product_version="", build="24A5390f"),
+                mount,
+                environment=env,
+            )
+
+        version_path = mount / "System/Library/CoreServices/SystemVersion.plist"
+        for bad_plist in (b"<plist><broken", b"not-a-plist", plistlib.dumps(["not", "a", "dict"])):
+            version_path.write_bytes(bad_plist)
+            with self.assertRaisesRegex(WorkflowError, "SystemVersion.plist"):
+                rootfs_workflow.validate_rootfs(context, mount, environment=env)
+
+    def test_measure_guards_delegates_setup_count_to_rootfs(self):
+        mount, _ = self._create_synthetic_rootfs("measure-setup", setup_methods=58)
+        self.assertEqual(
+            measure_guards.setup_controller_count(mount / "Applications/Setup.app/Setup"),
+            58,
+        )
+
+    def test_rootfs_prepare_rolls_back_mount_and_omits_state_on_setup_mismatch(self):
+        mount, env = self._create_synthetic_rootfs("rollback-mount", setup_methods=66)
+        root = self.work / rootfs_workflow.ROOTFS_DIRECTORY
+        root.mkdir()
+        image = root / rootfs_workflow.IMAGE_NAME
+        image.write_bytes(b"synthetic decrypted rootfs")
+        context = self._rootfs_context()
+
+        attach_states = [None, ({}, mount), ({}, mount)]
+        commands: list[list[object]] = []
+
+        def fake_run(arguments, *, capture=False, environment=None):
+            commands.append(list(arguments))
+            return type("Result", (), {"stdout": ""})()
+
+        with (
+            patch.dict(os.environ, {**env, "LITER8_SETUP_METHODS": "58"}),
+            patch.object(rootfs_workflow, "executable", return_value="mock-hdiutil"),
+            patch.object(rootfs_workflow, "mountpoint_for_image", side_effect=attach_states),
+            patch.object(rootfs_workflow, "run", side_effect=fake_run),
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(
+                WorkflowError, "has 66 controllerNeedsToRun methods, expected 58"
+            ):
+                rootfs_workflow.prepare(context)
+
+        self.assertEqual([cmd[1] for cmd in commands], ["imageinfo", "attach", "detach"])
+        self.assertEqual(commands[2], ["mock-hdiutil", "detach", mount])
+        self.assertFalse((root / rootfs_workflow.STATE_NAME).exists())
+
+        # Matching Setup method count publishes schema 2 state with setupControllerMethodCount.
+        attach_states_ok = [None, ({}, mount)]
+        commands_ok: list[list[object]] = []
+
+        def fake_run_ok(arguments, *, capture=False, environment=None):
+            commands_ok.append(list(arguments))
+            return type("Result", (), {"stdout": ""})()
+
+        with (
+            patch.dict(os.environ, {**env, "LITER8_SETUP_METHODS": "66"}),
+            patch.object(rootfs_workflow, "executable", return_value="mock-hdiutil"),
+            patch.object(rootfs_workflow, "mountpoint_for_image", side_effect=attach_states_ok),
+            patch.object(rootfs_workflow, "run", side_effect=fake_run_ok),
+            redirect_stdout(io.StringIO()),
+        ):
+            rootfs_workflow.prepare(context)
+
+        self.assertEqual([cmd[1] for cmd in commands_ok], ["imageinfo", "attach"])
+        published = json.loads((root / rootfs_workflow.STATE_NAME).read_text())
+        self.assertEqual(published["schema"], rootfs_workflow.STATE_SCHEMA)
+        self.assertEqual(published["schema"], 2)
+        self.assertEqual(published["setupControllerMethodCount"], "66")
 
     def test_rootfs_recognizes_only_aea1_envelopes(self):
         encrypted = self.root / "encrypted.aea"
@@ -866,34 +1210,340 @@ class ContextTests(unittest.TestCase):
         image.parent.mkdir()
         image.touch()
         (image.parent / "rootfs.json").write_text(json.dumps({
-            "schema": 1,
+            "schema": 2,
             "profileID": "fixture-profile",
             "productVersion": "27.0",
             "build": "24A5390f",
             "launchdSHA256": "reviewed-launchd",
             "launchdCacheSHA256": "reviewed-cache",
             "launchdCacheDaemonCount": "731",
+            "setupControllerMethodCount": "58",
             "image": str(image),
             "mountpoint": str(mountpoint),
         }))
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=self.resources,
-            product_version="27.0",
-            build="24A5390f",
-        )
+        context = self._rootfs_context()
 
         rootfs = prepared_rootfs(context, {
             "LITER8_LAUNCHD_SHA": "reviewed-launchd",
             "LITER8_LAUNCHD_CACHE_SHA": "reviewed-cache",
             "LITER8_LAUNCHD_CACHE_DAEMONS": "731",
+            "LITER8_SETUP_METHODS": "58",
         })
         self.assertEqual(rootfs, mountpoint.resolve())
+
+    def test_prepared_rootfs_rejects_stale_schema_wrong_setup_and_missing_guards(self):
+        mountpoint = self.root / "mounted-rootfs"
+        image = self.work / "rootfs/OS.dmg"
+        image.parent.mkdir()
+        image.touch()
+        state_file = image.parent / "rootfs.json"
+        base_state = {
+            "schema": 2,
+            "profileID": "fixture-profile",
+            "productVersion": "27.0",
+            "build": "24A5390f",
+            "launchdSHA256": "reviewed-launchd",
+            "launchdCacheSHA256": "reviewed-cache",
+            "launchdCacheDaemonCount": "731",
+            "setupControllerMethodCount": "58",
+            "image": str(image),
+            "mountpoint": str(mountpoint),
+        }
+        base_env = {
+            "LITER8_LAUNCHD_SHA": "reviewed-launchd",
+            "LITER8_LAUNCHD_CACHE_SHA": "reviewed-cache",
+            "LITER8_LAUNCHD_CACHE_DAEMONS": "731",
+            "LITER8_SETUP_METHODS": "58",
+        }
+        context = self._rootfs_context()
+
+        # Stale schema: 1 must fail closed.
+        state_file.write_text(json.dumps({**base_state, "schema": 1}))
+        with self.assertRaisesRegex(WorkflowError, "schema is outdated or invalid"):
+            prepared_rootfs(context, base_env)
+
+        # Non-dict JSON state must fail closed.
+        state_file.write_text(json.dumps(["not", "a", "dict"]))
+        with self.assertRaisesRegex(WorkflowError, "state is invalid"):
+            prepared_rootfs(context, base_env)
+
+        # Missing/empty image field must fail closed.
+        for bad_image in (None, "", 123):
+            bad_state = dict(base_state)
+            if bad_image is None:
+                del bad_state["image"]
+            else:
+                bad_state["image"] = bad_image
+            state_file.write_text(json.dumps(bad_state))
+            with self.assertRaisesRegex(WorkflowError, "unexpected decrypted image"):
+                prepared_rootfs(context, base_env)
+
+        # Setup count mismatch must fail closed.
+        state_file.write_text(json.dumps({**base_state, "setupControllerMethodCount": "66"}))
+        with self.assertRaisesRegex(WorkflowError, "another firmware profile"):
+            prepared_rootfs(context, base_env)
+
+        # Missing reviewed env guards must fail closed even if state also lacks the key.
+        state_file.write_text(json.dumps(base_state))
+        for guard_key in (
+            "LITER8_LAUNCHD_SHA",
+            "LITER8_LAUNCHD_CACHE_SHA",
+            "LITER8_LAUNCHD_CACHE_DAEMONS",
+            "LITER8_SETUP_METHODS",
+        ):
+            with self.subTest(missing_guard=guard_key):
+                missing_env = dict(base_env)
+                del missing_env[guard_key]
+                with self.assertRaises(WorkflowError):
+                    prepared_rootfs(context, missing_env)
+                with self.assertRaises(WorkflowError):
+                    prepared_rootfs(context, {**base_env, guard_key: ""})
+
+    def test_prepared_rootfs_validates_explicit_ipsw_root_without_rootfs_json(self):
+        mount, env = self._create_synthetic_rootfs("explicit-rootfs", setup_methods=58)
+        context = self._rootfs_context()
+
+        # Succeeds without rootfs/rootfs.json when mount passes full validation.
+        self.assertFalse((self.work / "rootfs/rootfs.json").exists())
+        resolved = prepared_rootfs(context, {**env, "IPSW_ROOT": str(mount)})
+        self.assertEqual(resolved, mount.resolve())
+
+        # Empty or whitespace IPSW_ROOT fails even if a valid rootfs.json exists.
+        image = self.work / "rootfs/OS.dmg"
+        image.parent.mkdir(parents=True, exist_ok=True)
+        image.touch()
+        (image.parent / "rootfs.json").write_text(json.dumps({
+            "schema": 2,
+            "profileID": "fixture-profile",
+            "productVersion": "27.0",
+            "build": "24A5390f",
+            "launchdSHA256": env["LITER8_LAUNCHD_SHA"],
+            "launchdCacheSHA256": env["LITER8_LAUNCHD_CACHE_SHA"],
+            "launchdCacheDaemonCount": env["LITER8_LAUNCHD_CACHE_DAEMONS"],
+            "setupControllerMethodCount": env["LITER8_SETUP_METHODS"],
+            "image": str(image),
+            "mountpoint": str(mount),
+        }))
+        for blank in ("", "   "):
+            with self.assertRaisesRegex(WorkflowError, "must not be empty"):
+                prepared_rootfs(context, {**env, "IPSW_ROOT": blank})
+
+        # Nonexistent directory fails.
+        with self.assertRaisesRegex(WorkflowError, "does not exist"):
+            prepared_rootfs(context, {**env, "IPSW_ROOT": str(self.root / "missing-dir")})
+
+        # Wrong build fails.
+        wrong_build, _ = self._create_synthetic_rootfs("explicit-wrong-build", build="other")
+        with self.assertRaisesRegex(WorkflowError, "expected 27.0.*24A5390f"):
+            prepared_rootfs(context, {**env, "IPSW_ROOT": str(wrong_build)})
+
+        # Wrong launchd SHA fails.
+        wrong_launchd, _ = self._create_synthetic_rootfs(
+            "explicit-wrong-launchd", launchd_bytes=b"other launchd"
+        )
+        with self.assertRaisesRegex(WorkflowError, "launchd SHA-256"):
+            prepared_rootfs(context, {**env, "IPSW_ROOT": str(wrong_launchd)})
+
+        # Wrong launchd.plist SHA fails.
+        wrong_cache_sha, _ = self._create_synthetic_rootfs("explicit-wrong-cache-sha")
+        (wrong_cache_sha / "System/Library/xpc/launchd.plist").write_bytes(
+            plistlib.dumps({"LaunchDaemons": {"different": {}}})
+        )
+        with self.assertRaisesRegex(WorkflowError, "launchd.plist SHA-256"):
+            prepared_rootfs(context, {**env, "IPSW_ROOT": str(wrong_cache_sha)})
+
+        # Wrong launchd.plist daemon count fails.
+        wrong_daemons, _ = self._create_synthetic_rootfs("explicit-wrong-daemons", daemon_count=2)
+        with self.assertRaisesRegex(WorkflowError, "has 2 daemons, expected 1"):
+            prepared_rootfs(
+                context,
+                {
+                    **env,
+                    "LITER8_LAUNCHD_CACHE_SHA": rootfs_workflow.sha256_file(
+                        wrong_daemons / "System/Library/xpc/launchd.plist"
+                    ),
+                    "IPSW_ROOT": str(wrong_daemons),
+                },
+            )
+
+        # Wrong Setup method count fails.
+        wrong_setup, _ = self._create_synthetic_rootfs("explicit-wrong-setup", setup_methods=66)
+        with self.assertRaisesRegex(
+            WorkflowError, "has 66 controllerNeedsToRun methods, expected 58"
+        ):
+            prepared_rootfs(context, {**env, "IPSW_ROOT": str(wrong_setup)})
+
+    def test_provision_rejects_invalid_ipsw_root_and_stale_state_before_runtime_setup(self):
+        base_env = self._write_provision_context()
+        valid_mount, guard_env = self._create_synthetic_rootfs("prov-valid", setup_methods=58)
+        wrong_build_mount, _ = self._create_synthetic_rootfs("prov-wrong-build", build="24A999")
+        wrong_setup_mount, _ = self._create_synthetic_rootfs("prov-wrong-setup", setup_methods=66)
+
+        cases = [
+            ("empty-ipsw-root", {**guard_env, "IPSW_ROOT": ""}, "must not be empty"),
+            ("missing-ipsw-root", {**guard_env, "IPSW_ROOT": str(self.root / "nope")}, "does not exist"),
+            ("wrong-build-ipsw-root", {**guard_env, "IPSW_ROOT": str(wrong_build_mount)}, "expected 27.0"),
+            ("wrong-setup-ipsw-root", {**guard_env, "IPSW_ROOT": str(wrong_setup_mount)}, "expected 58"),
+            (
+                "missing-launchd-env",
+                {k: v for k, v in guard_env.items() if k != "LITER8_LAUNCHD_SHA"}
+                | {"IPSW_ROOT": str(valid_mount)},
+                "reviewed launchd identity",
+            ),
+            (
+                "missing-cache-sha-env",
+                {k: v for k, v in guard_env.items() if k != "LITER8_LAUNCHD_CACHE_SHA"}
+                | {"IPSW_ROOT": str(valid_mount)},
+                "launchd cache identity",
+            ),
+            (
+                "missing-cache-daemons-env",
+                {k: v for k, v in guard_env.items() if k != "LITER8_LAUNCHD_CACHE_DAEMONS"}
+                | {"IPSW_ROOT": str(valid_mount)},
+                "launchd daemon count",
+            ),
+            (
+                "missing-setup-env",
+                {k: v for k, v in guard_env.items() if k != "LITER8_SETUP_METHODS"}
+                | {"IPSW_ROOT": str(valid_mount)},
+                "Setup method count",
+            ),
+        ]
+
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            for check_flag in ("0", "1"):
+                for label, extra_env, pattern in cases:
+                    with self.subTest(check_only=check_flag, case=label):
+                        env = {**base_env, **extra_env, "LITER8_CHECK_ONLY": check_flag}
+                        with (
+                            patch.dict(os.environ, env, clear=True),
+                            patch.object(device_provision, "prepare_runtime") as mock_runtime,
+                            patch.object(device_provision, "execute") as mock_execute,
+                        ):
+                            with self.assertRaisesRegex(WorkflowError, pattern):
+                                device_provision.provision()
+                        mock_runtime.assert_not_called()
+                        mock_execute.assert_not_called()
+
+                # Stale schema: 1 rootfs.json (no IPSW_ROOT) also fails before prepare_runtime.
+                image = self.work / "rootfs/OS.dmg"
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.touch()
+                (image.parent / "rootfs.json").write_text(json.dumps({
+                    "schema": 1,
+                    "profileID": "fixture-profile",
+                    "productVersion": "27.0",
+                    "build": "24A5390f",
+                    "launchdSHA256": guard_env["LITER8_LAUNCHD_SHA"],
+                    "launchdCacheSHA256": guard_env["LITER8_LAUNCHD_CACHE_SHA"],
+                    "launchdCacheDaemonCount": guard_env["LITER8_LAUNCHD_CACHE_DAEMONS"],
+                    "image": str(image),
+                    "mountpoint": str(valid_mount),
+                }))
+                with self.subTest(check_only=check_flag, case="stale-schema-1"):
+                    env = {**base_env, **guard_env, "LITER8_CHECK_ONLY": check_flag}
+                    with (
+                        patch.dict(os.environ, env, clear=True),
+                        patch.object(device_provision, "prepare_runtime") as mock_runtime,
+                        patch.object(device_provision, "execute") as mock_execute,
+                    ):
+                        with self.assertRaisesRegex(WorkflowError, "schema is outdated"):
+                            device_provision.provision()
+                    mock_runtime.assert_not_called()
+                    mock_execute.assert_not_called()
+        finally:
+            os.chdir(previous)
+
+    def test_provision_accepts_valid_ipsw_root_in_normal_and_check_modes(self):
+        base_env = self._write_provision_context()
+        mount, guard_env = self._create_synthetic_rootfs("prov-ok", setup_methods=58)
+        self.assertFalse((self.work / "rootfs/rootfs.json").exists())
+
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+
+            # Normal mode
+            normal_env = {**base_env, **guard_env, "IPSW_ROOT": str(mount), "LITER8_CHECK_ONLY": "0"}
+            with (
+                patch.dict(os.environ, normal_env, clear=True),
+                patch.object(device_provision, "execute") as mock_execute,
+            ):
+                device_provision.provision()
+            self.assertEqual(
+                [call.args[0].name for call in mock_execute.call_args_list],
+                ["fetch_payloads.sh", "install_dropbear.sh", "sshrd_provision.sh"],
+            )
+            self.assertTrue(all(not call.kwargs["check_only"] for call in mock_execute.call_args_list))
+            self.assertEqual(
+                mock_execute.call_args_list[0].kwargs["environment"]["IPSW_ROOT"],
+                str(mount.resolve()),
+            )
+
+            # Check-only mode
+            check_env = {**base_env, **guard_env, "IPSW_ROOT": str(mount), "LITER8_CHECK_ONLY": "1"}
+            with (
+                patch.dict(os.environ, check_env, clear=True),
+                patch.object(device_provision, "execute") as mock_execute,
+            ):
+                device_provision.provision()
+            self.assertEqual(
+                [call.args[0].name for call in mock_execute.call_args_list],
+                ["install_dropbear.sh", "sshrd_provision.sh"],
+            )
+            self.assertTrue(all(call.kwargs["check_only"] for call in mock_execute.call_args_list))
+            self.assertEqual(
+                mock_execute.call_args_list[0].kwargs["environment"]["IPSW_ROOT"],
+                str(mount.resolve()),
+            )
+
+            # Recorded schema-2 rootfs.json fails closed if mount is missing in normal mode.
+            unmounted = self.root / "unmounted-rootfs"
+            image = self.work / "rootfs/OS.dmg"
+            image.parent.mkdir(parents=True, exist_ok=True)
+            image.touch()
+            (image.parent / "rootfs.json").write_text(json.dumps({
+                "schema": 2,
+                "profileID": "fixture-profile",
+                "productVersion": "27.0",
+                "build": "24A5390f",
+                "launchdSHA256": guard_env["LITER8_LAUNCHD_SHA"],
+                "launchdCacheSHA256": guard_env["LITER8_LAUNCHD_CACHE_SHA"],
+                "launchdCacheDaemonCount": guard_env["LITER8_LAUNCHD_CACHE_DAEMONS"],
+                "setupControllerMethodCount": guard_env["LITER8_SETUP_METHODS"],
+                "image": str(image),
+                "mountpoint": str(unmounted),
+            }))
+            unmounted_env = {**base_env, **guard_env, "LITER8_CHECK_ONLY": "0"}
+            with (
+                patch.dict(os.environ, unmounted_env, clear=True),
+                patch.object(device_provision, "prepare_runtime") as mock_runtime,
+                patch.object(device_provision, "execute") as mock_execute,
+            ):
+                with self.assertRaisesRegex(WorkflowError, "mounted root filesystem is missing"):
+                    device_provision.provision()
+            mock_runtime.assert_not_called()
+            mock_execute.assert_not_called()
+
+            # Non-provision actions (e.g. bootstrap) must still run without rootfs guards.
+            bootstrap_env = {
+                **self.environment,
+                "LITER8_RESOURCE_DIR": str(SCRIPTS.parent),
+                "LITER8_FW_ACTION": "bootstrap",
+            }
+            with (
+                patch.dict(os.environ, bootstrap_env, clear=True),
+                patch.object(device_provision, "execute") as mock_execute,
+            ):
+                device_provision.provision()
+            self.assertEqual(
+                [call.args[0].name for call in mock_execute.call_args_list],
+                ["install_bootstrap.sh"],
+            )
+        finally:
+            os.chdir(previous)
 
     def test_setup_parser_keeps_patch_scope_class_owned(self):
         """The broad methlist sweep must not silently replace the proven class walk."""

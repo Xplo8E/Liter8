@@ -25,6 +25,7 @@ from rootfs import (
     decrypt,
     executable,
     mountpoint_for_image,
+    setup_controller_count as _rootfs_setup_controller_count,
     sha256_file,
 )
 
@@ -73,15 +74,7 @@ def product_type_for(manifest: dict, device_class: str) -> str:
 def setup_controller_count(setup_binary: Path) -> int:
     """Count class-owned `controllerNeedsToRun` the same way the patcher does."""
     patcher = Path(__file__).resolve().parent.parent / "device" / "patch_setup.py"
-    if not patcher.is_file():
-        raise WorkflowError(f"patch_setup.py is missing: {patcher}")
-    sys.path.insert(0, str(patcher.parent))
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("patch_setup", patcher)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return len(module.discover_targets(setup_binary.read_bytes()))
+    return _rootfs_setup_controller_count(setup_binary, patcher)
 
 
 def measure(mount: Path) -> dict[str, object]:

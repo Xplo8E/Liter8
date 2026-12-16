@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from liter8_workflow import Context, WorkflowError, main_guard, run
 
@@ -20,6 +24,8 @@ AEA_MAGIC = b"AEA1"
 ROOTFS_DIRECTORY = "rootfs"
 IMAGE_NAME = "OS.dmg"
 STATE_NAME = "rootfs.json"
+STATE_SCHEMA = 2
+SETUP_BINARY_RELPATH = "Applications/Setup.app/Setup"
 
 
 def sha256_file(path: Path) -> str:
@@ -82,11 +88,30 @@ def mountpoint_for_image(hdiutil: str, image: Path) -> tuple[dict, Path] | None:
     return None
 
 
+def setup_controller_count(setup_binary: Path, patcher: Path) -> int:
+    """Count class-owned `controllerNeedsToRun` implementations without touching sys.path."""
+    if not patcher.is_file():
+        raise WorkflowError(f"patch_setup.py is missing: {patcher}")
+    spec = importlib.util.spec_from_file_location("patch_setup", patcher)
+    if spec is None or spec.loader is None:
+        raise WorkflowError(f"could not load patch_setup.py from {patcher}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        targets = module.discover_targets(setup_binary.read_bytes())
+    except (OSError, AssertionError, KeyError, struct.error, ValueError) as error:
+        detail = str(error) or type(error).__name__
+        raise WorkflowError(
+            f"mounted {SETUP_BINARY_RELPATH} has malformed or unsupported metadata: {detail}"
+        ) from error
+    return len(targets)
+
+
 def write_state(root: Path, context: Context, image: Path, mountpoint: Path,
                 details: dict[str, str]) -> None:
     """Publish validated mount metadata atomically for the provisioning stage."""
     state = {
-        "schema": 1,
+        "schema": STATE_SCHEMA,
         "profileID": context.profile_id,
         "sourceComponent": context.components["OS"],
         "image": str(image.resolve()),
@@ -106,15 +131,30 @@ def write_state(root: Path, context: Context, image: Path, mountpoint: Path,
             temporary_state.unlink(missing_ok=True)
 
 
-def validate_rootfs(context: Context, mountpoint: Path) -> dict[str, str]:
+def validate_rootfs(
+    context: Context,
+    mountpoint: Path,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Bind the mounted image to the selected build and boot-critical inputs."""
+    env = os.environ if environment is None else environment
+    if not mountpoint.is_dir():
+        raise WorkflowError(f"root filesystem directory does not exist: {mountpoint}")
+    if not context.product_version or not context.build:
+        raise WorkflowError("Liter8 context has no reviewed product version or build")
+
     version_path = mountpoint / "System/Library/CoreServices/SystemVersion.plist"
     launchd = mountpoint / "sbin/launchd"
     launchd_cache = mountpoint / "System/Library/xpc/launchd.plist"
     if not version_path.is_file() or not launchd.is_file() or not launchd_cache.is_file():
         raise WorkflowError(f"mounted image is not an iOS System root: {mountpoint}")
 
-    document = plistlib.loads(version_path.read_bytes())
+    try:
+        document = plistlib.loads(version_path.read_bytes())
+    except (OSError, ValueError, ExpatError) as error:
+        raise WorkflowError("mounted SystemVersion.plist is not a valid property list") from error
+    if not isinstance(document, dict):
+        raise WorkflowError("mounted SystemVersion.plist is not a property list dictionary")
     version = document.get("ProductVersion")
     build = document.get("ProductBuildVersion")
     if version != context.product_version or build != context.build:
@@ -123,7 +163,7 @@ def validate_rootfs(context: Context, mountpoint: Path) -> dict[str, str]:
             f"{context.product_version} ({context.build})"
         )
 
-    expected_launchd = os.environ.get("LITER8_LAUNCHD_SHA")
+    expected_launchd = env.get("LITER8_LAUNCHD_SHA")
     if not expected_launchd:
         raise WorkflowError("firmware profile has no reviewed launchd identity")
     actual_launchd = sha256_file(launchd)
@@ -132,8 +172,8 @@ def validate_rootfs(context: Context, mountpoint: Path) -> dict[str, str]:
             f"mounted /sbin/launchd SHA-256 is {actual_launchd}, expected {expected_launchd}"
         )
 
-    expected_cache = os.environ.get("LITER8_LAUNCHD_CACHE_SHA")
-    expected_daemons_text = os.environ.get("LITER8_LAUNCHD_CACHE_DAEMONS")
+    expected_cache = env.get("LITER8_LAUNCHD_CACHE_SHA")
+    expected_daemons_text = env.get("LITER8_LAUNCHD_CACHE_DAEMONS")
     if not expected_cache or not expected_daemons_text:
         raise WorkflowError("firmware profile has no reviewed launchd cache identity")
     try:
@@ -149,19 +189,53 @@ def validate_rootfs(context: Context, mountpoint: Path) -> dict[str, str]:
     try:
         cache_document = plistlib.loads(launchd_cache.read_bytes())
         launch_daemons = cache_document["LaunchDaemons"]
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, ExpatError, KeyError, TypeError) as error:
         raise WorkflowError("mounted launchd.plist is not a usable service cache") from error
     if not isinstance(launch_daemons, dict) or len(launch_daemons) != expected_daemons:
         actual_daemons = len(launch_daemons) if isinstance(launch_daemons, dict) else "invalid"
         raise WorkflowError(
             f"mounted launchd.plist has {actual_daemons} daemons, expected {expected_daemons}"
         )
+
+    expected_setup_text = env.get("LITER8_SETUP_METHODS")
+    if expected_setup_text is None or expected_setup_text == "":
+        raise WorkflowError("firmware profile has no reviewed Setup method count")
+    if not isinstance(expected_setup_text, str):
+        raise WorkflowError("firmware profile has an invalid Setup method count")
+    try:
+        expected_setup_methods = int(expected_setup_text)
+    except ValueError as error:
+        raise WorkflowError("firmware profile has an invalid Setup method count") from error
+    if expected_setup_methods <= 0 or str(expected_setup_methods) != expected_setup_text:
+        raise WorkflowError("firmware profile has an invalid Setup method count")
+
+    setup_binary = mountpoint / SETUP_BINARY_RELPATH
+    if setup_binary.is_symlink():
+        raise WorkflowError(
+            f"mounted {SETUP_BINARY_RELPATH} must not be a symbolic link: {setup_binary}"
+        )
+    if not setup_binary.is_file():
+        raise WorkflowError(f"mounted image is missing {SETUP_BINARY_RELPATH}: {mountpoint}")
+    if not setup_binary.resolve().is_relative_to(mountpoint.resolve()):
+        raise WorkflowError(
+            f"mounted {SETUP_BINARY_RELPATH} escapes root filesystem: {mountpoint}"
+        )
+
+    patcher = context.resources / "device" / "patch_setup.py"
+    actual_setup_methods = setup_controller_count(setup_binary, patcher)
+    if actual_setup_methods <= 0 or actual_setup_methods != expected_setup_methods:
+        raise WorkflowError(
+            f"mounted {SETUP_BINARY_RELPATH} has {actual_setup_methods} "
+            f"controllerNeedsToRun methods, expected {expected_setup_methods}"
+        )
+
     return {
         "productVersion": str(version),
         "build": str(build),
         "launchdSHA256": actual_launchd,
         "launchdCacheSHA256": actual_cache,
         "launchdCacheDaemonCount": str(expected_daemons),
+        "setupControllerMethodCount": str(actual_setup_methods),
     }
 
 

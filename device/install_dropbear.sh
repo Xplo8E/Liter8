@@ -158,12 +158,19 @@ if [[ "$WHERE" != "SSHRD" ]]; then
 fi
 print "[*] device is in SSHRD"
 
-sshdev "/sbin/mount | grep -q ' /mnt1 ' || /sbin/mount_apfs /dev/disk1s1 /mnt1" >/dev/null 2>&1
-sshdev "/sbin/mount | grep -q ' /mnt1 '" || { print -u2 "[!] /mnt1 not mounted"; exit 1; }
-print "[*] /mnt1 mounted"
-sshdev "/sbin/mount | grep -q ' /mnt2 ' || /sbin/mount_apfs /dev/disk1s2 /mnt2" >/dev/null 2>&1
-sshdev "/sbin/mount | grep -q ' /mnt2 '" || { print -u2 "[!] /mnt2 not mounted"; exit 1; }
-print "[*] /mnt2 mounted"
+mount_volume() {
+    local dev="$1" mnt="$2" opts="" suffix=""
+    if (( CHECK_ONLY )); then
+        opts="-o rdonly "
+        suffix=" (read-only)"
+    fi
+    sshdev "/sbin/mount | grep -q ' on $mnt ' || /sbin/mount_apfs ${opts}$dev $mnt" >/dev/null 2>&1
+    sshdev "/sbin/mount | grep -q ' on $mnt '" || { print -u2 "[!] $mnt not mounted"; exit 1; }
+    print "[*] $mnt mounted${suffix}"
+}
+
+mount_volume /dev/disk1s1 /mnt1
+mount_volume /dev/disk1s2 /mnt2
 
 # ---------------------------------------------------------------- stage
 mkdir -p "$STAGE" || exit 1

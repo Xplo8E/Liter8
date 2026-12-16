@@ -245,7 +245,20 @@ mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
 }
 echo DONE_OK
 " "could not mount the Preboot volume"
-must_dev '
+if [ "$CHECK_ONLY" = 1 ]; then
+    must_dev '
+mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
+/sbin/mount | /usr/bin/grep -q " on /mnt1 " || /sbin/mount_apfs -o rdonly /dev/disk1s1 /mnt1 2>/dev/null
+/sbin/mount | /usr/bin/grep -q " on /mnt2 " || /sbin/mount_apfs -o rdonly /dev/disk1s2 /mnt2 2>/dev/null
+/sbin/mount | /usr/bin/grep -q " on /mnt1 " || { echo "System volume not mounted"; exit 1; }
+/sbin/mount | /usr/bin/grep -q " on /mnt2 " || { echo "Data volume not mounted"; exit 1; }
+[ -d /mnt1/Applications ] || { echo "System volume not mounted"; exit 1; }
+[ -d /mnt2/jb ] || { echo "bootstrap is absent at /mnt2/jb; run liter8 fw bootstrap first"; exit 1; }
+echo DONE_OK
+' "could not mount System and Data read-only"
+    ok "System, Data and Preboot mounted (read-only)"
+else
+    must_dev '
 mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
 /sbin/mount_apfs /dev/disk1s1 /mnt1 2>/dev/null
 /sbin/mount_apfs /dev/disk1s2 /mnt2 2>/dev/null
@@ -259,7 +272,8 @@ touch /mnt2/.wtest 2>/dev/null || { echo "Data volume NOT writable"; exit 1; }
 rm -f /mnt2/.wtest
 echo DONE_OK
 ' "could not mount System and Data read-write"
-ok "System and Data rw, Preboot mounted"
+    ok "System and Data rw, Preboot mounted"
+fi
 # /mnt1 and /mnt2 are still mounted by fixed partition number. That number is
 # not portable -- Preboot above already differs between n104 (disk1s6) and
 # j171aap (disk1s5) -- and the /mnt2/jb guard below cannot prove which volume
@@ -273,7 +287,9 @@ mounted_data=$(sh_dev "/sbin/mount | /usr/bin/grep ' on /mnt2 ' | /usr/bin/sed -
 [ "$mounted_data" = "$data_device" ] \
     || die "/mnt2 is '$mounted_data', but the APFS Data role is '$data_device'"
 ok "Data volume matches its APFS role"
-sh_dev "mkdir -p $STAGE" >/dev/null
+if [ "$CHECK_ONLY" = 0 ]; then
+    sh_dev "mkdir -p $STAGE" >/dev/null
+fi
 
 # --------------------------------------------------------------- APTicket
 if wants ticket && [ "$CHECK_ONLY" = 0 ]; then
@@ -1580,60 +1596,112 @@ fi
 if wants cache && [ "$CHECK_ONLY" = 0 ]; then
     say "launchd service cache"
     CACHE=boot/work/launchd.plist
-    if [ ! -f "$CACHE" ]; then
-        skip "no patched cache at $CACHE; build it with fetch_payloads.sh cache"
-    else
-        n=$(python3 -c "import plistlib,sys;print(len(plistlib.load(open('$CACHE','rb'))['LaunchDaemons']))")
-        [ "$n" = "$((LAUNCHD_CACHE_DAEMONS + 3))" ] \
-            || die "$CACHE has $n daemons, expected $((LAUNCHD_CACHE_DAEMONS + 3)) for this profile"
-        for j in com.dropbear com.jbboot com.liter8.ddi-services; do
-            python3 -c "
-import plistlib,sys
-d=plistlib.load(open('$CACHE','rb'))['LaunchDaemons']
-sys.exit(0 if '/System/Library/LaunchDaemons/$j.plist' in d else 1)" \
-                || die "$CACHE is missing the $j job; build it before deploying"
-        done
+    [ -f "$CACHE" ] && [ ! -L "$CACHE" ] \
+        || die "no patched cache at $CACHE; build it with ./fetch_payloads.sh cache"
+    [ -f "$CACHE.build" ] && [ ! -L "$CACHE.build" ] \
+        && [ "$(cat "$CACHE.build" 2>/dev/null)" = "$LAUNCHD_CACHE_SHA" ] \
+        || die "$CACHE was built for another profile (or is missing its .build marker); rebuild it with ./fetch_payloads.sh cache"
+    n=$(python3 -c "
+import plistlib, sys
+d = plistlib.load(open(sys.argv[1], 'rb')).get('LaunchDaemons')
+if not isinstance(d, dict):
+    sys.exit(1)
+print(len(d))" "$CACHE" 2>/dev/null) \
+        || die "$CACHE is not a readable launchd service cache"
+    [ "$n" = "$((LAUNCHD_CACHE_DAEMONS + 3))" ] \
+        || die "$CACHE has $n daemons, expected $((LAUNCHD_CACHE_DAEMONS + 3)) for this profile"
+    for j in com.dropbear com.jbboot com.liter8.ddi-services; do
         python3 -c "
-import plistlib,sys
+import plistlib, sys
+d = plistlib.load(open(sys.argv[1], 'rb'))['LaunchDaemons']
+sys.exit(0 if '/System/Library/LaunchDaemons/' + sys.argv[2] + '.plist' in d else 1)" "$CACHE" "$j" \
+            || die "$CACHE is missing the $j job; build it before deploying"
+    done
+    python3 -c "
+import plistlib, sys
 from patch_launchd_cache import CACHE_KEY, DROPBEAR_JOB
-d=plistlib.load(open('$CACHE','rb'))['LaunchDaemons']
-sys.exit(0 if d.get(CACHE_KEY) == DROPBEAR_JOB else 1)" \
-            || die "$CACHE contains a stale or modified com.dropbear job"
-        python3 -c "
-import plistlib,sys
+d = plistlib.load(open(sys.argv[1], 'rb'))['LaunchDaemons']
+sys.exit(0 if d.get(CACHE_KEY) == DROPBEAR_JOB else 1)" "$CACHE" \
+        || die "$CACHE contains a stale or modified com.dropbear job"
+    python3 -c "
+import plistlib, sys
+from add_jbboot import CACHE_KEY, JBBOOT_JOB
+d = plistlib.load(open(sys.argv[1], 'rb'))['LaunchDaemons']
+sys.exit(0 if d.get(CACHE_KEY) == JBBOOT_JOB else 1)" "$CACHE" \
+        || die "$CACHE contains a stale or modified com.jbboot job"
+    python3 -c "
+import plistlib, sys
 from patch_watchdogd_job import watchdogd_job_is_mitigated
-d=plistlib.load(open('$CACHE','rb'))
-sys.exit(0 if watchdogd_job_is_mitigated(d) else 1)" \
-            || die "$CACHE does not contain the reviewed watchdogd mitigation"
-        python3 -c "
-import plistlib,sys
+d = plistlib.load(open(sys.argv[1], 'rb'))
+sys.exit(0 if watchdogd_job_is_mitigated(d) else 1)" "$CACHE" \
+        || die "$CACHE does not contain the reviewed watchdogd mitigation"
+    python3 -c "
+import plistlib, sys
 from add_ddi_services import CACHE_KEY, DDI_SERVICES_JOB
-d=plistlib.load(open('$CACHE','rb'))['LaunchDaemons']
-sys.exit(0 if d.get(CACHE_KEY) == DDI_SERVICES_JOB else 1)" \
-            || die "$CACHE contains a stale or modified DeveloperDiskImage registration job"
-        ok "cache has $n daemons including Dropbear, jbboot, DDI registration and the watchdogd mitigation"
-        # A stale .orig from another build would make a later rollback worse
-        # than the active patch. Bind the preserved source to this profile
-        # before changing the boot-critical service cache.
-        sh_dev 'T=/mnt1/System/Library/xpc/launchd.plist; if [ -f "$T.orig" ]; then cat "$T.orig"; else cat "$T"; fi' \
-            > payload/.work/device.launchd.plist.pristine \
-            || die "could not read the device's pristine launchd cache"
-        device_cache_sha=$(shasum -a 256 payload/.work/device.launchd.plist.pristine | awk '{print $1}')
-        [ "$device_cache_sha" = "$LAUNCHD_CACHE_SHA" ] \
-            || die "device launchd cache belongs to another build: $device_cache_sha"
-        put "$CACHE" "$STAGE/launchd.plist"
-        want=$(wc -c < "$CACHE" | tr -d ' ')
-        must_dev "
+d = plistlib.load(open(sys.argv[1], 'rb'))['LaunchDaemons']
+sys.exit(0 if d.get(CACHE_KEY) == DDI_SERVICES_JOB else 1)" "$CACHE" \
+        || die "$CACHE contains a stale or modified DeveloperDiskImage registration job"
+    ok "cache has $n daemons including Dropbear, jbboot, DDI registration and the watchdogd mitigation"
+
+    must_dev '
 T=/mnt1/System/Library/xpc/launchd.plist
-[ -f \$T ] || { echo 'service cache missing on device'; exit 1; }
-[ -f \$T.orig ] || cp \$T \$T.orig
-cat $STAGE/launchd.plist > \$T
-rm -f $STAGE/launchd.plist
-set -- \$(wc -c < \$T); got=\$1
-[ \"\$got\" = \"$want\" ] || { echo \"deployed cache is \$got bytes, expected $want\"; exit 1; }
-[ -f \$T.sig ] || { echo 'detached launchd.plist.sig is absent'; exit 1; }
+[ -f "$T" ] && [ ! -L "$T" ] && [ ! -L "$T.orig" ] && [ -f "$T.sig" ] \
+    || { echo "service cache missing, symlinked, or missing .sig on device"; exit 1; }
+[ ! -e "$T.orig" ] || [ -f "$T.orig" ] \
+    || { echo "service cache backup is not a regular file on device"; exit 1; }
 echo DONE_OK
-" "failed to deploy the service cache"
+' "device launchd cache preconditions failed"
+
+    # A stale .orig from another build would make a later rollback worse
+    # than the active patch. Bind the preserved source to this profile
+    # before changing the boot-critical service cache.
+    mkdir -p payload/.work
+    sh_dev 'T=/mnt1/System/Library/xpc/launchd.plist; if [ -f "$T.orig" ]; then cat "$T.orig"; else cat "$T"; fi' \
+        > payload/.work/device.launchd.plist.pristine \
+        || die "could not read the pristine launchd cache from device"
+    device_cache_sha=$(shasum -a 256 payload/.work/device.launchd.plist.pristine | awk '{print $1}')
+    [ "$device_cache_sha" = "$LAUNCHD_CACHE_SHA" ] \
+        || die "device launchd cache belongs to another build: $device_cache_sha"
+
+    want_sha=$(shasum -a 256 "$CACHE" | awk '{print $1}')
+    want=$(wc -c < "$CACHE" | tr -d ' ')
+    has_orig=$(sh_dev 'T=/mnt1/System/Library/xpc/launchd.plist; [ -f "$T.orig" ] && [ ! -L "$T.orig" ] && [ -f "$T.sig" ] && [ -f "$T" ] && [ ! -L "$T" ] && echo yes || echo no' | tr -d ' \r')
+    sh_dev 'cat /mnt1/System/Library/xpc/launchd.plist' \
+        > payload/.work/device.launchd.plist.live \
+        || die "could not read the active launchd cache from device"
+    live_sha=$(shasum -a 256 payload/.work/device.launchd.plist.live | awk '{print $1}')
+
+    if [ "$has_orig" = yes ] && [ "$live_sha" = "$want_sha" ]; then
+        skip "device launchd cache already matches $CACHE ($want bytes)"
+    else
+        put "$CACHE" "$STAGE/launchd.plist"
+        must_dev "CACHE_STAGE='$STAGE/launchd.plist'; CACHE_WANT='$want'; "'
+T=/mnt1/System/Library/xpc/launchd.plist
+[ -f "$T" ] && [ ! -L "$T" ] && [ ! -L "$T.orig" ] && [ -f "$T.sig" ] \
+    || { echo "service cache missing, symlinked, or missing .sig on device"; exit 1; }
+if [ ! -f "$T.orig" ]; then
+    rm -f "$T.orig.part"
+    cp "$T" "$T.orig.part" && mv "$T.orig.part" "$T.orig" \
+        || { rm -f "$T.orig.part"; echo "failed to back up original service cache"; exit 1; }
+fi
+rm -f "$T.usbl8r-new"
+cat "$CACHE_STAGE" > "$T.usbl8r-new" && chmod 0644 "$T.usbl8r-new" && mv -f "$T.usbl8r-new" "$T" \
+    || { rm -f "$T.usbl8r-new"; echo "failed to write service cache"; exit 1; }
+rm -f "$CACHE_STAGE"
+set -- $(wc -c < "$T"); got=$1
+[ "$got" = "$CACHE_WANT" ] || { echo "deployed cache is $got bytes, expected $CACHE_WANT"; exit 1; }
+[ -f "$T.sig" ] || { echo "detached launchd.plist.sig is absent"; exit 1; }
+echo DONE_OK
+' "failed to deploy the service cache"
+        sh_dev '/bin/cat /mnt1/System/Library/xpc/launchd.plist' \
+            > payload/.work/device.launchd.plist.readback \
+            || die "could not read back deployed launchd cache"
+        readback_bytes=$(wc -c < payload/.work/device.launchd.plist.readback | tr -d ' ')
+        readback_sha=$(shasum -a 256 payload/.work/device.launchd.plist.readback | awk '{print $1}')
+        [ "$readback_bytes" = "$want" ] \
+            || die "deployed launchd cache is $readback_bytes bytes, expected $want"
+        [ "$readback_sha" = "$want_sha" ] \
+            || die "deployed launchd cache sha256 mismatch: got $readback_sha expected $want_sha"
         ok "deployed, $want bytes (the detached .sig is left in place deliberately)"
     fi
 fi
@@ -2524,12 +2592,16 @@ if [ -s payload/.work/dev_cache.plist ]; then
 import plistlib
 try:
     ld = plistlib.load(open("payload/.work/dev_cache.plist","rb"))["LaunchDaemons"]
+    if not isinstance(ld, dict):
+        raise TypeError("LaunchDaemons is not a dictionary")
 except Exception as e:
     print(f"UNREADABLE ({e})"); raise SystemExit
 need = ["com.dropbear", "com.jbboot", "com.liter8.ddi-services"]
 missing = [j for j in need if f"/System/Library/LaunchDaemons/{j}.plist" not in ld]
 from patch_launchd_cache import CACHE_KEY, DROPBEAR_JOB
 dropbear_ok = ld.get(CACHE_KEY) == DROPBEAR_JOB
+from add_jbboot import CACHE_KEY as JBBOOT_CACHE_KEY, JBBOOT_JOB
+jbboot_ok = ld.get(JBBOOT_CACHE_KEY) == JBBOOT_JOB
 from add_ddi_services import CACHE_KEY as DDI_CACHE_KEY, DDI_SERVICES_JOB
 ddi_ok = ld.get(DDI_CACHE_KEY) == DDI_SERVICES_JOB
 from patch_watchdogd_job import watchdogd_job_is_mitigated
@@ -2538,6 +2610,8 @@ if missing:
     state = f"MISSING {missing}"
 elif not dropbear_ok:
     state = "MISMATCH com.dropbear"
+elif not jbboot_ok:
+    state = "MISMATCH com.jbboot"
 elif not ddi_ok:
     state = "MISMATCH com.liter8.ddi-services"
 elif not watchdogd_ok:
@@ -2555,7 +2629,9 @@ else
     note "launchd cache" "MISSING"
 fi
 
-sh_dev 'sync; sync' >/dev/null 2>&1 || true
+if [ "$CHECK_ONLY" = 0 ]; then
+    sh_dev 'sync; sync' >/dev/null 2>&1 || true
+fi
 
 if [ "$FAIL" != 0 ]; then
     printf '\n\033[1m==> INCOMPLETE\033[0m\n'

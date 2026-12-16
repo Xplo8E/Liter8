@@ -7,9 +7,11 @@ import hashlib
 import json
 import os
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 from liter8_workflow import Context, WorkflowError, main_guard, run
+from rootfs import STATE_SCHEMA, validate_rootfs
 
 
 BOOTSTRAP_SHA256 = "8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb"
@@ -93,11 +95,31 @@ def execute(
     run(command, environment=environment)
 
 
-def prepared_rootfs(context: Context, environment: dict[str, str]) -> Path:
+def _require_reviewed_guards(environment: Mapping[str, str]) -> None:
+    """Verify Swift exported all four reviewed rootfs/Setup identity guards."""
+    required = (
+        ("LITER8_LAUNCHD_SHA", "Liter8 did not provide the reviewed launchd identity"),
+        ("LITER8_LAUNCHD_CACHE_SHA", "Liter8 did not provide the reviewed launchd cache identity"),
+        ("LITER8_LAUNCHD_CACHE_DAEMONS", "Liter8 did not provide the reviewed launchd daemon count"),
+        ("LITER8_SETUP_METHODS", "Liter8 did not provide the reviewed Setup method count"),
+    )
+    for name, message in required:
+        value = environment.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise WorkflowError(message)
+
+
+def prepared_rootfs(context: Context, environment: Mapping[str, str]) -> Path:
     """Resolve a deliberate override or the exact mount verified by Liter8."""
-    explicit_rootfs = environment.get("IPSW_ROOT")
-    if explicit_rootfs:
-        return Path(explicit_rootfs).resolve()
+    _require_reviewed_guards(environment)
+
+    if "IPSW_ROOT" in environment:
+        explicit_rootfs = environment["IPSW_ROOT"]
+        if not isinstance(explicit_rootfs, str) or not explicit_rootfs.strip():
+            raise WorkflowError("IPSW_ROOT/--rootfs must not be empty")
+        rootfs_path = Path(explicit_rootfs).resolve()
+        validate_rootfs(context, rootfs_path, environment=environment)
+        return rootfs_path
 
     state_path = context.state / "rootfs" / "rootfs.json"
     try:
@@ -106,17 +128,28 @@ def prepared_rootfs(context: Context, environment: dict[str, str]) -> Path:
         raise WorkflowError(
             "verified root filesystem state is missing; run fw prepare-rootfs"
         ) from error
+    if not isinstance(state, dict):
+        raise WorkflowError(
+            "verified root filesystem state is invalid; run fw prepare-rootfs"
+        )
+    if type(state.get("schema")) is not int or state.get("schema") != STATE_SCHEMA:
+        raise WorkflowError(
+            "root filesystem state schema is outdated or invalid; run fw prepare-rootfs"
+        )
 
     expected_image = (context.state / "rootfs" / "OS.dmg").resolve()
-    recorded_image = Path(str(state.get("image", ""))).resolve()
+    raw_image = state.get("image")
+    if not isinstance(raw_image, str) or not raw_image:
+        raise WorkflowError("root filesystem state names an unexpected decrypted image")
+    recorded_image = Path(raw_image).resolve()
     expected_identity = {
-        "schema": 1,
         "profileID": context.profile_id,
         "productVersion": context.product_version,
         "build": context.build,
-        "launchdSHA256": environment.get("LITER8_LAUNCHD_SHA"),
-        "launchdCacheSHA256": environment.get("LITER8_LAUNCHD_CACHE_SHA"),
-        "launchdCacheDaemonCount": environment.get("LITER8_LAUNCHD_CACHE_DAEMONS"),
+        "launchdSHA256": environment["LITER8_LAUNCHD_SHA"],
+        "launchdCacheSHA256": environment["LITER8_LAUNCHD_CACHE_SHA"],
+        "launchdCacheDaemonCount": environment["LITER8_LAUNCHD_CACHE_DAEMONS"],
+        "setupControllerMethodCount": environment["LITER8_SETUP_METHODS"],
     }
     if any(state.get(key) != value for key, value in expected_identity.items()):
         raise WorkflowError("root filesystem state belongs to another firmware profile")
@@ -134,10 +167,29 @@ def provision() -> None:
     action = os.environ.get("LITER8_FW_ACTION")
     if action not in {"bootstrap", "provision", "finalize", "setup-shell", "setup-debugger"}:
         raise WorkflowError(f"unexpected provisioning action: {action}")
-    workflow = prepare_runtime(context)
     check_only = os.environ.get("LITER8_CHECK_ONLY") == "1"
-
     environment = dict(os.environ)
+
+    if action == "provision":
+        # Swift owns firmware selection and exports the reviewed guards from the
+        # exact IPSW workflow profile. Python must never guess them from a filename.
+        _require_reviewed_guards(environment)
+
+        # --rootfs remains an explicit research override.  Normally prepare-rootfs
+        # records the path selected by macOS Disk Arbitration; that /Volumes path
+        # is dynamic and must not be reconstructed from the work directory.
+        rootfs = prepared_rootfs(context, environment)
+        environment["IPSW_ROOT"] = str(rootfs)
+        if not check_only and (
+            not (rootfs / "sbin/launchd").is_file()
+            or not (rootfs / "System/Library/xpc/launchd.plist").is_file()
+        ):
+            raise WorkflowError(
+                f"mounted root filesystem is missing at {rootfs}; "
+                "run fw prepare-rootfs or pass --rootfs <directory>"
+            )
+
+    workflow = prepare_runtime(context)
     environment["PATH"] = f"{workflow.parent / 'tools'}:{environment.get('PATH', '')}"
 
     if action == "bootstrap":
@@ -165,27 +217,10 @@ def provision() -> None:
         execute(workflow / "finalize.sh", check_only=check_only, environment=environment)
         return
 
-    # Swift owns firmware selection and exports this value from the exact
-    # IPSW workflow profile. Python must never guess it from a filename.
-    if not environment.get("LITER8_LAUNCHD_SHA"):
-        raise WorkflowError("Liter8 did not provide the reviewed launchd identity")
-
-    # --rootfs remains an explicit research override.  Normally prepare-rootfs
-    # records the path selected by macOS Disk Arbitration; that /Volumes path
-    # is dynamic and must not be reconstructed from the work directory.
-    rootfs = prepared_rootfs(context, environment)
-    environment["IPSW_ROOT"] = str(rootfs)
-
     if check_only:
         execute(workflow / "install_dropbear.sh", check_only=True, environment=environment)
         execute(workflow / "sshrd_provision.sh", check_only=True, environment=environment)
         return
-
-    if not (rootfs / "sbin/launchd").is_file():
-        raise WorkflowError(
-            f"mounted root filesystem is missing at {rootfs}; "
-            "run fw prepare-rootfs or pass --rootfs <directory>"
-        )
 
     # Build/download reproducible payloads before entering the SSHRD mutation
     # phase. The script pins upstream versions and verifies complete hashes.

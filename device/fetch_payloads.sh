@@ -616,41 +616,58 @@ fi
 if wants cache; then
     say "launchd service cache"
     STOCK="$IPSW_ROOT/System/Library/xpc/launchd.plist"
-    if [ ! -f "$STOCK" ]; then
-        skip "IPSW not mounted at $IPSW_ROOT; cannot build the cache"
-    else
-        mkdir -p boot/work
-        got=$(shasum -a 256 "$STOCK" | awk '{print $1}')
-        [ "$got" = "$LAUNCHD_CACHE_SHA" ] \
-            || die "stock launchd cache sha256 mismatch: got $got expected $LAUNCHD_CACHE_SHA"
-        pristine_n=$(python3 -c "import plistlib;print(len(plistlib.load(open('$STOCK','rb'))['LaunchDaemons']))")
-        [ "$pristine_n" = "$LAUNCHD_CACHE_DAEMONS" ] \
-            || die "stock launchd cache has $pristine_n daemons, expected $LAUNCHD_CACHE_DAEMONS"
-        cp "$STOCK" boot/work/launchd.plist
-        ok "stock cache hash and $pristine_n-daemon profile verified"
-        ./patch_launchd_cache.py boot/work/launchd.plist --apply \
-            --expected-pristine-daemons "$LAUNCHD_CACHE_DAEMONS" >/dev/null \
-            || die "failed to add com.dropbear"
-        ok "com.dropbear added"
-        ./add_jbboot.py boot/work/launchd.plist --apply \
-            --expected-pristine-daemons "$LAUNCHD_CACHE_DAEMONS" >/dev/null \
-            || die "failed to add com.jbboot"
-        ok "com.jbboot added"
-        ./add_ddi_services.py boot/work/launchd.plist --apply \
-            --expected-pristine-daemons "$LAUNCHD_CACHE_DAEMONS" >/dev/null \
-            || die "failed to add automatic DeveloperDiskImage service registration"
-        ok "DeveloperDiskImage service registration job added"
-        ./patch_watchdogd_job.py boot/work/launchd.plist --apply \
-            --expected-pristine-daemons "$LAUNCHD_CACHE_DAEMONS" >/dev/null \
-            || die "failed to mitigate the watchdogd launch loop"
-        ok "watchdogd automatic launch, restart and panic escalation disabled"
-        n=$(python3 -c "import plistlib;print(len(plistlib.load(open('boot/work/launchd.plist','rb'))['LaunchDaemons']))")
-        [ "$n" = "$((LAUNCHD_CACHE_DAEMONS + 3))" ] \
-            || die "patched cache has $n daemons, expected $((LAUNCHD_CACHE_DAEMONS + 3))"
-        ok "boot/work/launchd.plist ready, $n daemons"
-        echo "        the detached .sig on the device is left untouched; the loader"
-        echo "        accepts a modified cache because of launchd_unsecure_cache=1"
-    fi
+    [ -f "$STOCK" ] && [ ! -L "$STOCK" ] \
+        || die "stock launchd cache missing at $STOCK; mount the selected profile's rootfs"
+    mkdir -p boot/work
+    got=$(shasum -a 256 "$STOCK" | awk '{print $1}')
+    [ "$got" = "$LAUNCHD_CACHE_SHA" ] \
+        || die "stock launchd cache sha256 mismatch: got $got expected $LAUNCHD_CACHE_SHA"
+    pristine_n=$(python3 -c "
+import plistlib, sys
+d = plistlib.load(open(sys.argv[1], 'rb')).get('LaunchDaemons')
+if not isinstance(d, dict):
+    sys.exit(1)
+print(len(d))" "$STOCK" 2>/dev/null) \
+        || die "stock launchd cache at $STOCK is not a readable launchd service cache"
+    [ "$pristine_n" = "$LAUNCHD_CACHE_DAEMONS" ] \
+        || die "stock launchd cache has $pristine_n daemons, expected $LAUNCHD_CACHE_DAEMONS"
+    rm -f boot/work/launchd.plist.new boot/work/launchd.plist.new.bak boot/work/launchd.plist.new.watchdogd.*.bak
+    cp "$STOCK" boot/work/launchd.plist.new
+    ok "stock cache hash and $pristine_n-daemon profile verified"
+    ./patch_launchd_cache.py boot/work/launchd.plist.new --apply \
+        --expected-pristine-daemons "$LAUNCHD_CACHE_DAEMONS" >/dev/null \
+        || die "failed to add com.dropbear"
+    ok "com.dropbear added"
+    ./add_jbboot.py boot/work/launchd.plist.new --apply \
+        --expected-pristine-daemons "$LAUNCHD_CACHE_DAEMONS" >/dev/null \
+        || die "failed to add com.jbboot"
+    ok "com.jbboot added"
+    ./add_ddi_services.py boot/work/launchd.plist.new --apply \
+        --expected-pristine-daemons "$LAUNCHD_CACHE_DAEMONS" >/dev/null \
+        || die "failed to add automatic DeveloperDiskImage service registration"
+    ok "DeveloperDiskImage service registration job added"
+    ./patch_watchdogd_job.py boot/work/launchd.plist.new --apply \
+        --expected-pristine-daemons "$LAUNCHD_CACHE_DAEMONS" >/dev/null \
+        || die "failed to mitigate the watchdogd launch loop"
+    ok "watchdogd automatic launch, restart and panic escalation disabled"
+    n=$(python3 -c "
+import plistlib, sys
+d = plistlib.load(open(sys.argv[1], 'rb')).get('LaunchDaemons')
+if not isinstance(d, dict):
+    sys.exit(1)
+print(len(d))" boot/work/launchd.plist.new 2>/dev/null) \
+        || die "patched cache is not a readable launchd service cache"
+    [ "$n" = "$((LAUNCHD_CACHE_DAEMONS + 3))" ] \
+        || die "patched cache has $n daemons, expected $((LAUNCHD_CACHE_DAEMONS + 3))"
+    mv -f boot/work/launchd.plist.new boot/work/launchd.plist \
+        || die "could not publish boot/work/launchd.plist"
+    rm -f boot/work/launchd.plist.new.bak boot/work/launchd.plist.new.watchdogd.*.bak
+    rm -f boot/work/launchd.plist.build
+    printf '%s\n' "$LAUNCHD_CACHE_SHA" > boot/work/launchd.plist.build \
+        || die "could not write boot/work/launchd.plist.build"
+    ok "boot/work/launchd.plist ready, $n daemons"
+    echo "        the detached .sig on the device is left untouched; the loader"
+    echo "        accepts a modified cache because of launchd_unsecure_cache=1"
 fi
 
 # ------------------------------------------------------------------ helpers

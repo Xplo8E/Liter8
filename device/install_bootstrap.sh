@@ -156,9 +156,18 @@ WHERE=$(sshdev "/sbin/mount | grep -q 'md0 on /' && echo SSHRD || echo NORMAL" 2
 }
 print "[*] device is in SSHRD"
 
-sshdev "/sbin/mount | grep -q ' /mnt2 ' || /sbin/mount_apfs /dev/disk1s2 /mnt2" >/dev/null 2>&1
-sshdev "/sbin/mount | grep -q ' /mnt2 '" || { print -u2 "[!] /mnt2 (Data volume) not mounted"; exit 1; }
-print "[*] /mnt2 mounted (this is the device's /var)"
+if (( CHECK_ONLY )); then
+    sshdev "/sbin/mount | grep -q ' on /mnt2 ' || /sbin/mount_apfs -o rdonly /dev/disk1s2 /mnt2" >/dev/null 2>&1
+    sshdev "/sbin/mount | grep -q ' on /mnt2 '" || { print -u2 "[!] /mnt2 (Data volume) not mounted"; exit 1; }
+    print "[*] /mnt2 mounted (this is the device's /var)"
+else
+    sshdev "/sbin/mount | grep -q ' on /mnt2 ' || /sbin/mount_apfs /dev/disk1s2 /mnt2" >/dev/null 2>&1
+    sshdev "/sbin/mount | grep -q ' on /mnt2 '" || { print -u2 "[!] /mnt2 (Data volume) not mounted"; exit 1; }
+    # A prior --check run may have mounted /mnt2 read-only; upgrade to rw before writing.
+    sshdev "/sbin/mount -u -o rw /dev/disk1s2 2>/dev/null; touch /mnt2/.liter8-write-test && rm -f /mnt2/.liter8-write-test" \
+        || { print -u2 "[!] /mnt2 (Data volume) is not writable"; exit 1; }
+    print "[*] /mnt2 mounted rw (this is the device's /var)"
+fi
 
 # ---------------------------------------------------------------- state report
 jb_state() {

@@ -17,10 +17,12 @@ rule would accept a wrong delta and patch the wrong instruction.
 """
 
 import importlib.util
+import io
 import struct
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 # device/ is a script directory, not a package, so load the patcher the same
@@ -278,6 +280,17 @@ class RejectsThirdShapes(unittest.TestCase):
             discover_targets(build([{"name": "Odd", "types": "methtype", "flags": 0x0C}]))
         self.assertIn("unsupported method_list_t", str(raised.exception))
 
+    def test_truncated_binary_raises_value_error(self):
+        for payload in (b"", b"\xcf\xfa\xed\xfe", b"short-binary-19byte"):
+            with self.subTest(length=len(payload)):
+                with self.assertRaisesRegex(ValueError, "truncated"):
+                    discover_targets(payload)
+
+    def test_non_macho_magic_raises_value_error(self):
+        payload = b"\xca\xfe\xba\xbe" + b"\x00" * 28
+        with self.assertRaisesRegex(ValueError, "expected 64-bit Mach-O magic 0xfeedfacf"):
+            discover_targets(payload)
+
 
 class CountGuard(unittest.TestCase):
     """`--expect-count` is the exact-build oracle; it must refuse a mismatch."""
@@ -299,6 +312,15 @@ class CountGuard(unittest.TestCase):
     def test_unknown_shape_fails_the_command_not_tracebacks(self):
         image = build([{"name": "Odd", "types": "methname"}])
         self.assertEqual(self.run_patch(image), 1)
+
+    def test_truncated_and_non_macho_fail_the_command_not_tracebacks(self):
+        for payload in (b"", b"short", b"not-a-macho" + b"\x00" * 32):
+            with self.subTest(payload=payload[:12]):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    status = self.run_patch(payload)
+                self.assertEqual(status, 1)
+                self.assertIn("malformed or unsupported Setup metadata", stderr.getvalue())
 
 
 if __name__ == "__main__":

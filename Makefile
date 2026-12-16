@@ -58,6 +58,8 @@ integration: build test-host-files
 	# synthetic Mach-O per shape (ObjC __objc_methtype, iOS 18 Swift __cstring)
 	# and pins that a third shape still fails rather than being patched.
 	python3 Tests/patch-setup-tests.py
+	# Provisioning read-only --check and fail-closed launchd-cache guards.
+	python3 Tests/provision-guards-tests.py
 	# Board scoping in `survey`: a three-device extraction tree must not report
 	# one board's iBSS/iBEC as the tree's. Synthetic IM4P containers only.
 	python3 Tests/survey-board-tests.py .build/debug/liter8
