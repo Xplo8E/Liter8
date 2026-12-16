@@ -2945,7 +2945,6 @@ class FreshTicketTests(unittest.TestCase):
         )
         self.assertIs(request["@ApImg4Ticket"], True)
         self.assertEqual(request["@HostPlatformInfo"], "mac")
-        self.assertIn("@VersionInfo", request)
         self.assertEqual(request["@VersionInfo"], "libauthinstall-1104.0.9")
         self.assertEqual(len(str(request["@UUID"])), 36)
         self.assertEqual(request["ApECID"], self.ECID)
@@ -2990,8 +2989,9 @@ class FreshTicketTests(unittest.TestCase):
         )
         self.assertEqual(request["@VersionInfo"], "libauthinstall-1104.0.9")
         # Nothing outside the reference allow-list reaches the body. The four
-        # conditional keys are the ones libtatsu writes from NeRDEpoch and
-        # RequiresUIDMode (src/tss.c:375-393); component entries are the rest.
+        # conditional keys are SepNonce (:375, only when the device reports a
+        # SEP nonce), PermitNeRDPivot (:379, from NeRDEpoch, :284-285), UID_MODE
+        # (:381-386) and Ap,SikaFuse (:388-394); component entries are the rest.
         self.assertEqual(
             set(request) - set(self.components),
             set(self.BASE_KEYS) | set(self.WIRE_IDENTITY_KEYS)

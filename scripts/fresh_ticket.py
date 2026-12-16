@@ -65,8 +65,8 @@ SKIPPED_COMPONENTS = frozenset({
 # Everything else tss_parameters_add_from_manifest copies (:190-334) lands in
 # the parameter dict only: baseband, vinyl, cryptex and local-policy builders
 # consume those, so those keys never belong in this request. On the restore
-# (-e) path Liter8 uses, get_tss_response calls none of them; restore.c sends
-# those builders' requests separately, each with its own key set.
+# (-e) path Liter8 uses, get_tss_response calls none of them; restore.c sends its
+# own baseband and cryptex requests separately, each with its own key set.
 # Source: libtatsu src/tss.c @ 5d31f58.
 WIRE_IDENTITY_KEYS = (
     "Ap,OSEnvironment", "Ap,OSLongVersion", "Ap,OSReleaseType",

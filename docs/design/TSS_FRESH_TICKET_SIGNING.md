@@ -173,9 +173,9 @@ Sources:
 | Key | Value | Source |
 | --- | --- | --- |
 | `@ApImg4Ticket` | `true` | `src/tss.c:358` |
-| `ApProductionMode` | `true` | `src/idevicerestore.c:2434` |
-| `ApSecurityMode` | `true` (`image4supported`) | `src/idevicerestore.c:2436` |
-| `ApSupportsImg4` | **parameter only, never sent** — read by libtatsu as the IMG4 include-switch (`src/tss.c:484`, `:766`); `src/idevicerestore.c:2437` sets it on its parameter dict; `tss_request_add_common_tags`/`tss_request_add_ap_img4_tags` never copy it into the request | `src/tss.c:435-449`, `:336-397` |
+| `ApProductionMode` | `true` | `src/idevicerestore.c:2436` |
+| `ApSecurityMode` | `true` (`image4supported`) | `src/idevicerestore.c:2438` |
+| `ApSupportsImg4` | **parameter only, never sent** — read by libtatsu as the IMG4 include-switch (`src/tss.c:484`, `:766`); `src/idevicerestore.c:2439` sets it on its parameter dict; `tss_request_add_common_tags`/`tss_request_add_ap_img4_tags` never copy it into the request | `src/tss.c:435-449`, `:336-397` |
 | `@HostPlatformInfo` | `"mac"` on macOS | `src/tss.c:120-126` |
 | `@VersionInfo` | `"libauthinstall-1104.0.9"` — `TSS_CLIENT_VERSION_STRING`; `AUTH_VERSION` is a hardcoded `#define`, not the `configure.ac` release | `src/tss.c:47` (define), `:52` (concatenation), `:130` (written) |
 | `@UUID` | fresh random GUID per request | `src/tss.c:99-116`, `:132-136` |
@@ -303,10 +303,11 @@ reference client puts on the wire in three ways. Sources are libtatsu
    `ApSepNonce`. `tss_request_add_ap_img4_tags` copies `SepNonce`, and reads
    `ApSepNonce` only as a fallback parameter, writing it under the destination
    key `SepNonce` (`src/tss.c:375`). `ApSepNonce` at
-   `src/idevicerestore.c:2430` is the parameter-side name.
+   `src/idevicerestore.c:2431` is the parameter-side name.
 3. **Parameters-only identity keys were sent.** The builder copied 63 identity
    keys. `tss_parameters_add_from_manifest` (`src/tss.c:190-334`) copies all of
-   them into the *parameter* dict, but `get_tss_response` only ever calls
+   them into the *parameter* dict, but on the restore (`-e`) path Liter8 uses
+   (`scripts/restore_cfw.py:117`), `get_tss_response` calls only
    `tss_request_add_common_tags` (`:2455`), `tss_request_add_ap_tags` (`:2463`)
    and `tss_request_add_ap_img4_tags` (`:2472`). Only these 13 of those keys are
    copied into the request: `Ap,OSEnvironment`, `Ap,OSLongVersion`,
@@ -314,11 +315,11 @@ reference client puts on the wire in three ways. Sources are libtatsu
    `Ap,SDKPlatform`, `Ap,Target`, `Ap,TargetType`, `Ap,Timestamp`
    (`src/tss.c:343-351`), `ApSecurityDomain` (`src/tss.c:441`), and
    `NeRDEpoch`, `PearlCertificationRootPub`, `AllowNeRDBoot` (`src/tss.c:376-378`).
-   On the restore (`-e`) path Liter8 uses (`scripts/restore_cfw.py:117`),
-   `get_tss_response` calls none of the baseband, vinyl, cryptex or local-policy
-   builders, so those keys never appear in this request. (`restore.c` later
-   sends separate baseband, SE, Timer and Cryptex requests through the same
-   proxy; each has its own key set.) The eUICC retry is not a factor either
+   On that path `get_tss_response` calls none of the baseband, vinyl, cryptex or
+   local-policy builders, so those keys never appear in this request.
+   (`restore.c` later sends further separate requests through the same proxy —
+   baseband, SE, Timer and Cryptex among them — each with its own key set.)
+   The eUICC retry is not a factor either
    way: the boot-rd proxy runs with `--no-euicc-retry` by design
    (`scripts/device_boot.py:352`, `scripts/fresh_ticket.py:191-193`,
    section 4.3).
