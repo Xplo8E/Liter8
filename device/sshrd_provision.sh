@@ -260,6 +260,19 @@ rm -f /mnt2/.wtest
 echo DONE_OK
 ' "could not mount System and Data read-write"
 ok "System and Data rw, Preboot mounted"
+# /mnt1 and /mnt2 are still mounted by fixed partition number. That number is
+# not portable -- Preboot above already differs between n104 (disk1s6) and
+# j171aap (disk1s5) -- and the /mnt2/jb guard below cannot prove which volume
+# it is, because this workflow created that directory. Compare the mounted
+# device against the role the device itself reports instead of trusting the
+# number, so provisioning cannot land the bootstrap on the wrong volume.
+data_device=$(python3 apfs_role.py Data < payload/.work/apfs-volumes.txt) \
+    || die "could not identify the Data volume"
+mounted_data=$(sh_dev "/sbin/mount | /usr/bin/grep ' on /mnt2 ' | /usr/bin/sed -e 's/ on .*//'" \
+    | tr -d '\r' | sed -n '1p')
+[ "$mounted_data" = "$data_device" ] \
+    || die "/mnt2 is '$mounted_data', but the APFS Data role is '$data_device'"
+ok "Data volume matches its APFS role"
 sh_dev "mkdir -p $STAGE" >/dev/null
 
 # --------------------------------------------------------------- APTicket
