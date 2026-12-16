@@ -136,7 +136,7 @@ def _warn_if_host_tool_failed(returncode: int) -> None:
 
 def boot() -> None:
     context = Context.load()
-    action = os.environ.get("LITER8_FW_ACTION")
+    action = os.environ.get("LITER8_FW_ACTION") or ""
     mode = {"boot": "normal", "boot-rd": "restore"}.get(action)
     if mode is None:
         raise WorkflowError(f"unexpected device boot action: {action}")

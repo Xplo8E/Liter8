@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -245,6 +245,13 @@ def build_normal_boot() -> None:
             )
 
         if patch_txm:
+            # patch_txm is derived from has_txm(); a plan that is absent here
+            # means the selector and the plan disagreed, and continuing would
+            # sign an unpatched TXM into the boot set.
+            if txm_plan is None:
+                raise WorkflowError(
+                    "normal boot patches TXM but no TXM plan was selected"
+                )
             print("[*] normal boot: patching TXM", flush=True)
             txm = staging / ".TXM.im4p"
             shutil.copy2(context.component("Ap,TrustedExecutionMonitor"), txm)

@@ -42,8 +42,14 @@ def attach(image: Path, *, readonly: bool) -> tuple[str, Path]:
     result = hdiutil(arguments, capture=True)
     device = next((line.split()[0] for line in result.stdout.splitlines()
                    if line.startswith("/dev/")), None)
-    mount = next((re.search(r"(/Volumes/\S.*)$", line).group(1)
-                  for line in result.stdout.splitlines() if "/Volumes/" in line), None)
+    mount = None
+    for line in result.stdout.splitlines():
+        if "/Volumes/" not in line:
+            continue
+        match = re.search(r"(/Volumes/\S.*)$", line)
+        if match:
+            mount = match.group(1)
+            break
     if not device or not mount:
         raise WorkflowError("could not parse hdiutil attach output")
     mounted = Path(mount.strip())
@@ -63,7 +69,7 @@ def detach(device: str) -> None:
 
 def privileged(arguments: list[object]) -> None:
     """Run a filesystem operation as root, prompting in the operator's terminal."""
-    command = [str(argument) for argument in arguments]
+    command: list[object] = [str(argument) for argument in arguments]
     if os.geteuid() == 0:
         run(command)
         return
@@ -77,7 +83,11 @@ def privileged(arguments: list[object]) -> None:
     # env carries the hdiutil setting across sudo's env_reset. A `VAR=value`
     # argument to sudo itself needs a sudoers setenv grant; env needs none.
     quiet = f"{HDIUTIL_QUIET_VARIABLE}={os.environ.get(HDIUTIL_QUIET_VARIABLE, '1')}"
-    run(["/usr/bin/sudo", "/usr/bin/env", quiet, *command])
+    # A caller with no terminal (an agent harness, CI) can configure an
+    # askpass helper; sudo only consults it with -A. Unset is the interactive
+    # case above, so the normal terminal prompt is unchanged.
+    askpass = ["-A"] if os.environ.get("SUDO_ASKPASS") else []
+    run(["/usr/bin/sudo", *askpass, "/usr/bin/env", quiet, *command])
 
 
 def build_sshrd(context: Context, ticket: Path, output: Path) -> None:
