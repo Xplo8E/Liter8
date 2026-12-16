@@ -137,11 +137,12 @@ func runPreparedFirmwareAction(
     )
 }
 
-/// Resolve the APTicket for the two actions that need one.
+/// Resolve the APTicket for the one action that still takes a pre-signed one.
 ///
+/// That is `fw get-boot`: normal boot signs its artifacts up front, while
+/// `fw boot-rd` mints a ticket at boot time for the nonce the device presents.
 /// Deliberately never names `fw restore-cfw`: an erase restore is one way to
-/// obtain a ticket, not a prerequisite for either action, and `get-rd` in
-/// particular runs over an already installed OS.
+/// obtain a ticket, not a prerequisite for either action.
 func resolveAPTicket(
     explicit: String?,
     action: String,
@@ -296,17 +297,13 @@ struct Firmware: ParsableCommand {
     struct GetRD: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "get-rd",
-            abstract: "Build the signed SSH ramdisk boot set."
+            abstract: "Build the patched, unsigned SSH ramdisk boot set.",
+            discussion: """
+            Produces patched IM4P intermediates and the boot manifest, never a \
+            signed IMG4: a ticket is only valid for the APNonce the device \
+            presents, so `boot-rd` mints one at boot time from that nonce.
+            """
         )
-
-        @Option(
-            name: .customLong("ticket"),
-            help: ArgumentHelp(
-                "APTicket to sign with. Defaults to apticket.im4m in the work directory.",
-                valueName: "apticket.im4m"
-            )
-        )
-        var ticket: String?
 
         @Option(
             name: .customLong("sshrd-payload"),
@@ -319,12 +316,9 @@ struct Firmware: ParsableCommand {
         @OptionGroup var serial: SerialConsoleOption
 
         func run() throws {
-            let resolved = try resolveAPTicket(
-                explicit: ticket, action: "get-rd", workDirectory: common.workDirectoryURL
-            )
             try runPreparedFirmwareAction(
                 "get-rd", common: common, prepared: prepared,
-                ticket: resolved, sshrdPayload: sshrdPayload,
+                sshrdPayload: sshrdPayload,
                 environment: serial.environment
             )
         }
@@ -414,7 +408,15 @@ struct Firmware: ParsableCommand {
     struct BootRD: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "boot-rd",
-            abstract: "Boot the SSH ramdisk over the tethered transport."
+            abstract: "Boot the SSH ramdisk over the tethered transport.",
+            discussion: """
+            Needs network access to Apple's TSS server: the APTicket is minted \
+            for the APNonce the device presents in iBEC recovery, exactly like \
+            `fw restore-cfw`, so there is no ticket argument and no cached \
+            ticket is reused. `--serial` must match the flag `fw get-rd` built \
+            the set with, because the boot set is checked against the context's \
+            boot-argument literal before anything is sent.
+            """
         )
 
         @Option(
@@ -425,9 +427,10 @@ struct Firmware: ParsableCommand {
 
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var serial: SerialConsoleOption
 
         func run() throws {
-            var environment: [String: String] = [:]
+            var environment = serial.environment
             if let irecovery { environment["LITER8_IRECOVERY"] = irecovery }
             try runPreparedFirmwareAction(
                 "boot-rd", common: common, prepared: prepared, environment: environment

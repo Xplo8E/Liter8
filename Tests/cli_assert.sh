@@ -89,8 +89,10 @@ expect_help "liter8 -h works"                        "SUBCOMMANDS:" -h
 expect_help "fw --help lists fw actions"             "setup-debugger" fw --help
 expect_help "fw -h works"                            "setup-debugger" fw -h
 expect_help "fw boot --help names --irecovery"       "--irecovery" fw boot --help
-expect_help "fw get-rd --help names --ticket"        "--ticket" fw get-rd --help
 expect_help "fw get-rd --help names --serial"        "--serial" fw get-rd --help
+expect_help "fw get-rd --help names boot-rd"         "boot-rd" fw get-rd --help
+expect_help "fw boot-rd --help names TSS"            "TSS" fw boot-rd --help
+expect_help "fw boot-rd --help names --serial"       "--serial" fw boot-rd --help
 expect_help "fw provision --help names --rootfs"     "--rootfs" fw provision --help
 expect_help "fw prepare --help names --file"         "--file" fw prepare --help
 expect_help "fw setup-debugger --help names --check" "--check" fw setup-debugger --help
@@ -99,6 +101,7 @@ expect_help "apply --help names --records-out"       "--records-out" apply --hel
 expect_help "inspect --help lists the modes"         "pattern-at" inspect --help
 expect_help "im4p --help lists subcommands"          "repack" im4p --help
 expect_help "img4 --help lists subcommands"          "extract-manifest" img4 --help
+expect_help "img4 --help lists assert-nonce"         "assert-nonce" img4 --help
 expect_help "fixture --help names --component-name"  "--component-name" fixture --help
 expect_help "survey --help names --guards"           "--guards" survey --help
 expect_help "survey --help names --board"           "--board" survey --help
@@ -116,6 +119,11 @@ expect_help "fw restore-cfw --help names the option" "--idevicerestore" fw resto
 print -r -- ""; print -r -- "== help does NOT offer options that do not apply =="
 # A false positive here means the old global-usage behaviour is back.
 expect_fail "fw boot rejects --rootfs"           fw boot --rootfs /tmp
+expect_fail "fw get-rd rejects --ticket"        fw get-rd --ticket /tmp//apticket.im4m
+expect_fail "fw boot-rd rejects --ticket"      fw boot-rd --ticket /tmp//apticket.im4m
+# Accepted, not merely listed: --serial has to parse as a boot-rd option,
+# because boot-rd must express the same literal get-rd built the set with.
+expect_ok "fw boot-rd accepts --serial"        fw boot-rd --serial --help
 expect_fail "fw boot rejects --check"            fw boot --check
 expect_fail "fw make-cfw rejects --check"        fw make-cfw --check
 expect_fail "fw boot rejects --idevicerestore"   fw boot --idevicerestore /bin/true

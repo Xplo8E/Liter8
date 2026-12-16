@@ -107,16 +107,21 @@ assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resol
 context = Path(os.environ["LITER8_CONTEXT"])
 assert context.resolve() == (Path.cwd() / "context.json").resolve()
 document = __import__("json").loads(context.read_text())
-assert document["schema"] == 2
+assert document["schema"] == 3
 assert document["components"]["iBSS"] == "Firmware/dfu/iBSS.test.im4p"
 assert document["bootPlan"] == {
     "normalIBSSAdditionalPlans": ["ibss-skip-display-init"],
     "restoreIBSSAdditionalPlans": ["ibss-skip-display-init"],
     "preservesIM4PCompression": False,
+    "patchesRestoreIBEC": True,
     "normalBootUsesStaticTrustCache": False,
     "optionalPassthroughFirmware": [],
     "supportsTFP0KernelTaskPort": False,
 }
+# A boot-time ticket needs the literal and the identity, never a Python copy.
+assert "rd=md0" in document["bootArguments"]["restore"]
+assert document["tss"]["deviceClass"] == "n104ap"
+assert isinstance(document["tss"]["boardID"], int)
 ''')
 PY
 

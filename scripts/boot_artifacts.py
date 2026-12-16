@@ -172,8 +172,15 @@ def write_boot_manifest(
     *,
     kernel_plan: str | None = None,
     txm_plan: str | None = None,
+    unsigned: dict[str, str] | None = None,
+    signed_from_source: dict[str, dict] | None = None,
 ) -> None:
-    """Bind a device command to the exact artifact family it is about to send."""
+    """Bind a device command to the exact artifact family it is about to send.
+
+    A restore set carries no ticket. It records the literals and containers
+    `fw boot-rd` must sign at boot time instead, so schema 2 is the restore
+    shape only and the normal-boot manifest stays byte-identical.
+    """
     artifacts = {}
     for path in sorted(staging.iterdir()):
         if not path.is_file() or path.name.startswith("."):
@@ -199,6 +206,18 @@ def write_boot_manifest(
     # visible.
     if txm_plan is not None:
         document["txmPlan"] = txm_plan
+    if mode == "restore":
+        # A restore set is signed at boot time for the nonce the device then
+        # presents, so the manifest has to say which members still need a
+        # ticket, which ones are signed from the extracted tree, and which
+        # boot-argument literal the operator's profile selected.
+        if unsigned is None or signed_from_source is None:
+            raise WorkflowError("a restore boot manifest needs its unsigned and source member sets")
+        document["schema"] = 2
+        document["signing"] = "fresh-ticket"
+        document["bootArguments"] = {"restore": context.restore_boot_arguments}
+        document["unsigned"] = unsigned
+        document["signedFromSource"] = signed_from_source
     (staging / "liter8-boot.json").write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n"
     )
@@ -301,14 +320,30 @@ def build_normal_boot() -> None:
 
 
 def build_restore_boot() -> None:
-    """Build the ticketed SSH restore-ramdisk artifact set."""
+    """Build the patched, un-ticketed SSH restore-ramdisk set.
+
+    `fw boot-rd` signs these containers for the nonce the device presents, so a
+    ticket captured earlier would be stale by the time it is used. Nothing here
+    reads `LITER8_AP_TICKET`.
+    """
     context = Context.load()
-    ticket = ticket_from_environment()
     firmware = selected_passthrough(
         context.components, "restore",
         optional_firmware=context.optional_passthrough_firmware,
     )
     patch_txm = has_txm(context.components, "restore")
+
+    # Members `fw boot-rd` signs from a patched container in this boot set.
+    unsigned = {
+        "iBEC": "iBEC.im4p",
+        "DeviceTree": "DeviceTree.im4p",
+        "Kernelcache": "Kernelcache.im4p",
+        "RestoreRamdisk": "RestoreRamdisk.im4p",
+    }
+    # Members uploaded exactly as Apple shipped them, signed from the extracted
+    # tree at boot time. Recording path+digest lets the device command verify
+    # the file it is about to sign still belongs to this firmware.
+    signed_from_source: dict[str, dict] = {}
 
     with tempfile.TemporaryDirectory(prefix="rd-staging-", dir=context.state) as directory:
         staging = Path(directory)
@@ -323,31 +358,34 @@ def build_restore_boot() -> None:
         for plan in context.restore_ibss_additional_plans:
             context.apply("iboot", plan, ibss, record_name=f"rd-{plan}")
 
-        print("[*] SSHRD: patching and signing iBEC", flush=True)
+        print("[*] SSHRD: patching iBEC", flush=True)
         ibec_raw = staging / ".iBEC.raw"
-        ibec_im4p = staging / ".iBEC.im4p"
         ibec_source = context.component("iBEC")
         context.extract_im4p(ibec_source, ibec_raw)
         context.apply("iboot", "ibss-ramdisk", ibec_raw, record_name="rd-ibec")
-        context.repack_im4p(ibec_source, ibec_raw, ibec_im4p)
-        create_img4(context, ibec_im4p, ticket, staging / "iBEC.img4")
+        context.repack_im4p(ibec_source, ibec_raw, staging / unsigned["iBEC"])
 
-        print("[*] SSHRD: signing firmware payloads", flush=True)
-        for component, output_name, fourcc in firmware:
-            create_img4(
-                context,
-                context.component(component),
-                ticket,
-                staging / output_name,
-                fourcc=fourcc,
-            )
+        print("[*] SSHRD: registering firmware payloads signed from the source tree", flush=True)
+        for component, _, fourcc in firmware:
+            source = context.component(component)
+            digest = hashlib.sha256()
+            with source.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            signed_from_source[component] = {
+                "path": context.components[component],
+                "bytes": source.stat().st_size,
+                "sha256": digest.hexdigest(),
+                "fourcc": fourcc,
+            }
 
         if patch_txm:
             print("[*] SSHRD: patching TXM", flush=True)
             txm = staging / ".TXM.im4p"
             shutil.copy2(context.component("Ap,RestoreTrustedExecutionMonitor"), txm)
             context.apply("txm", "restore", txm, record_name="rd-txm")
-            create_img4(context, txm, ticket, staging / "TXM.img4")
+            os.replace(txm, staging / "TXM.im4p")
+            unsigned["TXM"] = "TXM.im4p"
 
         print("[*] SSHRD: patching DeviceTree", flush=True)
         devicetree = staging / ".DeviceTree.im4p"
@@ -356,25 +394,24 @@ def build_restore_boot() -> None:
             "devicetree", "restore", devicetree,
             record_name="rd-devicetree", capture_records=False,
         )
-        create_img4(
-            context, devicetree, ticket, staging / "DeviceTree.img4", fourcc="rdtr"
-        )
+        os.replace(devicetree, staging / unsigned["DeviceTree"])
 
         print("[*] SSHRD: patching kernelcache", flush=True)
         kernel = staging / ".Kernelcache.im4p"
         shutil.copy2(context.component("RestoreKernelCache"), kernel)
         context.apply("kernel", "restore", kernel, record_name="rd-kernel")
-        create_img4(
-            context, kernel, ticket, staging / "Kernelcache.img4", fourcc="rkrn"
-        )
+        os.replace(kernel, staging / unsigned["Kernelcache"])
 
-        print("[*] SSHRD: building and signing restore ramdisk", flush=True)
+        print("[*] SSHRD: building restore ramdisk", flush=True)
         from sshrd import build_sshrd
-        build_sshrd(context, ticket, staging / "RestoreRamdisk.img4")
+        build_sshrd(context, staging / unsigned["RestoreRamdisk"])
 
         for intermediate in staging.glob(".*"):
             intermediate.unlink()
-        write_boot_manifest(context, staging, "restore")
+        write_boot_manifest(
+            context, staging, "restore",
+            unsigned=unsigned, signed_from_source=signed_from_source,
+        )
         publish_directory(staging, context.work / "Ramdisk")
 
     print("[+] SSH restore boot artifacts are ready in Ramdisk", flush=True)

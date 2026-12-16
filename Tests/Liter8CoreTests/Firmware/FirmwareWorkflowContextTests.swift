@@ -13,13 +13,13 @@ struct FirmwareWorkflowContextTests {
         ])
         defer { try? FileManager.default.removeItem(at: source) }
 
-        let context = try FirmwareWorkflowContext.load(profile: profile, sourceRoot: source)
+        let context = try FirmwareWorkflowContext.load(profile: profile, sourceRoot: source, serialConsole: false)
 
         #expect(context.variant == "Developer Erase Install (IPSW)")
         #expect(context.components["iBSS"] == "release/iBSS.im4p")
         #expect(context.components["RestoreKernelCache"] == "kernelcache.test")
         #expect(context.components["OS"] == "rootfs.dmg.aea")
-        #expect(context.schema == 2)
+        #expect(context.schema == 3)
         #expect(context.bootPlan.normalIBSSAdditionalPlans == [.skipDisplayInitialization])
         #expect(context.bootPlan.restoreIBSSAdditionalPlans == [.skipDisplayInitialization])
     }
@@ -44,7 +44,7 @@ struct FirmwareWorkflowContextTests {
         ])
         defer { try? FileManager.default.removeItem(at: source) }
 
-        let context = try FirmwareWorkflowContext.load(profile: profile, sourceRoot: source)
+        let context = try FirmwareWorkflowContext.load(profile: profile, sourceRoot: source, serialConsole: false)
         #expect(context.bootPlan.optionalPassthroughFirmware
             == ["Ap,SecurePageTableMonitor", "PMP"])
 
@@ -70,6 +70,68 @@ struct FirmwareWorkflowContextTests {
         #expect(decoded.bootPlan == context.bootPlan)
     }
 
+    /// Swift owns the boot-argument literals and the TSS identity, because the
+    /// resolvers bake the literal into iBSS and only the profile may decide
+    /// which build a ticket is minted for. Python reads both from here, so a
+    /// drift between the JSON and the source resolvers must fail a test rather
+    /// than reach a device.
+    @Test func exportsBootArgumentsAndTSSIdentityFromTheProfile() throws {
+        let profile = try #require(DeviceWorkflowRegistry.profiles.first)
+        let source = try firmwareDirectory(identities: [
+            identity(variant: "Developer Erase Install (IPSW)", ibss: "release/iBSS.im4p"),
+        ])
+        defer { try? FileManager.default.removeItem(at: source) }
+
+        let context = try FirmwareWorkflowContext.load(
+            profile: profile, sourceRoot: source, serialConsole: false
+        )
+
+        // Compared against the explicit-serial variants: the plain properties
+        // read this process's environment, which is not what the context used.
+        #expect(context.bootArguments.restore == IBSSRamdiskResolver.bootArguments(serial: false))
+        #expect(context.bootArguments.normal
+            == IBSSBootArgsResolver.normalBootArguments(serial: false))
+        #expect(!context.bootArguments.restore.contains(SerialConsole.argument))
+        #expect(context.tss == FirmwareTSSIdentity(
+            productType: profile.productType,
+            deviceClass: profile.deviceClass,
+            boardID: profile.boardID,
+            chipID: profile.chipID,
+            build: profile.build,
+            productVersion: profile.productVersion
+        ))
+
+        // `--serial` arrives as a child-environment variable, so the context is
+        // built from the flag instead. Dropping it here would leave SSHRD with
+        // a literal that does not match the one baked into iBSS.
+        let serial = try FirmwareWorkflowContext.load(
+            profile: profile, sourceRoot: source, serialConsole: true
+        )
+        #expect(serial.bootArguments.restore
+            == IBSSRamdiskResolver.bootArguments(serial: true))
+        #expect(serial.bootArguments.restore.hasSuffix(SerialConsole.argument))
+        #expect(serial.bootArguments.normal.hasSuffix(SerialConsole.argument))
+
+        // Both new fields are required: an older launcher must not be able to
+        // produce a context that decodes with the keys missing.
+        let url = source.appendingPathComponent("context.json")
+        try context.write(to: url)
+        var document = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        )
+        let tss = try #require(document["tss"] as? [String: Any])
+        #expect(tss["boardID"] as? UInt64 == profile.boardID)
+        #expect(tss["chipID"] as? UInt64 == profile.chipID)
+        #expect((document["bootArguments"] as? [String: Any])?["restore"]
+            as? String == context.bootArguments.restore)
+
+        document.removeValue(forKey: "bootArguments")
+        let stripped = try JSONSerialization.data(withJSONObject: document)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(FirmwareWorkflowContext.self, from: stripped)
+        }
+    }
+
     @Test func rejectsTraversalInManifestComponent() throws {
         let profile = try #require(DeviceWorkflowRegistry.profiles.first)
         let source = try firmwareDirectory(identities: [
@@ -78,7 +140,7 @@ struct FirmwareWorkflowContextTests {
         defer { try? FileManager.default.removeItem(at: source) }
 
         #expect(throws: PatchfinderError.self) {
-            try FirmwareWorkflowContext.load(profile: profile, sourceRoot: source)
+            try FirmwareWorkflowContext.load(profile: profile, sourceRoot: source, serialConsole: false)
         }
     }
 

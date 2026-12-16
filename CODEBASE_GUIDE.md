@@ -95,7 +95,7 @@ measured from their own root filesystems, but nobody has restored or booted an
 - `--work-dir`, then `WORK_DIR`, then cwd: where mutable state lands.
 - `--experimental`: opt into a profile that has not finished device validation.
 - `--serial`: add `serial=3` to the artifact being built, moving the kernel console to UART. Per artifact, because the literal is baked in at build time.
-- `--ticket`: supply an IM4M instead of using the captured one.
+- `--ticket`: supply an IM4M instead of using the captured one (`fw get-boot` only; `fw get-rd` signs nothing and `fw boot-rd` mints its own).
 - `--irecovery`: the project's custom build, required for every boot command.
 - `--idevicerestore`: override the pinned binary. Development only.
 - `--rootfs`: a root filesystem you mounted yourself.

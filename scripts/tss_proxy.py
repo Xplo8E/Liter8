@@ -49,10 +49,24 @@ def inject_euicc(request: bytes) -> bytes:
     return (text[:closing_root] + EUICC_KEYS + text[closing_root:]).encode()
 
 
+class TSSProxyServer(HTTPServer):
+    """One-request-scoped state the handler reads; set by main()."""
+
+    ticket_directory: Path | None = None
+    profile_id: str = "unknown"
+    euicc_retry: bool = True
+
+
 class TSSProxyHandler(BaseHTTPRequestHandler):
     """Forward TSS requests while exposing only concise progress."""
 
     server_version = "Liter8TSS/1"
+
+    @property
+    def tss_server(self) -> TSSProxyServer:
+        server = self.server
+        assert isinstance(server, TSSProxyServer)
+        return server
 
     def do_GET(self) -> None:  # noqa: N802 - inherited API spelling
         if self.path != "/health":
@@ -75,7 +89,10 @@ class TSSProxyHandler(BaseHTTPRequestHandler):
             print(f"[tss] forwarding request ({length} bytes)", flush=True)
             response = self.forward(request)
             status = tss_status(response)
-            if status == "168":
+            if status == "168" and self.tss_server.euicc_retry:
+                # The reviewed fields describe one specific eUICC, so a caller
+                # signing for a different device must turn this retry off
+                # rather than sign against another device's data.
                 print("[tss] status 168; retrying with reviewed eUICC fields", flush=True)
                 response = self.forward(inject_euicc(request))
                 status = tss_status(response)
@@ -83,12 +100,12 @@ class TSSProxyHandler(BaseHTTPRequestHandler):
             # Only the main restore-signing reply contains ApImg4Ticket.
             # Baseband, Rose, and Cryptex replies safely return None here.
             ticket = ticket_from_tss_response(response)
-            if ticket is not None and self.server.ticket_directory is not None:
+            if ticket is not None and self.tss_server.ticket_directory is not None:
                 metadata = request_identity(request)
-                metadata["profileID"] = self.server.profile_id
+                metadata["profileID"] = self.tss_server.profile_id
                 publish_ticket(
                     ticket,
-                    self.server.ticket_directory,
+                    self.tss_server.ticket_directory,
                     source="apple-tss-response",
                     metadata=metadata,
                 )
@@ -144,13 +161,18 @@ def main() -> None:
     parser.add_argument("--ready-file", type=Path, required=True)
     parser.add_argument("--ticket-directory", type=Path)
     parser.add_argument("--profile-id", default="unknown")
+    parser.add_argument(
+        "--no-euicc-retry", action="store_true",
+        help="do not retry status 168 with the reviewed eUICC fields",
+    )
     arguments = parser.parse_args()
 
     # Port zero asks the kernel for an unused port, avoiding collisions with a
     # forgotten manual proxy while remaining reachable only from this Mac.
-    server = HTTPServer((arguments.bind, arguments.port), TSSProxyHandler)
+    server = TSSProxyServer((arguments.bind, arguments.port), TSSProxyHandler)
     server.ticket_directory = arguments.ticket_directory
     server.profile_id = arguments.profile_id
+    server.euicc_retry = not arguments.no_euicc_retry
     port = server.server_address[1]
     publish_ready(arguments.ready_file, pid=os.getpid(), port=port)
     print(f"[tss] listening on http://{arguments.bind}:{port} (pid {os.getpid()})", flush=True)

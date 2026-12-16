@@ -257,9 +257,13 @@ enum FirmwareWorkflowRunner {
             )
         }
         let sourceRoot = workDirectory.appendingPathComponent(profile.extractedDirectoryName)
+        // `--serial` is carried as a child-process variable, so the literal in
+        // the context has to be built from the flag the caller passed rather
+        // than from this process's environment.
         let context = try FirmwareWorkflowContext.load(
             profile: profile,
-            sourceRoot: sourceRoot
+            sourceRoot: sourceRoot,
+            serialConsole: workflowEnvironment[SerialConsole.environmentKey] == "1"
         )
         // `--work-dir` already names Liter8's mutable workspace. Do not append
         // another `.liter8` here: callers commonly pass `--work-dir .liter8`,
