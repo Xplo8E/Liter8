@@ -2840,6 +2840,20 @@ class FreshTicketTests(unittest.TestCase):
             ):
                 fresh_ticket.read_ecid("/tools/irecovery")
 
+    def test_a_hexadecimal_ecid_is_accepted(self):
+        """`irecovery -q` prints the ECID 0x-prefixed.
+
+        A decimal-only reader rejected every real device, so `fw boot-rd`
+        stopped before it minted a ticket. Measured on iPhone11,6 22H390.
+        """
+        with patch(
+            "fresh_ticket.subprocess.run",
+            return_value=self.completed("ECID: 0x00121d563e32002e\n"),
+        ):
+            self.assertEqual(
+                fresh_ticket.read_ecid("/tools/irecovery"), 0x00121D563E32002E
+            )
+
     def test_one_query_yields_every_value_a_ticket_needs(self):
         query = (
             "CPID: 32784\nECID: 1234567\n"

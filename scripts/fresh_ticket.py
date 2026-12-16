@@ -137,11 +137,21 @@ def _valid_nonce(value: str, description: str) -> str:
 
 
 def _ecid(fields: dict[str, str]) -> int:
-    """Validate the decimal ECID tag a personalized ticket is bound to."""
-    value = fields.get("ECID", "")
-    if not value.isdigit() or int(value) <= 0:
+    """Validate the ECID a personalized ticket is bound to.
+
+    `irecovery -q` reports it 0x-prefixed hex, while a caller-supplied value is
+    usually decimal, so accept either rather than assuming one. A zero or
+    unparsable value still fails closed: no real device reports one, and a
+    ticket minted for the wrong chip is worse than a stopped run.
+    """
+    value = fields.get("ECID", "").strip()
+    try:
+        ecid = int(value, 16) if value[:2].lower() == "0x" else int(value, 10)
+    except ValueError as error:
+        raise WorkflowError("device reported no usable ECID") from error
+    if ecid <= 0:
         raise WorkflowError("device reported no usable ECID")
-    return int(value)
+    return ecid
 
 
 def read_device_identity(irecovery: str) -> DeviceIdentity:
