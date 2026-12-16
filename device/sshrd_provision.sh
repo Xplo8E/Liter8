@@ -984,7 +984,7 @@ patch_trustd_for_truststore() {
     # failure anywhere leaves the staged patch inert next to the untouched
     # daemon and a harmless .orig.part the next run overwrites.
     if [ -z "$(sh_dev "[ -f '$T_DEVICE.orig' ] && echo present" | tr -d '\r')" ]; then
-        must_dev "cp '$T_DEVICE' '$T_DEVICE.orig.part' || exit 1" \
+        must_dev "cp '$T_DEVICE' '$T_DEVICE.orig.part' && echo DONE_OK" \
             "could not stage the trustd backup"
         sh_dev "/bin/cat '$T_DEVICE'" > "$T_DIR/trustd.live.readback" \
             || die "could not read the live trustd for the backup check"
@@ -994,7 +994,7 @@ patch_trustd_for_truststore() {
         T_BACKUP_GOT=$(shasum -a 256 "$T_DIR/trustd.orig.readback" | awk '{print $1}')
         [ "$T_BACKUP_GOT" = "$T_LIVE_WANT" ] \
             || die "trustd backup does not match the live binary ($T_BACKUP_GOT vs $T_LIVE_WANT); nothing was replaced"
-        must_dev "mv '$T_DEVICE.orig.part' '$T_DEVICE.orig' || exit 1" \
+        must_dev "mv '$T_DEVICE.orig.part' '$T_DEVICE.orig' && echo DONE_OK" \
             "could not publish the verified trustd backup"
         ok "trustd backup created and verified ($T_LIVE_WANT)"
     fi

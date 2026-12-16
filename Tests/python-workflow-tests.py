@@ -497,6 +497,26 @@ class WatchdogdJobPatchTests(unittest.TestCase):
         with self.assertRaisesRegex(JobShapeError, "ProgramArguments"):
             apply_mitigation(document)
 
+    def test_ios18_mach_services_without_unblock_succeeds(self):
+        document = self.document()
+        document["LaunchDaemons"][WATCHDOGD_CACHE_KEY]["MachServices"] = {
+            "com.apple.watchdogd.optin.registration": True,
+        }
+        original = copy.deepcopy(document)
+        self.assertTrue(apply_mitigation(document))
+        self.assertTrue(watchdogd_job_is_mitigated(document))
+        self.assertTrue(remove_mitigation(document))
+        self.assertEqual(document, original)
+
+    def test_malformed_optional_unblock_service_fails_closed(self):
+        document = self.document()
+        document["LaunchDaemons"][WATCHDOGD_CACHE_KEY]["MachServices"] = {
+            "com.apple.watchdogd.optin.registration": True,
+            "com.apple.unblock": False,
+        }
+        with self.assertRaisesRegex(JobShapeError, "com.apple.unblock"):
+            apply_mitigation(document)
+
 
 class HostStatusTests(unittest.TestCase):
     def test_nonzero_status_warns_that_device_status_is_unverified(self):

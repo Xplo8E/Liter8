@@ -61,7 +61,7 @@ struct FirmwareWorkflowContextTests {
         // this profile keeps the shipped LZFSE. The static trust cache and
         // tfp0 remain unmeasured on 22H390 and stay false.
         #expect(bootPlan["preservesIM4PCompression"] as? Bool == true)
-        #expect(bootPlan["normalBootUsesStaticTrustCache"] as? Bool == false)
+        #expect(bootPlan["normalBootUsesStaticTrustCache"] as? Bool == true)
         #expect(bootPlan["supportsTFP0KernelTaskPort"] as? Bool == false)
 
         let decoded = try JSONDecoder().decode(
