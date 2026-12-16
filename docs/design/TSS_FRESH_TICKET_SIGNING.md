@@ -316,9 +316,11 @@ reference client puts on the wire in three ways. Sources are libtatsu
    `NeRDEpoch`, `PearlCertificationRootPub`, `AllowNeRDBoot` (`src/tss.c:376-378`).
    On the restore (`-e`) path Liter8 uses (`scripts/restore_cfw.py:117`),
    `get_tss_response` calls none of the baseband, vinyl, cryptex or local-policy
-   builders, so those keys never reach the wire there. The eUICC retry is
-   not a factor either way: the boot-rd proxy runs with `--no-euicc-retry` by
-   design (`scripts/device_boot.py:352`, `scripts/fresh_ticket.py:191-193`,
+   builders, so those keys never appear in this request. (`restore.c` later
+   sends separate baseband, SE, Timer and Cryptex requests through the same
+   proxy; each has its own key set.) The eUICC retry is not a factor either
+   way: the boot-rd proxy runs with `--no-euicc-retry` by design
+   (`scripts/device_boot.py:352`, `scripts/fresh_ticket.py:191-193`,
    section 4.3).
 
 Two things that were **already** correct must not be "fixed":
