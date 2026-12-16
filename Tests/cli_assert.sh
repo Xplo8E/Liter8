@@ -121,8 +121,8 @@ print -r -- ""; print -r -- "== help does NOT offer options that do not apply ==
 expect_fail "fw boot rejects --rootfs"           fw boot --rootfs /tmp
 expect_fail "fw get-rd rejects --ticket"        fw get-rd --ticket /tmp//apticket.im4m
 expect_fail "fw boot-rd rejects --ticket"      fw boot-rd --ticket /tmp//apticket.im4m
-# Accepted, not merely listed: an unknown option exits non-zero even with
-# --help, and boot-rd has to express the same literal get-rd built the set with.
+# Accepted, not merely listed: --serial has to parse as a boot-rd option,
+# because boot-rd must express the same literal get-rd built the set with.
 expect_ok "fw boot-rd accepts --serial"        fw boot-rd --serial --help
 expect_fail "fw boot rejects --check"            fw boot --check
 expect_fail "fw make-cfw rejects --check"        fw make-cfw --check

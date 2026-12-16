@@ -2127,6 +2127,18 @@ class ContextTests(unittest.TestCase):
         fixture_context = self.make_boot_set("restore", boot_arguments=serial)
         self.assertEqual(validate_boot_set(fixture_context, "restore"), self.work / "Ramdisk")
 
+    def test_restore_boot_does_not_blame_serial_for_an_unrelated_literal(self):
+        """Only a trailing-token difference is a --serial mismatch; the serial text
+        itself lives in Swift, so the check must not key on it."""
+        fixture_context = self.make_boot_set("restore", boot_arguments="rd=md0 -v fixture")
+        document = self.manifest_document()
+        document["bootArguments"]["restore"] = "rd=md1 -v fixture serial=3"
+        self.write_manifest_document(document)
+        with self.assertRaisesRegex(WorkflowError, "another boot-argument literal; run fw get-rd"):
+            validate_boot_set(fixture_context, "restore")
+        # The derivation is purely structural: no copy of Swift's argument here.
+        self.assertNotIn('"serial=3"', (SCRIPTS / "device_boot.py").read_text())
+
     def test_restore_boot_refuses_a_manifest_literal_that_is_not_a_string(self):
         fixture_context = self.make_boot_set("restore")
         document = self.manifest_document()

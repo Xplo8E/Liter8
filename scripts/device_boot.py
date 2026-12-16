@@ -156,23 +156,23 @@ def _source_member_path(context: Context, relative: str) -> Path:
     return path
 
 
-# Swift's SerialConsole.argument, appended as the last token of a literal. This
-# is a boot-argument flag, not the literal itself: it exists here only so a
-# --serial mismatch can be named without printing either literal.
-SERIAL_ARGUMENT = "serial=3"
-
-
 def _serial_difference(manifest_literal: object, context_literal: str) -> str:
-    """Name which side of a literal mismatch carries --serial, if either."""
+    """Name which side of a literal mismatch carries --serial, if either.
+
+    Swift's `SerialConsole.applied` only ever appends its argument to the
+    base literal, so a --serial mismatch is exactly one literal being the
+    other plus one trailing token. Deriving that from the two literals keeps
+    the argument's text in Swift; a copy here could drift from it.
+    """
     if not isinstance(manifest_literal, str):
         return ""
-    manifest_serial = manifest_literal.split()[-1:] == [SERIAL_ARGUMENT]
-    context_serial = context_literal.split()[-1:] == [SERIAL_ARGUMENT]
-    if manifest_serial == context_serial:
-        return ""
-    if manifest_serial:
+    manifest_words = manifest_literal.split()
+    context_words = context_literal.split()
+    if manifest_words[:-1] == context_words and len(manifest_words) == len(context_words) + 1:
         return "; the manifest was built with --serial and this boot was not"
-    return "; the manifest was built without --serial and this boot passes it"
+    if context_words[:-1] == manifest_words and len(context_words) == len(manifest_words) + 1:
+        return "; the manifest was built without --serial and this boot passes it"
+    return ""
 
 
 def _validate_restore_members(
