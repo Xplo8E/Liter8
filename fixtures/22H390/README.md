@@ -138,9 +138,13 @@ the missing id.
    no BTI landing pad. The stub now supplies one (`bti c; mov w0, #0; ret`),
    which adds `kernel.amfi.launch-constraints.landing` (`7f2303d5 ->
    5f2403d5`) and moves `.result` / `.return` four bytes later. Latent here —
-   `SCTLR_EL1.BT1` is 0 on T8020 — and a guaranteed BTI exception on any
-   enforcing build whose compiler omits the pad. The two-record form on
-   `24A435` is unchanged byte for byte.
+   T8020 is ARMv8.3, before `FEAT_BTI`, so `bti c` executes as a `HINT`. It is
+   not latent on a build that sets the page-table Guarded Page bit (`GP`),
+   where the missing pad faults on `blraa` whatever `SCTLR_EL1.BT1` says; BT1
+   only configures whether `PACIBSP` also accepts `BTYPE == 0b11`. The
+   two-record form on `24A435` is unchanged byte for byte, and every measured
+   n104 kernel keeps it through the `kernel-amfi-launch-constraints` legacy
+   variant.
 
 ## DeviceTree: a whole-artifact oracle, not a `FixtureManifest`
 

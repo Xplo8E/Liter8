@@ -329,11 +329,82 @@ final class AMFILaunchConstraintsStubTests: XCTestCase {
         )
     }
 
+    /// The pad-safe stub is the default: an image whose profile registers no
+    /// variant gets it, which is what `elsewhere` (22H390) does.
+    func testPadSafeIsTheDefaultForAnUnregisteredProfile() throws {
+        let implicit = try XCTUnwrap(
+            KernelAMFIResolver.launchConstraintsWords(entryFirst: pacibsp, entrySecond: storeX28)
+        )
+        let explicit = try XCTUnwrap(
+            KernelAMFIResolver.launchConstraintsWords(
+                entryFirst: pacibsp, entrySecond: storeX28, payload: .padSafe
+            )
+        )
+        XCTAssertEqual(implicit, explicit)
+        XCTAssertEqual(implicit.count, 3)
+    }
+
+    /// The legacy payload is the pre-pad two-word form: it starts at
+    /// `ARM64.stubStart` and writes nothing on the entry word of a bare entry.
+    func testLegacyPayloadRestoresTheTwoWordStubOnABareEntry() throws {
+        let words = try XCTUnwrap(
+            KernelAMFIResolver.launchConstraintsWords(
+                entryFirst: pacibsp, entrySecond: storeX28, payload: .legacy
+            )
+        )
+        XCTAssertEqual(words.map(\.id), [
+            "kernel.amfi.launch-constraints.result",
+            "kernel.amfi.launch-constraints.return",
+        ])
+        // `.result` on the entry word: this is the byte-for-byte hardware- and
+        // Python-reference-validated n104 shape the n104 fixtures pin.
+        XCTAssertEqual(words.map(\.delta), [0, 4])
+        XCTAssertEqual(words.map(\.replacement), [0x5280_0000, 0xD65F_03C0])
+    }
+
+    /// On a padded entry both payloads are the same write, so registering the
+    /// legacy variant cannot move `24A435`'s bytes.
+    func testPaddedEntryIsIdenticalUnderBothPayloads() throws {
+        let padSafe = try XCTUnwrap(
+            KernelAMFIResolver.launchConstraintsWords(
+                entryFirst: btiC, entrySecond: pacibsp, payload: .padSafe
+            )
+        )
+        let legacy = try XCTUnwrap(
+            KernelAMFIResolver.launchConstraintsWords(
+                entryFirst: btiC, entrySecond: pacibsp, payload: .legacy
+            )
+        )
+        XCTAssertEqual(padSafe, legacy)
+        XCTAssertEqual(legacy.map(\.delta), [4, 8])
+    }
+
     func testAnyOtherEntryShapeFailsClosed() {
         // bti c without a prologue behind it is a PAC-less leaf's own first
         // instruction; nop;pacibsp is not a function entry. Neither may be
-        // guessed into a stub.
-        XCTAssertNil(KernelAMFIResolver.launchConstraintsWords(entryFirst: btiC, entrySecond: nop))
-        XCTAssertNil(KernelAMFIResolver.launchConstraintsWords(entryFirst: nop, entrySecond: pacibsp))
+        // guessed into a stub, under either payload.
+        for payload in [KernelAMFIResolver.LaunchConstraintsPayload.padSafe, .legacy] {
+            XCTAssertNil(KernelAMFIResolver.launchConstraintsWords(
+                entryFirst: btiC, entrySecond: nop, payload: payload
+            ))
+            XCTAssertNil(KernelAMFIResolver.launchConstraintsWords(
+                entryFirst: nop, entrySecond: pacibsp, payload: payload
+            ))
+        }
+    }
+
+    func testTheTwoPayloadsAreTheRecordedNames() {
+        XCTAssertEqual(
+            KernelAMFIResolver.launchConstraintsVariantKey,
+            "kernel-amfi-launch-constraints"
+        )
+        XCTAssertEqual(
+            KernelAMFIResolver.LaunchConstraintsPayload.padSafe.rawValue,
+            "launch-constraints-return-zero-v2"
+        )
+        XCTAssertEqual(
+            KernelAMFIResolver.LaunchConstraintsPayload.legacy.rawValue,
+            "launch-constraints-return-zero-v1"
+        )
     }
 }
