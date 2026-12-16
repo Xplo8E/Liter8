@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -107,13 +107,40 @@ class Context:
     patches_restore_ibec: bool = True
     normal_boot_static_trust_cache: bool = False
     optional_passthrough_firmware: frozenset[str] = frozenset()
+    # The iBSS/restore boot-argument literal, already serial-adjusted by Swift.
+    # Python sends it with `setenv boot-args`, so it must never hold its own copy.
+    restore_boot_arguments: str = ""
+    # The exact identity a TSS request is signed for: productType, deviceClass,
+    # build, productVersion, boardID, chipID.
+    tss: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls) -> "Context":
         context_path = required_environment_path("LITER8_CONTEXT")
         document = json.loads(context_path.read_text())
-        if document.get("schema") != 2:
+        if document.get("schema") != 3:
             raise WorkflowError(f"unsupported Liter8 context schema: {document.get('schema')}")
+
+        boot_arguments = document.get("bootArguments")
+        if not isinstance(boot_arguments, dict):
+            raise WorkflowError("Liter8 context has no boot-argument literals")
+        # Only the restore literal is consumed here. It is required rather than
+        # defaulted: a missing key means an old launcher, and a Python-side copy
+        # could then drift from the literal the iBSS resolver baked in.
+        restore_arguments = boot_arguments.get("restore")
+        if not isinstance(restore_arguments, str) or not restore_arguments.strip():
+            raise WorkflowError("Liter8 context bootArguments has no restore literal")
+        tss = document.get("tss")
+        if not isinstance(tss, dict):
+            raise WorkflowError("Liter8 context has no TSS identity")
+        for key in ("productType", "deviceClass", "build", "productVersion"):
+            if not isinstance(tss.get(key), str) or not tss[key]:
+                raise WorkflowError(f"Liter8 context TSS identity has no {key}")
+        for key in ("boardID", "chipID"):
+            # bool is an int subclass, so an accepted boolean would silently
+            # become board 0 or 1 in the TSS request.
+            if not isinstance(tss.get(key), int) or isinstance(tss.get(key), bool):
+                raise WorkflowError(f"Liter8 context TSS identity has no {key}")
 
         # Boot policy is required context, even when its arrays are empty. A
         # missing key means an old launcher produced this file, not that the
@@ -170,6 +197,8 @@ class Context:
             patches_restore_ibec=patches_restore_ibec,
             normal_boot_static_trust_cache=static_trust_cache,
             optional_passthrough_firmware=frozenset(optional_firmware),
+            restore_boot_arguments=restore_arguments,
+            tss=dict(tss),
         )
 
     def component(self, name: str, *, in_cfw: bool = False) -> Path:

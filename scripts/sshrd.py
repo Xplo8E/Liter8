@@ -90,7 +90,13 @@ def privileged(arguments: list[object]) -> None:
     run(["/usr/bin/sudo", *askpass, "/usr/bin/env", quiet, *command])
 
 
-def build_sshrd(context: Context, ticket: Path, output: Path) -> None:
+def build_sshrd(context: Context, output: Path) -> None:
+    """Repack the SSH ramdisk and stop at the unsigned IM4P.
+
+    `fw get-rd` publishes tagged, un-ticketed intermediates; `fw boot-rd`
+    mints a ticket for the nonce the device presents and signs this container
+    right before it is uploaded, so a ticket must not be attached here.
+    """
     payload = Path(os.environ.get(
         "LITER8_SSHRD_PAYLOAD",
         context.resources / "payloads" / "ssh.tar.gz",
@@ -125,7 +131,6 @@ def build_sshrd(context: Context, ticket: Path, output: Path) -> None:
         scratch = Path(directory)
         original_dmg = scratch / "restore.dmg"
         expanded_dmg = scratch / "sshrd.dmg"
-        expanded_im4p = scratch / "sshrd.im4p"
         context.extract_im4p(source, original_dmg)
 
         source_device, source_mount = attach(original_dmg, readonly=True)
@@ -163,6 +168,4 @@ def build_sshrd(context: Context, ticket: Path, output: Path) -> None:
             detach(device)
 
         privileged(["/usr/bin/hdiutil", "resize", "-sectors", "min", expanded_dmg])
-        context.repack_im4p(source, expanded_dmg, expanded_im4p)
-        from boot_artifacts import create_img4
-        create_img4(context, expanded_im4p, ticket, output)
+        context.repack_im4p(source, expanded_dmg, output)

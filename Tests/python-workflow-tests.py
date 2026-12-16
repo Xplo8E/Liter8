@@ -20,7 +20,8 @@ import tempfile
 import unittest
 import urllib.request
 from urllib.parse import quote_from_bytes
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -110,6 +111,66 @@ def default_step_set(source: str, pattern: str) -> set[str]:
     if match is None:
         raise AssertionError(f"no default step assignment matching {pattern}")
     return set(match.group(1).split())
+
+
+class FakeSigner:
+    """Stand-in for scripts/fresh_ticket.py at the device_boot boundary."""
+
+    def __init__(self, ap_nonce: str = "ab" * 32, sep_nonce: str | None = "cd" * 16,
+                 nonces: list[str] | None = None, ticket_error: Exception | None = None):
+        self.ap_nonce = ap_nonce
+        self.sep_nonce = sep_nonce
+        self.nonces = list(nonces or [])
+        self.ticket_error = ticket_error
+        self.reads = 0
+        self.events: list[tuple] = []
+        self.ticket_requests: list[tuple] = []
+        self.euicc_retry = True
+
+    def read_ap_nonce(self, _irecovery):
+        self.reads += 1
+        nonce = self.nonces.pop(0) if self.nonces else self.ap_nonce
+        self.events.append(("nonce", nonce))
+        return nonce
+
+    def read_sep_nonce(self, _irecovery):
+        return self.sep_nonce
+
+    def build_identity_from_manifest(self, _context):
+        return {"Info": {}, "Manifest": {}}
+
+    def managed_tss_proxy(self, _context, *, euicc_retry=True):
+        self.euicc_retry = euicc_retry
+        return contextmanager(lambda: (yield "http://127.0.0.1:1"))()
+
+    def request_ticket(self, _context, *, ap_nonce, sep_nonce, proxy_url, build_identity):
+        if self.ticket_error is not None:
+            raise self.ticket_error
+        self.ticket_requests.append((ap_nonce, sep_nonce, proxy_url))
+        return b"ticket"
+
+
+class FixtureContext:
+    """The parts of `Context` the manifest and boot boundaries touch."""
+
+    profile_id: str
+    work: Path
+    state: Path
+    source: Path
+    liter8: Path
+    components: dict[str, str]
+    normal_boot_static_trust_cache: bool
+    optional_passthrough_firmware: frozenset[str]
+    restore_boot_arguments: str
+    restore_ibss_additional_plans: tuple[str, ...] = ()
+    preserve_im4p_compression: bool = False
+    component: "Callable[..., Path]"
+    extract_im4p: "Callable[..., object]"
+    repack_im4p: "Callable[..., object]"
+    apply: "Callable[..., object]"
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
 
 
 class APFSRoleTests(unittest.TestCase):
@@ -313,7 +374,7 @@ class ContextTests(unittest.TestCase):
         self.liter8.touch()
         self.context_file = self.work / "context.json"
         self.context_file.write_text(json.dumps({
-            "schema": 2,
+            "schema": 3,
             "profileID": "fixture-profile",
             "sourceRoot": str(self.source),
             "components": {"iBSS": "Firmware/dfu/iBSS.im4p"},
@@ -322,7 +383,20 @@ class ContextTests(unittest.TestCase):
                 "restoreIBSSAdditionalPlans": ["ibss-skip-display-init"],
                 "preservesIM4PCompression": False,
                 "normalBootUsesStaticTrustCache": False,
+                "patchesRestoreIBEC": False,
                 "optionalPassthroughFirmware": [],
+            },
+            "bootArguments": {
+                "restore": "rd=md0 -v fixture",
+                "normal": "-v fixture",
+            },
+            "tss": {
+                "productType": "iPhone12,1",
+                "deviceClass": "n104ap",
+                "boardID": 26,
+                "chipID": 0x8030,
+                "build": "22H390",
+                "productVersion": "18.7.12",
             },
         }))
         self.environment = {
@@ -352,6 +426,40 @@ class ContextTests(unittest.TestCase):
                 context.restore_ibss_additional_plans,
                 ("ibss-skip-display-init",),
             )
+            # The restore literal and the TSS identity are what a boot-time
+            # ticket is built from; neither may be defaulted in Python.
+            self.assertEqual(context.restore_boot_arguments, "rd=md0 -v fixture")
+            self.assertEqual(context.tss["deviceClass"], "n104ap")
+            self.assertEqual(context.tss["boardID"], 26)
+            self.assertEqual(context.tss["chipID"], 0x8030)
+        finally:
+            os.chdir(previous)
+
+    def test_rejects_context_without_boot_argument_literals(self):
+        """An old launcher must fail, not fall back to a Python literal."""
+        document = json.loads(self.context_file.read_text())
+        del document["bootArguments"]
+        self.context_file.write_text(json.dumps(document))
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            with patch.dict(os.environ, self.environment, clear=True):
+                with self.assertRaisesRegex(WorkflowError, "no boot-argument literals"):
+                    Context.load()
+        finally:
+            os.chdir(previous)
+
+    def test_rejects_a_tss_identity_that_is_not_the_selected_profile(self):
+        """A string board id would sign a manifest for no device at all."""
+        document = json.loads(self.context_file.read_text())
+        document["tss"]["boardID"] = "26"
+        self.context_file.write_text(json.dumps(document))
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            with patch.dict(os.environ, self.environment, clear=True):
+                with self.assertRaisesRegex(WorkflowError, "no boardID"):
+                    Context.load()
         finally:
             os.chdir(previous)
 
@@ -911,7 +1019,9 @@ class ContextTests(unittest.TestCase):
             with patch.dict(os.environ, self.environment, clear=True):
                 context = Context.load()
                 with self.assertRaisesRegex(WorkflowError, "SHA-256"):
-                    build_sshrd(context, self.work / "ticket", self.work / "rd.img4")
+                    # The ramdisk is published as an unsigned IM4P: `fw boot-rd`
+                    # signs it for the nonce the device presents.
+                    build_sshrd(context, self.work / "rd.im4p")
         finally:
             os.chdir(previous)
 
@@ -1635,7 +1745,7 @@ class ContextTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "expected normal"):
             validate_boot_set(fixture_context, "normal")
 
-        (self.work / "Ramdisk/iBEC.img4").write_bytes(b"tampered")
+        (self.work / "Ramdisk/iBEC.im4p").write_bytes(b"tampered")
         with self.assertRaisesRegex(WorkflowError, "changed after generation"):
             validate_boot_set(fixture_context, "restore")
 
@@ -1849,13 +1959,32 @@ class ContextTests(unittest.TestCase):
                 components, "restore", optional_firmware=J171AAP_OPTIONAL
             )
 
-    def test_restore_boot_sequence_sends_ramdisk_before_devicetree(self):
-        fixture_context = self.make_boot_set("restore")
+    def test_restore_boot_sequence_signs_at_boot_and_sets_boot_arguments(self):
+        boot_arguments = "rd=md0 -v fixture"
+        fixture_context = self.make_boot_set("restore", boot_arguments=boot_arguments)
+        signer = FakeSigner()
+        events: list[tuple] = []
+
+        def fake_run(command, **_):
+            events.append(("run", [str(part) for part in command]))
+
+        def fake_direct(command, **_):
+            events.append(("direct", [str(part) for part in command]))
+            return type("Result", (), {"returncode": 0})()
+
+        def fake_create(_context, im4p, _ticket, output, *, fourcc=None):
+            events.append(("create", Path(im4p).name, Path(output).name, fourcc))
+            Path(output).parent.mkdir(parents=True, exist_ok=True)
+            Path(output).write_bytes(b"signed")
+
+        signer.events = events
         with (
             patch("device_boot.Context.load", return_value=fixture_context),
             patch("device_boot.require_executable", side_effect=["/custom/irecovery", "/tools/usbliter8ctl"]),
-            patch("device_boot.run") as run_command,
-            patch("device_boot.subprocess.run", return_value=type("Result", (), {"returncode": 0})()) as direct_command,
+            patch("device_boot.run", side_effect=fake_run),
+            patch("device_boot.create_img4", side_effect=fake_create),
+            patch("device_boot.subprocess.run", side_effect=fake_direct),
+            patch("device_boot._signing_module", return_value=signer),
             patch("device_boot.time.sleep"),
             patch.dict(os.environ, {"LITER8_FW_ACTION": "boot-rd", "LITER8_IRECOVERY": "/custom/irecovery"}),
         ):
@@ -1864,51 +1993,288 @@ class ContextTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 boot_device()
 
-        commands = [call.args[0] for call in run_command.call_args_list]
-        ramdisk = ["/custom/irecovery", "-f", self.work / "Ramdisk/RestoreRamdisk.img4"]
-        devicetree = ["/custom/irecovery", "-f", self.work / "Ramdisk/DeviceTree.img4"]
-        self.assertLess(commands.index(ramdisk), commands.index(devicetree))
+        reads = [position for position, event in enumerate(events) if event[0] == "nonce"]
+        uploads = [position for position, event in enumerate(events)
+                   if event[0] == "run" and event[1][:2] == ["/custom/irecovery", "-f"]]
+
+        def upload_index(name):
+            return next(
+                position for position, event in enumerate(events)
+                if event[0] == "run" and event[1][:2] == ["/custom/irecovery", "-f"]
+                and event[1][2].endswith(name)
+            )
+
+        # The ticket is minted for the nonce read in iBSS recovery, because
+        # iBEC itself needs a ticket and nothing can be read from iBEC recovery
+        # until it runs. A read after `go` and another before bootx prove the
+        # nonce did not move.
+        self.assertEqual(len(reads), 3)
+        self.assertLess(reads[0], upload_index("iBEC.img4"))
+        self.assertGreater(reads[1], upload_index("iBEC.img4"))
+        self.assertLess(reads[1], upload_index("RestoreLogo.img4"))
+        self.assertGreater(reads[2], upload_index("Kernelcache.img4"))
+        self.assertGreater(upload_index("Kernelcache.img4"), upload_index("SEP.img4"))
+        self.assertLess(upload_index("RestoreRamdisk.img4"), upload_index("DeviceTree.img4"))
+        self.assertLess(upload_index("DeviceTree.img4"), upload_index("SEP.img4"))
+        self.assertGreater(len(uploads), 10)
+
+        # Every member is signed and its nonce asserted before the first upload.
+        created = [event for event in events if event[0] == "create"]
+        unsigned = {name: f"{name}.img4" for name in self.manifest_document()["unsigned"]}
+        passthrough = {
+            f"{name}" for name in (
+                "RestoreLogo.img4", "ANE.img4", "AOP.img4", "AVE.img4", "SPTM.img4",
+                "GFX.img4", "ISP.img4", "PMP.img4", "RestoreTrustCache.img4",
+                "SIO.img4", "WCH.img4", "SEP.img4",
+            )
+        }
+        self.assertEqual({event[2] for event in created}, set(unsigned.values()) | passthrough)
+        assert_nonce = [
+            position for position, event in enumerate(events)
+            if event[0] == "direct" and "assert-nonce" in event[1]
+        ]
+        self.assertEqual(len(assert_nonce), len(created))
+        self.assertLess(max(assert_nonce), upload_index("iBEC.img4"))
+        self.assertTrue(all(
+            events[position][1][-1] == signer.ap_nonce for position in assert_nonce
+        ))
+        # The loopback proxy lives only for that signing window.
+        self.assertFalse(signer.euicc_retry)
+        self.assertEqual(signer.ticket_requests, [
+            (signer.ap_nonce, signer.sep_nonce, "http://127.0.0.1:1"),
+        ])
+
+        # The literal comes from the context, and it is the last command before
+        # bootx, as recovery.c:512-519 sends it.
+        last_run = [event[1] for event in events if event[0] == "run"][-1]
+        self.assertEqual(last_run, ["/custom/irecovery", "-c", f"setenv boot-args {boot_arguments}"])
+        self.assertEqual(events[-1], ("direct", ["/custom/irecovery", "-c", "bootx"]))
+
+    def test_restore_boot_sequence_source_has_no_boot_argument_literal(self):
+        """The literal is patch semantics: it belongs to the iBSS resolver only."""
+        source = (SCRIPTS / "device_boot.py").read_text()
+        self.assertNotIn("rd=md0", source)
+        self.assertNotIn("wdt=-1", source)
+        self.assertNotIn("backlight-level", source)
+
+    def test_restore_boot_refuses_a_manifest_without_fresh_signing(self):
+        fixture_context = self.make_boot_set("restore")
+        document = self.manifest_document()
+        del document["signing"]
+        self.write_manifest_document(document)
+        with self.assertRaisesRegex(WorkflowError, "ticket minted at boot"):
+            validate_boot_set(fixture_context, "restore")
+
+    def test_restore_boot_refuses_another_boot_argument_literal(self):
+        self.make_boot_set("restore", boot_arguments="rd=md0 -v other")
+        # A manifest from another build's literal must never boot this profile.
+        other = self.make_boot_set("restore", boot_arguments="rd=md0 -v fixture")
+        document = self.manifest_document()
+        document["bootArguments"]["restore"] = "rd=md0 -v other"
+        self.write_manifest_document(document)
+        with self.assertRaisesRegex(WorkflowError, "another boot-argument literal"):
+            validate_boot_set(other, "restore")
+
+    def test_restore_boot_refuses_a_changed_source_member(self):
+        self.make_boot_set("restore", boot_arguments="rd=md0 -v fixture")
+        fixture_context = self.make_boot_set("restore")
+        document = self.manifest_document()
+        component = sorted(document["signedFromSource"])[0]
+        document["signedFromSource"][component]["sha256"] = "0" * 64
+        self.write_manifest_document(document)
+        with self.assertRaisesRegex(WorkflowError, "source firmware changed"):
+            validate_boot_set(fixture_context, "restore")
+
+    def test_restore_boot_refuses_a_new_nonce_and_never_uploads_firmware(self):
+        fixture_context = self.make_boot_set("restore")
+        signer = FakeSigner(nonces=["ab" * 32, "cd" * 32])
+        uploads = self.run_restore_expecting_failure(fixture_context, signer, "different nonce")
         self.assertEqual(
-            direct_command.call_args_list[-1].args[0],
-            ["/custom/irecovery", "-c", "bootx"],
+            [Path(command[2]).name for command in uploads
+             if command[:2] == ["/custom/irecovery", "-f"]],
+            ["iBEC.img4"],
         )
+        self.assertFalse(any(command[2:] == ["setenv boot-args " + fixture_context.restore_boot_arguments]
+                             for command in uploads))
+
+    def test_restore_boot_refuses_a_ticket_failure_before_any_upload(self):
+        fixture_context = self.make_boot_set("restore")
+        signer = FakeSigner(ticket_error=WorkflowError("TSS refused the request"))
+        uploads = self.run_restore_expecting_failure(fixture_context, signer, "TSS refused")
+        # iBSS went in through the transport; nothing else reached the device.
+        self.assertEqual([command for command in uploads if "irecovery" in command[0]], [])
+
+    def test_restore_boot_refuses_a_container_signed_for_another_nonce(self):
+        fixture_context = self.make_boot_set("restore")
+        uploads = self.run_restore_expecting_failure(
+            fixture_context, FakeSigner(), "not signed for the device nonce",
+            assert_nonce_fails=True,
+        )
+        self.assertEqual([command for command in uploads if "irecovery" in command[0]], [])
+
+    def run_restore_expecting_failure(self, fixture_context, signer, message, *, assert_nonce_fails=False):
+        """Boot the fixture restore set and return the commands it did send."""
+        uploads: list[list[str]] = []
+
+        def fake_run(command, **_):
+            uploads.append([str(part) for part in command])
+
+        def fake_direct(command, **_):
+            code = 1 if assert_nonce_fails and "assert-nonce" in command else 0
+            return type("Result", (), {"returncode": code})()
+
+        with (
+            patch("device_boot.Context.load", return_value=fixture_context),
+            patch("device_boot.require_executable", side_effect=["/custom/irecovery", "/tools/usbliter8ctl"]),
+            patch("device_boot.run", side_effect=fake_run),
+            patch("device_boot.create_img4"),
+            patch("device_boot.subprocess.run", side_effect=fake_direct),
+            patch("device_boot._signing_module", return_value=signer),
+            patch("device_boot.time.sleep"),
+            patch.dict(os.environ, {"LITER8_FW_ACTION": "boot-rd", "LITER8_IRECOVERY": "/custom/irecovery"}),
+        ):
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(WorkflowError, message):
+                    boot_device()
+        return uploads
+
+    def test_restore_build_publishes_unsigned_members_and_needs_no_ticket(self):
+        """get-rd must not read a ticket: the container is signed at boot time."""
+        from boot_artifacts import build_restore_boot
+
+        components = {name: f"Firmware/{name}.im4p" for name, _, _ in PASSTHROUGH_IMG4}
+        components.update({
+            "Ap,RestoreTrustedExecutionMonitor": "Firmware/txm.im4p",
+            "iBSS": "Firmware/dfu/iBSS.im4p", "iBEC": "Firmware/dfu/iBEC.im4p",
+            "RestoreDeviceTree": "Firmware/DeviceTree.im4p",
+            "RestoreKernelCache": "Firmware/kernelcache.im4p",
+            "RestoreRamDisk": "Firmware/ramdisk.im4p",
+        })
+        source = self.work / "extracted"
+        for relative in components.values():
+            path = source / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(f"source:{relative}".encode())
+
+        context = FixtureContext(
+            profile_id="fixture-profile",
+            work=self.work,
+            state=self.work,
+            source=source,
+            components=components,
+            restore_boot_arguments="rd=md0 -v fixture",
+            optional_passthrough_firmware=frozenset(),
+            restore_ibss_additional_plans=(),
+            preserve_im4p_compression=False,
+            normal_boot_static_trust_cache=False,
+        )
+        context.component = lambda name, in_cfw=False: source / components[name]
+        context.extract_im4p = lambda original, output: Path(output).write_bytes(b"raw")
+        context.repack_im4p = lambda original, payload, output: Path(output).write_bytes(b"repacked")
+        context.apply = lambda *args, **kwargs: None
+
+        def fake_sshrd(_context, output):
+            Path(output).write_bytes(b"ramdisk")
+
+        with (
+            patch("boot_artifacts.Context.load", return_value=context),
+            patch("sshrd.build_sshrd", side_effect=fake_sshrd),
+            # No LITER8_AP_TICKET: reading one would fail the run.
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            with redirect_stdout(io.StringIO()):
+                build_restore_boot()
+
+        root = self.work / "Ramdisk"
+        document = json.loads((root / "liter8-boot.json").read_text())
+        self.assertEqual(document["schema"], 2)
+        self.assertEqual(document["signing"], "fresh-ticket")
+        self.assertEqual(document["bootArguments"]["restore"], "rd=md0 -v fixture")
+        self.assertEqual(
+            set(document["unsigned"]),
+            {"iBEC", "DeviceTree", "Kernelcache", "RestoreRamdisk", "TXM"},
+        )
+        self.assertEqual(
+            set(document["signedFromSource"]),
+            {name for name, _, _ in selected_passthrough(components, "restore")},
+        )
+        self.assertFalse((root / "iBEC.img4").exists())
+        self.assertTrue((root / "iBEC.im4p").is_file())
+        self.assertIn("iBEC.im4p", document["artifacts"])
+        # The published set is acceptable to the device command as it stands.
+        self.assertEqual(validate_boot_set(context, "restore"), root)
 
     def make_boot_set(self, mode, *, kernel_plan=None, txm_plan=None, components=None,
-                      optional_firmware=frozenset()):
+                      optional_firmware=frozenset(),
+                      boot_arguments="rd=md0 -v fixture"):
         staging = self.work / "boot-staging"
         staging.mkdir()
         if components is None:
             # The iPhone 11 identity: every passthrough image plus TXM.
-            components = {name: name for name, _, _ in PASSTHROUGH_IMG4}
+            components = {name: f"Firmware/{name}.im4p" for name, _, _ in PASSTHROUGH_IMG4}
             components[
                 "Ap,TrustedExecutionMonitor" if mode == "normal"
                 else "Ap,RestoreTrustedExecutionMonitor"
-            ] = "txm.im4p"
-        names = {
-            "iBSS.raw", "iBEC.img4", "DeviceTree.img4", "SEP.img4", "Kernelcache.img4",
-            *(name for name, _, _ in selected_firmware_sequence(
-                components, mode, optional_firmware=optional_firmware)),
-        }
+            ] = "Firmware/txm.im4p"
+        source = self.work / "source"
+        unsigned = None
+        signed_from_source = None
         if mode == "restore":
-            names.add("RestoreRamdisk.img4")
+            unsigned = {
+                "iBEC": "iBEC.im4p", "DeviceTree": "DeviceTree.im4p",
+                "Kernelcache": "Kernelcache.im4p", "RestoreRamdisk": "RestoreRamdisk.im4p",
+            }
+            if has_txm(components, "restore"):
+                unsigned["TXM"] = "TXM.im4p"
+            names = {"iBSS.raw", *unsigned.values()}
+            signed_from_source = {}
+            for component, _, fourcc in selected_passthrough(
+                    components, "restore", optional_firmware=optional_firmware):
+                relative = components[component]
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                data = f"source:{component}".encode()
+                path.write_bytes(data)
+                signed_from_source[component] = {
+                    "path": relative, "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(), "fourcc": fourcc,
+                }
+        else:
+            names = {
+                "iBSS.raw", "iBEC.img4", "DeviceTree.img4", "SEP.img4", "Kernelcache.img4",
+                *(name for name, _, _ in selected_firmware_sequence(
+                    components, mode, optional_firmware=optional_firmware)),
+            }
         for name in names:
             (staging / name).write_bytes(f"fixture:{name}".encode())
 
         # The real Context has many operations, but the manifest boundary only
-        # needs the selected profile and work root.
-        fixture_context = type("FixtureContext", (), {
-            "profile_id": "fixture-profile",
-            "work": self.work,
-            "components": components,
-            "normal_boot_static_trust_cache": False,
-            "optional_passthrough_firmware": optional_firmware,
-        })()
+        # needs the selected profile, the work root and the TSS identity.
+        fixture_context = FixtureContext(
+            profile_id="fixture-profile",
+            work=self.work,
+            state=self.work,
+            source=source,
+            liter8=self.liter8,
+            components=components,
+            normal_boot_static_trust_cache=False,
+            optional_passthrough_firmware=optional_firmware,
+            restore_boot_arguments=boot_arguments,
+        )
         write_boot_manifest(
-            fixture_context, staging, mode, kernel_plan=kernel_plan, txm_plan=txm_plan
+            fixture_context, staging, mode,
+            kernel_plan=kernel_plan, txm_plan=txm_plan,
+            unsigned=unsigned, signed_from_source=signed_from_source,
         )
         publish_directory(staging, self.work / "Ramdisk")
+        self.fixture_context = fixture_context
         return fixture_context
 
+    def manifest_document(self):
+        return json.loads((self.work / "Ramdisk/liter8-boot.json").read_text())
+
+    def write_manifest_document(self, document):
+        (self.work / "Ramdisk/liter8-boot.json").write_text(json.dumps(document))
 
 class MeasureGuardsTests(unittest.TestCase):
     """`survey --guards` turns an extracted IPSW into a profile to paste.

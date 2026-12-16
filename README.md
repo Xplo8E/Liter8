@@ -127,6 +127,8 @@ Back to pwn DFU.
 .build/release/liter8 fw boot-rd
 ```
 
+`get-rd` patches the containers and publishes them unsigned. `boot-rd` reads the APNonce the phone presents, mints a ticket for it through the same local TSS proxy, signs and checks each container, then sends `setenv boot-args` and `bootx`. It therefore needs network access at boot time, and it needs a phone in recovery.
+
 ### 5. Provision
 
 The phone is in the SSH ramdisk now.

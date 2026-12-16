@@ -9,10 +9,11 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-from boot_artifacts import has_txm, selected_passthrough
+from boot_artifacts import create_img4, has_txm, selected_passthrough
 from liter8_workflow import Context, WorkflowError, main_guard, run
 
 
@@ -60,6 +61,21 @@ def firmware_sequence(context: Context, mode: str) -> list[tuple[str, str, int]]
     )
 
 
+# Fourcc each patched restore intermediate is signed with. A passthrough
+# firmware member carries the one its manifest record names instead, because
+# that value comes from the component table rather than from this script.
+RESTORE_FOURCC = {
+    "iBEC": None,
+    "DeviceTree": "rdtr",
+    "Kernelcache": "rkrn",
+    "RestoreRamdisk": None,
+    "TXM": None,
+}
+RESTORE_REQUIRED_UNSIGNED: frozenset[str] = frozenset(
+    {"iBEC", "DeviceTree", "Kernelcache", "RestoreRamdisk"}
+)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -93,28 +109,230 @@ def validate_boot_set(context: Context, expected_mode: str) -> Path:
             f"Ramdisk has no Liter8 boot manifest; rerun fw get-{('rd' if expected_mode == 'restore' else 'boot')}"
         )
     document = json.loads(manifest_path.read_text())
-    if document.get("schema") != 1:
-        raise WorkflowError("unsupported Ramdisk boot manifest")
+    # A restore set publishes unsigned intermediates plus the literals and
+    # members `fw boot-rd` signs at boot time (schema 2). The normal set is
+    # unchanged, so its older schema stays accepted as it always was.
+    expected_schema = 2 if expected_mode == "restore" else 1
     if document.get("profileID") != context.profile_id:
         raise WorkflowError("Ramdisk artifacts belong to another firmware profile")
+    # Mode is checked before schema: a restore set read as normal output has to
+    # say so, not merely look malformed.
     if document.get("mode") != expected_mode:
         raise WorkflowError(
             f"Ramdisk contains {document.get('mode')} artifacts, expected {expected_mode}"
         )
+    if document.get("schema") != expected_schema:
+        raise WorkflowError("unsupported Ramdisk boot manifest")
 
-    required = ["iBSS.raw", "iBEC.img4", "DeviceTree.img4", "SEP.img4", "Kernelcache.img4"]
-    required += [name for name, _, _ in firmware_sequence(context, expected_mode)]
-    if expected_mode == "restore":
-        required.append("RestoreRamdisk.img4")
     records = document.get("artifacts", {})
+    if expected_mode == "restore":
+        required = ["iBSS.raw"]
+        _validate_restore_members(context, root, document, records)
+    else:
+        required = ["iBSS.raw", "iBEC.img4", "DeviceTree.img4", "SEP.img4", "Kernelcache.img4"]
+        required += [name for name, _, _ in firmware_sequence(context, expected_mode)]
     for name in required:
-        path = root / name
-        record = records.get(name)
-        if not path.is_file() or not isinstance(record, dict):
-            raise WorkflowError(f"boot artifact is missing: {name}")
-        if path.stat().st_size != record.get("bytes") or sha256_file(path) != record.get("sha256"):
-            raise WorkflowError(f"boot artifact changed after generation: {name}")
+        _checked_artifact(root, records, name)
     return root
+
+
+def _checked_artifact(root: Path, records: object, name: str) -> Path:
+    """Return an artifact path after proving it still matches the manifest."""
+    path = root / name
+    record = records.get(name) if isinstance(records, dict) else None
+    if not path.is_file() or not isinstance(record, dict):
+        raise WorkflowError(f"boot artifact is missing: {name}")
+    if path.stat().st_size != record.get("bytes") or sha256_file(path) != record.get("sha256"):
+        raise WorkflowError(f"boot artifact changed after generation: {name}")
+    return path
+
+
+def _source_member_path(context: Context, relative: str) -> Path:
+    """Resolve a source-signed member, refusing anything outside the tree."""
+    root = context.source.resolve()
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root):
+        raise WorkflowError(f"signed firmware escapes its extracted tree: {relative}")
+    return path
+
+
+def _validate_restore_members(
+    context: Context, root: Path, document: dict, records: dict
+) -> None:
+    """Check everything `fw boot-rd` is about to sign and upload.
+
+    A restore manifest names two member sets: patched containers still needing a
+    ticket (`unsigned`) and images uploaded exactly as Apple shipped them
+    (`signedFromSource`). Both are bound to this firmware and this profile, so a
+    manifest left behind by another build, board or boot-argument literal is
+    refused here rather than signed and sent.
+    """
+    if document.get("signing") != "fresh-ticket":
+        raise WorkflowError(
+            "restore boot manifest does not ask for a ticket minted at boot; rerun fw get-rd"
+        )
+    boot_arguments = document.get("bootArguments")
+    if not isinstance(boot_arguments, dict) or \
+            boot_arguments.get("restore") != context.restore_boot_arguments:
+        raise WorkflowError(
+            "restore boot manifest was built for another boot-argument literal; rerun fw get-rd"
+        )
+
+    unsigned = document.get("unsigned")
+    if not isinstance(unsigned, dict):
+        raise WorkflowError("restore boot manifest records no unsigned members")
+    required = set(RESTORE_REQUIRED_UNSIGNED)
+    if has_txm(context.components, "restore"):
+        required.add("TXM")
+    unknown = sorted(set(unsigned) - set(RESTORE_FOURCC))
+    missing = sorted(required - set(unsigned))
+    if unknown:
+        raise WorkflowError(f"restore boot manifest names unknown members: {', '.join(unknown)}")
+    if missing:
+        raise WorkflowError(f"restore boot manifest is missing members: {', '.join(missing)}")
+    for name in sorted(required):
+        relative = unsigned[name]
+        # A path here would let a hand-edited manifest upload any file on disk.
+        if not isinstance(relative, str) or Path(relative).name != relative:
+            raise WorkflowError(f"restore boot manifest member is not a file name: {name}")
+        _checked_artifact(root, records, relative)
+
+    signed_from_source = document.get("signedFromSource")
+    if not isinstance(signed_from_source, dict):
+        raise WorkflowError("restore boot manifest records no source-signed members")
+    expected = {
+        component: (output_name, fourcc) for component, output_name, fourcc in
+        selected_passthrough(
+            context.components, "restore",
+            optional_firmware=context.optional_passthrough_firmware,
+        )
+    }
+    if set(signed_from_source) != set(expected):
+        raise WorkflowError(
+            "restore boot manifest was built for another firmware member set; rerun fw get-rd"
+        )
+    for component, record in sorted(signed_from_source.items()):
+        if not isinstance(record, dict):
+            raise WorkflowError(f"restore boot manifest has no record for {component}")
+        # The path is this profile's own component path, not just any path
+        # inside the tree: otherwise the digest below could describe a
+        # different image that happens to be extracted beside it.
+        relative = record.get("path")
+        if not isinstance(relative, str) or relative != context.components.get(component):
+            raise WorkflowError(f"restore boot manifest signs {component} from another path")
+        if record.get("fourcc") != expected[component][1]:
+            raise WorkflowError(f"restore boot manifest has the wrong fourcc for {component}")
+        path = _source_member_path(context, relative)
+        if not path.is_file() or path.stat().st_size != record.get("bytes") or \
+                sha256_file(path) != record.get("sha256"):
+            raise WorkflowError(f"source firmware changed after generation: {component}")
+
+
+def _signing_module():
+    """Import the TSS signer only when a restore boot actually needs it."""
+    import importlib
+
+    try:
+        return importlib.import_module("fresh_ticket")
+    except ImportError as error:
+        raise WorkflowError("the bundled TSS signer is missing: fresh_ticket") from error
+
+
+def _write_ticket(context: Context, ticket: bytes) -> Path:
+    """Keep the fresh ticket readable only by its owner; it is signing material."""
+    path = context.state / "fresh-ticket.im4m"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(ticket)
+    return path
+
+
+def _assert_nonce(context: Context, image: Path, nonce_hex: str) -> None:
+    """Prove a signed container carries the device nonce before it is uploaded."""
+    result = subprocess.run(
+        [str(context.liter8), "img4", "assert-nonce", str(image), nonce_hex],
+        text=True,
+    )
+    if result.returncode:
+        # Never echo the command: its last argument is the device nonce.
+        raise WorkflowError(
+            f"{image.name} is not signed for the device nonce; nothing was uploaded"
+        )
+
+
+def _require_nonce(irecovery: str, nonce_hex: str, stage: str) -> None:
+    """Refuse to continue when the device now presents a different nonce."""
+    if _signing_module().read_ap_nonce(irecovery) != nonce_hex:
+        # Never print either value: a nonce is device-specific material.
+        raise WorkflowError(
+            f"the device presents a different nonce {stage}, so the signed "
+            "containers are stale; nothing further was sent"
+        )
+
+
+def sign_restore_set(context: Context, root: Path, irecovery: str, staging: Path) -> str:
+    """Sign every restore member for the device nonce, and return that nonce.
+
+    The nonce is read here, in iBSS recovery, because iBEC itself has to carry a
+    ticket for the nonce the device verifies it against, and nothing can be read
+    from iBEC recovery until iBEC is running. `boot()` re-reads the nonce after
+    iBEC takes over, and again before `bootx`, and refuses to continue if it
+    changed: a build whose iBEC regenerates the nonce makes these containers
+    stale, and that is a stop, not a reason to send them anyway.
+
+    The proxy lives for exactly this window and is stopped by its own finally,
+    so no loopback listener outlives the signing step.
+    """
+    signer = _signing_module()
+    try:
+        document = json.loads((root / "liter8-boot.json").read_text())
+    except (OSError, ValueError) as error:
+        raise WorkflowError(f"Ramdisk boot manifest is unreadable: {error}") from error
+    ap_nonce = signer.read_ap_nonce(irecovery)
+    sep_nonce = signer.read_sep_nonce(irecovery)
+    print(
+        "[*] signing for the device nonce in iBSS recovery "
+        f"(SEP nonce {'present' if sep_nonce else 'absent'})",
+        flush=True,
+    )
+    output_names = {
+        component: output_name for component, output_name, _ in
+        selected_passthrough(
+            context.components, "restore",
+            optional_firmware=context.optional_passthrough_firmware,
+        )
+    }
+    with signer.managed_tss_proxy(context, euicc_retry=False) as proxy_url:
+        ticket = _write_ticket(context, signer.request_ticket(
+            context,
+            ap_nonce=ap_nonce,
+            sep_nonce=sep_nonce,
+            proxy_url=proxy_url,
+            build_identity=signer.build_identity_from_manifest(context),
+        ))
+        try:
+            print("[*] signing the restore boot set", flush=True)
+            for name, relative in sorted(document["unsigned"].items()):
+                output = staging / f"{name}.img4"
+                create_img4(
+                    context, root / relative, ticket, output,
+                    fourcc=RESTORE_FOURCC[name],
+                )
+                _assert_nonce(context, output, ap_nonce)
+            for component, record in sorted(document["signedFromSource"].items()):
+                output_name = output_names.get(component)
+                if output_name is None:
+                    raise WorkflowError(f"restore boot manifest signs an unselected member: {component}")
+                output = staging / output_name
+                create_img4(
+                    context, _source_member_path(context, record["path"]), ticket,
+                    output, fourcc=record["fourcc"],
+                )
+                _assert_nonce(context, output, ap_nonce)
+        finally:
+            # The ticket has served its purpose and stays nowhere on disk.
+            ticket.unlink(missing_ok=True)
+    return ap_nonce
 
 
 def send(irecovery: str, root: Path, name: str, command: str) -> None:
@@ -161,34 +379,71 @@ def boot() -> None:
     _warn_if_host_tool_failed(result.returncode)
     time.sleep(3)
 
-    print("[*] stage 2: iBEC", flush=True)
-    send(irecovery, root, "iBEC.img4", "go")
-    time.sleep(2)
-
-    print("[*] stage 3: display and firmware", flush=True)
-    run([irecovery, "-c", "bgcolor 0 191 255"])
-    for name, command, pause_after in firmware_sequence(context, mode):
-        send(irecovery, root, name, command)
-        if pause_after:
-            time.sleep(pause_after)
-
+    # A restore boot uploads patched, un-ticketed containers and signs them for
+    # the nonce the device presents. The signed set lives beside the work
+    # directory only until this boot has sent it.
+    staging: Path | None = None
+    ap_nonce = ""
+    upload_root = root
     if mode == "restore":
-        print("[*] stage 4: restore ramdisk", flush=True)
-        send(irecovery, root, "RestoreRamdisk.img4", "ramdisk")
+        staging = Path(tempfile.mkdtemp(prefix="fresh-signing-", dir=context.state))
+        upload_root = staging
+    try:
+        if staging is not None:
+            ap_nonce = sign_restore_set(context, root, irecovery, staging)
 
-    print("[*] stage 5: DeviceTree, SEP and kernel", flush=True)
-    time.sleep(2)
-    send(irecovery, root, "DeviceTree.img4", "devicetree")
-    send(irecovery, root, "SEP.img4", "rsepfirmware")
-    print(f"  {'Kernelcache.img4':<24} uploading", flush=True)
-    run([irecovery, "-f", root / "Kernelcache.img4"])
+        print("[*] stage 2: iBEC", flush=True)
+        send(irecovery, upload_root, "iBEC.img4", "go")
+        time.sleep(2)
 
-    # bootx normally tears down the recovery USB connection before irecovery
-    # receives a reply. Report its status, but do not misclassify disconnect as
-    # a failed boot.
-    print("[*] stage 6: bootx", flush=True)
-    result = subprocess.run([irecovery, "-c", "bootx"])
-    _warn_if_host_tool_failed(result.returncode)
+        if staging is not None:
+            # d331 runs Apple's unmodified iBEC, so the nonce is only settled
+            # once iBEC has taken over. Nothing beyond iBEC has been sent, so
+            # stopping here leaves the device in recovery with nothing stale on
+            # it.
+            _require_nonce(irecovery, ap_nonce, "after iBEC took over")
+
+        print("[*] stage 3: display and firmware", flush=True)
+        run([irecovery, "-c", "bgcolor 0 191 255"])
+        for name, command, pause_after in firmware_sequence(context, mode):
+            send(irecovery, upload_root, name, command)
+            if pause_after:
+                time.sleep(pause_after)
+
+        if staging is not None:
+            print("[*] stage 4: restore ramdisk", flush=True)
+            send(irecovery, upload_root, "RestoreRamdisk.img4", "ramdisk")
+
+        print("[*] stage 5: DeviceTree, SEP and kernel", flush=True)
+        time.sleep(2)
+        send(irecovery, upload_root, "DeviceTree.img4", "devicetree")
+        send(irecovery, upload_root, "SEP.img4", "rsepfirmware")
+        print(f"  {'Kernelcache.img4':<24} uploading", flush=True)
+        run([irecovery, "-f", upload_root / "Kernelcache.img4"])
+
+        # bootx normally tears down the recovery USB connection before irecovery
+        # receives a reply. Report its status, but do not misclassify disconnect
+        # as a failed boot.
+        print("[*] stage 6: bootx", flush=True)
+        if staging is not None:
+            # A re-enumerated device presenting a new nonce invalidates every
+            # container already sent, so booting from them would be pointless.
+            _require_nonce(irecovery, ap_nonce, "before bootx")
+            # idevicerestore also sends a zero-length 0x21,1 USB class request
+            # first (recovery.c:510); the irecovery CLI has no equivalent, and
+            # whether it matters is unverified. The literal is Swift's: a copy
+            # in this script could drift from what the iBSS resolver baked in.
+            boot_arguments = context.restore_boot_arguments
+            run([irecovery, "-c", f"setenv boot-args {boot_arguments}"])
+            print(
+                "[*] boot-args were sent; whether this iBEC applied them is unverified",
+                flush=True,
+            )
+        result = subprocess.run([irecovery, "-c", "bootx"])
+        _warn_if_host_tool_failed(result.returncode)
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
     print(f"[*] {mode} host commands finished. Device status is unverified.", flush=True)
 
 
