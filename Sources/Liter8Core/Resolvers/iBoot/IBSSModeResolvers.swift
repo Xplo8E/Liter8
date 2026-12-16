@@ -140,7 +140,16 @@ public struct IBSSRamdiskResolver: Sendable {
     /// `SerialConsole`. The backlight request stays unconditional: an SSHRD
     /// with a dark screen and no serial cable shows nothing at all.
     public static var bootArguments: String {
-        SerialConsole.applied(to: "rd=md0 -v wdt=-1 debug=0x2014e backlight-level=1024")
+        bootArguments(serial: SerialConsole.isRequested)
+    }
+
+    /// The same literal for a caller that knows `--serial` explicitly, such as
+    /// the Swift workflow context built before the child process inherits it.
+    public static func bootArguments(serial: Bool) -> String {
+        SerialConsole.applied(
+            to: "rd=md0 -v wdt=-1 debug=0x2014e backlight-level=1024",
+            requested: serial
+        )
     }
 
     public init() {}

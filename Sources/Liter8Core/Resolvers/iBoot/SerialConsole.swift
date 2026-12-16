@@ -34,7 +34,13 @@ public enum SerialConsole: Sendable {
     ///
     /// Returns the base unchanged when it is not, so the default literals stay
     /// exactly what they were before serial support existed.
-    public static func applied(to base: String) -> String {
-        isRequested ? "\(base) \(argument)" : base
+    ///
+    /// `requested` is explicit for callers that run in the parent process:
+    /// `--serial` reaches the resolvers as a child environment variable, which
+    /// is not visible here, so a workflow context built before the child starts
+    /// has to pass its own `--serial` value in rather than read the parent's
+    /// environment and silently produce a non-serial literal.
+    public static func applied(to base: String, requested: Bool = isRequested) -> String {
+        requested ? "\(base) \(argument)" : base
     }
 }
