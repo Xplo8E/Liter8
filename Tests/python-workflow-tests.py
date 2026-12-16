@@ -2734,6 +2734,25 @@ class FreshTicketTests(unittest.TestCase):
             ):
                 fresh_ticket.read_ecid("/tools/irecovery")
 
+    def test_one_query_yields_every_value_a_ticket_needs(self):
+        query = (
+            "CPID: 32784\nECID: 1234567\n"
+            f"NONC: {self.NONCE}\nSNON: {self.SEP_NONCE}\n"
+        )
+        with patch(
+            "fresh_ticket.subprocess.run", return_value=self.completed(query)
+        ) as run:
+            identity = fresh_ticket.read_device_identity("/tools/irecovery")
+        self.assertEqual(
+            identity,
+            {
+                "ap_nonce": self.NONCE,
+                "sep_nonce": self.SEP_NONCE,
+                "ecid": self.ECID,
+            },
+        )
+        self.assertEqual(run.call_count, 1)
+
     # --- request ----------------------------------------------------------
 
     def test_request_carries_the_identity_and_one_global_ticket_flag(self):
@@ -2772,6 +2791,8 @@ class FreshTicketTests(unittest.TestCase):
         self.assertEqual(request["ApSepNonce"], bytes.fromhex(self.SEP_NONCE))
 
     def test_request_ticket_publishes_only_the_asserted_ticket(self):
+        restore_record = self.work / "apticket.im4m"
+        restore_record.write_bytes(b"restore-record")
         ticket = self.im4m(bytes.fromhex(self.NONCE))
         with patch("fresh_ticket._post", return_value=self.tss_response(ticket)):
             minted = fresh_ticket.request_ticket(
@@ -2780,14 +2801,19 @@ class FreshTicketTests(unittest.TestCase):
                 build_identity=self.identity(), ecid=self.ECID,
             )
         self.assertEqual(minted, ticket)
-        self.assertEqual((self.work / "apticket.im4m").read_bytes(), ticket)
-        metadata = json.loads((self.work / "apticket.json").read_text())
+        self.assertEqual((self.work / "boot-rd/apticket.im4m").read_bytes(), ticket)
+        metadata = json.loads((self.work / "boot-rd/apticket.json").read_text())
         self.assertEqual(metadata["source"], "apple-tss-fresh")
         self.assertEqual(metadata["profileID"], "fixture-profile")
         self.assertEqual(metadata["mode"], "restore")
         self.assertNotIn("apNonce", metadata)
+        self.assertNotIn("ecid", metadata)
+        # restore-cfw's provenance record is never touched by this path
+        self.assertEqual(restore_record.read_bytes(), b"restore-record")
 
     def test_request_ticket_refuses_a_ticket_for_another_nonce(self):
+        restore_record = self.work / "apticket.im4m"
+        restore_record.write_bytes(b"restore-record")
         ticket = self.im4m(b"\x99" * 32)
         with (
             patch("fresh_ticket._post", return_value=self.tss_response(ticket)),
@@ -2799,8 +2825,8 @@ class FreshTicketTests(unittest.TestCase):
                 build_identity=self.identity(), ecid=self.ECID,
             )
         self.assertIn("nonce", str(raised.exception).lower())
-        self.assertFalse((self.work / "apticket.im4m").exists())
-        self.assertFalse((self.work / "apticket.json").exists())
+        self.assertEqual(restore_record.read_bytes(), b"restore-record")
+        self.assertFalse((self.work / "boot-rd").exists())
 
     def test_request_ticket_fails_closed_on_a_tss_refusal(self):
         responses = {
@@ -2820,7 +2846,7 @@ class FreshTicketTests(unittest.TestCase):
                     proxy_url="http://127.0.0.1:5000",
                     build_identity=self.identity(), ecid=self.ECID,
                 )
-            self.assertFalse((self.work / "apticket.im4m").exists())
+            self.assertFalse((self.work / "boot-rd").exists())
 
     def test_request_ticket_needs_an_ecid_and_a_usable_nonce(self):
         with self.assertRaises(WorkflowError):
@@ -2912,8 +2938,29 @@ class FreshTicketTests(unittest.TestCase):
             self.assertTrue((self.work / "tss-proxy.pid").is_file())
         command = FakeProxy.instances[0].command
         self.assertIn("--no-euicc-retry", command)
-        self.assertIn("--ticket-directory", command)
+        # A publishing proxy would clobber restore-cfw's record with an
+        # unasserted ticket, so the signing-only path must not publish.
+        self.assertNotIn("--ticket-directory", command)
         self.assertFalse((self.work / "tss-proxy.pid").exists())
+
+    def test_the_proxy_publishes_only_when_asked(self):
+        FakeProxy.instances = []
+        with (
+            patch("fresh_ticket.subprocess.Popen", side_effect=FakeProxy),
+            redirect_stdout(io.StringIO()),
+            fresh_ticket.managed_tss_proxy(self.context, publish=True),
+        ):
+            pass
+        self.assertIn("--ticket-directory", FakeProxy.instances[0].command)
+
+        FakeProxy.instances = []
+        with (
+            patch("fresh_ticket.subprocess.Popen", side_effect=FakeProxy),
+            redirect_stdout(io.StringIO()),
+            fresh_ticket.managed_tss_proxy(self.context, publish=False),
+        ):
+            pass
+        self.assertNotIn("--ticket-directory", FakeProxy.instances[0].command)
 
     def test_the_restore_path_keeps_its_default_proxy_arguments(self):
         FakeProxy.instances = []

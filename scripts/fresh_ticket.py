@@ -25,6 +25,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TypedDict
 
 from apticket import publish_ticket, ticket_from_tss_response, validate_im4m
 from liter8_workflow import Context, WorkflowError, runnable_tool
@@ -84,6 +85,14 @@ IDENTITY_KEYS = (
 # --- device reads ----------------------------------------------------------
 
 
+class DeviceIdentity(TypedDict):
+    """Everything a ticket needs from one device query."""
+
+    ap_nonce: str
+    sep_nonce: str | None
+    ecid: int
+
+
 def _query(irecovery: str) -> dict[str, str]:
     """Read the recovery-mode descriptor tags without echoing any of them."""
     try:
@@ -127,12 +136,34 @@ def _valid_nonce(value: str, description: str) -> str:
     return checked
 
 
-def read_ap_nonce(irecovery: str) -> str:
-    """Return the ApNonce the device presents, as lowercase contiguous hex."""
-    nonce = _nonce(_query(irecovery), "NONC", "APNonce")
+def _ecid(fields: dict[str, str]) -> int:
+    """Validate the decimal ECID tag a personalized ticket is bound to."""
+    value = fields.get("ECID", "")
+    if not value.isdigit() or int(value) <= 0:
+        raise WorkflowError("device reported no usable ECID")
+    return int(value)
+
+
+def read_device_identity(irecovery: str) -> DeviceIdentity:
+    """Read every value a ticket needs from ONE `irecovery -q` output.
+
+    Preferred over the three single-value readers below, which each query the
+    device again.
+    """
+    fields = _query(irecovery)
+    nonce = _nonce(fields, "NONC", "APNonce")
     if nonce is None:
         raise WorkflowError("device reported no APNonce; the NONC tag was absent or N/A")
-    return nonce
+    return {
+        "ap_nonce": nonce,
+        "sep_nonce": _nonce(fields, "SNON", "SepNonce"),
+        "ecid": _ecid(fields),
+    }
+
+
+def read_ap_nonce(irecovery: str) -> str:
+    """Return the ApNonce the device presents, as lowercase contiguous hex."""
+    return read_device_identity(irecovery)["ap_nonce"]
 
 
 def read_sep_nonce(irecovery: str) -> str | None:
@@ -142,26 +173,29 @@ def read_sep_nonce(irecovery: str) -> str | None:
 
 def read_ecid(irecovery: str) -> int:
     """Return the device ECID a personalized ticket has to be bound to."""
-    value = _query(irecovery).get("ECID", "")
-    if not value.isdigit():
-        raise WorkflowError("device reported no usable ECID")
-    ecid = int(value)
-    if ecid <= 0:
-        raise WorkflowError("device reported no usable ECID")
-    return ecid
+    return _ecid(_query(irecovery))
 
 
 # --- managed proxy ---------------------------------------------------------
 
 
 @contextmanager
-def managed_tss_proxy(context: Context, *, euicc_retry: bool = True) -> Iterator[str]:
+def managed_tss_proxy(
+    context: Context, *, euicc_retry: bool = True, publish: bool | None = None
+) -> Iterator[str]:
     """Run the bundled loopback proxy for exactly one signing operation.
 
     `euicc_retry=False` is the boot-rd path: the proxy's reviewable eUICC
     fields describe one specific device, so retrying a 168 there would sign
     against another device's eUICC (TSS_FRESH_TICKET_SIGNING.md section 4.3).
+    `publish=False` keeps the proxy from writing `<work>/apticket.im4m`, which
+    is restore-cfw's provenance record: a boot-rd ticket is published by
+    request_ticket only after its nonce is asserted, under `boot-rd/`. It
+    defaults to `euicc_retry` so an existing signing-only caller needs no
+    second flag to be safe.
     """
+    if publish is None:
+        publish = euicc_retry
     proxy_script = context.resources / "scripts/tss_proxy.py"
     if not proxy_script.is_file():
         raise WorkflowError(f"bundled TSS proxy is missing: {proxy_script}")
@@ -173,9 +207,10 @@ def managed_tss_proxy(context: Context, *, euicc_retry: bool = True) -> Iterator
             sys.executable, "-u", proxy_script,
             "--bind", "127.0.0.1", "--port", "0",
             "--ready-file", ready_file,
-            "--ticket-directory", context.state,
-            "--profile-id", context.profile_id,
         ]
+        if publish:
+            command.extend(["--ticket-directory", context.state])
+        command.extend(["--profile-id", context.profile_id])
         if not euicc_retry:
             command.append("--no-euicc-retry")
         process = subprocess.Popen(command, start_new_session=True)
@@ -486,7 +521,7 @@ def request_ticket(
     assert_ticket_nonce(ticket, ap_nonce)
     publish_ticket(
         ticket,
-        context.work,
+        context.state / "boot-rd",
         source="apple-tss-fresh",
         metadata={"profileID": context.profile_id, "mode": "restore"},
     )
