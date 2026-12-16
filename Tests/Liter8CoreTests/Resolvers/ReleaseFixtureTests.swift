@@ -410,7 +410,9 @@ final class Release22H390FixtureTests: XCTestCase {
                 (name("ibss-normal"), iBoot, 5),
                 (name("ibss-restore"), iBoot, 5),
                 (name("ibss-ramdisk"), iBoot, 5),
-                (name("ibec-restore"), iBoot, 6),
+                // 3, not 6: d331 iBEC takes no boot-args record (IBECRestoreResolver,
+                // "Deliberately no boot-argument record on iBEC"). n104 does, hence 6 there.
+                (name("ibec-restore"), iBoot, 3),
                 (name("restored-external"), "restored_external", 1),
                 (name("asr"), "asr", 1),
                 (name("coreauthd"), "coreauthd", 1),
@@ -465,7 +467,7 @@ final class Release22H390FixtureTests: XCTestCase {
                 checked += records.count
             }
         }
-        XCTAssertEqual(checked, 748, "every 22H390 record must be covered")
+        XCTAssertEqual(checked, 742, "every 22H390 record must be covered")
     }
 
     /// One kernelcache, two iBoot payloads - asserted, not assumed.

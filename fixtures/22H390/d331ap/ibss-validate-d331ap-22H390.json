@@ -1,17 +1,17 @@
 {
-  "expectedOutputSHA256" : "e15d0f0455c9784919345e3ec2e4c48327768ce7ad0433c701ecc1f0c3b4badf",
+  "expectedOutputSHA256" : "3cc545383486b23d4d13cafd285b8afb8015c2e28511d5db7596e239155b9bcd",
   "expectedPatches" : [
     {
-      "id" : "ibss.validate-asn1.status",
-      "offset" : 182636,
-      "originalBytes" : "5ba90294",
-      "replacementBytes" : "14008052"
+      "id" : "ibss.validate-asn1.branch",
+      "offset" : 182348,
+      "originalBytes" : "21090054",
+      "replacementBytes" : "1f2003d5"
     },
     {
-      "id" : "ibss.validate-asn1.branch",
-      "offset" : 182640,
-      "originalBytes" : "334e0294",
-      "replacementBytes" : "b2ffff17"
+      "id" : "ibss.validate-asn1.result",
+      "offset" : 182352,
+      "originalBytes" : "e00314aa",
+      "replacementBytes" : "000080d2"
     }
   ],
   "expectedSize" : 2192912,

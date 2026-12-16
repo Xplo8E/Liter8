@@ -76,7 +76,7 @@ equal, offsets differ — see (5)):
 | `iboot/ibss-normal` | 5 | 5 |
 | `iboot/ibss-restore` | 5 | 5 |
 | `iboot/ibss-ramdisk` | 5 | 5 |
-| `iboot/ibec-restore` | 6 | 6 |
+| `iboot/ibec-restore` | 3 | 3 |
 
 Userland plans, one root filesystem and one restore ramdisk for both boards:
 
@@ -89,9 +89,15 @@ Userland plans, one root filesystem and one restore ramdisk for both boards:
 | `userland/mobileactivationd` | 5 | 5 | 5 |
 | `userland/commcenter` | 3 | 3 | — |
 
-Per board: **374 records** — 335 kernel, 26 iBoot, 13 userland. The suite
-asserts 748 across the pair, so a dropped record fails on a count as well as on
+Per board: **371 records** — 335 kernel, 23 iBoot, 13 userland. The suite
+asserts 742 across the pair, so a dropped record fails on a count as well as on
 the missing id.
+
+The d331 `ibec-restore` plan carries 3 records, not 6: `IBECRestoreResolver`
+emits no boot-argument record on iBEC (see its "Deliberately no boot-argument
+record on iBEC" comment), so only the two validate records plus
+`ibec.recovery-nonce.preserve` remain. The n104 24A435 iBEC does take boot-args
+and stays at 6.
 
 ## One line per difference
 
