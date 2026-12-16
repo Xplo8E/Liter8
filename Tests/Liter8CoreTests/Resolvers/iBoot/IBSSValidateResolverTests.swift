@@ -181,107 +181,164 @@ final class IBSSValidateResolverTests: XCTestCase {
     }
 }
 
-// MARK: - A12 fall-through variant (iOS 18 / iBoot 11881.140.96)
+// MARK: - Inline stack-canary epilogue (iOS 18 / iBoot 11881.140.96)
 
 extension IBSSValidateResolverTests {
-    /// Synthetic image reproducing the A12 callback layout measured on the
-    /// 22H390 d331/d331p iBSS: the unknown-type arm has no conditional branch.
-    /// It is   BL validator; BL log; STR X8,[SP]; ADRP X1,"Unknown ASN1..";
-    ///         ADD X1,X1,#imm; B fail   with  fail: MOV W0,#0; BL print;
-    ///         ADD W0,W19,#7; MOV W20,#-1; B log2   with log2: BL; B exit
-    /// and   exit: LDUR X8,[X29,#-0x58]; ADRP X9; ADD X9; LDR X9,[X9];
-    ///        CMP X9,X8; B.NE chk_fail; MOV X0,X20; ...
-    private func a12SyntheticImage(anchorDuplicate: Bool = false) throws -> (BinaryImage, UInt64) {
+    /// Synthetic image reproducing the callback epilogue measured on the 22H390
+    /// d331/d331p iBSS: the `b.ne` leaves an inline stack-canary compare, and its
+    /// target is the `__stack_chk_fail` call that then falls through to the
+    /// "Unknown ASN1 type" print (which is why the string xref alone misleads).
+    ///
+    ///   0x106C LDUR X8,[X29,#-0x58]
+    ///   0x1070 ADRP X9, page
+    ///   0x1074 ADD  X9,X9,#imm
+    ///   0x1078 LDR  X9,[X9]
+    ///   0x107C CMP  X9,X8
+    ///   0x1080 B.NE 0x1100          <- record 1 -> NOP
+    ///   0x1084 MOV  X0,X20          <- record 2 -> MOV X0,#0
+    ///   0x1088 LDP  X29,X30,[SP,#0xD0]
+    ///   0x1100 BL   __stack_chk_fail ; only direct brancher: the B.NE at 0x1080
+    ///   0x1104 NOP
+    ///   0x1108 ADRP X1, page(anchor) ; the unique anchor xref
+    ///   0x110C ADD  X1,X1,#imm
+    ///   0x2000 "Unknown ASN1 type %llu\n\0" (again at 0x2800 when duplicated)
+    private func canaryEpilogueBytes(anchorDuplicate: Bool = false) throws -> (Data, UInt64) {
+        let site = 0x1080
         var data = Data(repeating: 0, count: 0x4000)
-        func put(_ word: UInt32, at offset: Int) {
-            var le = word.littleEndian
-            data.replaceSubrange(offset..<offset + 4, with: Data(bytes: &le, count: 4))
-        }
-        func b(from: Int, to: Int) -> UInt32 {
-            0x1400_0000 | UInt32(bitPattern: Int32((to - from) / 4)) & 0x03FF_FFFF
-        }
-        let anchor = "Unknown ASN1 type %llu\n"
-        let anchorData = Array(anchor.utf8) + [0]
-        let anchorOffset = 0x2000 + (anchorDuplicate ? 0x80 : 0)
-        data.replaceSubrange(anchorOffset..<anchorOffset + anchorData.count, with: Data(anchorData))
+        let anchor = Array(IBSSValidateResolver.anchor.utf8) + [0]
+        data.replaceSubrange(0x2000..<0x2000 + anchor.count, with: Data(anchor))
         if anchorDuplicate {
-            data.replaceSubrange(0x2000..<0x2000 + anchorData.count, with: Data(anchorData))
+            data.replaceSubrange(0x2800..<0x2800 + anchor.count, with: Data(anchor))
         }
 
-        let call = 0x1000
-        put(0x9400_0010, at: call)          // BL validator
-        put(0x9400_0011, at: call + 4)      // BL log
-        put(0xF900_03E8, at: call + 8)      // STR X8,[SP]
-        // ADRP X1, page(anchor) at call+12
-        let adrp = ARM64.encodeADRP(register: 1, instructionOffset: UInt64(call + 12), target: UInt64(anchorOffset))!
-        put(adrp, at: call + 12)
-        put(ARM64.encodeAddImmediate(destination: 1, source: 1, immediate: UInt32(anchorOffset & 0xFFF))!, at: call + 16)
-        let fail = 0x1100
-        put(b(from: call + 20, to: fail), at: call + 20)
+        // The canary block feeding the compare.
+        writeWord(0xF85A_83A8, 0x106C, into: &data) // LDUR X8,[X29,#-0x58]
+        writeWord(try XCTUnwrap(ARM64.encodeADRP(register: 9, instructionOffset: 0x1070, target: 0x1000)), 0x1070, into: &data)
+        writeWord(try XCTUnwrap(ARM64.encodeAddImmediate(destination: 9, source: 9, immediate: 0x18)), 0x1074, into: &data)
+        writeWord(0xF940_0129, 0x1078, into: &data) // LDR X9,[X9]
+        writeWord(0xEB08_013F, 0x107C, into: &data) // CMP X9,X8
 
-        put(0xD280_0000, at: fail)          // MOV W0,#0
-        put(0x9400_0012, at: fail + 4)      // BL print
-        put(0x1100_0260, at: fail + 8)      // ADD W0,W19,#7
-        put(0x1280_0014, at: fail + 12)     // MOV W20,#-1
-        let log2 = 0x1200
-        put(b(from: fail + 16, to: log2), at: fail + 16)
-        put(0x9400_0013, at: log2)          // BL
-        let exit = 0x1300
-        put(b(from: log2 + 4, to: exit), at: log2 + 4)
+        // Exit branch, forced result and frame reload.
+        writeWord(branchIfNotEqual(from: site, to: 0x1100), site, into: &data)
+        writeWord(0xAA14_03E0, site + 4, into: &data)   // MOV X0,X20
+        writeWord(0xA94D_7BFD, site + 8, into: &data)   // LDP X29,X30,[SP,#0xD0]
 
-        put(0xF85A_83A8, at: exit)          // LDUR X8,[X29,#-0x58]
-        put(0x9000_0009, at: exit + 4)      // ADRP X9
-        put(0x9100_0129, at: exit + 8)      // ADD X9,X9,#4
-        put(0xF940_0129, at: exit + 12)     // LDR X9,[X9]
-        put(0xEB08_013F, at: exit + 16)     // CMP X9,X8
-        put(0x5400_0021, at: exit + 20)     // B.NE
-        put(0xAA14_03E0, at: exit + 24)     // MOV X0,X20
-        return (try BinaryImage(data: data), UInt64(call))
+        // Stack-check failure block, entered only from the patched branch.
+        writeWord(0x9400_0008, 0x1100, into: &data)     // BL __stack_chk_fail
+        writeWord(ARM64.nop, 0x1104, into: &data)
+        writeWord(try XCTUnwrap(ARM64.encodeADRP(register: 1, instructionOffset: 0x1108, target: 0x2000)), 0x1108, into: &data)
+        writeWord(try XCTUnwrap(ARM64.encodeAddImmediate(destination: 1, source: 1, immediate: 0x2000 & 0xFFF)), 0x110C, into: &data)
+        return (data, UInt64(site))
     }
 
-    func testA12FallthroughVariantResolvesFromControlFlow() throws {
-        let (image, call) = try a12SyntheticImage()
-        let records = try IBSSValidateResolver().resolve(in: image)
+    func testStackCanaryEpilogueResolvesBothRecords() throws {
+        let (data, site) = try canaryEpilogueBytes()
+        let records = try IBSSValidateResolver().resolve(in: BinaryImage(data: data))
 
-        XCTAssertEqual(records.map(\.id), ["ibss.validate-asn1.status", "ibss.validate-asn1.branch"])
-        XCTAssertEqual(records.map(\.offset), [call, call + 4])
-        XCTAssertEqual(records.compactMap(\.originalWord), [0x9400_0010, 0x9400_0011])
-        XCTAssertEqual(records[0].replacementWord, 0x5280_0014) // MOV W20,#0
-        // The replacement branch must land exactly on the canary load.
-        let branchWord = try XCTUnwrap(records[1].replacementWord)
-        XCTAssertEqual(ARM64.directBranchTarget(instruction: branchWord, at: call + 4), 0x1300)
+        // The wrong A12 sites emitted `ibss.validate-asn1.status`; this shape
+        // must emit exactly the n104 pair, on the epilogue branch and result.
+        XCTAssertEqual(records.map(\.id), ["ibss.validate-asn1.branch", "ibss.validate-asn1.result"])
+        XCTAssertEqual(records.map(\.offset), [site, site + 4])
+        XCTAssertEqual(records.compactMap(\.originalWord), [0x5400_0401, 0xAA14_03E0])
+        XCTAssertEqual(records.compactMap(\.replacementWord), [ARM64.nop, ARM64.movX0Zero])
+        XCTAssertTrue(records.allSatisfy { $0.evidence.contains { $0.contains("inline stack-canary check") } })
     }
 
-    func testA12VariantRejectsMissingFailTail() throws {
-        // Remove the forced `MOV W20,#-1`: the site is then an unrelated
-        // print, not the unknown-type failure arm, and must not resolve.
-        let (image, _) = try a12SyntheticImage()
-        var data = try image.bytes(at: 0, count: image.count)
-        var nop = ARM64.nop.littleEndian
-        data.replaceSubrange(0x1100 + 12..<0x1100 + 16, with: Data(bytes: &nop, count: 4))
-        XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: BinaryImage(data: data)))
-    }
-
-    func testA12VariantRejectsDuplicatedAnchor() throws {
-        let (image, _) = try a12SyntheticImage(anchorDuplicate: true)
+    /// Without the canary load the predecessor is a bare `cmp`, which only
+    /// matches the 553 unrelated canary compares in a real image.
+    func testStackCanaryEpilogueRejectsMissingCanaryLoad() throws {
+        var (data, _) = try canaryEpilogueBytes()
+        writeWord(ARM64.nop, 0x106C, into: &data)
+        let image = BinaryImage(data: data)
         XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: image)) { error in
+            XCTAssertEqual(error as? PatchfinderError, .noCandidate(IBSSValidateResolver.name))
+        }
+    }
+
+    /// The branch must reach the `__stack_chk_fail` call, not an arbitrary
+    /// block that happens to be followed by the anchor print.
+    func testStackCanaryEpilogueRejectsNonCallBranchTarget() throws {
+        var (data, _) = try canaryEpilogueBytes()
+        writeWord(ARM64.nop, 0x1100, into: &data)
+        let image = BinaryImage(data: data)
+        XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: image)) { error in
+            XCTAssertEqual(error as? PatchfinderError, .noCandidate(IBSSValidateResolver.name))
+        }
+    }
+
+    func testStackCanaryEpilogueRejectsDuplicatedAnchor() throws {
+        let (data, _) = try canaryEpilogueBytes(anchorDuplicate: true)
+        XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: BinaryImage(data: data))) { error in
             XCTAssertEqual(error as? PatchfinderError, .ambiguousAnchor(IBSSValidateResolver.anchor, count: 2))
         }
     }
 
-    /// The variant applies through the guarded applier with an exact
-    /// pre-image and is idempotent (already-applied bytes are accepted).
-    func testA12VariantGuardedApplyIsIdempotent() throws {
-        let (image, _) = try a12SyntheticImage()
+    /// Two surviving sites must fail closed. The call-predecessor form is used
+    /// here because it has no CFG proof: two canary-form branches sharing one
+    /// `__stack_chk_fail` target are already rejected by the brancher count, so
+    /// they cannot reach the ambiguity check.
+    func testTwoCandidateSitesAreRejected() throws {
+        var (data, _) = try canaryEpilogueBytes()
+        for site in [0x1000, 0x1040] {
+            writeWord(0x9400_0008, site - 4, into: &data) // BL hello
+            writeWord(branchIfNotEqual(from: site, to: 0x1100), site, into: &data)
+            writeWord(0xAA14_03E0, site + 4, into: &data) // MOV X0,X20
+            writeWord(0xA94D_7BFD, site + 8, into: &data) // LDP X29,X30,[SP,#0xD0]
+        }
+        let image = BinaryImage(data: data)
+        XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: image)) { error in
+            XCTAssertEqual(
+                error as? PatchfinderError,
+                .ambiguousCandidate(IBSSValidateResolver.name, offsets: [0x1000, 0x1040])
+            )
+        }
+    }
+
+    /// The pair applies through the guarded applier with an exact pre-image and
+    /// is idempotent (already-applied bytes are accepted).
+    func testStackCanaryEpilogueGuardedApplyIsIdempotent() throws {
+        let (data, site) = try canaryEpilogueBytes()
+        let image = BinaryImage(data: data)
         let records = try IBSSValidateResolver().resolve(in: image)
         let first = try GuardedPatchApplier.apply(records, to: image)
         let patched = BinaryImage(data: first.data)
+        XCTAssertEqual(try patched.readUInt32(at: site), ARM64.nop)
+        XCTAssertEqual(try patched.readUInt32(at: site + 4), ARM64.movX0Zero)
         // Already-applied bytes are accepted and nothing changes again.
         let second = try GuardedPatchApplier.apply(records, to: patched)
         XCTAssertEqual(second.data, first.data)
         // Wrong pre-image (neither original nor replacement) must fail closed.
-        var corrupt = try image.bytes(at: 0, count: image.count)
-        corrupt[0x1000] = 0xFF
+        var corrupt = data
+        corrupt[Int(site)] = 0xFF
         XCTAssertThrowsError(try GuardedPatchApplier.apply(records, to: BinaryImage(data: corrupt)))
     }
+
+    /// The measured 22H390 payloads: the resolver must patch the epilogue
+    /// (`B.NE` + `MOV X0,X20`) and leave the `__stack_chk_fail` block alone.
+    func testMeasured22H390PayloadsResolveTheEpilogue() throws {
+        let root = liter8PrivateFixtureRoot(from: #filePath)
+            .appendingPathComponent("offsets/22H390")
+        let payloads = [("iBSS.d331p.RELEASE.bin", 0x2C858), ("iBSS.d331.RELEASE.bin", 0x2C84C)]
+        let urls = payloads.map { root.appendingPathComponent($0.0) }
+        guard urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw XCTSkip("local 22H390 fixture binaries are absent")
+        }
+        for (url, (name, site)) in zip(urls, payloads) {
+            let records = try IBSSValidateResolver().resolve(in: BinaryImage(contentsOf: url))
+            XCTAssertEqual(records.map(\.offset), [UInt64(site), UInt64(site + 4)], name)
+            XCTAssertEqual(records.compactMap(\.originalWord), [0x5400_0921, 0xAA14_03E0], name)
+        }
+    }
+}
+
+/// Little-endian word write into a synthetic image buffer.
+private func writeWord(_ word: UInt32, _ offset: Int, into data: inout Data) {
+    var le = word.littleEndian
+    data.replaceSubrange(offset..<offset + 4, with: Data(bytes: &le, count: 4))
+}
+
+/// `B.NE` between two offsets inside the same synthetic buffer.
+private func branchIfNotEqual(from: Int, to: Int) -> UInt32 {
+    // B.cond: 0x54000000 | imm19 << 5 | cond, cond 0b0001 = NE.
+    0x5400_0000 | (UInt32(bitPattern: Int32((to - from) / 4)) & 0x7_FFFF) << 5 | 1
 }

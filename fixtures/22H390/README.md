@@ -66,8 +66,8 @@ Kernel plans (`jq -r '.expectedPatches[].id' | sort`):
 | `kernel/diagnostic` | 43 | 43 | — | not fixtured on 24A435 |
 | `kernel/boot-jit` | 131 | 131 | — | first composed boot-plan fixture; the plan `fw get-boot` applies |
 
-iBoot plans, each on its own board's payload (ID sets equal, offsets and one
-replacement word differ — see (5)):
+iBoot plans, each on its own board's payload (ID sets and replacement words
+equal, offsets differ — see (5)):
 
 | plan | d331pap | d331ap |
 | --- | --- | --- |
@@ -123,8 +123,14 @@ the missing id.
    boot-args page, which differs because the two iBoot binaries lay that page
    out differently (`ibss.boot-args.string` sits at 1,362,368 vs 1,363,024).
    Both values are *derived* from their own binary; neither is drift and neither
-   may be copied to the other board. The three `ibss.validate-asn1` sites are
-   likewise 12 bytes earlier on d331 (182,636 vs 182,648).
+   may be copied to the other board. The two `ibss.validate-asn1` records — the
+   callback epilogue's `b.ne` and the `mov x0,x20` it guards — are likewise 12
+   bytes earlier on d331: `0x2c84c` / `0x2c850` (182,348 / 182,352) against
+   `0x2c858` / `0x2c85c` (182,360 / 182,364) on d331pap. Their replacements are
+   the same words on both boards (`1f2003d5`, `000080d2`). Earlier revisions of
+   this directory pinned three records at `0x2c978` / `0x2c96c`; those offsets
+   are the `__stack_chk_fail` call and its caller in the anchor's landing block,
+   not the callback result, so they were replaced by the epilogue pair.
 6. **`ibss-bootargs` has no `FixtureManifest` resolver on the n104 side.** The
    generator used to write a correct manifest and then fail its own read-back
    with `unknown resolver ibss-bootargs`; the fixture switch now names the
