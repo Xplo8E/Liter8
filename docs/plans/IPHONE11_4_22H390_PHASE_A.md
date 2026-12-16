@@ -117,7 +117,7 @@ identical inner payload per the wrapper observation).
 | Plan | Input | Result | Classification |
 | --- | --- | --- | --- |
 | ibss-bootargs (`--boot-args "debug=0x8"`) | iBSS.d331 | 3 records: `ibss.boot-args.adrp` 0x30034 `620600f0 -> e2080090`; `ibss.boot-args.add` 0x30038 `422c0f91 -> 42403191`; `ibss.boot-args.string` 0x14cc50 (zeros -> `debug=0x8`) | unchanged rule |
-| ibss-validate | iBSS.d331 | no candidate: `ibss-validate-asn1` | signature drift (anchor absent in the 11881.140.96 iBoot) |
+| ibss-validate | iBSS.d331 | no candidate: `ibss-validate-asn1` | matcher gap, not a missing anchor (the string is present and unique, xref 0x2c984 on d331p; the old matcher required a `bl` predecessor) |
 | ibss-normal | iBSS.d331 | no candidate: `ibss-validate-asn1` | signature drift |
 | ibss-restore | iBSS.d331 | no candidate: `ibss-validate-asn1` | signature drift |
 | ibss-ramdisk | iBSS.d331 | no candidate: `ibss-validate-asn1` | signature drift |

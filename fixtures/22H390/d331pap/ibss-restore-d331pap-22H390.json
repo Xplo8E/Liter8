@@ -1,17 +1,17 @@
 {
-  "expectedOutputSHA256" : "58d23212913259ec5f37c6b4fa677965b87a63879d1fcc11a5fc27faa38c7550",
+  "expectedOutputSHA256" : "9a0722ebb19875d0e042a4b6dde0a2da81a2d6064648b587e4befbdf4fadce2b",
   "expectedPatches" : [
     {
-      "id" : "ibss.validate-asn1.status",
-      "offset" : 182648,
-      "originalBytes" : "58a90294",
-      "replacementBytes" : "14008052"
+      "id" : "ibss.validate-asn1.branch",
+      "offset" : 182360,
+      "originalBytes" : "21090054",
+      "replacementBytes" : "1f2003d5"
     },
     {
-      "id" : "ibss.validate-asn1.branch",
-      "offset" : 182652,
-      "originalBytes" : "304e0294",
-      "replacementBytes" : "b2ffff17"
+      "id" : "ibss.validate-asn1.result",
+      "offset" : 182364,
+      "originalBytes" : "e00314aa",
+      "replacementBytes" : "000080d2"
     },
     {
       "id" : "ibss.boot-args.adrp",
