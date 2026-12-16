@@ -127,16 +127,25 @@ class FakeSigner:
         self.reads = 0
         self.events: list[tuple] = []
         self.ticket_requests: list[tuple] = []
+        self.identities: list[dict | None] = []
         self.euicc_retry = True
 
-    def read_ap_nonce(self, _irecovery):
+    def _next_nonce(self):
+        """One `irecovery -q` worth of device state."""
         self.reads += 1
         nonce = self.nonces.pop(0) if self.nonces else self.ap_nonce
         self.events.append(("nonce", nonce))
         return nonce
 
+    def read_device_identity(self, _irecovery):
+        nonce = self._next_nonce()
+        return {"ap_nonce": nonce, "sep_nonce": self.sep_nonce, "ecid": 1234}
+
     def read_sep_nonce(self, _irecovery):
         return self.sep_nonce
+
+    def read_ap_nonce(self, _irecovery):
+        return self._next_nonce()
 
     def build_identity_from_manifest(self, _context):
         return {"Info": {}, "Manifest": {}}
@@ -145,8 +154,10 @@ class FakeSigner:
         self.euicc_retry = euicc_retry
         return contextmanager(lambda: (yield "http://127.0.0.1:1"))()
 
-    def request_ticket(self, _context, *, ap_nonce, sep_nonce, proxy_url, build_identity):
+    def request_ticket(self, _context, *, ap_nonce, sep_nonce, proxy_url, build_identity,
+                       identity=None):
         self.events.append(("mint", ap_nonce))
+        self.identities.append(identity)
         if self.ticket_error is not None and len(self.ticket_requests) >= self.ticket_error_after:
             raise self.ticket_error
         self.ticket_requests.append((ap_nonce, sep_nonce, proxy_url))
@@ -2013,6 +2024,12 @@ class ContextTests(unittest.TestCase):
         # nonce did not move.
         self.assertEqual(len(reads), 3)
         self.assertLess(reads[0], upload_index("iBEC.img4"))
+        # One enumeration feeds the mint (nonce + SEP nonce + ECID); the other
+        # two are the single-value re-reads after iBEC and before bootx.
+        self.assertEqual(
+            len([event for event in events[:upload_index("iBEC.img4")] if event[0] == "nonce"]),
+            1,
+        )
         self.assertGreater(reads[1], upload_index("iBEC.img4"))
         self.assertLess(reads[1], upload_index("RestoreLogo.img4"))
         self.assertGreater(reads[2], upload_index("Kernelcache.img4"))
@@ -2072,14 +2089,51 @@ class ContextTests(unittest.TestCase):
             validate_boot_set(fixture_context, "restore")
 
     def test_restore_boot_refuses_another_boot_argument_literal(self):
-        self.make_boot_set("restore", boot_arguments="rd=md0 -v other")
-        # A manifest from another build's literal must never boot this profile.
-        other = self.make_boot_set("restore", boot_arguments="rd=md0 -v fixture")
+        # A manifest from another build's literal must never boot this profile,
+        # and the advice has to name the one fix that can reconcile them.
+        fixture_context = self.make_boot_set("restore", boot_arguments="rd=md0 -v fixture")
         document = self.manifest_document()
         document["bootArguments"]["restore"] = "rd=md0 -v other"
         self.write_manifest_document(document)
+        with self.assertRaisesRegex(
+            WorkflowError,
+            "run fw get-rd and fw boot-rd with the same --serial setting",
+        ):
+            validate_boot_set(fixture_context, "restore")
+
+    def test_restore_boot_names_the_side_that_carries_serial(self):
+        """get-rd --serial and boot-rd disagreeing must say which side has it."""
+        base = "rd=md0 -v fixture"
+        serial = f"{base} serial=3"
+        # Manifest built with --serial, boot without it.
+        fixture_context = self.make_boot_set("restore", boot_arguments=base)
+        document = self.manifest_document()
+        document["bootArguments"]["restore"] = serial
+        self.write_manifest_document(document)
+        with self.assertRaisesRegex(
+            WorkflowError, "manifest was built with --serial and this boot was not"
+        ):
+            validate_boot_set(fixture_context, "restore")
+        # Manifest built without it, boot with --serial.
+        fixture_context = self.make_boot_set("restore", boot_arguments=serial)
+        document = self.manifest_document()
+        document["bootArguments"]["restore"] = base
+        self.write_manifest_document(document)
+        with self.assertRaisesRegex(
+            WorkflowError, "manifest was built without --serial and this boot passes it"
+        ):
+            validate_boot_set(fixture_context, "restore")
+        # Both --serial is consistent, so the set validates.
+        fixture_context = self.make_boot_set("restore", boot_arguments=serial)
+        self.assertEqual(validate_boot_set(fixture_context, "restore"), self.work / "Ramdisk")
+
+    def test_restore_boot_refuses_a_manifest_literal_that_is_not_a_string(self):
+        fixture_context = self.make_boot_set("restore")
+        document = self.manifest_document()
+        document["bootArguments"]["restore"] = 3
+        self.write_manifest_document(document)
         with self.assertRaisesRegex(WorkflowError, "another boot-argument literal"):
-            validate_boot_set(other, "restore")
+            validate_boot_set(fixture_context, "restore")
 
     def test_restore_boot_refuses_a_changed_source_member(self):
         self.make_boot_set("restore", boot_arguments="rd=md0 -v fixture")
@@ -2214,6 +2268,46 @@ class ContextTests(unittest.TestCase):
         uploads, _ = self.run_restore_expecting_failure(fixture_context, signer, "TSS refused")
         # iBSS went in through the transport; nothing else reached the device.
         self.assertEqual([command for command in uploads if "irecovery" in command[0]], [])
+
+    def test_restore_boot_names_ibec_as_already_sent_when_a_remint_assert_fails(self):
+        """The refusal must not claim nothing was uploaded: iBEC is running."""
+        boot_nonce, later_nonce = "ab" * 32, "cd" * 32
+        fixture_context = self.make_boot_set("restore")
+        signer = FakeSigner(nonces=[boot_nonce, later_nonce, later_nonce])
+
+        def fake_direct(command, **_):
+            # The first pass signs cleanly; every assertion of the re-signed
+            # set fails, as a ticket for the wrong nonce would.
+            failed = "assert-nonce" in command and len(signer.ticket_requests) >= 2
+            return type("Result", (), {"returncode": 1 if failed else 0})()
+
+        uploads: list[list[str]] = []
+
+        def fake_run(command, **_):
+            uploads.append([str(part) for part in command])
+
+        with (
+            patch("device_boot.Context.load", return_value=fixture_context),
+            patch("device_boot.require_executable", side_effect=["/custom/irecovery", "/tools/usbliter8ctl"]),
+            patch("device_boot.run", side_effect=fake_run),
+            patch("device_boot.create_img4"),
+            patch("device_boot.subprocess.run", side_effect=fake_direct),
+            patch("device_boot._signing_module", return_value=signer),
+            patch("device_boot.time.sleep"),
+            patch.dict(os.environ, {"LITER8_FW_ACTION": "boot-rd", "LITER8_IRECOVERY": "/custom/irecovery"}),
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(
+                WorkflowError, "iBEC was already uploaded and is running"
+            ):
+                boot_device()
+
+        self.assertEqual(len(signer.ticket_requests), 2)
+        self.assertEqual(
+            [Path(command[2]).name for command in uploads
+             if command[:2] == ["/custom/irecovery", "-f"]],
+            ["iBEC.img4"],
+        )
 
     def test_restore_boot_refuses_a_container_signed_for_another_nonce(self):
         fixture_context = self.make_boot_set("restore")

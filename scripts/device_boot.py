@@ -156,6 +156,25 @@ def _source_member_path(context: Context, relative: str) -> Path:
     return path
 
 
+# Swift's SerialConsole.argument, appended as the last token of a literal. This
+# is a boot-argument flag, not the literal itself: it exists here only so a
+# --serial mismatch can be named without printing either literal.
+SERIAL_ARGUMENT = "serial=3"
+
+
+def _serial_difference(manifest_literal: object, context_literal: str) -> str:
+    """Name which side of a literal mismatch carries --serial, if either."""
+    if not isinstance(manifest_literal, str):
+        return ""
+    manifest_serial = manifest_literal.split()[-1:] == [SERIAL_ARGUMENT]
+    context_serial = context_literal.split()[-1:] == [SERIAL_ARGUMENT]
+    if manifest_serial == context_serial:
+        return ""
+    if manifest_serial:
+        return "; the manifest was built with --serial and this boot was not"
+    return "; the manifest was built without --serial and this boot passes it"
+
+
 def _validate_restore_members(
     context: Context, root: Path, document: dict, records: dict
 ) -> None:
@@ -175,7 +194,12 @@ def _validate_restore_members(
     if not isinstance(boot_arguments, dict) or \
             boot_arguments.get("restore") != context.restore_boot_arguments:
         raise WorkflowError(
-            "restore boot manifest was built for another boot-argument literal; rerun fw get-rd"
+            "restore boot manifest was built for another boot-argument literal; "
+            "run fw get-rd and fw boot-rd with the same --serial setting"
+            + _serial_difference(
+                boot_arguments.get("restore") if isinstance(boot_arguments, dict) else None,
+                context.restore_boot_arguments,
+            )
         )
 
     unsigned = document.get("unsigned")
@@ -247,17 +271,16 @@ def _write_ticket(context: Context, ticket: bytes) -> Path:
     return path
 
 
-def _assert_nonce(context: Context, image: Path, nonce_hex: str) -> None:
+def _assert_nonce(context: Context, image: Path, nonce_hex: str, *, stage: str) -> None:
     """Prove a signed container carries the device nonce before it is uploaded."""
     result = subprocess.run(
         [str(context.liter8), "img4", "assert-nonce", str(image), nonce_hex],
         text=True,
     )
     if result.returncode:
-        # Never echo the command: its last argument is the device nonce.
-        raise WorkflowError(
-            f"{image.name} is not signed for the device nonce; nothing was uploaded"
-        )
+        # Never echo the command: its last argument is the device nonce, and
+        # `stage` has to be truthful about what already reached the device.
+        raise WorkflowError(f"{image.name} is not signed for the device nonce; {stage}")
 
 
 def _require_nonce(irecovery: str, nonce_hex: str, stage: str) -> None:
@@ -272,7 +295,7 @@ def _require_nonce(irecovery: str, nonce_hex: str, stage: str) -> None:
 
 def _sign_members(
     context: Context, root: Path, staging: Path, document: dict,
-    ticket: Path, nonce_hex: str, *, skip: frozenset[str] = frozenset(),
+    ticket: Path, nonce_hex: str, *, stage: str, skip: frozenset[str] = frozenset(),
 ) -> None:
     """Sign and nonce-assert every member that has not been sent yet."""
     output_names = {
@@ -290,7 +313,7 @@ def _sign_members(
             context, root / relative, ticket, output,
             fourcc=RESTORE_FOURCC[name],
         )
-        _assert_nonce(context, output, nonce_hex)
+        _assert_nonce(context, output, nonce_hex, stage=stage)
     for component, record in sorted(document["signedFromSource"].items()):
         output_name = output_names.get(component)
         if output_name is None:
@@ -300,7 +323,7 @@ def _sign_members(
             context, _source_member_path(context, record["path"]), ticket,
             output, fourcc=record["fourcc"],
         )
-        _assert_nonce(context, output, nonce_hex)
+        _assert_nonce(context, output, nonce_hex, stage=stage)
 
 
 def _mint_and_sign(
@@ -317,24 +340,34 @@ def _mint_and_sign(
         document = json.loads((root / "liter8-boot.json").read_text())
     except (OSError, ValueError) as error:
         raise WorkflowError(f"Ramdisk boot manifest is unreadable: {error}") from error
-    ap_nonce = signer.read_ap_nonce(irecovery)
-    sep_nonce = signer.read_sep_nonce(irecovery)
+    # One enumeration for the nonce, the SEP nonce and the ECID: three separate
+    # `irecovery -q` calls could describe three different device states.
+    identity = signer.read_device_identity(irecovery)
+    ap_nonce = identity["ap_nonce"]
     print(
         "[*] signing for the device nonce the phone now presents "
-        f"(SEP nonce {'present' if sep_nonce else 'absent'})",
+        f"(SEP nonce {'present' if identity['sep_nonce'] else 'absent'})",
         flush=True,
     )
     with signer.managed_tss_proxy(context, euicc_retry=False) as proxy_url:
         ticket = _write_ticket(context, signer.request_ticket(
             context,
             ap_nonce=ap_nonce,
-            sep_nonce=sep_nonce,
+            sep_nonce=identity["sep_nonce"],
             proxy_url=proxy_url,
             build_identity=signer.build_identity_from_manifest(context),
+            identity=identity,
         ))
         try:
             print("[*] signing the restore boot set", flush=True)
-            _sign_members(context, root, staging, document, ticket, ap_nonce, skip=skip)
+            _sign_members(
+                context, root, staging, document, ticket, ap_nonce,
+                stage=(
+                    "iBEC was already uploaded and is running; nothing further was sent"
+                    if skip else "nothing was uploaded"
+                ),
+                skip=skip,
+            )
         finally:
             # The ticket has served its purpose and stays nowhere on disk.
             ticket.unlink(missing_ok=True)
