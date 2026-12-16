@@ -3024,10 +3024,11 @@ class FreshTicketTests(unittest.TestCase):
                     "ecid": self.ECID,
                 },
             )
-        # eUICC,ChipID is parameters-only (scripts/tss_proxy.py:53-56), so the
-        # body now lacks it and the proxy's eUICC injector would act on it if a
-        # caller ever enabled the retry. boot-rd does not: device_boot.py:352
-        # passes euicc_retry=False.
+        # eUICC,ChipID is parameters-only (src/tss.c:190-334), so the body now
+        # lacks it and the proxy's eUICC injector (scripts/tss_proxy.py:53-56,
+        # which returns the body unchanged when the key is already present)
+        # would act on it if a caller ever enabled the retry. boot-rd does not:
+        # device_boot.py:352 passes euicc_retry=False.
         body = posted[0]
         self.assertNotIn(b"eUICC,ChipID", body)
         retried = tss_proxy.inject_euicc(body)

@@ -183,7 +183,7 @@ Sources:
 **From the selected BuildManifest build identity** — these keys are siblings of
 `Info`, **not** inside it (the brief's phrasing "every `Info` key under `Ap,...`
 names" is wrong; `tss_parameters_add_from_manifest` copies them from the
-identity's top level, `src/tss.c:190-330`):
+identity's top level, `src/tss.c:190-334`):
 
 - **Required, hard error if missing** (`src/tss.c:194-219`): `UniqueBuildID`,
   `ApChipID`, `ApBoardID`.
@@ -314,11 +314,15 @@ reference client puts on the wire in three ways. Sources are libtatsu
    `Ap,SDKPlatform`, `Ap,Target`, `Ap,TargetType`, `Ap,Timestamp`
    (`src/tss.c:343-351`), `ApSecurityDomain` (`src/tss.c:441`), and
    `NeRDEpoch`, `PearlCertificationRootPub`, `AllowNeRDBoot` (`src/tss.c:376-378`).
-   The baseband, vinyl, cryptex and local-policy keys belong to builders
-   `get_tss_response` never calls (`src/tss.c:190-334`), so they never belong in
-   the request. The eUICC retry is not a factor either way: the boot-rd proxy
-   runs with `--no-euicc-retry` by design (`scripts/device_boot.py:352`,
-   `scripts/fresh_ticket.py:191-193`, section 4.3).
+   On the restore (`-e`) path Liter8 uses, `get_tss_response` calls none of the
+   baseband, vinyl, cryptex or local-policy builders, so those keys never belong
+   in the request. In `MODE_NORMAL` idevicerestore does add baseband and vinyl
+   tags, but from the device's own preflight info
+   (`vendor/idevicerestore/src/idevicerestore.c:2488-2511`), never from the
+   BuildManifest `tss_parameters_add_from_manifest` keys. The eUICC retry is
+   not a factor either way: the boot-rd proxy runs with `--no-euicc-retry` by
+   design (`scripts/device_boot.py:352`, `scripts/fresh_ticket.py:191-193`,
+   section 4.3).
 
 Two things that were **already** correct must not be "fixed":
 
@@ -426,7 +430,7 @@ Consequences for this slice:
 
 ## 5. SepNonce
 
-`ApSepNonce` is **optional**. Evidence:
+`ApSepNonce` (the parameter-side name) is **optional**. Evidence:
 
 - `tss_request_add_ap_img4_tags` copies `SepNonce`, or `ApSepNonce` when
   `SepNonce` is absent, with no failure when neither exists
@@ -437,15 +441,16 @@ Consequences for this slice:
 - In recovery, the read is the `SNON` string descriptor
   (`libirecovery.c:3307`, `:2189-2190`).
 
-So: if `irecovery -q` prints a real `SNON:` hex value, include it as
-`ApSepNonce`; if it prints `N/A` (`tools/irecovery.c:189-192`), omit the key.
+So: if `irecovery -q` prints a real `SNON:` hex value, include it under the wire
+key `SepNonce` (libtatsu reads `ApSepNonce` only as its parameter-side fallback,
+`src/tss.c:375`); if it prints `N/A` (`tools/irecovery.c:189-192`), omit the key.
 Do not fail the boot because SNON was unavailable — but record which case
 happened, because a SEP that rejects the boot later is one of the two outcomes
 worth distinguishing.
 
 **UNVERIFIED:** whether the n104/d331 restore-SEP accepts a ticket minted
-without `ApSepNonce`. The RSEP ticket is part of the same manifest; nothing in
-this repo shows a device run either way.
+without the `SepNonce` wire key. The RSEP ticket is part of the same manifest;
+nothing in this repo shows a device run either way.
 
 ---
 
@@ -695,7 +700,8 @@ upload; and `boot-args` sent between the kernel upload and `bootx`.
 ## 9. Open questions this document does not answer
 
 1. A12 (T8020) ApNonce byte length. Use `hexlen / 2`; do not assume 32.
-2. Whether `ApSepNonce` may be omitted for the restore SEP on A12 (section 5).
+2. Whether the `SepNonce` wire key may be omitted for the restore SEP on A12
+   (section 5).
 3. Whether BNCH equals the ApNonce verbatim on A12, not only on the A9 evidence
    in section 6.2.
 4. Why `recovery.c:510`'s zero-length `0x21,1` control transfer precedes the
