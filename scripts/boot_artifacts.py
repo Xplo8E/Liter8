@@ -140,7 +140,14 @@ def publish_directory(staging: Path, destination: Path) -> None:
     # Keep rollback state beside it instead of creating work-dir/.liter8 again.
     previous = destination.parent / ".Ramdisk.previous"
     if previous.exists():
-        shutil.rmtree(previous)
+        try:
+            shutil.rmtree(previous)
+        except OSError as error:
+            # The rollback copy cannot be replaced while it is still there, so
+            # failing to clear it must stop the publish rather than proceed.
+            raise WorkflowError(
+                f"could not clear the previous boot set at {previous}: {error}"
+            ) from error
     if destination.exists():
         os.replace(destination, previous)
     try:
@@ -150,7 +157,12 @@ def publish_directory(staging: Path, destination: Path) -> None:
             os.replace(previous, destination)
         raise
     if previous.exists():
-        shutil.rmtree(previous)
+        # The new set is already published. A rollback copy that cannot be
+        # removed is untidy, not a failed publish, so it must not raise.
+        try:
+            shutil.rmtree(previous)
+        except OSError as error:
+            print(f"[!] could not remove the previous boot set: {error}", flush=True)
 
 
 def write_boot_manifest(
