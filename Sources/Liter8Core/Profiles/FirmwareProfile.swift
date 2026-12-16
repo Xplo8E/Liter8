@@ -89,6 +89,19 @@ private let tfp0Variant = ResolverVariantProfile(
     payload: KernelTFP0Resolver.payloadID
 )
 
+/// The two-word launch-constraint stub every measured n104 kernel keeps.
+///
+/// The pad-safe three-word stub is the default for a kernel with no registered
+/// variant, but on these builds the two-word form is what was hardware- and
+/// Python-reference-validated byte for byte, so nothing here may move. On a
+/// padded `bti c; pacibsp` entry, which is what RC `24A435` and the 27.2/27.3
+/// toolchains emit, it writes the same two words as the default and no fixture
+/// moves either way.
+private let launchConstraintsLegacyVariant = ResolverVariantProfile(
+    signature: "amfi-launch-constraints-semantic-v1",
+    payload: KernelAMFIResolver.LaunchConstraintsPayload.legacy.rawValue
+)
+
 /// The reviewed build-to-variant map.
 ///
 /// This table contains no offsets. Offsets remain outputs of semantic
@@ -151,6 +164,10 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.0.94.502.2~2/RELEASE_ARM64_T8030",
             resolverVariants: [
+                // Measured: this build has no `bti c; pacibsp` pair anywhere, so
+                // its entry is a bare PACIBSP. The two-word form is what its
+                // committed 20-record fixture and the Python reference pin.
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 "kernel-credential-manager": ResolverVariantProfile(
                     signature: "ios27-early-beta-acm-v1",
                     payload: "acm-return-success-v1"
@@ -182,6 +199,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.2.10~2/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // All 26 release method bodies are now recorded in
                 // KernelCredentialManagerSignatures.release24A435V1, recovered
                 // from com.apple.driver.AppleSEPCredentialManager and checked to
@@ -201,6 +219,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.40.144.0.1~55/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // A separate family from 24A435 even though 23 of its 26 shapes
                 // still match: only cmdContextV3 changed, and recording that as
                 // a shared variant would let either build's shapes stand in for
@@ -225,6 +244,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.40.162~93/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to beta 1, recorded separately because the
                 // raw words differ in the fields masked as layout drift. See
                 // KernelCredentialManagerSignatures.release24B5089gV1.
@@ -244,6 +264,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.40.177.0.3~16/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to both earlier seeds, recorded separately
                 // for the same reason beta 2 was. See
                 // KernelCredentialManagerSignatures.release24B5099fV1.
@@ -263,6 +284,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.42.3~13/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to beta 3; see
                 // KernelCredentialManagerSignatures.release24B5110aV1.
                 "kernel-credential-manager": ResolverVariantProfile(
@@ -305,6 +327,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.42.3~28/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to beta 4; see
                 // KernelCredentialManagerSignatures.release24B119V1.
                 "kernel-credential-manager": ResolverVariantProfile(
@@ -343,6 +366,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.60.57~17/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to 27.2 release: acm-probe of the 24B119
                 // family matches 24/26 exact with only the two scored entries
                 // ambiguous, and the positional rails hold at the same

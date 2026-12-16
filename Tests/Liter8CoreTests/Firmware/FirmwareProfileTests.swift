@@ -805,4 +805,58 @@ final class FirmwareProfileTests: XCTestCase {
             "no profile registers the iPhone XS board yet"
         )
     }
+
+    /// Every committed `kernel-restore` fixture agrees with the launch-constraint
+    /// stub payload its build's profile selects.
+    ///
+    /// This is the guard for the regression the pad-safe stub can cause: a build
+    /// whose entry is a bare `PACIBSP` gains
+    /// `kernel.amfi.launch-constraints.landing`, which moves `.result` and
+    /// `.return` four bytes later and shifts every subsequent record. A two-record
+    /// fixture then goes stale without anyone noticing, because its binary is not
+    /// on the reviewing host. The payload is therefore not a preference: it is a
+    /// property the fixture and the profile table have to agree on, in both
+    /// directions (`legacy` where the fixture has no pad, `padSafe` where it has
+    /// one).
+    func testCommittedKernelRestoreFixturesAgreeWithTheLaunchConstraintsPayload() throws {
+        let root = liter8PackageRoot(from: #filePath).appendingPathComponent("fixtures")
+        let manifests = try FileManager.default.subpathsOfDirectory(atPath: root.path)
+            .filter { $0.hasPrefix("kernel-restore-") || $0.contains("/kernel-restore-") }
+            .filter { $0.hasSuffix(".json") }
+            .sorted()
+        XCTAssertFalse(manifests.isEmpty, "no committed kernel-restore fixtures found")
+
+        for relative in manifests {
+            let data = try Data(contentsOf: root.appendingPathComponent(relative))
+            let manifest = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: data) as? [String: Any], relative
+            )
+            let target = try XCTUnwrap(manifest["target"] as? [String: Any], relative)
+            let build = try XCTUnwrap(target["build"] as? String, relative)
+            let profile = try XCTUnwrap(
+                KernelResolverProfileRegistry.profiles.first { $0.covers(build: build) },
+                "no kernel profile covers \(build) for \(relative)"
+            )
+            let patches = try XCTUnwrap(manifest["expectedPatches"] as? [[String: Any]], relative)
+            let ids = patches.compactMap { $0["id"] as? String }
+                .filter { $0.hasPrefix("kernel.amfi.launch-constraints.") }
+            XCTAssertTrue(ids.contains("kernel.amfi.launch-constraints.result"), relative)
+
+            // A fixture with no landing record was written by the two-word form,
+            // so its profile must select `legacy`; one that carries the pad was
+            // written by the default, so it must not select anything else.
+            let carriesPad = ids.contains("kernel.amfi.launch-constraints.landing")
+            let selected = profile
+                .variants(for: KernelAMFIResolver.launchConstraintsVariantKey)?.payload
+                ?? KernelAMFIResolver.LaunchConstraintsPayload.padSafe.rawValue
+            XCTAssertEqual(
+                selected,
+                carriesPad
+                    ? KernelAMFIResolver.LaunchConstraintsPayload.padSafe.rawValue
+                    : KernelAMFIResolver.LaunchConstraintsPayload.legacy.rawValue,
+                "\(relative) pins \(carriesPad ? "three" : "two") launch-constraint"
+                    + " records but \(profile.id) selects \(selected)"
+            )
+        }
+    }
 }

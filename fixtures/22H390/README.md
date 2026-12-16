@@ -53,7 +53,7 @@ Kernel plans (`jq -r '.expectedPatches[].id' | sort`):
 
 | plan | d331pap | d331ap | n104 24A435 | note |
 | --- | --- | --- | --- | --- |
-| `kernel/restore` | 20 | 20 | 20 | identical ID set on all three |
+| `kernel/restore` | 21 | 21 | 20 | one more record here, see (7) |
 | `kernel/boot-policy` | 4 | 4 | 4 | identical ID set |
 | `kernel/exception-port` | 1 | 1 | — | not fixtured on 24A435; resolves there only inside `boot-jit` |
 | `kernel/credential-manager` | 50 | 50 | 52 | −2 records, see (1) |
@@ -63,8 +63,8 @@ Kernel plans (`jq -r '.expectedPatches[].id' | sort`):
 | `kernel/sep` | 29 | 29 | 32 | −3 records, see (2) |
 | `kernel/sep-silence` | 7 | 7 | — | the 24A435 count would be 10, see (2) |
 | `kernel/valeria` | 15 | 15 | 15 | identical ID set |
-| `kernel/diagnostic` | 42 | 42 | — | not fixtured on 24A435 |
-| `kernel/boot-jit` | 130 | 130 | — | first composed boot-plan fixture; the plan `fw get-boot` applies |
+| `kernel/diagnostic` | 43 | 43 | — | not fixtured on 24A435 |
+| `kernel/boot-jit` | 131 | 131 | — | first composed boot-plan fixture; the plan `fw get-boot` applies |
 
 iBoot plans, each on its own board's payload (ID sets equal, offsets and one
 replacement word differ — see (5)):
@@ -89,8 +89,8 @@ Userland plans, one root filesystem and one restore ramdisk for both boards:
 | `userland/mobileactivationd` | 5 | 5 | 5 |
 | `userland/commcenter` | 3 | 3 | — |
 
-Per board: **371 records** — 332 kernel, 26 iBoot, 13 userland. The suite
-asserts 742 across the pair, so a dropped record fails on a count as well as on
+Per board: **374 records** — 335 kernel, 26 iBoot, 13 userland. The suite
+asserts 748 across the pair, so a dropped record fails on a count as well as on
 the missing id.
 
 ## One line per difference
@@ -129,6 +129,22 @@ the missing id.
    generator used to write a correct manifest and then fail its own read-back
    with `unknown resolver ibss-bootargs`; the fixture switch now names the
    resolver and pins the reviewed normal-boot literal.
+7. **`kernel/restore` is 21, not 20; `diagnostic` 43; `boot-jit` 131.** On this
+   build the compiler emitted a **bare** `PACIBSP` at
+   `mpo_proc_check_launch_constraints` (`0x218b588`, no `bti c` in front of it);
+   `24A435` emitted `bti c; pacibsp`. The function has zero direct callers and is
+   entered only through a `pacia`-signed `mac_policy_ops` slot (`blraa x20,
+   x17`), so a stub starting at the entry deleted its first instruction and left
+   no BTI landing pad. The stub now supplies one (`bti c; mov w0, #0; ret`),
+   which adds `kernel.amfi.launch-constraints.landing` (`7f2303d5 ->
+   5f2403d5`) and moves `.result` / `.return` four bytes later. Latent here —
+   T8020 is ARMv8.3, before `FEAT_BTI`, so `bti c` executes as a `HINT`. It is
+   not latent on a build that sets the page-table Guarded Page bit (`GP`),
+   where the missing pad faults on `blraa` whatever `SCTLR_EL1.BT1` says; BT1
+   only configures whether `PACIBSP` also accepts `BTYPE == 0b11`. The
+   two-record form on `24A435` is unchanged byte for byte, and every measured
+   n104 kernel keeps it through the `kernel-amfi-launch-constraints` legacy
+   variant.
 
 ## DeviceTree: a whole-artifact oracle, not a `FixtureManifest`
 
@@ -155,13 +171,15 @@ encoder, fails even though no patch ID moved.
   `vm-map-protect`, `current_thread_ro` for `sandbox`) have no fixture: they
   fail before producing records. They are off the `boot-jit` path. A skip in
   `survey` is a composition decision, not evidence about the binary.
-  Concretely, `boot-jit` on this build is `boot-public` plus one record,
-  `kernel.exception-port.behavior-enforcement` (130 vs 129). It does **not**
+  Concretely, `boot-jit` on this build is `boot-public` plus exactly one
+  record, `kernel.exception-port.behavior-enforcement` (131 vs 130);
+  `kernel.amfi.launch-constraints.landing` also reaches this plan, through
+  `kernel/restore`, which `boot-public` already composes. It does **not**
   carry a code-signing relaxation: no 11417 variant registers
   `kernel-codesign-invalid`, so there is no `ppl-allow-invalid`,
   `vm-fault-cs-bypass` or `vm-map-protect` record. Runtime patching of a signed
   page is expected to kill that process with `CODESIGNING / Invalid page`; the
-  pinned 130 records are a plan, not evidence otherwise.
+  pinned 131 records are a plan, not evidence otherwise.
   `docs/runs/IPHONE11_6_22H390_RUNBOOK.md` lists this as unverified on hardware.
 - `kernel-tfp0` / `boot-tfp0`: `boot-tfp0` refuses this profile with
   `signature variant unregistered`, and the profile does not opt in.
