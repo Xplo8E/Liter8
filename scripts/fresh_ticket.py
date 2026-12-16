@@ -36,7 +36,7 @@ TSS_PATH = "/TSS/controller?action=2"
 # libtatsu's TSS_CLIENT_VERSION_STRING is "libauthinstall-" plus AUTH_VERSION
 # (src/tss.c:52), and AUTH_VERSION is a hardcoded #define, not the release from
 # configure.ac AC_INIT (src/tss.c:47). It becomes @VersionInfo at
-# src/tss.c:130. Apple records it but does not act on it; match the value the
+# src/tss.c:130. Apple is not known to act on it; match the value the
 # working restore path sends anyway, so a refusal cannot be blamed on it.
 # Source: libtatsu src/tss.c @ 5d31f587710e30a1de07f47e6b5e47badef6b450.
 TSS_CLIENT_VERSION = "libauthinstall-1104.0.9"
@@ -62,11 +62,10 @@ SKIPPED_COMPONENTS = frozenset({
 # ApSecurityDomain uint from tss_request_add_common_tags (:441), and the NeRD
 # trio at :376-378. Missing optional keys are skipped, as libtatsu does.
 #
-# Everything else tss_parameters_add_from_manifest copies (:190-337) lands in
-# the parameter dict only. Baseband, vinyl, cryptex and local-policy builders
-# consume those, and get_tss_response calls none of them, so those keys must
-# never reach the wire: a leaked "eUICC,ChipID" makes tss_proxy.py:56 skip the
-# status-168 retry the reference path gets.
+# Everything else tss_parameters_add_from_manifest copies (:190-334) lands in
+# the parameter dict only: baseband, vinyl, cryptex and local-policy builders
+# consume those, and get_tss_response calls none of them, so those keys never
+# belong on the wire. Source: libtatsu src/tss.c @ 5d31f58.
 WIRE_IDENTITY_KEYS = (
     "Ap,OSEnvironment", "Ap,OSLongVersion", "Ap,OSReleaseType",
     "Ap,ProductMarketingVersion", "Ap,ProductType", "Ap,SDKPlatform",
@@ -451,8 +450,9 @@ def _request_body(
     for key in WIRE_IDENTITY_KEYS:
         if key in identity:
             request[key] = identity[key]
-    # libtatsu: a NeRDEpoch implies an empty PermitNeRDPivot (src/tss.c:311-313),
-    # and a UID-mode identity is asked to confirm it is not in UID mode.
+    # libtatsu: a NeRDEpoch implies an empty PermitNeRDPivot (src/tss.c:284-285,
+    # copied to the request at :379), and a UID-mode identity is asked to
+    # confirm it is not in UID mode.
     if "NeRDEpoch" in identity:
         request["PermitNeRDPivot"] = b""
     info = identity.get("Info")

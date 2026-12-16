@@ -3006,7 +3006,7 @@ class FreshTicketTests(unittest.TestCase):
         ):
             self.assertNotIn(key, request)
 
-    def test_posted_body_does_not_suppress_the_proxy_euicc_retry(self):
+    def test_posted_body_carries_no_parameters_only_euicc_key(self):
         import tss_proxy
 
         posted: list[bytes] = []
@@ -3024,9 +3024,10 @@ class FreshTicketTests(unittest.TestCase):
                     "ecid": self.ECID,
                 },
             )
-        # inject_euicc returns the body untouched when it already says
-        # eUICC,ChipID (scripts/tss_proxy.py:53-56), which is how the leaked
-        # baseband/vinyl key suppressed the status-168 retry.
+        # eUICC,ChipID is parameters-only (scripts/tss_proxy.py:53-56), so the
+        # body now lacks it and the proxy's eUICC injector would act on it if a
+        # caller ever enabled the retry. boot-rd does not: device_boot.py:352
+        # passes euicc_retry=False.
         body = posted[0]
         self.assertNotIn(b"eUICC,ChipID", body)
         retried = tss_proxy.inject_euicc(body)

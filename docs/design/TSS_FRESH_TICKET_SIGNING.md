@@ -130,7 +130,7 @@ manifest component:
 
   # NOT sent: BMU,*, Bb*, SE,ChipID, Savage,*, Yonkers,*, Rap,*, Baobab,*,
   # eUICC,ChipID, Timer,*, Cryptex1,*, USBPortController1,*. Those are
-  # parameters only (src/tss.c:190-337) for baseband, vinyl, cryptex and
+  # parameters only (src/tss.c:190-334) for baseband, vinyl, cryptex and
   # local-policy builders this path never calls.
 
   # <- one entry per BuildManifest component, added here
@@ -153,9 +153,10 @@ Sources:
 - Per-component entries: `tss_request_add_ap_tags` (`src/tss.c:710-827`).
 - The caller that assembles them for a restore:
   `vendor/idevicerestore/src/idevicerestore.c:2349-2537` (`get_tss_response`);
-  scalars at `:2415-2447`, `tss_parameters_add_from_manifest` at `:2444`,
-  `add_common_tags` at `:2450`, `add_ap_tags` at `:2461`,
-  `add_ap_img4_tags` at `:2469`, `tss_request_send` at `:2537`.
+  scalars at `:2415-2447`, `tss_request_new` at `:2447`,
+  `tss_parameters_add_from_manifest` at `:2444`, `add_common_tags` at `:2455`,
+  `add_ap_tags` at `:2463`, `add_ap_img4_tags` at `:2472`,
+  `tss_request_send` at `:2522`.
 
 ### 3.2 Which values come from where
 
@@ -186,13 +187,19 @@ identity's top level, `src/tss.c:190-330`):
 
 - **Required, hard error if missing** (`src/tss.c:194-219`): `UniqueBuildID`,
   `ApChipID`, `ApBoardID`.
-- Copied if present: `Ap,OSEnvironment`, `Ap,OSLongVersion`, `Ap,OSReleaseType`,
+- Copied into the request if present — the 13 keys of sections 3.1 and 3.6:
+  `Ap,OSEnvironment`, `Ap,OSLongVersion`, `Ap,OSReleaseType`,
   `Ap,ProductMarketingVersion`, `Ap,ProductType`, `Ap,SDKPlatform`, `Ap,Target`,
-  `Ap,TargetType`, `Ap,Timestamp`, `ApSecurityDomain`, `BMU,BoardID`,
-  `BMU,ChipID`, every `Bb*` hash, `SE,ChipID`, `Savage,*`, `Yonkers,*`, `Rap,*`,
-  `Baobab,*`, `eUICC,ChipID`, `NeRDEpoch`, `PearlCertificationRootPub`,
-  `AllowNeRDBoot`, every `Timer,*`, every `Cryptex1,*`, every
-  `USBPortController1,*`.
+  `Ap,TargetType`, `Ap,Timestamp` (`src/tss.c:343-351`), `ApSecurityDomain`
+  (`src/tss.c:441`), and `NeRDEpoch`, `PearlCertificationRootPub`,
+  `AllowNeRDBoot` (`src/tss.c:376-378`).
+- Copied into the **parameter** dict only: `BMU,BoardID`, `BMU,ChipID`, every
+  `Bb*` hash, `SE,ChipID`, `Savage,*`, `Yonkers,*`, `Rap,*`, `Baobab,*`,
+  `eUICC,ChipID`, every `Timer,*`, every `Cryptex1,*`, every
+  `USBPortController1,*`. `tss_parameters_add_from_manifest`
+  (`src/tss.c:190-334`) copies them for baseband, vinyl, cryptex and
+  local-policy builders that `get_tss_response` never calls, so
+  `scripts/fresh_ticket.py` must not send them.
 - From `Info`: only `RequiresUIDMode` (`src/tss.c:322-325`).
 
 `ApChipID`, `ApBoardID`, `ApSecurityDomain` and `UniqueBuildID` must come from
@@ -298,7 +305,7 @@ reference client puts on the wire in three ways. Sources are libtatsu
    key `SepNonce` (`src/tss.c:375`). `ApSepNonce` at
    `src/idevicerestore.c:2430` is the parameter-side name.
 3. **Parameters-only identity keys were sent.** The builder copied 63 identity
-   keys. `tss_parameters_add_from_manifest` (`src/tss.c:190-337`) copies all of
+   keys. `tss_parameters_add_from_manifest` (`src/tss.c:190-334`) copies all of
    them into the *parameter* dict, but `get_tss_response` only ever calls
    `tss_request_add_common_tags` (`:2455`), `tss_request_add_ap_tags` (`:2463`)
    and `tss_request_add_ap_img4_tags` (`:2472`). Only these 13 of those keys are
@@ -308,10 +315,10 @@ reference client puts on the wire in three ways. Sources are libtatsu
    (`src/tss.c:343-351`), `ApSecurityDomain` (`src/tss.c:441`), and
    `NeRDEpoch`, `PearlCertificationRootPub`, `AllowNeRDBoot` (`src/tss.c:376-378`).
    The baseband, vinyl, cryptex and local-policy keys belong to builders
-   `get_tss_response` never calls. One of them had a visible side effect:
-   `scripts/tss_proxy.py:53-61` returns the body unchanged when it already
-   contains `eUICC,ChipID`, so the leaked `eUICC,ChipID` suppressed the
-   status-168 eUICC retry the reference path receives.
+   `get_tss_response` never calls (`src/tss.c:190-334`), so they never belong in
+   the request. The eUICC retry is not a factor either way: the boot-rd proxy
+   runs with `--no-euicc-retry` by design (`scripts/device_boot.py:352`,
+   `scripts/fresh_ticket.py:191-193`, section 4.3).
 
 Two things that were **already** correct must not be "fixed":
 
@@ -324,8 +331,8 @@ Two things that were **already** correct must not be "fixed":
 
 `Tests/python-workflow-tests.py::FreshTicketTests::test_request_key_set_matches_the_reference_client`
 now pins the allow-list against a literal copy of the 13 ap_img4/common wire
-keys, and `test_posted_body_does_not_suppress_the_proxy_euicc_retry` pins the
-eUICC consequence.
+keys, and `test_posted_body_carries_no_parameters_only_euicc_key` pins the
+posted body's key set.
 
 **UNVERIFIED on hardware.** These three drifts are real against the pinned
 source, but nothing in this repo shows Apple's answer to the corrected body. The
@@ -423,7 +430,7 @@ Consequences for this slice:
 
 - `tss_request_add_ap_img4_tags` copies `SepNonce`, or `ApSepNonce` when
   `SepNonce` is absent, with no failure when neither exists
-  (`src/tss.c:376`).
+  (`src/tss.c:375`).
 - idevicerestore only adds it when the descriptor read succeeded:
   `get_sep_nonce(...)` then `if (sep_nonce) { set ApSepNonce }`
   (`src/idevicerestore.c:2426-2433`).
