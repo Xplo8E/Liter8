@@ -2954,7 +2954,7 @@ class FreshTicketTests(unittest.TestCase):
         # libtatsu only reads ApSupportsImg4 from its parameters as the IMG4
         # include-switch (src/tss.c:484, :766); tss_request_add_common_tags and
         # tss_request_add_ap_img4_tags never copy it into the request, and
-        # idevicerestore.c:2437 sets it on its own parameter dict.
+        # idevicerestore.c:2439 sets it on its own parameter dict.
         self.assertNotIn("ApSupportsImg4", request)
         self.assertEqual(request["UniqueBuildID"], b"\x11" * 20)
         self.assertNotIn("SepNonce", request)
