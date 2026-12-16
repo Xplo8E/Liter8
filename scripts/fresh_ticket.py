@@ -333,6 +333,9 @@ def build_identity_from_manifest(context: Context) -> dict:
         and _component_paths(identity) == expected
     ]
     if len(matches) != 1:
+        # Two identities with the same paths and the same device are genuinely
+        # ambiguous: the fix is for the context to carry the variant, not for a
+        # heuristic to pick one here.
         raise WorkflowError(
             "expected exactly one BuildManifest identity matching the Liter8 "
             f"context; found {len(matches)}"
@@ -433,6 +436,10 @@ def _request_body(
         "ApNonce": nonce,
         "ApSecurityMode": True,
         "ApProductionMode": True,
+        # libtatsu reads this from its parameters (not the request) to decide
+        # which manifest entries are image4-signable; idevicerestore sets it on
+        # every restore request, so it is sent explicitly here.
+        "ApSupportsImg4": True,
         "ApChipID": chip_id,
         "ApBoardID": board_id,
         "UniqueBuildID": unique_build_id,
@@ -482,18 +489,26 @@ def _post(proxy_url: str, body: bytes) -> bytes:
 def request_ticket(
     context: Context,
     *,
-    ap_nonce: str,
-    sep_nonce: str | None,
+    ap_nonce: str | None = None,
+    sep_nonce: str | None = None,
     proxy_url: str,
     build_identity: dict,
     ecid: int | None = None,
+    identity: dict | None = None,
 ) -> bytes:
-    """Mint, verify and publish the ApImg4Ticket for `ap_nonce`.
+    """Mint, verify and publish the ApImg4Ticket for the device nonce.
 
-    `ecid` is optional only so a caller can pass an ECID it already read; when
-    it is absent the device is queried once more. Nothing is published until
-    the reply's BNCH equals the nonce the device presented.
+    Pass `identity` (the `read_device_identity` result) to use the nonce, SEP
+    nonce and ECID from that ONE query; `ap_nonce` and `ecid` remain for an
+    existing caller. Without either, the ECID forces one more device query.
+    Nothing is published until the reply's BNCH equals the nonce presented.
     """
+    if identity is not None:
+        ap_nonce = identity["ap_nonce"]
+        sep_nonce = identity["sep_nonce"]
+        ecid = identity["ecid"]
+    if ap_nonce is None:
+        raise WorkflowError("request_ticket needs an APNonce or a device identity")
     nonce = bytes.fromhex(_valid_nonce(ap_nonce, "APNonce"))
     sep = (
         bytes.fromhex(_valid_nonce(sep_nonce, "SepNonce"))

@@ -2768,6 +2768,7 @@ class FreshTicketTests(unittest.TestCase):
         self.assertEqual(request["ApNonce"], bytes.fromhex(self.NONCE))
         self.assertEqual(request["ApChipID"], 0x8020)
         self.assertEqual(request["ApBoardID"], 0x1A)
+        self.assertIs(request["ApSupportsImg4"], True)
         self.assertEqual(request["UniqueBuildID"], b"\x11" * 20)
         self.assertNotIn("ApSepNonce", request)
         self.assertNotIn("Manifest", request)
@@ -2847,6 +2848,33 @@ class FreshTicketTests(unittest.TestCase):
                     build_identity=self.identity(), ecid=self.ECID,
                 )
             self.assertFalse((self.work / "boot-rd").exists())
+
+    def test_a_device_identity_removes_the_extra_query(self):
+        ticket = self.im4m(bytes.fromhex(self.NONCE))
+        identity = {
+            "ap_nonce": self.NONCE,
+            "sep_nonce": self.SEP_NONCE,
+            "ecid": self.ECID,
+        }
+        posted: list[dict] = []
+
+        def fake_post(proxy_url, body):
+            posted.append(plistlib.loads(body))
+            return self.tss_response(ticket)
+
+        with (
+            patch("fresh_ticket._post", side_effect=fake_post),
+            patch("fresh_ticket.subprocess.run") as run,
+        ):
+            minted = fresh_ticket.request_ticket(
+                self.context, proxy_url="http://127.0.0.1:5000",
+                build_identity=self.identity(), identity=identity,
+            )
+        self.assertEqual(minted, ticket)
+        run.assert_not_called()
+        self.assertEqual(posted[0]["ApECID"], self.ECID)
+        self.assertEqual(posted[0]["ApNonce"], bytes.fromhex(self.NONCE))
+        self.assertEqual(posted[0]["ApSepNonce"], bytes.fromhex(self.SEP_NONCE))
 
     def test_request_ticket_needs_an_ecid_and_a_usable_nonce(self):
         with self.assertRaises(WorkflowError):
