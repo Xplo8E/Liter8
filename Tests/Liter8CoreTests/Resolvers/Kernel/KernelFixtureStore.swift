@@ -31,6 +31,7 @@ enum KernelFixturePlan: Hashable, Sendable {
     case compatibilitySandbox
     case diagnostic
     case bootJIT
+    case pplTrustCache
 
     func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         switch self {
@@ -60,6 +61,8 @@ enum KernelFixturePlan: Hashable, Sendable {
             return try KernelDiagnosticResolver().resolve(in: image)
         case .bootJIT:
             return try KernelBootJITResolver().resolve(in: image)
+        case .pplTrustCache:
+            return try KernelPPLTrustCacheResolver().resolve(in: image)
         }
     }
 }

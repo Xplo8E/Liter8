@@ -391,7 +391,8 @@ final class Release22H390FixtureTests: XCTestCase {
             kernelBinary: "kernelcache.release.iphone11.bin",
             iBootBinary: iBoot,
             kernel: [
-                (name("kernel-restore"), .restore, 21),
+                (name("kernel-restore"), .restore, 22),
+                (name("kernel-ppl-trust-cache"), .pplTrustCache, 1),
                 (name("kernel-boot-policy"), .bootPolicy, 4),
                 (name("kernel-exception-port"), .exceptionPort, 1),
                 (name("kernel-credential-manager"), .credentialManager, 50),
@@ -401,8 +402,8 @@ final class Release22H390FixtureTests: XCTestCase {
                 (name("kernel-sep"), .sep, 29),
                 (name("kernel-sep-silence"), .sepSilence, 7),
                 (name("kernel-valeria"), .valeria, 15),
-                (name("kernel-diagnostic"), .diagnostic, 43),
-                (name("kernel-boot-jit"), .bootJIT, 131),
+                (name("kernel-diagnostic"), .diagnostic, 44),
+                (name("kernel-boot-jit"), .bootJIT, 132),
             ],
             other: [
                 (name("ibss-validate"), iBoot, 2),
@@ -467,7 +468,7 @@ final class Release22H390FixtureTests: XCTestCase {
                 checked += records.count
             }
         }
-        XCTAssertEqual(checked, 742, "every 22H390 record must be covered")
+        XCTAssertEqual(checked, 750, "every 22H390 record must be covered")
     }
 
     /// One kernelcache, two iBoot payloads - asserted, not assumed.

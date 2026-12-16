@@ -79,7 +79,7 @@ keeps each step's precondition true.
 - `--serial` moves the kernel console to UART and blanks the on-screen verbose
   log. Both n104 reference runs used it; the on-screen path is unverified here.
 - Step 13 previously could not compose at all (SEP/valeria unresolved). It now
-  does: `kernel-boot-jit` resolves 131 records on this kernelcache, and
+  does: `kernel-boot-jit` resolves 132 records on this kernelcache, and
   `fixtures/22H390/{d331pap,d331ap}/kernel-boot-jit-*.json` pins them.
 
 ## UNVERIFIED on hardware
@@ -130,8 +130,9 @@ has exercised. Each carries the smallest test that would discriminate.
    failure.
 6. **The `boot-jit` plan carries no code-signing relaxation on this build.**
    It is `boot-public` plus exactly one record,
-   `kernel.exception-port.behavior-enforcement` (131 vs 130);
-   `kernel.amfi.launch-constraints.landing` also reaches this plan, through
+   `kernel.exception-port.behavior-enforcement` (132 vs 131);
+   `kernel.amfi.launch-constraints.landing` and
+   `kernel.ppl.loaded-trust-cache-result` also reach this plan, through
    `kernel/restore`, which `boot-public` already composes. No 11417 variant
    registers `kernel-codesign-invalid`, so the plan contains no
    `ppl-allow-invalid`, `vm-fault-cs-bypass` or `vm-map-protect` record. A

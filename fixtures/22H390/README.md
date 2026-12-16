@@ -53,7 +53,8 @@ Kernel plans (`jq -r '.expectedPatches[].id' | sort`):
 
 | plan | d331pap | d331ap | n104 24A435 | note |
 | --- | --- | --- | --- | --- |
-| `kernel/restore` | 21 | 21 | 20 | one more record here, see (7) |
+| `kernel/restore` | 22 | 22 | 20 | +1 `launch-constraints.landing` (7) and +1 `ppl-trust-cache` (8) |
+| `kernel/ppl-trust-cache` | 1 | 1 | — | not on 24A435 / T8030; T8020 PPL loaded-trust-cache helper, see (8) |
 | `kernel/boot-policy` | 4 | 4 | 4 | identical ID set |
 | `kernel/exception-port` | 1 | 1 | — | not fixtured on 24A435; resolves there only inside `boot-jit` |
 | `kernel/credential-manager` | 50 | 50 | 52 | −2 records, see (1) |
@@ -63,8 +64,8 @@ Kernel plans (`jq -r '.expectedPatches[].id' | sort`):
 | `kernel/sep` | 29 | 29 | 32 | −3 records, see (2) |
 | `kernel/sep-silence` | 7 | 7 | — | the 24A435 count would be 10, see (2) |
 | `kernel/valeria` | 15 | 15 | 15 | identical ID set |
-| `kernel/diagnostic` | 43 | 43 | — | not fixtured on 24A435 |
-| `kernel/boot-jit` | 131 | 131 | — | first composed boot-plan fixture; the plan `fw get-boot` applies |
+| `kernel/diagnostic` | 44 | 44 | — | not fixtured on 24A435 |
+| `kernel/boot-jit` | 132 | 132 | — | first composed boot-plan fixture; the plan `fw get-boot` applies |
 
 iBoot plans, each on its own board's payload (ID sets and replacement words
 equal, offsets differ — see (5)):
@@ -89,8 +90,8 @@ Userland plans, one root filesystem and one restore ramdisk for both boards:
 | `userland/mobileactivationd` | 5 | 5 | 5 |
 | `userland/commcenter` | 3 | 3 | — |
 
-Per board: **371 records** — 335 kernel, 23 iBoot, 13 userland. The suite
-asserts 742 across the pair, so a dropped record fails on a count as well as on
+Per board: **375 records** — 339 kernel, 23 iBoot, 13 userland. The suite
+asserts 750 across the pair, so a dropped record fails on a count as well as on
 the missing id.
 
 The d331 `ibec-restore` plan carries 3 records, not 6: `IBECRestoreResolver`
@@ -141,8 +142,9 @@ and stays at 6.
    generator used to write a correct manifest and then fail its own read-back
    with `unknown resolver ibss-bootargs`; the fixture switch now names the
    resolver and pins the reviewed normal-boot literal.
-7. **`kernel/restore` is 21, not 20; `diagnostic` 43; `boot-jit` 131.** On this
-   build the compiler emitted a **bare** `PACIBSP` at
+7. **`kernel/restore` is 22, not 20; `diagnostic` 44; `boot-jit` 132.** One of the
+   two extra records over `24A435` comes from this site (the other is (8)): on
+   this build the compiler emitted a **bare** `PACIBSP` at
    `mpo_proc_check_launch_constraints` (`0x218b588`, no `bti c` in front of it);
    `24A435` emitted `bti c; pacibsp`. The function has zero direct callers and is
    entered only through a `pacia`-signed `mac_policy_ops` slot (`blraa x20,
@@ -157,6 +159,17 @@ and stays at 6.
    two-record form on `24A435` is unchanged byte for byte, and every measured
    n104 kernel keeps it through the `kernel-amfi-launch-constraints` legacy
    variant.
+8. **`kernel/ppl-trust-cache` adds 1 record (`kernel.ppl.loaded-trust-cache-result`)
+   to `kernel/restore`, `diagnostic`, and `boot-jit`.** T8020 enforces
+   executable trust in PPL as well as AMFI; a live SSHRD boot on 22H390
+   reached `launchd` (PID 1) and failed `com.apple.restored_external` with
+   `OS_REASON_EXEC`, matching the T8020 PPL loaded-trust-cache check. The
+   `ios18_7_12-22H390-d331` kernel profile registers
+   `t8020-loaded-trust-cache-xnu11417-v1` / `loaded-trust-cache-true-v1`, which
+   `KernelRestoreResolver` composes via
+   `KernelPPLTrustCacheResolver.requiredRecords` (reaching `restore` (22),
+   `diagnostic` (44), `boot-public` (131), and `boot-jit` (132)). Not applicable
+   on n104 / T8030.
 
 ## DeviceTree: a whole-artifact oracle, not a `FixtureManifest`
 
@@ -179,19 +192,20 @@ encoder, fails even though no patch ID moved.
 
 ## What is not covered here
 
-- The opt-in kernel families that do not resolve on this build (`ppl-*`,
+- The opt-in kernel families that do not resolve on this build (`ppl-allow-invalid`,
   `vm-map-protect`, `current_thread_ro` for `sandbox`) have no fixture: they
   fail before producing records. They are off the `boot-jit` path. A skip in
   `survey` is a composition decision, not evidence about the binary.
   Concretely, `boot-jit` on this build is `boot-public` plus exactly one
-  record, `kernel.exception-port.behavior-enforcement` (131 vs 130);
-  `kernel.amfi.launch-constraints.landing` also reaches this plan, through
+  record, `kernel.exception-port.behavior-enforcement` (132 vs 131);
+  `kernel.amfi.launch-constraints.landing` and
+  `kernel.ppl.loaded-trust-cache-result` also reach this plan, through
   `kernel/restore`, which `boot-public` already composes. It does **not**
   carry a code-signing relaxation: no 11417 variant registers
   `kernel-codesign-invalid`, so there is no `ppl-allow-invalid`,
   `vm-fault-cs-bypass` or `vm-map-protect` record. Runtime patching of a signed
   page is expected to kill that process with `CODESIGNING / Invalid page`; the
-  pinned 131 records are a plan, not evidence otherwise.
+  pinned 132 records are a plan, not evidence otherwise.
   `docs/runs/IPHONE11_6_22H390_RUNBOOK.md` lists this as unverified on hardware.
 - `kernel-tfp0` / `boot-tfp0`: `boot-tfp0` refuses this profile with
   `signature variant unregistered`, and the profile does not opt in.
