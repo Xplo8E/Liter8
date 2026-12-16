@@ -107,9 +107,11 @@ class Context:
     patches_restore_ibec: bool = True
     normal_boot_static_trust_cache: bool = False
     optional_passthrough_firmware: frozenset[str] = frozenset()
-    # The iBSS/restore boot-argument literal, already serial-adjusted by Swift.
-    # Python sends it with `setenv boot-args`, so it must never hold its own copy.
+    # The iBSS/restore and iBSS/normal boot-argument literals, already
+    # serial-adjusted by Swift. Python sends them with `setenv boot-args`, so
+    # it must never hold its own copies.
     restore_boot_arguments: str = ""
+    normal_boot_arguments: str = ""
     # The exact identity a TSS request is signed for: productType, deviceClass,
     # build, productVersion, boardID, chipID.
     tss: dict = field(default_factory=dict)
@@ -124,12 +126,15 @@ class Context:
         boot_arguments = document.get("bootArguments")
         if not isinstance(boot_arguments, dict):
             raise WorkflowError("Liter8 context has no boot-argument literals")
-        # Only the restore literal is consumed here. It is required rather than
-        # defaulted: a missing key means an old launcher, and a Python-side copy
-        # could then drift from the literal the iBSS resolver baked in.
+        # Both literals are required rather than defaulted: a missing key means
+        # an old launcher, and a Python-side copy could then drift from the
+        # literal the iBSS resolver baked in.
         restore_arguments = boot_arguments.get("restore")
         if not isinstance(restore_arguments, str) or not restore_arguments.strip():
             raise WorkflowError("Liter8 context bootArguments has no restore literal")
+        normal_arguments = boot_arguments.get("normal")
+        if not isinstance(normal_arguments, str) or not normal_arguments.strip():
+            raise WorkflowError("Liter8 context bootArguments has no normal literal")
         tss = document.get("tss")
         if not isinstance(tss, dict):
             raise WorkflowError("Liter8 context has no TSS identity")
@@ -198,6 +203,7 @@ class Context:
             normal_boot_static_trust_cache=static_trust_cache,
             optional_passthrough_firmware=frozenset(optional_firmware),
             restore_boot_arguments=restore_arguments,
+            normal_boot_arguments=normal_arguments,
             tss=dict(tss),
         )
 

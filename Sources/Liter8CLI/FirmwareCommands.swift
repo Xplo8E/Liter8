@@ -65,8 +65,9 @@ struct FirmwarePreparedOptions: ParsableArguments {
     }
 }
 
-/// `--serial`, for the three actions that bake a boot-argument literal into an
-/// artifact. Accepting it elsewhere would look like it had an effect.
+/// `--serial`, for actions that bake a boot-argument literal into an artifact
+/// or check that literal at boot time. Accepting it elsewhere would look like
+/// it had an effect.
 struct SerialConsoleOption: ParsableArguments {
     @Flag(
         name: .customLong("serial"),
@@ -113,6 +114,27 @@ struct APDemotionOption: ParsableArguments {
     }
 }
 
+struct FreshTicketOption: ParsableArguments {
+    static let environmentKey = "LITER8_FRESH_TICKET"
+
+    @Flag(
+        name: .customLong("fresh-ticket"),
+        help: """
+        Build unsigned intermediates in get-boot and mint a live TSS APTicket \
+        for the device's APNonce at boot time, instead of signing up front \
+        with a saved ticket. Offline saved-ticket signing remains the default.
+        """
+    )
+    var freshTicket = false
+
+    /// Always written, never merely omitted. The child environment is seeded
+    /// from this process's own, so an inherited `LITER8_FRESH_TICKET=1` would
+    /// otherwise switch a default saved-ticket run into live signing.
+    var environment: [String: String] {
+        [Self.environmentKey: freshTicket ? "1" : "0"]
+    }
+}
+
 /// Shared execution path for the prepared actions.
 func runPreparedFirmwareAction(
     _ action: String,
@@ -137,12 +159,14 @@ func runPreparedFirmwareAction(
     )
 }
 
-/// Resolve the APTicket for the one action that still takes a pre-signed one.
+/// Resolve the APTicket for the action that takes a pre-signed one by default.
 ///
-/// That is `fw get-boot`: normal boot signs its artifacts up front, while
-/// `fw boot-rd` mints a ticket at boot time for the nonce the device presents.
-/// Deliberately never names `fw restore-cfw`: an erase restore is one way to
-/// obtain a ticket, not a prerequisite for either action.
+/// That is `fw get-boot` (without `--fresh-ticket`): normal boot signs its
+/// artifacts up front by default, while `fw get-boot --fresh-ticket` /
+/// `fw boot --fresh-ticket` and `fw boot-rd` mint a ticket at boot time for
+/// the nonce the device presents. Deliberately never names `fw restore-cfw`:
+/// an erase restore is one way to obtain a ticket, not a prerequisite for any
+/// action.
 func resolveAPTicket(
     explicit: String?,
     action: String,
@@ -327,7 +351,15 @@ struct Firmware: ParsableCommand {
     struct GetBoot: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "get-boot",
-            abstract: "Build the signed normal-boot artifact set."
+            abstract: "Build the normal-boot artifact set.",
+            discussion: """
+            Offline signing with a saved APTicket (`--ticket` or \
+            `apticket.im4m` in the work directory) is the default. Pass \
+            --fresh-ticket to build patched, unsigned intermediates instead so \
+            `fw boot --fresh-ticket` can mint a live TSS ticket for the \
+            device's APNonce at boot time; --fresh-ticket cannot be combined \
+            with --ticket.
+            """
         )
 
         @Option(
@@ -349,11 +381,22 @@ struct Firmware: ParsableCommand {
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var serial: SerialConsoleOption
         @OptionGroup var demotion: APDemotionOption
+        @OptionGroup var freshTicket: FreshTicketOption
 
         func run() throws {
-            let resolved = try resolveAPTicket(
-                explicit: ticket, action: "get-boot", workDirectory: common.workDirectoryURL
-            )
+            let resolved: URL?
+            if freshTicket.freshTicket {
+                guard ticket == nil else {
+                    throw PatchfinderError.invalidFixture(
+                        "fw get-boot --fresh-ticket cannot be combined with --ticket"
+                    )
+                }
+                resolved = nil
+            } else {
+                resolved = try resolveAPTicket(
+                    explicit: ticket, action: "get-boot", workDirectory: common.workDirectoryURL
+                )
+            }
             // get-boot builds the normal-boot iBoot and DeviceTree, which is
             // where both halves of the demotion claim live.
             try runPreparedFirmwareAction(
@@ -361,6 +404,7 @@ struct Firmware: ParsableCommand {
                 ticket: resolved,
                 environment: serial.environment
                     .merging(demotion.environment) { _, new in new }
+                    .merging(freshTicket.environment) { _, new in new }
                     .merging(["LITER8_TFP0": tfp0 ? "1" : "0"]) { _, new in new }
             )
         }
@@ -440,7 +484,16 @@ struct Firmware: ParsableCommand {
 
     struct Boot: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Boot the device normally with the patched firmware."
+            abstract: "Boot the device normally with the patched firmware.",
+            discussion: """
+            Offline saved-ticket booting is the default, consuming the signed \
+            set built by `fw get-boot`. Pass --fresh-ticket when booting an \
+            unsigned set built by `fw get-boot --fresh-ticket`: needs network \
+            access to Apple's TSS server to mint a live ticket for the \
+            APNonce the device presents at boot time. With --fresh-ticket, \
+            --serial must match the flag `fw get-boot --fresh-ticket` built \
+            the set with; without --fresh-ticket, --serial is rejected.
+            """
         )
 
         @Option(
@@ -451,9 +504,17 @@ struct Firmware: ParsableCommand {
 
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var serial: SerialConsoleOption
+        @OptionGroup var freshTicket: FreshTicketOption
 
         func run() throws {
-            var environment: [String: String] = [:]
+            if serial.serialConsole && !freshTicket.freshTicket {
+                throw PatchfinderError.invalidFixture(
+                    "fw boot --serial is only valid with --fresh-ticket"
+                )
+            }
+            var environment = serial.environment
+                .merging(freshTicket.environment) { _, new in new }
             if let irecovery { environment["LITER8_IRECOVERY"] = irecovery }
             try runPreparedFirmwareAction(
                 "boot", common: common, prepared: prepared, environment: environment

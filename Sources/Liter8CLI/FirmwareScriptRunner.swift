@@ -103,6 +103,9 @@ enum FirmwareScriptRunner {
                 throw PatchfinderError.invalidFixture("AP ticket does not exist: \(ticket.path)")
             }
             environment["LITER8_AP_TICKET"] = ticket.path
+        } else {
+            // Scrub any inherited ticket path when this command runs without one.
+            environment.removeValue(forKey: "LITER8_AP_TICKET")
         }
         if let sshrdPayload {
             guard FileManager.default.fileExists(atPath: sshrdPayload.path) else {
@@ -112,6 +115,9 @@ enum FirmwareScriptRunner {
             }
             environment["LITER8_SSHRD_PAYLOAD"] = sshrdPayload.path
         }
+        // Scrub inherited fresh-ticket opt-in before applying workflowEnvironment so
+        // only commands declaring --fresh-ticket can enable it.
+        environment[FreshTicketOption.environmentKey] = "0"
         // Device actions have a few transport-specific settings. Keep them in
         // the child environment so the generic Python helpers remain callable
         // from the same Swift-owned workflow boundary as artifact builders.

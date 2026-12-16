@@ -132,6 +132,51 @@ struct FirmwareWorkflowContextTests {
         }
     }
 
+    @Test func exportsNormalBootArgumentsWithAndWithoutSerialConsole() throws {
+        let profile = try #require(DeviceWorkflowRegistry.profiles.first)
+        let source = try firmwareDirectory(identities: [
+            identity(variant: "Developer Erase Install (IPSW)", ibss: "release/iBSS.im4p"),
+        ])
+        defer { try? FileManager.default.removeItem(at: source) }
+
+        let plain = try FirmwareWorkflowContext.load(
+            profile: profile, sourceRoot: source, serialConsole: false
+        )
+        #expect(plain.bootArguments.normal == IBSSBootArgsResolver.normalBootArguments(serial: false))
+        #expect(!plain.bootArguments.normal.contains(SerialConsole.argument))
+
+        let plainURL = source.appendingPathComponent("context-plain.json")
+        try plain.write(to: plainURL)
+        let plainJSON = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: plainURL)) as? [String: Any]
+        )
+        let plainArgs = try #require(plainJSON["bootArguments"] as? [String: Any])
+        #expect(plainArgs["normal"] as? String == plain.bootArguments.normal)
+        let decodedPlain = try JSONDecoder().decode(
+            FirmwareWorkflowContext.self, from: Data(contentsOf: plainURL)
+        )
+        #expect(decodedPlain.bootArguments.normal == plain.bootArguments.normal)
+
+        let serial = try FirmwareWorkflowContext.load(
+            profile: profile, sourceRoot: source, serialConsole: true
+        )
+        #expect(serial.bootArguments.normal == IBSSBootArgsResolver.normalBootArguments(serial: true))
+        #expect(serial.bootArguments.normal.hasSuffix(SerialConsole.argument))
+        #expect(serial.bootArguments.normal == "\(plain.bootArguments.normal) \(SerialConsole.argument)")
+
+        let serialURL = source.appendingPathComponent("context-serial.json")
+        try serial.write(to: serialURL)
+        let serialJSON = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: serialURL)) as? [String: Any]
+        )
+        let serialArgs = try #require(serialJSON["bootArguments"] as? [String: Any])
+        #expect(serialArgs["normal"] as? String == serial.bootArguments.normal)
+        let decodedSerial = try JSONDecoder().decode(
+            FirmwareWorkflowContext.self, from: Data(contentsOf: serialURL)
+        )
+        #expect(decodedSerial.bootArguments.normal == serial.bootArguments.normal)
+    }
+
     @Test func rejectsTraversalInManifestComponent() throws {
         let profile = try #require(DeviceWorkflowRegistry.profiles.first)
         let source = try firmwareDirectory(identities: [

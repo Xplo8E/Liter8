@@ -61,10 +61,10 @@ def firmware_sequence(context: Context, mode: str) -> list[tuple[str, str, int]]
     )
 
 
-# Fourcc each patched restore intermediate is signed with. A passthrough
-# firmware member carries the one its manifest record names instead, because
-# that value comes from the component table rather than from this script.
-RESTORE_FOURCC = {
+# Fourcc each patched intermediate is signed with. A passthrough firmware
+# member carries the one its manifest record names instead, because that value
+# comes from the component table rather than from this script.
+RESTORE_FOURCC: dict[str, str | None] = {
     "iBEC": None,
     "DeviceTree": "rdtr",
     "Kernelcache": "rkrn",
@@ -74,6 +74,36 @@ RESTORE_FOURCC = {
 RESTORE_REQUIRED_UNSIGNED: frozenset[str] = frozenset(
     {"iBEC", "DeviceTree", "Kernelcache", "RestoreRamdisk"}
 )
+
+NORMAL_FOURCC: dict[str, str | None] = {
+    "iBEC": None,
+    "DeviceTree": "rdtr",
+    "Kernelcache": "rkrn",
+    "TXM": None,
+}
+NORMAL_REQUIRED_UNSIGNED: frozenset[str] = frozenset(
+    {"iBEC", "DeviceTree", "Kernelcache"}
+)
+
+
+def _mode_constants(
+    context: Context, mode: str
+) -> tuple[dict[str, str | None], frozenset[str], bool, str]:
+    if mode == "restore":
+        return (
+            RESTORE_FOURCC,
+            RESTORE_REQUIRED_UNSIGNED,
+            False,
+            context.restore_boot_arguments,
+        )
+    if mode == "normal":
+        return (
+            NORMAL_FOURCC,
+            NORMAL_REQUIRED_UNSIGNED,
+            context.normal_boot_static_trust_cache,
+            context.normal_boot_arguments,
+        )
+    raise WorkflowError(f"unexpected boot mode: {mode}")
 
 
 def sha256_file(path: Path) -> str:
@@ -100,19 +130,32 @@ def require_executable(
     raise WorkflowError(missing or f"{name} is required")
 
 
-def validate_boot_set(context: Context, expected_mode: str) -> Path:
+def validate_boot_set(
+    context: Context, expected_mode: str, *, fresh_ticket: bool = False
+) -> Path:
     """Reject stale, incomplete, wrong-profile, or wrong-mode Ramdisk output."""
+    if expected_mode not in ("normal", "restore"):
+        raise WorkflowError(f"unexpected boot mode: {expected_mode}")
     root = context.work / "Ramdisk"
     manifest_path = root / "liter8-boot.json"
     if not manifest_path.is_file():
-        raise WorkflowError(
-            f"Ramdisk has no Liter8 boot manifest; rerun fw get-{('rd' if expected_mode == 'restore' else 'boot')}"
+        rerun = (
+            "fw get-rd"
+            if expected_mode == "restore"
+            else "fw get-boot --fresh-ticket"
+            if fresh_ticket
+            else "fw get-boot"
         )
-    document = json.loads(manifest_path.read_text())
-    # A restore set publishes unsigned intermediates plus the literals and
-    # members `fw boot-rd` signs at boot time (schema 2). The normal set is
-    # unchanged, so its older schema stays accepted as it always was.
-    expected_schema = 2 if expected_mode == "restore" else 1
+        raise WorkflowError(f"Ramdisk has no Liter8 boot manifest; rerun {rerun}")
+    try:
+        document = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as error:
+        raise WorkflowError(f"Ramdisk boot manifest is unreadable: {error}") from error
+    if not isinstance(document, dict):
+        raise WorkflowError("unsupported Ramdisk boot manifest")
+    # A restore set is always fresh-ticket (schema 2). Normal boot uses schema 2
+    # when opted into --fresh-ticket and schema 1 for pre-signed artifacts.
+    expected_schema = 2 if (expected_mode == "restore" or fresh_ticket) else 1
     if document.get("profileID") != context.profile_id:
         raise WorkflowError("Ramdisk artifacts belong to another firmware profile")
     # Mode is checked before schema: a restore set read as normal output has to
@@ -121,13 +164,27 @@ def validate_boot_set(context: Context, expected_mode: str) -> Path:
         raise WorkflowError(
             f"Ramdisk contains {document.get('mode')} artifacts, expected {expected_mode}"
         )
-    if document.get("schema") != expected_schema:
+    actual_schema = document.get("schema")
+    if isinstance(actual_schema, bool) or actual_schema != expected_schema:
+        if expected_mode == "normal" and not fresh_ticket and actual_schema == 2:
+            raise WorkflowError(
+                "Ramdisk contains fresh-ticket normal boot artifacts (schema 2); "
+                "rerun fw boot --fresh-ticket, or rebuild pre-signed artifacts with "
+                "fw get-boot without --fresh-ticket"
+            )
+        if expected_mode == "normal" and fresh_ticket and actual_schema == 1:
+            raise WorkflowError(
+                "Ramdisk contains pre-signed normal boot artifacts (schema 1); "
+                "rerun fw get-boot --fresh-ticket, or rerun fw boot without --fresh-ticket"
+            )
         raise WorkflowError("unsupported Ramdisk boot manifest")
 
     records = document.get("artifacts", {})
-    if expected_mode == "restore":
+    if expected_mode == "restore" or fresh_ticket:
         required = ["iBSS.raw"]
-        _validate_restore_members(context, root, document, records)
+        _validate_fresh_ticket_members(
+            context, root, document, records, mode=expected_mode
+        )
     else:
         required = ["iBSS.raw", "iBEC.img4", "DeviceTree.img4", "SEP.img4", "Kernelcache.img4"]
         required += [name for name, _, _ in firmware_sequence(context, expected_mode)]
@@ -142,7 +199,10 @@ def _checked_artifact(root: Path, records: object, name: str) -> Path:
     record = records.get(name) if isinstance(records, dict) else None
     if not path.is_file() or not isinstance(record, dict):
         raise WorkflowError(f"boot artifact is missing: {name}")
-    if path.stat().st_size != record.get("bytes") or sha256_file(path) != record.get("sha256"):
+    expected_bytes = record.get("bytes")
+    if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int):
+        raise WorkflowError(f"boot artifact changed after generation: {name}")
+    if path.stat().st_size != expected_bytes or sha256_file(path) != record.get("sha256"):
         raise WorkflowError(f"boot artifact changed after generation: {name}")
     return path
 
@@ -175,79 +235,101 @@ def _serial_difference(manifest_literal: object, context_literal: str) -> str:
     return ""
 
 
-def _validate_restore_members(
-    context: Context, root: Path, document: dict, records: dict
+def _validate_fresh_ticket_members(
+    context: Context, root: Path, document: dict, records: object, *, mode: str
 ) -> None:
-    """Check everything `fw boot-rd` is about to sign and upload.
+    """Check everything `fw boot-rd` or `fw boot --fresh-ticket` will sign and upload.
 
-    A restore manifest names two member sets: patched containers still needing a
-    ticket (`unsigned`) and images uploaded exactly as Apple shipped them
-    (`signedFromSource`). Both are bound to this firmware and this profile, so a
-    manifest left behind by another build, board or boot-argument literal is
-    refused here rather than signed and sent.
+    A fresh-ticket manifest names two member sets: patched containers still
+    needing a ticket (`unsigned`) and images uploaded exactly as Apple shipped
+    them (`signedFromSource`). Both are bound to this firmware and this profile,
+    so a manifest left behind by another build, board or boot-argument literal
+    is refused here rather than signed and sent.
     """
+    fourcc_table, required_unsigned, static_trust_cache, expected_boot_arguments = (
+        _mode_constants(context, mode)
+    )
+    get_cmd = "get-rd" if mode == "restore" else "get-boot --fresh-ticket"
+    boot_cmd = "boot-rd" if mode == "restore" else "boot --fresh-ticket"
+
     if document.get("signing") != "fresh-ticket":
         raise WorkflowError(
-            "restore boot manifest does not ask for a ticket minted at boot; rerun fw get-rd"
+            f"{mode} boot manifest does not ask for a ticket minted at boot; rerun fw {get_cmd}"
         )
+    if not isinstance(expected_boot_arguments, str) or not expected_boot_arguments.strip():
+        raise WorkflowError(f"Liter8 context has no {mode} boot-argument literal")
     boot_arguments = document.get("bootArguments")
     if not isinstance(boot_arguments, dict) or \
-            boot_arguments.get("restore") != context.restore_boot_arguments:
+            boot_arguments.get(mode) != expected_boot_arguments:
         raise WorkflowError(
-            "restore boot manifest was built for another boot-argument literal; "
-            "run fw get-rd and fw boot-rd with the same --serial setting"
+            f"{mode} boot manifest was built for another boot-argument literal; "
+            f"run fw {get_cmd} and fw {boot_cmd} with the same --serial setting"
             + _serial_difference(
-                boot_arguments.get("restore") if isinstance(boot_arguments, dict) else None,
-                context.restore_boot_arguments,
+                boot_arguments.get(mode) if isinstance(boot_arguments, dict) else None,
+                expected_boot_arguments,
             )
         )
 
     unsigned = document.get("unsigned")
     if not isinstance(unsigned, dict):
-        raise WorkflowError("restore boot manifest records no unsigned members")
-    required = set(RESTORE_REQUIRED_UNSIGNED)
-    if has_txm(context.components, "restore"):
+        raise WorkflowError(f"{mode} boot manifest records no unsigned members")
+    required = set(required_unsigned)
+    if has_txm(context.components, mode):
         required.add("TXM")
-    unknown = sorted(set(unsigned) - set(RESTORE_FOURCC))
-    missing = sorted(required - set(unsigned))
+    unknown = sorted(set(unsigned) - set(fourcc_table))
     if unknown:
-        raise WorkflowError(f"restore boot manifest names unknown members: {', '.join(unknown)}")
+        raise WorkflowError(f"{mode} boot manifest names unknown members: {', '.join(unknown)}")
+    unexpected = sorted(set(unsigned) - required)
+    if unexpected:
+        raise WorkflowError(
+            f"{mode} boot manifest names unexpected members: {', '.join(unexpected)}"
+        )
+    missing = sorted(required - set(unsigned))
     if missing:
-        raise WorkflowError(f"restore boot manifest is missing members: {', '.join(missing)}")
+        raise WorkflowError(f"{mode} boot manifest is missing members: {', '.join(missing)}")
     for name in sorted(required):
         relative = unsigned[name]
         # A path here would let a hand-edited manifest upload any file on disk.
-        if not isinstance(relative, str) or Path(relative).name != relative:
-            raise WorkflowError(f"restore boot manifest member is not a file name: {name}")
+        if (
+            not isinstance(relative, str)
+            or not relative
+            or relative in (".", "..")
+            or Path(relative).name != relative
+        ):
+            raise WorkflowError(f"{mode} boot manifest member is not a file name: {name}")
         _checked_artifact(root, records, relative)
 
     signed_from_source = document.get("signedFromSource")
     if not isinstance(signed_from_source, dict):
-        raise WorkflowError("restore boot manifest records no source-signed members")
+        raise WorkflowError(f"{mode} boot manifest records no source-signed members")
     expected = {
         component: (output_name, fourcc) for component, output_name, fourcc in
         selected_passthrough(
-            context.components, "restore",
+            context.components, mode,
+            static_trust_cache=static_trust_cache,
             optional_firmware=context.optional_passthrough_firmware,
         )
     }
     if set(signed_from_source) != set(expected):
         raise WorkflowError(
-            "restore boot manifest was built for another firmware member set; rerun fw get-rd"
+            f"{mode} boot manifest was built for another firmware member set; rerun fw {get_cmd}"
         )
     for component, record in sorted(signed_from_source.items()):
         if not isinstance(record, dict):
-            raise WorkflowError(f"restore boot manifest has no record for {component}")
+            raise WorkflowError(f"{mode} boot manifest has no record for {component}")
         # The path is this profile's own component path, not just any path
         # inside the tree: otherwise the digest below could describe a
         # different image that happens to be extracted beside it.
         relative = record.get("path")
         if not isinstance(relative, str) or relative != context.components.get(component):
-            raise WorkflowError(f"restore boot manifest signs {component} from another path")
+            raise WorkflowError(f"{mode} boot manifest signs {component} from another path")
         if record.get("fourcc") != expected[component][1]:
-            raise WorkflowError(f"restore boot manifest has the wrong fourcc for {component}")
+            raise WorkflowError(f"{mode} boot manifest has the wrong fourcc for {component}")
+        expected_bytes = record.get("bytes")
+        if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int):
+            raise WorkflowError(f"source firmware changed after generation: {component}")
         path = _source_member_path(context, relative)
-        if not path.is_file() or path.stat().st_size != record.get("bytes") or \
+        if not path.is_file() or path.stat().st_size != expected_bytes or \
                 sha256_file(path) != record.get("sha256"):
             raise WorkflowError(f"source firmware changed after generation: {component}")
 
@@ -295,29 +377,41 @@ def _require_nonce(irecovery: str, nonce_hex: str, stage: str) -> None:
 
 def _sign_members(
     context: Context, root: Path, staging: Path, document: dict,
-    ticket: Path, nonce_hex: str, *, stage: str, skip: frozenset[str] = frozenset(),
+    ticket: Path, nonce_hex: str, *, stage: str, mode: str = "restore",
+    skip: frozenset[str] = frozenset(),
 ) -> None:
     """Sign and nonce-assert every member that has not been sent yet."""
+    fourcc_table, _, static_trust_cache, _ = _mode_constants(context, mode)
     output_names = {
         component: output_name for component, output_name, _ in
         selected_passthrough(
-            context.components, "restore",
+            context.components, mode,
+            static_trust_cache=static_trust_cache,
             optional_firmware=context.optional_passthrough_firmware,
         )
     }
     for name, relative in sorted(document["unsigned"].items()):
         if name in skip:
             continue
+        if name not in fourcc_table:
+            raise WorkflowError(f"{mode} boot manifest names unknown member: {name}")
+        if (
+            not isinstance(relative, str)
+            or not relative
+            or relative in (".", "..")
+            or Path(relative).name != relative
+        ):
+            raise WorkflowError(f"{mode} boot manifest member is not a file name: {name}")
         output = staging / f"{name}.img4"
         create_img4(
             context, root / relative, ticket, output,
-            fourcc=RESTORE_FOURCC[name],
+            fourcc=fourcc_table[name],
         )
         _assert_nonce(context, output, nonce_hex, stage=stage)
     for component, record in sorted(document["signedFromSource"].items()):
         output_name = output_names.get(component)
         if output_name is None:
-            raise WorkflowError(f"restore boot manifest signs an unselected member: {component}")
+            raise WorkflowError(f"{mode} boot manifest signs an unselected member: {component}")
         output = staging / output_name
         create_img4(
             context, _source_member_path(context, record["path"]), ticket,
@@ -328,6 +422,7 @@ def _sign_members(
 
 def _mint_and_sign(
     context: Context, root: Path, irecovery: str, staging: Path, *,
+    mode: str = "restore",
     skip: frozenset[str] = frozenset(),
 ) -> str:
     """Mint a ticket for the nonce the device presents now, then sign.
@@ -335,6 +430,8 @@ def _mint_and_sign(
     The proxy lives for exactly this window and is stopped by its own finally,
     so no loopback listener outlives the mint.
     """
+    if mode not in ("normal", "restore"):
+        raise WorkflowError(f"unexpected boot mode: {mode}")
     signer = _signing_module()
     try:
         document = json.loads((root / "liter8-boot.json").read_text())
@@ -357,15 +454,17 @@ def _mint_and_sign(
             proxy_url=proxy_url,
             build_identity=signer.build_identity_from_manifest(context),
             identity=identity,
+            mode=mode,
         ))
         try:
-            print("[*] signing the restore boot set", flush=True)
+            print(f"[*] signing the {mode} boot set", flush=True)
             _sign_members(
                 context, root, staging, document, ticket, ap_nonce,
                 stage=(
                     "iBEC was already uploaded and is running; nothing further was sent"
                     if skip else "nothing was uploaded"
                 ),
+                mode=mode,
                 skip=skip,
             )
         finally:
@@ -386,7 +485,7 @@ def sign_restore_set(context: Context, root: Path, irecovery: str, staging: Path
     whose nonce has moved again, because nothing can be re-signed once the
     kernel is on the device.
     """
-    return _mint_and_sign(context, root, irecovery, staging)
+    return _mint_and_sign(context, root, irecovery, staging, mode="restore")
 
 
 def remint_restore_set(context: Context, root: Path, irecovery: str, staging: Path) -> str:
@@ -395,7 +494,22 @@ def remint_restore_set(context: Context, root: Path, irecovery: str, staging: Pa
     iBEC is already on the device, so it is neither re-signed nor re-uploaded.
     """
     return _mint_and_sign(
-        context, root, irecovery, staging, skip=frozenset({"iBEC"})
+        context, root, irecovery, staging, mode="restore", skip=frozenset({"iBEC"})
+    )
+
+
+def sign_normal_set(context: Context, root: Path, irecovery: str, staging: Path) -> str:
+    """Sign every normal-boot member for the device nonce, and return that nonce."""
+    return _mint_and_sign(context, root, irecovery, staging, mode="normal")
+
+
+def remint_normal_set(context: Context, root: Path, irecovery: str, staging: Path) -> str:
+    """Re-sign the unsent normal-boot members for the nonce iBEC now presents.
+
+    iBEC is already on the device, so it is neither re-signed nor re-uploaded.
+    """
+    return _mint_and_sign(
+        context, root, irecovery, staging, mode="normal", skip=frozenset({"iBEC"})
     )
 
 
@@ -422,7 +536,8 @@ def boot() -> None:
     mode = {"boot": "normal", "boot-rd": "restore"}.get(action)
     if mode is None:
         raise WorkflowError(f"unexpected device boot action: {action}")
-    root = validate_boot_set(context, mode)
+    fresh_ticket = mode == "restore" or os.environ.get("LITER8_FRESH_TICKET") == "1"
+    root = validate_boot_set(context, mode, fresh_ticket=fresh_ticket)
 
     # --irecovery still wins when given, so a non-standard build stays
     # selectable; the PATH copy is the default rather than the only option.
@@ -443,18 +558,21 @@ def boot() -> None:
     _warn_if_host_tool_failed(result.returncode)
     time.sleep(3)
 
-    # A restore boot uploads patched, un-ticketed containers and signs them for
-    # the nonce the device presents. The signed set lives beside the work
+    # A fresh-ticket boot uploads patched, un-ticketed containers and signs them
+    # for the nonce the device presents. The signed set lives beside the work
     # directory only until this boot has sent it.
     staging: Path | None = None
     ap_nonce = ""
     upload_root = root
-    if mode == "restore":
+    if fresh_ticket:
         staging = Path(tempfile.mkdtemp(prefix="fresh-signing-", dir=context.state))
         upload_root = staging
     try:
         if staging is not None:
-            ap_nonce = sign_restore_set(context, root, irecovery, staging)
+            if mode == "normal":
+                ap_nonce = sign_normal_set(context, root, irecovery, staging)
+            else:
+                ap_nonce = sign_restore_set(context, root, irecovery, staging)
 
         print("[*] stage 2: iBEC", flush=True)
         send(irecovery, upload_root, "iBEC.img4", "go")
@@ -470,7 +588,10 @@ def boot() -> None:
                 "the remaining components",
                 flush=True,
             )
-            ap_nonce = remint_restore_set(context, root, irecovery, staging)
+            if mode == "normal":
+                ap_nonce = remint_normal_set(context, root, irecovery, staging)
+            else:
+                ap_nonce = remint_restore_set(context, root, irecovery, staging)
 
         print("[*] stage 3: display and firmware", flush=True)
         run([irecovery, "-c", "bgcolor 0 191 255"])
@@ -479,7 +600,7 @@ def boot() -> None:
             if pause_after:
                 time.sleep(pause_after)
 
-        if staging is not None:
+        if mode == "restore":
             print("[*] stage 4: restore ramdisk", flush=True)
             send(irecovery, upload_root, "RestoreRamdisk.img4", "ramdisk")
 
@@ -503,7 +624,11 @@ def boot() -> None:
             # first (recovery.c:510); the irecovery CLI has no equivalent, and
             # whether it matters is unverified. The literal is Swift's: a copy
             # in this script could drift from what the iBSS resolver baked in.
-            boot_arguments = context.restore_boot_arguments
+            boot_arguments = (
+                context.restore_boot_arguments
+                if mode == "restore"
+                else context.normal_boot_arguments
+            )
             run([irecovery, "-c", f"setenv boot-args {boot_arguments}"])
             print(
                 "[*] boot-args were sent; whether this iBEC applied them is unverified",

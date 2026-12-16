@@ -512,6 +512,7 @@ def request_ticket(
     build_identity: dict,
     ecid: int | None = None,
     identity: dict | None = None,
+    mode: str = "restore",
 ) -> bytes:
     """Mint, verify and publish the ApImg4Ticket for the device nonce.
 
@@ -520,6 +521,8 @@ def request_ticket(
     existing caller. Without either, the ECID forces one more device query.
     Nothing is published until the reply's BNCH equals the nonce presented.
     """
+    if mode not in ("restore", "normal"):
+        raise WorkflowError(f"unsupported ticket signing mode: {mode}")
     if identity is not None:
         ap_nonce = identity["ap_nonce"]
         sep_nonce = identity["sep_nonce"]
@@ -557,11 +560,12 @@ def request_ticket(
         raise WorkflowError("TSS reply carried no ApImg4Ticket")
     validate_im4m(ticket)
     assert_ticket_nonce(ticket, ap_nonce)
+    provenance_directory = context.state / ("boot-rd" if mode == "restore" else "boot")
     publish_ticket(
         ticket,
-        context.state / "boot-rd",
+        provenance_directory,
         source="apple-tss-fresh",
-        metadata={"profileID": context.profile_id, "mode": "restore"},
+        metadata={"profileID": context.profile_id, "mode": mode},
     )
     return ticket
 

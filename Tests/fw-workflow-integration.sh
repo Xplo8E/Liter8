@@ -104,6 +104,8 @@ from pathlib import Path
 expected = Path.cwd() / "iPhone12,1_27.0_24A5390f_Restore"
 assert Path(os.environ["IPSW_SRC"]).resolve() == expected.resolve()
 assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resolve().parent.parent
+assert os.environ.get("LITER8_FRESH_TICKET") == "0"
+assert "LITER8_AP_TICKET" not in os.environ
 context = Path(os.environ["LITER8_CONTEXT"])
 assert context.resolve() == (Path.cwd() / "context.json").resolve()
 document = __import__("json").loads(context.read_text())
@@ -123,6 +125,32 @@ assert "rd=md0" in document["bootArguments"]["restore"]
 assert document["tss"]["deviceClass"] == "n104ap"
 assert isinstance(document["tss"]["boardID"], int)
 ''')
+
+boot_stub = '''
+import json
+import os
+from pathlib import Path
+
+expected = Path.cwd() / "iPhone12,1_27.0_24A5390f_Restore"
+assert Path(os.environ["IPSW_SRC"]).resolve() == expected.resolve()
+assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resolve().parent.parent
+context = Path(os.environ["LITER8_CONTEXT"])
+assert context.resolve() == (Path.cwd() / "context.json").resolve()
+document = json.loads(context.read_text())
+assert document["schema"] == 3
+assert isinstance(document["bootArguments"]["normal"], str) and document["bootArguments"]["normal"]
+handoff = {
+    "action": os.environ.get("LITER8_FW_ACTION"),
+    "has_ap_ticket": "LITER8_AP_TICKET" in os.environ,
+    "ap_ticket": os.environ.get("LITER8_AP_TICKET"),
+    "fresh_ticket": os.environ.get("LITER8_FRESH_TICKET"),
+    "serial": os.environ.get("LITER8_SERIAL"),
+    "boot_arguments_normal": document["bootArguments"]["normal"],
+}
+(Path.cwd() / "stub-handoff.json").write_text(json.dumps(handoff))
+'''
+(work.parent / "resources" / "scripts" / "get_boot.py").write_text(boot_stub)
+(work.parent / "resources" / "scripts" / "device_boot.py").write_text(boot_stub)
 PY
 
 # Resource discovery and firmware outputs must not depend on the directory from
@@ -183,8 +211,136 @@ if WORK_DIR="$BAD_WORK_DIR" "$PATCHER" fw prepare --file "$BAD_IPSW_FILE"; then
 fi
 test ! -e "$BAD_WORK_DIR/escaped"
 
-# The validated work tree must beat a stale legacy IPSW_SRC value.
-IPSW_SRC=/deliberately/wrong-tree WORK_DIR="$WORK_DIR" \
+# The validated work tree must beat a stale legacy IPSW_SRC value, and
+# unrelated actions scrub inherited LITER8_FRESH_TICKET / LITER8_AP_TICKET.
+IPSW_SRC=/deliberately/wrong-tree LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+    WORK_DIR="$WORK_DIR" \
     "$PATCHER" fw verify-cfw --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+
+# Exercise the Swift -> Python handoff for default saved-ticket vs --fresh-ticket
+# normal boot, ensuring inherited environment variables never leak across modes.
+REAL_TICKET="$TEST_ROOT/real-ticket.im4m"
+printf 'IM4M-stub' > "$REAL_TICKET"
+
+assert_handoff() {
+    /usr/bin/python3 - "$WORK_DIR/stub-handoff.json" "$WORK_DIR/context.json" "$@" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+handoff = json.loads(Path(sys.argv[1]).read_text())
+context = json.loads(Path(sys.argv[2]).read_text())
+mode = sys.argv[3]
+
+if mode == "get-boot-default":
+    expected_ticket = Path(sys.argv[4]).resolve()
+    assert handoff["action"] == "get-boot"
+    assert handoff["fresh_ticket"] == "0"
+    assert handoff["has_ap_ticket"] is True
+    assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
+    assert handoff["serial"] == "0"
+elif mode == "get-boot-fresh":
+    assert handoff["action"] == "get-boot"
+    assert handoff["fresh_ticket"] == "1"
+    assert handoff["has_ap_ticket"] is False
+    assert isinstance(context["bootArguments"]["normal"], str)
+    assert context["bootArguments"]["normal"]
+    assert "serial=3" not in context["bootArguments"]["normal"]
+elif mode == "boot-default":
+    assert handoff["action"] == "boot"
+    assert handoff["fresh_ticket"] == "0"
+    assert handoff["has_ap_ticket"] is False
+    assert handoff["serial"] == "0"
+elif mode == "boot-fresh-serial":
+    assert handoff["action"] == "boot"
+    assert handoff["fresh_ticket"] == "1"
+    assert handoff["serial"] == "1"
+    assert handoff["has_ap_ticket"] is False
+    assert "serial=3" in context["bootArguments"]["normal"]
+    assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
+elif mode == "boot-fresh-no-serial":
+    assert handoff["action"] == "boot"
+    assert handoff["fresh_ticket"] == "1"
+    assert handoff["serial"] == "0"
+    assert handoff["has_ap_ticket"] is False
+    assert "serial=3" not in context["bootArguments"]["normal"]
+    assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
+else:
+    raise AssertionError(f"unknown mode: {mode}")
+PY
+}
+
+# 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1 and passes --ticket.
+rm -f "$WORK_DIR/stub-handoff.json"
+LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 \
+    "$PATCHER" fw get-boot --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff get-boot-default "$REAL_TICKET"
+
+# 2. fw get-boot --fresh-ticket succeeds with no apticket.im4m, scrubs stale
+#    LITER8_AP_TICKET, sets LITER8_FRESH_TICKET=1, and writes bootArguments.normal.
+rm -f "$WORK_DIR/stub-handoff.json"
+LITER8_AP_TICKET=/deliberately/stale.im4m \
+    "$PATCHER" fw get-boot --fresh-ticket --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff get-boot-fresh
+
+# 3. Default fw boot scrubs inherited LITER8_FRESH_TICKET=1 and LITER8_AP_TICKET.
+rm -f "$WORK_DIR/stub-handoff.json"
+LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+    "$PATCHER" fw boot --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff boot-default
+
+# 4. fw boot --fresh-ticket --serial passes LITER8_FRESH_TICKET=1, LITER8_SERIAL=1,
+#    scrubs LITER8_AP_TICKET, and exports serial=3 in context.json bootArguments.normal.
+rm -f "$WORK_DIR/stub-handoff.json"
+LITER8_AP_TICKET=/deliberately/stale.im4m \
+    "$PATCHER" fw boot --fresh-ticket --serial --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff boot-fresh-serial
+
+# 5. fw boot --fresh-ticket without --serial overrides inherited LITER8_SERIAL=1
+#    and omits serial=3 from context.json bootArguments.normal.
+rm -f "$WORK_DIR/stub-handoff.json"
+LITER8_SERIAL=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+    "$PATCHER" fw boot --fresh-ticket --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff boot-fresh-no-serial
+
+# 6. fw get-boot --fresh-ticket --ticket fails closed before launching Python.
+rm -f "$WORK_DIR/stub-handoff.json"
+if "$PATCHER" fw get-boot --fresh-ticket --ticket "$REAL_TICKET" \
+    --work-dir "$WORK_DIR" --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/get-boot-mutex.log" 2>&1; then
+    echo "fw get-boot --fresh-ticket --ticket unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'cannot be combined with --ticket' "$TEST_ROOT/get-boot-mutex.log"
+test ! -e "$WORK_DIR/stub-handoff.json"
+
+# 7. fw boot --serial without --fresh-ticket fails closed before launching Python.
+rm -f "$WORK_DIR/stub-handoff.json"
+if "$PATCHER" fw boot --serial --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/boot-serial-mutex.log" 2>&1; then
+    echo "fw boot --serial without --fresh-ticket unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'only valid with --fresh-ticket' "$TEST_ROOT/boot-serial-mutex.log"
+test ! -e "$WORK_DIR/stub-handoff.json"
+
+# 8. Default fw get-boot without any ticket file fails closed even when
+#    LITER8_AP_TICKET is set in the caller's environment.
+rm -f "$WORK_DIR/stub-handoff.json"
+if LITER8_AP_TICKET=/tmp/foo \
+    "$PATCHER" fw get-boot --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/get-boot-missing-ticket.log" 2>&1; then
+    echo "fw get-boot without a ticket file unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'needs an APTicket' "$TEST_ROOT/get-boot-missing-ticket.log"
+test ! -e "$WORK_DIR/stub-handoff.json"
 
 echo "fw workflow integration: passed"

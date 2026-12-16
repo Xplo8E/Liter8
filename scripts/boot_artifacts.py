@@ -165,6 +165,26 @@ def publish_directory(staging: Path, destination: Path) -> None:
             print(f"[!] could not remove the previous boot set: {error}", flush=True)
 
 
+def _register_signed_from_source(
+    context: Context, firmware: list[tuple[str, str, str]]
+) -> dict[str, dict]:
+    """Record source-tree passthrough members for fresh-ticket signing at boot."""
+    signed_from_source: dict[str, dict] = {}
+    for component, _, fourcc in firmware:
+        source = context.component(component)
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        signed_from_source[component] = {
+            "path": context.components[component],
+            "bytes": source.stat().st_size,
+            "sha256": digest.hexdigest(),
+            "fourcc": fourcc,
+        }
+    return signed_from_source
+
+
 def write_boot_manifest(
     context: Context,
     staging: Path,
@@ -174,13 +194,17 @@ def write_boot_manifest(
     txm_plan: str | None = None,
     unsigned: dict[str, str] | None = None,
     signed_from_source: dict[str, dict] | None = None,
+    fresh_ticket: bool | None = None,
 ) -> None:
     """Bind a device command to the exact artifact family it is about to send.
 
-    A restore set carries no ticket. It records the literals and containers
-    `fw boot-rd` must sign at boot time instead, so schema 2 is the restore
-    shape only and the normal-boot manifest stays byte-identical.
+    A fresh-ticket boot set (always restore, and normal when opted in) carries
+    no ticket. It records the literals and containers `fw boot-rd` or
+    `fw boot --fresh-ticket` must sign at boot time as schema 2, while a
+    pre-signed normal-boot manifest stays byte-identical schema 1.
     """
+    if mode not in ("normal", "restore"):
+        raise WorkflowError(f"unsupported boot manifest mode: {mode}")
     artifacts = {}
     for path in sorted(staging.iterdir()):
         if not path.is_file() or path.name.startswith("."):
@@ -193,7 +217,7 @@ def write_boot_manifest(
             "bytes": path.stat().st_size,
             "sha256": digest.hexdigest(),
         }
-    document = {
+    document: dict[str, object] = {
         "schema": 1,
         "profileID": context.profile_id,
         "mode": mode,
@@ -207,15 +231,37 @@ def write_boot_manifest(
     if txm_plan is not None:
         document["txmPlan"] = txm_plan
     if mode == "restore":
-        # A restore set is signed at boot time for the nonce the device then
-        # presents, so the manifest has to say which members still need a
+        if fresh_ticket is False:
+            raise WorkflowError("a restore boot manifest always requires fresh-ticket signing")
+        use_fresh_ticket = True
+    else:
+        if fresh_ticket is None:
+            use_fresh_ticket = unsigned is not None or signed_from_source is not None
+        else:
+            use_fresh_ticket = fresh_ticket
+        if not use_fresh_ticket and (unsigned is not None or signed_from_source is not None):
+            raise WorkflowError(
+                "pre-signed normal boot manifest cannot carry unsigned or source member sets"
+            )
+    if use_fresh_ticket:
+        # A fresh-ticket set is signed at boot time for the nonce the device
+        # then presents, so the manifest has to say which members still need a
         # ticket, which ones are signed from the extracted tree, and which
         # boot-argument literal the operator's profile selected.
         if unsigned is None or signed_from_source is None:
-            raise WorkflowError("a restore boot manifest needs its unsigned and source member sets")
+            raise WorkflowError(
+                f"a {mode} boot manifest needs its unsigned and source member sets"
+            )
+        boot_arguments = (
+            context.restore_boot_arguments
+            if mode == "restore"
+            else context.normal_boot_arguments
+        )
+        if not isinstance(boot_arguments, str) or not boot_arguments.strip():
+            raise WorkflowError(f"Liter8 context has no {mode} boot-argument literal")
         document["schema"] = 2
         document["signing"] = "fresh-ticket"
-        document["bootArguments"] = {"restore": context.restore_boot_arguments}
+        document["bootArguments"] = {mode: boot_arguments}
         document["unsigned"] = unsigned
         document["signedFromSource"] = signed_from_source
     (staging / "liter8-boot.json").write_text(
@@ -225,7 +271,8 @@ def write_boot_manifest(
 
 def build_normal_boot() -> None:
     context = Context.load()
-    ticket = ticket_from_environment()
+    fresh_ticket = os.environ.get("LITER8_FRESH_TICKET") == "1"
+    ticket = None if fresh_ticket else ticket_from_environment()
     firmware = selected_passthrough(
         context.components, "normal",
         static_trust_cache=context.normal_boot_static_trust_cache,
@@ -236,6 +283,12 @@ def build_normal_boot() -> None:
         patch_txm=patch_txm,
         tfp0=os.environ.get("LITER8_TFP0") == "1",
     )
+    unsigned: dict[str, str] = {
+        "iBEC": "iBEC.im4p",
+        "DeviceTree": "DeviceTree.im4p",
+        "Kernelcache": "Kernelcache.im4p",
+    }
+    signed_from_source: dict[str, dict] | None = None
 
     # Build beside .liter8 first. A failed resolver or signing step leaves the
     # operator's previous Ramdisk directory intact.
@@ -249,15 +302,23 @@ def build_normal_boot() -> None:
         for plan in context.normal_ibss_additional_plans:
             context.apply("iboot", plan, ibss, record_name=f"boot-{plan}")
 
-        # iBEC needs a patched IM4P before the device ticket is attached.
-        print("[*] normal boot: patching and signing iBEC", flush=True)
+        # iBEC needs a patched IM4P before a device ticket is attached.
+        print(
+            "[*] normal boot: patching iBEC"
+            if fresh_ticket
+            else "[*] normal boot: patching and signing iBEC",
+            flush=True,
+        )
         ibec_raw = staging / ".iBEC.raw"
-        ibec_im4p = staging / ".iBEC.im4p"
+        ibec_im4p = staging / (unsigned["iBEC"] if fresh_ticket else ".iBEC.im4p")
         ibec_source = context.component("iBEC")
         context.extract_im4p(ibec_source, ibec_raw)
         context.apply("iboot", "ibss-normal", ibec_raw, record_name="boot-ibec")
         context.repack_im4p(ibec_source, ibec_raw, ibec_im4p)
-        create_img4(context, ibec_im4p, ticket, staging / "iBEC.img4")
+        if not fresh_ticket:
+            if ticket is None:
+                raise WorkflowError("get-boot requires --ticket <apticket.im4m>")
+            create_img4(context, ibec_im4p, ticket, staging / "iBEC.img4")
 
         # LLB and iBoot remain raw because the downstream USB boot sequence
         # sends these payloads in that representation.
@@ -265,15 +326,24 @@ def build_normal_boot() -> None:
         context.extract_im4p(context.component("LLB"), staging / "LLB.raw")
         context.extract_im4p(context.component("iBoot"), staging / "iBoot.raw")
 
-        print("[*] normal boot: signing firmware payloads", flush=True)
-        for component, output_name, fourcc in firmware:
-            create_img4(
-                context,
-                context.component(component),
-                ticket,
-                staging / output_name,
-                fourcc=fourcc,
+        if fresh_ticket:
+            print(
+                "[*] normal boot: registering firmware payloads signed from the source tree",
+                flush=True,
             )
+            signed_from_source = _register_signed_from_source(context, firmware)
+        else:
+            if ticket is None:
+                raise WorkflowError("get-boot requires --ticket <apticket.im4m>")
+            print("[*] normal boot: signing firmware payloads", flush=True)
+            for component, output_name, fourcc in firmware:
+                create_img4(
+                    context,
+                    context.component(component),
+                    ticket,
+                    staging / output_name,
+                    fourcc=fourcc,
+                )
 
         if patch_txm:
             # patch_txm is derived from has_txm(); a plan that is absent here
@@ -287,7 +357,13 @@ def build_normal_boot() -> None:
             txm = staging / ".TXM.im4p"
             shutil.copy2(context.component("Ap,TrustedExecutionMonitor"), txm)
             context.apply("txm", txm_plan, txm, record_name="boot-txm")
-            create_img4(context, txm, ticket, staging / "TXM.img4")
+            if fresh_ticket:
+                os.replace(txm, staging / "TXM.im4p")
+                unsigned["TXM"] = "TXM.im4p"
+            else:
+                if ticket is None:
+                    raise WorkflowError("get-boot requires --ticket <apticket.im4m>")
+                create_img4(context, txm, ticket, staging / "TXM.img4")
 
         print("[*] normal boot: patching DeviceTree", flush=True)
         devicetree = staging / ".DeviceTree.im4p"
@@ -296,24 +372,42 @@ def build_normal_boot() -> None:
             "devicetree", "normal", devicetree,
             record_name="boot-devicetree", capture_records=False,
         )
-        create_img4(
-            context, devicetree, ticket, staging / "DeviceTree.img4", fourcc="rdtr"
-        )
+        if fresh_ticket:
+            os.replace(devicetree, staging / unsigned["DeviceTree"])
+        else:
+            if ticket is None:
+                raise WorkflowError("get-boot requires --ticket <apticket.im4m>")
+            create_img4(
+                context, devicetree, ticket, staging / "DeviceTree.img4", fourcc="rdtr"
+            )
 
         print("[*] normal boot: patching kernelcache", flush=True)
         kernel = staging / ".Kernelcache.im4p"
         shutil.copy2(context.component("KernelCache"), kernel)
         context.apply("kernel", kernel_plan, kernel, record_name="boot-kernel")
-        create_img4(
-            context, kernel, ticket, staging / "Kernelcache.img4", fourcc="rkrn"
-        )
+        if fresh_ticket:
+            os.replace(kernel, staging / unsigned["Kernelcache"])
+        else:
+            if ticket is None:
+                raise WorkflowError("get-boot requires --ticket <apticket.im4m>")
+            create_img4(
+                context, kernel, ticket, staging / "Kernelcache.img4", fourcc="rkrn"
+            )
 
         # Dot-prefixed intermediates are not part of the public boot artifact set.
         for intermediate in staging.glob(".*"):
             intermediate.unlink()
-        write_boot_manifest(
-            context, staging, "normal", kernel_plan=kernel_plan, txm_plan=txm_plan
-        )
+        if fresh_ticket:
+            write_boot_manifest(
+                context, staging, "normal",
+                kernel_plan=kernel_plan, txm_plan=txm_plan,
+                unsigned=unsigned, signed_from_source=signed_from_source,
+                fresh_ticket=True,
+            )
+        else:
+            write_boot_manifest(
+                context, staging, "normal", kernel_plan=kernel_plan, txm_plan=txm_plan
+            )
         publish_directory(staging, context.work / "Ramdisk")
 
     print("[+] normal boot artifacts are ready in Ramdisk", flush=True)
@@ -340,10 +434,6 @@ def build_restore_boot() -> None:
         "Kernelcache": "Kernelcache.im4p",
         "RestoreRamdisk": "RestoreRamdisk.im4p",
     }
-    # Members uploaded exactly as Apple shipped them, signed from the extracted
-    # tree at boot time. Recording path+digest lets the device command verify
-    # the file it is about to sign still belongs to this firmware.
-    signed_from_source: dict[str, dict] = {}
 
     with tempfile.TemporaryDirectory(prefix="rd-staging-", dir=context.state) as directory:
         staging = Path(directory)
@@ -366,18 +456,7 @@ def build_restore_boot() -> None:
         context.repack_im4p(ibec_source, ibec_raw, staging / unsigned["iBEC"])
 
         print("[*] SSHRD: registering firmware payloads signed from the source tree", flush=True)
-        for component, _, fourcc in firmware:
-            source = context.component(component)
-            digest = hashlib.sha256()
-            with source.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            signed_from_source[component] = {
-                "path": context.components[component],
-                "bytes": source.stat().st_size,
-                "sha256": digest.hexdigest(),
-                "fourcc": fourcc,
-            }
+        signed_from_source = _register_signed_from_source(context, firmware)
 
         if patch_txm:
             print("[*] SSHRD: patching TXM", flush=True)

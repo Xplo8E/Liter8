@@ -174,6 +174,25 @@ struct IMG4SigningNonceTests {
         }
     }
 
+    @Test func verifiesAndRejectsNoncesOnRetaggedContainers() throws {
+        let container = try IMG4Signing.create(
+            im4pData: im4p(),
+            im4mData: manifest(nonce: Self.nonce),
+            fourcc: "rkrn"
+        )
+        #expect(container.range(of: Data("rkrn".utf8)) != nil)
+        #expect(try IMG4Signing.manifestNonce(from: container) == Self.nonce)
+        #expect(throws: Never.self) {
+            try IMG4Signing.assertNonce(Self.nonce, in: container)
+        }
+
+        var other = Self.nonce
+        other[other.startIndex] ^= 0x80
+        #expect(throws: Error.self) {
+            try IMG4Signing.assertNonce(other, in: container)
+        }
+    }
+
     private func im4p() -> Data {
         Data([
             0x30, 0x17,

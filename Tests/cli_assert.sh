@@ -89,6 +89,8 @@ expect_help "liter8 -h works"                        "SUBCOMMANDS:" -h
 expect_help "fw --help lists fw actions"             "setup-debugger" fw --help
 expect_help "fw -h works"                            "setup-debugger" fw -h
 expect_help "fw boot --help names --irecovery"       "--irecovery" fw boot --help
+expect_help "fw boot --help names --fresh-ticket"    "--fresh-ticket" fw boot --help
+expect_help "fw boot --help names --serial"          "--serial" fw boot --help
 expect_help "fw get-rd --help names --serial"        "--serial" fw get-rd --help
 expect_help "fw get-rd --help names boot-rd"         "boot-rd" fw get-rd --help
 expect_help "fw boot-rd --help names TSS"            "TSS" fw boot-rd --help
@@ -114,6 +116,7 @@ expect_help "fw actions --help works"                "OVERVIEW" fw actions --hel
 expect_help "fw make-cfw --help names --serial"      "--serial" fw make-cfw --help
 expect_help "fw get-boot --help names --demote-ap"  "--demote-ap" fw get-boot --help
 expect_help "fw get-boot --help names --tfp0"       "--tfp0" fw get-boot --help
+expect_help "fw get-boot --help names --fresh-ticket" "--fresh-ticket" fw get-boot --help
 expect_help "fw restore-cfw --help names the option" "--idevicerestore" fw restore-cfw --help
 
 print -r -- ""; print -r -- "== help does NOT offer options that do not apply =="
@@ -142,6 +145,15 @@ expect_fail "fw make-cfw rejects the retired --keep-fdr"      fw make-cfw --keep
 expect_fail "fw prepare rejects --check"         fw prepare --check
 expect_fail "fw boot rejects --ticket"           fw boot --ticket /tmp/t
 expect_fail "fw boot rejects --sshrd-payload"    fw boot --sshrd-payload /tmp/s
+expect_fail "fw get-rd rejects --fresh-ticket"   fw get-rd --fresh-ticket
+expect_fail "fw boot-rd rejects --fresh-ticket"  fw boot-rd --fresh-ticket
+expect_fail "fw make-cfw rejects --fresh-ticket" fw make-cfw --fresh-ticket
+expect_fail "fw get-boot rejects --fresh-ticket with --ticket" fw get-boot --fresh-ticket --ticket /tmp/t
+expect_contains "fw get-boot --fresh-ticket --ticket explains why" "cannot be combined with --ticket" fw get-boot --fresh-ticket --ticket /tmp/t
+expect_fail "fw boot rejects --serial without --fresh-ticket" fw boot --serial
+expect_contains "fw boot --serial without --fresh-ticket explains why" "only valid with --fresh-ticket" fw boot --serial
+expect_ok "fw boot accepts --fresh-ticket --serial" fw boot --fresh-ticket --serial --help
+expect_ok "fw get-boot accepts --fresh-ticket"      fw get-boot --fresh-ticket --help
 
 print -r -- ""; print -r -- "== read-only commands still work =="
 expect_ok "profiles"                      profiles
