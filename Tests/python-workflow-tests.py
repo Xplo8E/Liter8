@@ -2654,6 +2654,57 @@ class FreshTicketTests(unittest.TestCase):
     SEP_NONCE = "cd" * 32
     ECID = 1234567
 
+    # The scalar keys libtatsu writes from its own constants, before any
+    # identity key (src/tss.c:118-141, tss_request_add_common_tags at :435-449,
+    # tss_request_add_ap_img4_tags at :336-397).
+    BASE_KEYS = (
+        "@HostPlatformInfo", "@VersionInfo", "@UUID", "@ApImg4Ticket",
+        "ApECID", "ApNonce", "ApSecurityMode", "ApProductionMode",
+        "ApChipID", "ApBoardID", "UniqueBuildID",
+    )
+
+    # Typed out from libtatsu src/tss.c @ 5d31f58 independently of the module
+    # tuple, so an edit to one side without the other fails here on the host
+    # instead of silently changing what the device is sent.
+    WIRE_IDENTITY_KEYS = (
+        "Ap,OSEnvironment", "Ap,OSLongVersion", "Ap,OSReleaseType",
+        "Ap,ProductMarketingVersion", "Ap,ProductType", "Ap,SDKPlatform",
+        "Ap,Target", "Ap,TargetType", "Ap,Timestamp", "ApSecurityDomain",
+        "NeRDEpoch", "PearlCertificationRootPub", "AllowNeRDBoot",
+    )
+
+    # Every identity key the pre-d331 builder copied onto the wire, grouped by
+    # the plist type libtatsu copies it as. All of them must be inert now.
+    LEGACY_UINT_KEYS = (
+        "Ap,OSEnvironment", "ApSecurityDomain", "BMU,BoardID", "BMU,ChipID",
+        "BbChipID", "SE,ChipID", "Savage,ChipID", "Savage,PatchEpoch",
+        "Yonkers,BoardID", "Yonkers,ChipID", "Yonkers,PatchEpoch",
+        "Rap,BoardID", "Rap,ChipID", "Rap,SecurityDomain", "Baobab,BoardID",
+        "Baobab,ChipID", "Baobab,ManifestEpoch", "Baobab,SecurityDomain",
+        "eUICC,ChipID", "NeRDEpoch", "Timer,BoardID,1", "Timer,BoardID,2",
+        "Timer,ChipID,1", "Timer,ChipID,2", "Timer,SecurityDomain,1",
+        "Timer,SecurityDomain,2", "Cryptex1,ChipID", "Cryptex1,Type",
+        "Cryptex1,SubType", "Cryptex1,ProductClass", "Cryptex1,UseProductClass",
+        "Cryptex1,NonceDomain", "Cryptex1,Version",
+        "Cryptex1,PreauthorizationVersion", "Cryptex1,FakeRoot",
+        "USBPortController1,BoardID", "USBPortController1,ChipID",
+        "USBPortController1,SecurityDomain",
+    )
+    LEGACY_STRING_KEYS = (
+        "Ap,OSLongVersion", "Ap,OSReleaseType", "Ap,ProductMarketingVersion",
+        "Ap,ProductType", "Ap,SDKPlatform", "Ap,Target", "Ap,TargetType",
+        "Ap,Timestamp",
+    )
+    LEGACY_DATA_KEYS = (
+        "BbProvisioningManifestKeyHash", "BbActivationManifestKeyHash",
+        "BbCalibrationManifestKeyHash", "BbFactoryActivationManifestKeyHash",
+        "BbFDRSecurityKeyHash", "BbSkeyId", "PearlCertificationRootPub",
+        "Cryptex1,SystemOS", "Cryptex1,SystemVolume",
+        "Cryptex1,SystemTrustCache", "Cryptex1,AppOS", "Cryptex1,AppVolume",
+        "Cryptex1,AppTrustCache", "Cryptex1,MobileAssetBrainOS",
+        "Cryptex1,MobileAssetBrainVolume", "Cryptex1,MobileAssetBrainTrustCache",
+    )
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
@@ -2773,6 +2824,18 @@ class FreshTicketTests(unittest.TestCase):
             },
         }
 
+    def legacy_identity(self) -> dict:
+        """An identity carrying every key the pre-d331 builder sent, plus the
+        two conditionals libtatsu derives from NeRDEpoch and RequiresUIDMode.
+        """
+        identity = self.identity()
+        identity.update(dict.fromkeys(self.LEGACY_UINT_KEYS, 0x1234))
+        identity.update(dict.fromkeys(self.LEGACY_STRING_KEYS, "fixture"))
+        identity.update(dict.fromkeys(self.LEGACY_DATA_KEYS, b"\x02" * 20))
+        identity["AllowNeRDBoot"] = True
+        identity["Info"] = dict(identity["Info"], RequiresUIDMode=True)
+        return identity
+
     def write_manifest(self, *identities: dict) -> None:
         (self.source / "BuildManifest.plist").write_bytes(
             plistlib.dumps({"BuildIdentities": list(identities)})
@@ -2883,6 +2946,7 @@ class FreshTicketTests(unittest.TestCase):
         self.assertIs(request["@ApImg4Ticket"], True)
         self.assertEqual(request["@HostPlatformInfo"], "mac")
         self.assertIn("@VersionInfo", request)
+        self.assertEqual(request["@VersionInfo"], "libauthinstall-1104.0.9")
         self.assertEqual(len(str(request["@UUID"])), 36)
         self.assertEqual(request["ApECID"], self.ECID)
         self.assertEqual(request["ApNonce"], bytes.fromhex(self.NONCE))
@@ -2894,7 +2958,7 @@ class FreshTicketTests(unittest.TestCase):
         # idevicerestore.c:2437 sets it on its own parameter dict.
         self.assertNotIn("ApSupportsImg4", request)
         self.assertEqual(request["UniqueBuildID"], b"\x11" * 20)
-        self.assertNotIn("ApSepNonce", request)
+        self.assertNotIn("SepNonce", request)
         self.assertNotIn("Manifest", request)
         self.assertNotIn("ApIm4P", request)
         # Each component is a top-level entry with `Info` removed.
@@ -2913,7 +2977,61 @@ class FreshTicketTests(unittest.TestCase):
             self.identity(), ecid=self.ECID,
             nonce=bytes.fromhex(self.NONCE), sep_nonce=bytes.fromhex(self.SEP_NONCE),
         )
-        self.assertEqual(request["ApSepNonce"], bytes.fromhex(self.SEP_NONCE))
+        self.assertEqual(request["SepNonce"], bytes.fromhex(self.SEP_NONCE))
+        self.assertNotIn("ApSepNonce", request)
+
+    def test_request_key_set_matches_the_reference_client(self):
+        request = fresh_ticket._request_body(
+            self.legacy_identity(), ecid=self.ECID,
+            nonce=bytes.fromhex(self.NONCE), sep_nonce=bytes.fromhex(self.SEP_NONCE),
+        )
+        self.assertEqual(
+            set(self.WIRE_IDENTITY_KEYS), set(fresh_ticket.WIRE_IDENTITY_KEYS)
+        )
+        self.assertEqual(request["@VersionInfo"], "libauthinstall-1104.0.9")
+        # Nothing outside the reference allow-list reaches the body. The four
+        # conditional keys are the ones libtatsu writes from NeRDEpoch and
+        # RequiresUIDMode (src/tss.c:375-393); component entries are the rest.
+        self.assertEqual(
+            set(request) - set(self.components),
+            set(self.BASE_KEYS) | set(self.WIRE_IDENTITY_KEYS)
+            | {"PermitNeRDPivot", "UID_MODE", "Ap,SikaFuse", "SepNonce"},
+        )
+        for key in self.WIRE_IDENTITY_KEYS:
+            self.assertIn(key, request)
+        # The baseband, vinyl, cryptex, Timer and USB keys the leak came from.
+        for key in (
+            "eUICC,ChipID", "BbChipID", "Cryptex1,ChipID", "Timer,BoardID,1",
+            "USBPortController1,ChipID", "Rap,BoardID",
+        ):
+            self.assertNotIn(key, request)
+
+    def test_posted_body_does_not_suppress_the_proxy_euicc_retry(self):
+        import tss_proxy
+
+        posted: list[bytes] = []
+
+        def fake_post(proxy_url, body):
+            posted.append(body)
+            return self.tss_response(self.im4m(bytes.fromhex(self.NONCE)))
+
+        with patch("fresh_ticket._post", side_effect=fake_post):
+            fresh_ticket.request_ticket(
+                self.context, proxy_url="http://127.0.0.1:5000",
+                build_identity=self.legacy_identity(),
+                identity={
+                    "ap_nonce": self.NONCE, "sep_nonce": self.SEP_NONCE,
+                    "ecid": self.ECID,
+                },
+            )
+        # inject_euicc returns the body untouched when it already says
+        # eUICC,ChipID (scripts/tss_proxy.py:53-56), which is how the leaked
+        # baseband/vinyl key suppressed the status-168 retry.
+        body = posted[0]
+        self.assertNotIn(b"eUICC,ChipID", body)
+        retried = tss_proxy.inject_euicc(body)
+        self.assertNotEqual(retried, body)
+        self.assertIn(b"eUICC,ChipID", retried)
 
     def test_request_ticket_publishes_only_the_asserted_ticket(self):
         restore_record = self.work / "apticket.im4m"
@@ -2998,7 +3116,7 @@ class FreshTicketTests(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(posted[0]["ApECID"], self.ECID)
         self.assertEqual(posted[0]["ApNonce"], bytes.fromhex(self.NONCE))
-        self.assertEqual(posted[0]["ApSepNonce"], bytes.fromhex(self.SEP_NONCE))
+        self.assertEqual(posted[0]["SepNonce"], bytes.fromhex(self.SEP_NONCE))
 
     def test_request_ticket_needs_an_ecid_and_a_usable_nonce(self):
         with self.assertRaises(WorkflowError):

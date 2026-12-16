@@ -33,9 +33,13 @@ from tss_proxy import tss_message, tss_status
 
 TSS_PATH = "/TSS/controller?action=2"
 
-# libtatsu's TSS_CLIENT_VERSION_STRING is "libauthinstall-" plus its release
-# (src/tss.c:52, configure.ac AC_INIT); Apple records it but does not act on it.
-TSS_CLIENT_VERSION = "libauthinstall-1.1.1"
+# libtatsu's TSS_CLIENT_VERSION_STRING is "libauthinstall-" plus AUTH_VERSION
+# (src/tss.c:52), and AUTH_VERSION is a hardcoded #define, not the release from
+# configure.ac AC_INIT (src/tss.c:47). It becomes @VersionInfo at
+# src/tss.c:130. Apple records it but does not act on it; match the value the
+# working restore path sends anyway, so a refusal cannot be blamed on it.
+# Source: libtatsu src/tss.c @ 5d31f587710e30a1de07f47e6b5e47badef6b450.
+TSS_CLIENT_VERSION = "libauthinstall-1104.0.9"
 
 # libirecovery parses the `NONC`/`SNON` tags out of USB string descriptor index
 # 1 and prints them as contiguous lowercase hex (libirecovery.c:697,721).
@@ -53,32 +57,21 @@ SKIPPED_COMPONENTS = frozenset({
     "BasebandFirmware", "SE,UpdatePayload", "BaseSystem", "Diags", "Ap,ExclaveOS",
 })
 
-# Scalar identity keys libtatsu copies through unchanged
-# (tss_parameters_add_from_manifest, src/tss.c:190-330). Missing optional keys
-# are skipped; the required ones are checked separately.
-IDENTITY_KEYS = (
+# Exactly the identity keys libtatsu copies into the *request* on the restore
+# ticket path (src/tss.c @ 5d31f58): the nine ap_img4 scalars at :343-351, the
+# ApSecurityDomain uint from tss_request_add_common_tags (:441), and the NeRD
+# trio at :376-378. Missing optional keys are skipped, as libtatsu does.
+#
+# Everything else tss_parameters_add_from_manifest copies (:190-337) lands in
+# the parameter dict only. Baseband, vinyl, cryptex and local-policy builders
+# consume those, and get_tss_response calls none of them, so those keys must
+# never reach the wire: a leaked "eUICC,ChipID" makes tss_proxy.py:56 skip the
+# status-168 retry the reference path gets.
+WIRE_IDENTITY_KEYS = (
     "Ap,OSEnvironment", "Ap,OSLongVersion", "Ap,OSReleaseType",
     "Ap,ProductMarketingVersion", "Ap,ProductType", "Ap,SDKPlatform",
     "Ap,Target", "Ap,TargetType", "Ap,Timestamp", "ApSecurityDomain",
-    "BMU,BoardID", "BMU,ChipID", "BbChipID", "BbProvisioningManifestKeyHash",
-    "BbActivationManifestKeyHash", "BbCalibrationManifestKeyHash",
-    "BbFactoryActivationManifestKeyHash", "BbFDRSecurityKeyHash", "BbSkeyId",
-    "SE,ChipID", "Savage,ChipID", "Savage,PatchEpoch", "Yonkers,BoardID",
-    "Yonkers,ChipID", "Yonkers,PatchEpoch", "Rap,BoardID", "Rap,ChipID",
-    "Rap,SecurityDomain", "Baobab,BoardID", "Baobab,ChipID",
-    "Baobab,ManifestEpoch", "Baobab,SecurityDomain", "eUICC,ChipID",
     "NeRDEpoch", "PearlCertificationRootPub", "AllowNeRDBoot",
-    "Timer,BoardID,1", "Timer,BoardID,2", "Timer,ChipID,1", "Timer,ChipID,2",
-    "Timer,SecurityDomain,1", "Timer,SecurityDomain,2",
-    "Cryptex1,ChipID", "Cryptex1,Type", "Cryptex1,SubType",
-    "Cryptex1,ProductClass", "Cryptex1,UseProductClass", "Cryptex1,NonceDomain",
-    "Cryptex1,Version", "Cryptex1,PreauthorizationVersion", "Cryptex1,FakeRoot",
-    "Cryptex1,SystemOS", "Cryptex1,SystemVolume", "Cryptex1,SystemTrustCache",
-    "Cryptex1,AppOS", "Cryptex1,AppVolume", "Cryptex1,AppTrustCache",
-    "Cryptex1,MobileAssetBrainOS", "Cryptex1,MobileAssetBrainVolume",
-    "Cryptex1,MobileAssetBrainTrustCache",
-    "USBPortController1,BoardID", "USBPortController1,ChipID",
-    "USBPortController1,SecurityDomain",
 )
 
 
@@ -451,8 +444,11 @@ def _request_body(
         "UniqueBuildID": unique_build_id,
     }
     if sep_nonce is not None:
-        request["ApSepNonce"] = sep_nonce
-    for key in IDENTITY_KEYS:
+        # The wire key is SepNonce; ApSepNonce is only the parameter-side name
+        # idevicerestore sets (idevicerestore.c:2430), which libtatsu reads as a
+        # fallback and rewrites (src/tss.c:375).
+        request["SepNonce"] = sep_nonce
+    for key in WIRE_IDENTITY_KEYS:
         if key in identity:
             request[key] = identity[key]
     # libtatsu: a NeRDEpoch implies an empty PermitNeRDPivot (src/tss.c:311-313),

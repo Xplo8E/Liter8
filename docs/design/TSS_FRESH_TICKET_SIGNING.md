@@ -101,13 +101,14 @@ manifest component:
 ```
 {
   "@HostPlatformInfo": "mac",
-  "@VersionInfo": "<client version string>",
+  "@VersionInfo": "libauthinstall-1104.0.9",   # src/tss.c:47,52,130 @ 5d31f58
   "@UUID": "<random 36-char GUID>",
   "@ApImg4Ticket": true,
 
   "ApECID": <uint>,            # device ECID
   "ApNonce": <data>,           # from NONC
-  "ApSepNonce": <data>,        # from SNON, optional
+  "SepNonce": <data>,          # from SNON, optional; wire key is SepNonce
+                               # (src/tss.c:375), ApSepNonce is the parameter name
   "ApSecurityMode": true,
   "ApProductionMode": true,
   # NOT sent: ApSupportsImg4 is a client-side parameter, never a wire key
@@ -119,6 +120,18 @@ manifest component:
   "Ap,ProductMarketingVersion": <string>, "Ap,ProductType": <string>,
   "Ap,SDKPlatform": <string>, "Ap,Target": <string>, "Ap,TargetType": <string>,
   "Ap,Timestamp": <string>,
+
+  # Conditional, written from the parameter side (src/tss.c:376-393):
+  "NeRDEpoch": <uint>, "PearlCertificationRootPub": <data>,
+  "AllowNeRDBoot": <bool>,     # all three only when the identity has them
+  "PermitNeRDPivot": <empty data>,  # only when NeRDEpoch is set (src/tss.c:379)
+  "UID_MODE": <bool>,          # from UID_MODE, else false when
+  "Ap,SikaFuse": <uint>,       # Info.RequiresUIDMode is true (src/tss.c:381-393)
+
+  # NOT sent: BMU,*, Bb*, SE,ChipID, Savage,*, Yonkers,*, Rap,*, Baobab,*,
+  # eUICC,ChipID, Timer,*, Cryptex1,*, USBPortController1,*. Those are
+  # parameters only (src/tss.c:190-337) for baseband, vinyl, cryptex and
+  # local-policy builders this path never calls.
 
   # <- one entry per BuildManifest component, added here
   "iBEC":             {"Digest": <data>, "EPRO": true, "ESEC": true, ...},
@@ -151,7 +164,7 @@ Sources:
 | Key | Source |
 | --- | --- |
 | `ApNonce` | `NONC` from `irecovery -q`. Required — `tss_request_add_ap_img4_tags` errors without it (`src/tss.c:351-354`). |
-| `ApSepNonce` | `SNON` from `irecovery -q`. Optional, see section 5. |
+| `SepNonce` | `SNON` from `irecovery -q` (parameter name `ApSepNonce`). Optional, see section 5. |
 | `ApECID` | The device ECID. idevicerestore: `plist_dict_set_item(parameters, "ApECID", plist_new_uint(client->ecid))` (`src/idevicerestore.c:2421`). |
 
 **Constants** (identical for every request):
@@ -163,7 +176,7 @@ Sources:
 | `ApSecurityMode` | `true` (`image4supported`) | `src/idevicerestore.c:2436` |
 | `ApSupportsImg4` | **parameter only, never sent** — read by libtatsu as the IMG4 include-switch (`src/tss.c:484`, `:766`); `src/idevicerestore.c:2437` sets it on its parameter dict; `tss_request_add_common_tags`/`tss_request_add_ap_img4_tags` never copy it into the request | `src/tss.c:435-449`, `:336-397` |
 | `@HostPlatformInfo` | `"mac"` on macOS | `src/tss.c:120-126` |
-| `@VersionInfo` | libtatsu's `TSS_CLIENT_VERSION_STRING` | `src/tss.c:130` |
+| `@VersionInfo` | `"libauthinstall-1104.0.9"` — `TSS_CLIENT_VERSION_STRING`; `AUTH_VERSION` is a hardcoded `#define`, not the `configure.ac` release | `src/tss.c:47` (define), `:52` (concatenation), `:130` (written) |
 | `@UUID` | fresh random GUID per request | `src/tss.c:99-116`, `:132-136` |
 
 **From the selected BuildManifest build identity** — these keys are siblings of
@@ -264,6 +277,60 @@ show Python reading `BuildManifest.plist`, so the dependency is established.
 A request builder that has to *guess* the identity is the failure mode to avoid;
 if the by-output match proves ambiguous, the fix belongs in the context
 (carrying the identity), not in a heuristic here.
+
+### 3.6 Why the request was refused (d331, 22H390)
+
+On the d331 device Apple answered the hand-built `fw boot-rd` request with
+`STATUS=8 MESSAGE=An internal error occurred.`, while `fw restore-cfw` through
+the same loopback proxy succeeded. The hand-built body differed from what the
+reference client puts on the wire in three ways. Sources are libtatsu
+`src/tss.c` at `5d31f587710e30a1de07f47e6b5e47badef6b450`, called by
+`vendor/idevicerestore/src/idevicerestore.c::get_tss_response` (`:2349-2538`).
+
+1. **`@VersionInfo` was stale.** It read `libauthinstall-1.1.1`. libtatsu's
+   `TSS_CLIENT_VERSION_STRING` is `"libauthinstall-"` concatenated with
+   `AUTH_VERSION`, which is the hardcoded `#define "1104.0.9"` at `src/tss.c:47`
+   (`:52` for the concatenation, `:130` where it is written), so the value the
+   working path sends is `libauthinstall-1104.0.9`.
+2. **The SEP nonce used the wrong wire key.** The request carried
+   `ApSepNonce`. `tss_request_add_ap_img4_tags` copies `SepNonce`, and reads
+   `ApSepNonce` only as a fallback parameter, writing it under the destination
+   key `SepNonce` (`src/tss.c:375`). `ApSepNonce` at
+   `src/idevicerestore.c:2430` is the parameter-side name.
+3. **Parameters-only identity keys were sent.** The builder copied 63 identity
+   keys. `tss_parameters_add_from_manifest` (`src/tss.c:190-337`) copies all of
+   them into the *parameter* dict, but `get_tss_response` only ever calls
+   `tss_request_add_common_tags` (`:2455`), `tss_request_add_ap_tags` (`:2463`)
+   and `tss_request_add_ap_img4_tags` (`:2472`). Only these 13 of those keys are
+   copied into the request: `Ap,OSEnvironment`, `Ap,OSLongVersion`,
+   `Ap,OSReleaseType`, `Ap,ProductMarketingVersion`, `Ap,ProductType`,
+   `Ap,SDKPlatform`, `Ap,Target`, `Ap,TargetType`, `Ap,Timestamp`
+   (`src/tss.c:343-351`), `ApSecurityDomain` (`src/tss.c:441`), and
+   `NeRDEpoch`, `PearlCertificationRootPub`, `AllowNeRDBoot` (`src/tss.c:376-378`).
+   The baseband, vinyl, cryptex and local-policy keys belong to builders
+   `get_tss_response` never calls. One of them had a visible side effect:
+   `scripts/tss_proxy.py:53-61` returns the body unchanged when it already
+   contains `eUICC,ChipID`, so the leaked `eUICC,ChipID` suppressed the
+   status-168 eUICC retry the reference path receives.
+
+Two things that were **already** correct must not be "fixed":
+
+- `get_preboard_manifest` (`src/idevicerestore.c:2288-2346`) sets `0/0` plus
+  `@APTicket=1` and `ApSecurityDomain=1` (`:2301-2307`), but it ends in
+  `img4_create_local_manifest` (`:2338`) and never calls `tss_request_send`. It
+  is a local-manifest builder, not the restore-ticket reference.
+- The restore ticket carries `ApProductionMode = ApSecurityMode = 1`
+  (`src/idevicerestore.c:2436`, `:2438`).
+
+`Tests/python-workflow-tests.py::FreshTicketTests::test_request_key_set_matches_the_reference_client`
+now pins the allow-list against a literal copy of the 13 ap_img4/common wire
+keys, and `test_posted_body_does_not_suppress_the_proxy_euicc_retry` pins the
+eUICC consequence.
+
+**UNVERIFIED on hardware.** These three drifts are real against the pinned
+source, but nothing in this repo shows Apple's answer to the corrected body. The
+fix needs one `fw boot-rd` cycle on the d331 device to confirm `STATUS=0`, and
+no compatibility claim can rest on the unit tests alone.
 
 ---
 
