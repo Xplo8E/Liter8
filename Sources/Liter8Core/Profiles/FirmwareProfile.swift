@@ -141,6 +141,15 @@ public enum KernelResolverProfileRegistry {
                     signature: "t8020-loaded-trust-cache-xnu11417-v1",
                     payload: "loaded-trust-cache-true-v1"
                 ),
+                // T8020 (no TXM) rejects task_for_pid-allow and
+                // com.apple.system-task-ports.control in PMAP_CS unless PPL
+                // developer mode is enabled. Without this, pfwatch,
+                // pfruntimeprobe (PosterBoard wallpaper repair) and
+                // ellekit/loader are killed with SIGKILL on exec.
+                KernelPPLRestrictedEntitlementsResolver.name: ResolverVariantProfile(
+                    signature: "t8020-pmap-cs-devmode-xnu11417-v1",
+                    payload: "allow-restricted-entitlements-v1"
+                ),
                 // Twenty-five methods, not twenty-six: `updateAnalytics` was
                 // added to AppleSEPCredentialManager after 18.7.12 and is
                 // recorded absent, which the resolver re-proves against the

@@ -84,6 +84,7 @@ public struct KernelBootJITResolver: Sendable {
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         try KernelBootCompatibilityResolver().resolve(in: image)
             + KernelCodeSigningResolver.requiredRecords(in: image)
+            + KernelPPLRestrictedEntitlementsResolver.requiredRecords(in: image)
             + KernelExceptionPortResolver().resolve(in: image)
     }
 }

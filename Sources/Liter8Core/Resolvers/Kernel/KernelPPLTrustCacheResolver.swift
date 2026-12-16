@@ -219,3 +219,235 @@ public struct KernelPPLTrustCacheResolver: Sendable {
         }
     }
 }
+
+/// T8020 (A12, PPL-only, no TXM) enforces restricted task-port entitlements
+/// (`task_for_pid-allow`, `com.apple.system-task-ports.control`) in `PMAP_CS`
+/// unless `pmap_cs_developer_mode_state` is set. On A13+ this check lives in
+/// TXM (`txm.constraints.restricted-entitlements`).
+///
+/// NOPing the `tbz w8, #0, <check_entitlements>` branch falls through directly
+/// to `mov w0, #1` (allow) for binaries that already passed the trust-level
+/// gate (`w1 > 7`), preserving the stack canary, frame, and `retab`.
+public struct KernelPPLRestrictedEntitlementsResolver: Sendable {
+    public static let name = "kernel-ppl-restricted-entitlements"
+    public init() {}
+
+    private static let supportedSignature = "t8020-pmap-cs-devmode-xnu11417-v1"
+    private static let supportedPayload = "allow-restricted-entitlements-v1"
+
+    static func requiredRecords(in image: BinaryImage) throws -> [PatchRecord] {
+        guard KernelResolverProfileRegistry.detect(in: image)?.variants(for: name) != nil else {
+            return []
+        }
+        return try Self().resolve(in: image)
+    }
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        let profile = KernelResolverProfileRegistry.detect(in: image)
+        guard let profile, let variant = profile.variants(for: Self.name) else {
+            throw PatchfinderError.unsupportedFirmwareProfile(
+                resolver: Self.name,
+                profile: profile?.id ?? "unidentified",
+                variant: "unregistered"
+            )
+        }
+        guard variant.support == .supported,
+              variant.signature == Self.supportedSignature,
+              variant.payload == Self.supportedPayload else {
+            throw PatchfinderError.unsupportedFirmwareProfile(
+                resolver: Self.name,
+                profile: profile.id,
+                variant: variant.signature
+            )
+        }
+
+        let layout = try MachOLayout(image: image)
+        // Guard sequence inside PMAP_CS restricted-entitlements check (xnu-11417):
+        //   +0   0x71001c3f                    cmp    w1, #7
+        //   +4   0x54000088                    b.hi   +0x10
+        //   +8   0x37000068                    tbnz   w8, #0, +0xc
+        //   +12  0x52800000                    mov    w0, #0
+        //   +16  0x14xxxxxx (mask 0xfc000000)  b      <epilogue>
+        //   +20  0x90xxxxxx (mask 0x9f00001f)  adrp   x8, <pmap_cs_developer_mode_state>
+        //   +24  0x91xxxxxx (mask 0xffc003ff)  add    x8, x8, #imm
+        //   +28  0x38bfc108                    ldaprb w8, [x8]
+        //   +32  0x36xxxxxx (mask 0xff00001f)  tbz    w8, #0, <ce_checks>  <-- patch to NOP
+        //   +36  0x52800020                    mov    w0, #1
+        var matches: [UInt64] = []
+        for range in layout.executableFileRanges {
+            var offset = (range.lowerBound + 3) & ~UInt64(3)
+            while offset + 40 <= range.upperBound {
+                if try image.readUInt32(at: offset) == 0x7100_1c3f,
+                   try image.readUInt32(at: offset + 4) == 0x5400_0088,
+                   try image.readUInt32(at: offset + 8) == 0x3700_0068,
+                   try image.readUInt32(at: offset + 12) == 0x5280_0000,
+                   try image.readUInt32(at: offset + 16) & 0xfc00_0000 == 0x1400_0000,
+                   try image.readUInt32(at: offset + 20) & 0x9f00_001f == 0x9000_0008,
+                   try image.readUInt32(at: offset + 24) & 0xffc0_03ff == 0x9100_0108,
+                   try image.readUInt32(at: offset + 28) == 0x38bf_c108,
+                   try image.readUInt32(at: offset + 32) & 0xff00_001f == 0x3600_0008,
+                   try image.readUInt32(at: offset + 36) == 0x5280_0020 {
+                    let tbzOffset = offset + 32
+                    if try corroboratesRestrictedEntitlements(
+                        at: tbzOffset,
+                        in: image,
+                        layout: layout,
+                        range: range
+                    ) {
+                        matches.append(tbzOffset)
+                    }
+                }
+                offset += 4
+            }
+        }
+        guard matches.count == 1, let patchOffset = matches.first else {
+            if matches.isEmpty {
+                throw PatchfinderError.noCandidate("PMAP_CS restricted-entitlements devmode branch")
+            }
+            throw PatchfinderError.ambiguousCandidate(
+                "PMAP_CS restricted-entitlements devmode branch",
+                offsets: matches
+            )
+        }
+
+        let tfpHardenedOffset = try findTaskForPidHardenedGate(in: image, layout: layout)
+
+        return [
+            PatchRecord(
+                id: "kernel.ppl.restricted-entitlements",
+                component: "kernelcache",
+                offset: patchOffset,
+                original: try image.readUInt32(at: patchOffset),
+                replacement: ARM64.nop,
+                summary: "Bypass T8020 PPL restricted task-port entitlement rejection",
+                evidence: [
+                    "unique PMAP_CS developer-mode ldaprb/tbz guard before mov w0, #1",
+                    "forward body references com.apple.system-task-ports.control and task_for_pid-allow",
+                    "NOP falls through to allow (mov w0, #1) while keeping stack canary and retab intact",
+                ]
+            ),
+            PatchRecord(
+                id: "kernel.ppl.task-for-pid-hardened",
+                component: "kernelcache",
+                offset: tfpHardenedOffset,
+                original: try image.readUInt32(at: tfpHardenedOffset),
+                replacement: ARM64.nop,
+                summary: "Unrestrict task_for_pid control-port conversion on T8020 without TXM",
+                evidence: [
+                    "unique task_conversion_eval_internal hardened-control-port cbz immediately after TXM flag check",
+                    "NOP falls through to mov w8, #0, matching TXM unrestrict task_for_pid while keeping kernel_task denied",
+                ]
+            ),
+        ]
+    }
+
+    private func findTaskForPidHardenedGate(
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> UInt64 {
+        // Inside task_conversion_eval_internal (xnu-11417):
+        //   +0   0xb4xxxxxx (mask 0xff00001f)  cbz  x8, +0xc       (TXM flag ptr == NULL)
+        //   +4   0x39400108                    ldrb w8, [x8]
+        //   +8   0x37xxxxxx (mask 0xff00001f)  tbnz w8, #0, +0x34  (TXM unrestrict task_for_pid)
+        //   +12  0xeb01001f                    cmp  x0, x1
+        //   +16  0x54xxxxxx (mask 0xff00001f)  b.eq +0x2c
+        //   +20  0x35xxxxxx (mask 0xff00001f)  cbnz w3, +0x28
+        //   +24  0xaa0003f3                    mov  x19, x0
+        //   +28  0xaa0103e0                    mov  x0, x1
+        //   +32  0xaa0103f4                    mov  x20, x1
+        //   +36  0xaa0203f5                    mov  x21, x2
+        //   +40  0x94xxxxxx (mask 0xfc000000)  bl   <task_control_port_allowed>
+        //   +44  0xaa1403e1                    mov  x1, x20
+        //   +48  0xaa0003e8                    mov  x8, x0
+        //   +52  0xaa1303e0                    mov  x0, x19
+        //   +56  0x34xxxxxx (mask 0xff00001f)  cbz  w8, <deny>     <-- patch to NOP
+        //   +60  0x52800008                    mov  w8, #0
+        //   +64  0xeb01001f                    cmp  x0, x1
+        var matches: [UInt64] = []
+        for range in layout.executableFileRanges {
+            var offset = (range.lowerBound + 3) & ~UInt64(3)
+            while offset + 68 <= range.upperBound {
+                if try image.readUInt32(at: offset) & 0xff00_001f == 0xb400_0008,
+                   try image.readUInt32(at: offset + 4) == 0x3940_0108,
+                   try image.readUInt32(at: offset + 8) & 0xff00_001f == 0x3700_0008,
+                   try image.readUInt32(at: offset + 12) == 0xeb01_001f,
+                   try image.readUInt32(at: offset + 16) & 0xff00_001f == 0x5400_0000,
+                   try image.readUInt32(at: offset + 20) & 0xff00_001f == 0x3500_0003,
+                   try image.readUInt32(at: offset + 24) == 0xaa00_03f3,
+                   try image.readUInt32(at: offset + 28) == 0xaa01_03e0,
+                   try image.readUInt32(at: offset + 32) == 0xaa01_03f4,
+                   try image.readUInt32(at: offset + 36) == 0xaa02_03f5,
+                   try image.readUInt32(at: offset + 40) & 0xfc00_0000 == 0x9400_0000,
+                   try image.readUInt32(at: offset + 44) == 0xaa14_03e1,
+                   try image.readUInt32(at: offset + 48) == 0xaa00_03e8,
+                   try image.readUInt32(at: offset + 52) == 0xaa13_03e0,
+                   try image.readUInt32(at: offset + 56) & 0xff00_001f == 0x3400_0008,
+                   try image.readUInt32(at: offset + 60) == 0x5280_0008,
+                   try image.readUInt32(at: offset + 64) == 0xeb01_001f {
+                    matches.append(offset + 56)
+                }
+                offset += 4
+            }
+        }
+        guard matches.count == 1, let match = matches.first else {
+            if matches.isEmpty {
+                throw PatchfinderError.noCandidate("task_conversion_eval_internal hardened control-port gate")
+            }
+            throw PatchfinderError.ambiguousCandidate(
+                "task_conversion_eval_internal hardened control-port gate",
+                offsets: matches
+            )
+        }
+        return match
+    }
+
+    private func corroboratesRestrictedEntitlements(
+        at tbzOffset: UInt64,
+        in image: BinaryImage,
+        layout: MachOLayout,
+        range: Range<UInt64>
+    ) throws -> Bool {
+        guard let tbzVA = layout.virtualAddress(forFileOffset: tbzOffset),
+              let targetVA = ARM64.testBranchTarget(
+                instruction: try image.readUInt32(at: tbzOffset),
+                at: tbzVA
+              ),
+              targetVA > tbzVA + 4,
+              let targetOffset = layout.fileOffset(forVirtualAddress: targetVA),
+              targetOffset < range.upperBound else {
+            return false
+        }
+        let sysTaskPorts = Data("com.apple.system-task-ports.control\0".utf8)
+        let taskForPid = Data("task_for_pid-allow\0".utf8)
+        let scanEnd = min(range.upperBound, targetOffset + 0x600)
+        var sawSysTaskPorts = false
+        var sawTaskForPid = false
+        var cursor = targetOffset
+        while cursor + 8 <= scanEnd {
+            let adrp = try image.readUInt32(at: cursor)
+            let add = try image.readUInt32(at: cursor + 4)
+            if (adrp & 0x9f00_0000) == 0x9000_0000,
+               (add & 0xffc0_0000) == 0x9100_0000,
+               (adrp & 0x1f) == ((add >> 5) & 0x1f),
+               let pc = layout.virtualAddress(forFileOffset: cursor) {
+                let destVA = ARM64.adrpTarget(instruction: adrp, at: pc) &+ ARM64.addImmediate(instruction: add)
+                if let strOffset = layout.fileOffset(forVirtualAddress: destVA) {
+                    if !sawSysTaskPorts,
+                       let sample = try? image.bytes(at: strOffset, count: sysTaskPorts.count),
+                       sample == sysTaskPorts {
+                        sawSysTaskPorts = true
+                    } else if !sawTaskForPid,
+                              let sample = try? image.bytes(at: strOffset, count: taskForPid.count),
+                              sample == taskForPid {
+                        sawTaskForPid = true
+                    }
+                }
+            }
+            if sawSysTaskPorts && sawTaskForPid {
+                return true
+            }
+            cursor += 4
+        }
+        return false
+    }
+}

@@ -648,7 +648,11 @@ final class FirmwareProfileTests: XCTestCase {
         // refused rather than guessed from a neighbouring build.
         XCTAssertEqual(
             Set(profile.resolverVariants.keys),
-            [KernelCredentialManagerResolver.name, KernelPPLTrustCacheResolver.name]
+            [
+                KernelCredentialManagerResolver.name,
+                KernelPPLTrustCacheResolver.name,
+                KernelPPLRestrictedEntitlementsResolver.name,
+            ]
         )
         let acm = try XCTUnwrap(profile.variants(for: KernelCredentialManagerResolver.name))
         XCTAssertEqual(acm.signature, "ios18_7_12-22H390-acm-v1")
@@ -659,6 +663,13 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(pplTrustCache.signature, "t8020-loaded-trust-cache-xnu11417-v1")
         XCTAssertEqual(pplTrustCache.payload, "loaded-trust-cache-true-v1")
         XCTAssertEqual(pplTrustCache.support, .supported)
+
+        let pplRestricted = try XCTUnwrap(
+            profile.variants(for: KernelPPLRestrictedEntitlementsResolver.name)
+        )
+        XCTAssertEqual(pplRestricted.signature, "t8020-pmap-cs-devmode-xnu11417-v1")
+        XCTAssertEqual(pplRestricted.payload, "allow-restricted-entitlements-v1")
+        XCTAssertEqual(pplRestricted.support, .supported)
 
         // Selected by the fingerprint alone, surrounded by unrelated bytes as
         // in a real kernelcache.

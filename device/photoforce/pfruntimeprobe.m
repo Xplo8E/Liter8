@@ -33,8 +33,9 @@ typedef NSDictionary *(*PFValuesFn)(void);
 //     adrp xN, once-page          adrp xN, object-page
 //     ldr  xN, [xN, #once]       ldr  x0, [xN, #object]
 //
-// The globals are adjacent (`object == once + 8`). Requiring that relationship
-// and a unique pair keeps this fail-closed if Apple changes the implementation.
+// The globals are adjacent (`object == once + 8` on iOS 27, or `object == once - 8`
+// on iOS 18). Requiring adjacency and a unique pair keeps this fail-closed if Apple
+// changes the implementation.
 static BOOL decode_adrp(uint32_t instruction, uintptr_t pc,
                         unsigned *destination, uintptr_t *page) {
     if ((instruction & 0x9F000000U) != 0x90000000U) return NO;
@@ -94,11 +95,16 @@ static BOOL resolve_poster_globals(PFValuesFn function, uintptr_t *once,
     size_t matches = 0;
     for (size_t left = 0; left < once_count; left++) {
         for (size_t right = 0; right < object_count; right++) {
-            if (object_candidates[right] != once_candidates[left] + sizeof(uint64_t)) {
+            uintptr_t once_addr = once_candidates[left];
+            uintptr_t obj_addr = object_candidates[right];
+            BOOL adjacent = (obj_addr == once_addr + sizeof(uint64_t)) ||
+                            (once_addr >= sizeof(uint64_t) &&
+                             obj_addr == once_addr - sizeof(uint64_t));
+            if (!adjacent) {
                 continue;
             }
-            *once = once_candidates[left];
-            *object = object_candidates[right];
+            *once = once_addr;
+            *object = obj_addr;
             matches++;
         }
     }
