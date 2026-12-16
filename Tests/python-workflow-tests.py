@@ -117,11 +117,13 @@ class FakeSigner:
     """Stand-in for scripts/fresh_ticket.py at the device_boot boundary."""
 
     def __init__(self, ap_nonce: str = "ab" * 32, sep_nonce: str | None = "cd" * 16,
-                 nonces: list[str] | None = None, ticket_error: Exception | None = None):
+                 nonces: list[str] | None = None, ticket_error: Exception | None = None,
+                 ticket_error_after: int = 0):
         self.ap_nonce = ap_nonce
         self.sep_nonce = sep_nonce
         self.nonces = list(nonces or [])
         self.ticket_error = ticket_error
+        self.ticket_error_after = ticket_error_after
         self.reads = 0
         self.events: list[tuple] = []
         self.ticket_requests: list[tuple] = []
@@ -144,7 +146,8 @@ class FakeSigner:
         return contextmanager(lambda: (yield "http://127.0.0.1:1"))()
 
     def request_ticket(self, _context, *, ap_nonce, sep_nonce, proxy_url, build_identity):
-        if self.ticket_error is not None:
+        self.events.append(("mint", ap_nonce))
+        if self.ticket_error is not None and len(self.ticket_requests) >= self.ticket_error_after:
             raise self.ticket_error
         self.ticket_requests.append((ap_nonce, sep_nonce, proxy_url))
         return b"ticket"
@@ -2038,11 +2041,14 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(all(
             events[position][1][-1] == signer.ap_nonce for position in assert_nonce
         ))
-        # The loopback proxy lives only for that signing window.
+        # The loopback proxy lives only for that signing window, and a stable
+        # nonce means one mint for the whole set.
         self.assertFalse(signer.euicc_retry)
         self.assertEqual(signer.ticket_requests, [
             (signer.ap_nonce, signer.sep_nonce, "http://127.0.0.1:1"),
         ])
+        self.assertEqual([event for event in events if event[0] == "mint"],
+                         [("mint", signer.ap_nonce)])
 
         # The literal comes from the context, and it is the last command before
         # bootx, as recovery.c:512-519 sends it.
@@ -2085,41 +2091,148 @@ class ContextTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "source firmware changed"):
             validate_boot_set(fixture_context, "restore")
 
-    def test_restore_boot_refuses_a_new_nonce_and_never_uploads_firmware(self):
+    def test_restore_boot_remints_when_ibec_presents_a_new_nonce(self):
+        """An unmodified iBEC may regenerate the nonce; the unsent set is re-signed."""
+        boot_nonce, later_nonce = "ab" * 32, "cd" * 32
         fixture_context = self.make_boot_set("restore")
-        signer = FakeSigner(nonces=["ab" * 32, "cd" * 32])
-        uploads = self.run_restore_expecting_failure(fixture_context, signer, "different nonce")
+        # read 1 (sign), read 2 (changed after iBEC), read 3 (re-mint),
+        # read 4 (before bootx).
+        signer = FakeSigner(nonces=[boot_nonce, later_nonce, later_nonce, later_nonce])
+        events: list[tuple] = []
+
+        def fake_run(command, **_):
+            events.append(("run", [str(part) for part in command]))
+
+        def fake_direct(command, **_):
+            events.append(("direct", [str(part) for part in command]))
+            return type("Result", (), {"returncode": 0})()
+
+        def fake_create(_context, im4p, _ticket, output, *, fourcc=None):
+            events.append(("create", Path(output).name))
+            Path(output).write_bytes(b"signed")
+
+        signer.events = events
+        with (
+            patch("device_boot.Context.load", return_value=fixture_context),
+            patch("device_boot.require_executable", side_effect=["/custom/irecovery", "/tools/usbliter8ctl"]),
+            patch("device_boot.run", side_effect=fake_run),
+            patch("device_boot.create_img4", side_effect=fake_create),
+            patch("device_boot.subprocess.run", side_effect=fake_direct),
+            patch("device_boot._signing_module", return_value=signer),
+            patch("device_boot.time.sleep"),
+            patch.dict(os.environ, {"LITER8_FW_ACTION": "boot-rd", "LITER8_IRECOVERY": "/custom/irecovery"}),
+            redirect_stdout(io.StringIO()),
+        ):
+            boot_device()
+
+        # Two mints, one per nonce, with the iBEC upload between them.
+        self.assertEqual([event for event in events if event[0] == "mint"],
+                         [("mint", boot_nonce), ("mint", later_nonce)])
+        ibec_uploads = [
+            position for position, event in enumerate(events)
+            if event[0] == "run" and event[1][:2] == ["/custom/irecovery", "-f"]
+            and event[1][2].endswith("iBEC.img4")
+        ]
+        self.assertEqual(len(ibec_uploads), 1)
+        self.assertLess(events.index(("mint", boot_nonce)), ibec_uploads[0])
+        self.assertLess(ibec_uploads[0], events.index(("mint", later_nonce)))
+
+        # iBEC was signed for the first nonce and never re-signed; every other
+        # member is asserted against the second one.
+        creates = [event for event in events if event[0] == "create"]
+        ibec_names = [name for name in ("iBEC.img4",) if name in {event[1] for event in creates}]
+        self.assertEqual(ibec_names, ["iBEC.img4"])
+        assert_nonce = [
+            event for event in events
+            if event[0] == "direct" and "assert-nonce" in event[1]
+        ]
+        nonce_by_file: dict[str, list[str]] = {}
+        for event in assert_nonce:
+            nonce_by_file.setdefault(Path(event[1][3]).name, []).append(event[1][-1])
+        self.assertEqual(nonce_by_file["iBEC.img4"], [boot_nonce])
+        for name, seen in nonce_by_file.items():
+            if name != "iBEC.img4":
+                # Asserted once per mint: the re-signed container is the one
+                # that ends up on the device, so its last check is the new nonce.
+                self.assertEqual(seen, [boot_nonce, later_nonce], name)
+
+        # The rest of the sequence is unchanged and boots for the second nonce.
+        uploads = [
+            Path(event[1][2]).name for event in events
+            if event[0] == "run" and event[1][:2] == ["/custom/irecovery", "-f"]
+        ]
+        self.assertEqual(uploads[0], "iBEC.img4")
+        self.assertLess(uploads.index("RestoreRamdisk.img4"), uploads.index("DeviceTree.img4"))
+        self.assertLess(uploads.index("DeviceTree.img4"), uploads.index("SEP.img4"))
+        self.assertEqual(
+            [event[1] for event in events if event[0] == "run"][-1],
+            ["/custom/irecovery", "-c",
+             f"setenv boot-args {fixture_context.restore_boot_arguments}"],
+        )
+        self.assertEqual(events[-1], ("direct", ["/custom/irecovery", "-c", "bootx"]))
+
+    def test_restore_boot_refuses_a_remint_failure_and_sends_nothing_else(self):
+        fixture_context = self.make_boot_set("restore")
+        signer = FakeSigner(
+            nonces=["ab" * 32, "cd" * 32],
+            ticket_error=WorkflowError("TSS refused the second ticket"),
+            ticket_error_after=1,
+        )
+        uploads, _ = self.run_restore_expecting_failure(
+            fixture_context, signer, "TSS refused the second ticket"
+        )
+        self.assertEqual(len(signer.ticket_requests), 1)
+        # iBEC is the last thing that reached the device.
         self.assertEqual(
             [Path(command[2]).name for command in uploads
              if command[:2] == ["/custom/irecovery", "-f"]],
             ["iBEC.img4"],
         )
-        self.assertFalse(any(command[2:] == ["setenv boot-args " + fixture_context.restore_boot_arguments]
+
+    def test_restore_boot_refuses_another_nonce_change_before_bootx(self):
+        """Nothing can be re-signed once the kernel is on the device."""
+        fixture_context = self.make_boot_set("restore")
+        signer = FakeSigner(nonces=["ab" * 32, "ab" * 32, "cd" * 32])
+        uploads, directs = self.run_restore_expecting_failure(
+            fixture_context, signer, "different nonce before bootx"
+        )
+        self.assertEqual(len(signer.ticket_requests), 1)
+        uploaded = [
+            Path(command[2]).name for command in uploads
+            if command[:2] == ["/custom/irecovery", "-f"]
+        ]
+        self.assertIn("Kernelcache.img4", uploaded)
+        self.assertFalse(any(command[:3] == ["/custom/irecovery", "-c", "setenv boot-args"]
                              for command in uploads))
+        self.assertNotIn(["/custom/irecovery", "-c", "bootx"], directs)
+        # The signed staging set never outlives the boot.
+        self.assertEqual(list(Path(self.work).glob("fresh-signing-*")), [])
 
     def test_restore_boot_refuses_a_ticket_failure_before_any_upload(self):
         fixture_context = self.make_boot_set("restore")
         signer = FakeSigner(ticket_error=WorkflowError("TSS refused the request"))
-        uploads = self.run_restore_expecting_failure(fixture_context, signer, "TSS refused")
+        uploads, _ = self.run_restore_expecting_failure(fixture_context, signer, "TSS refused")
         # iBSS went in through the transport; nothing else reached the device.
         self.assertEqual([command for command in uploads if "irecovery" in command[0]], [])
 
     def test_restore_boot_refuses_a_container_signed_for_another_nonce(self):
         fixture_context = self.make_boot_set("restore")
-        uploads = self.run_restore_expecting_failure(
+        uploads, _ = self.run_restore_expecting_failure(
             fixture_context, FakeSigner(), "not signed for the device nonce",
             assert_nonce_fails=True,
         )
         self.assertEqual([command for command in uploads if "irecovery" in command[0]], [])
 
     def run_restore_expecting_failure(self, fixture_context, signer, message, *, assert_nonce_fails=False):
-        """Boot the fixture restore set and return the commands it did send."""
+        """Boot the fixture restore set and return what it did send."""
         uploads: list[list[str]] = []
+        directs: list[list[str]] = []
 
         def fake_run(command, **_):
             uploads.append([str(part) for part in command])
 
         def fake_direct(command, **_):
+            directs.append([str(part) for part in command])
             code = 1 if assert_nonce_fails and "assert-nonce" in command else 0
             return type("Result", (), {"returncode": code})()
 
@@ -2136,7 +2249,7 @@ class ContextTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(WorkflowError, message):
                     boot_device()
-        return uploads
+        return uploads, directs
 
     def test_restore_build_publishes_unsigned_members_and_needs_no_ticket(self):
         """get-rd must not read a ticket: the container is signed at boot time."""

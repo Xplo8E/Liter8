@@ -270,18 +270,47 @@ def _require_nonce(irecovery: str, nonce_hex: str, stage: str) -> None:
         )
 
 
-def sign_restore_set(context: Context, root: Path, irecovery: str, staging: Path) -> str:
-    """Sign every restore member for the device nonce, and return that nonce.
+def _sign_members(
+    context: Context, root: Path, staging: Path, document: dict,
+    ticket: Path, nonce_hex: str, *, skip: frozenset[str] = frozenset(),
+) -> None:
+    """Sign and nonce-assert every member that has not been sent yet."""
+    output_names = {
+        component: output_name for component, output_name, _ in
+        selected_passthrough(
+            context.components, "restore",
+            optional_firmware=context.optional_passthrough_firmware,
+        )
+    }
+    for name, relative in sorted(document["unsigned"].items()):
+        if name in skip:
+            continue
+        output = staging / f"{name}.img4"
+        create_img4(
+            context, root / relative, ticket, output,
+            fourcc=RESTORE_FOURCC[name],
+        )
+        _assert_nonce(context, output, nonce_hex)
+    for component, record in sorted(document["signedFromSource"].items()):
+        output_name = output_names.get(component)
+        if output_name is None:
+            raise WorkflowError(f"restore boot manifest signs an unselected member: {component}")
+        output = staging / output_name
+        create_img4(
+            context, _source_member_path(context, record["path"]), ticket,
+            output, fourcc=record["fourcc"],
+        )
+        _assert_nonce(context, output, nonce_hex)
 
-    The nonce is read here, in iBSS recovery, because iBEC itself has to carry a
-    ticket for the nonce the device verifies it against, and nothing can be read
-    from iBEC recovery until iBEC is running. `boot()` re-reads the nonce after
-    iBEC takes over, and again before `bootx`, and refuses to continue if it
-    changed: a build whose iBEC regenerates the nonce makes these containers
-    stale, and that is a stop, not a reason to send them anyway.
+
+def _mint_and_sign(
+    context: Context, root: Path, irecovery: str, staging: Path, *,
+    skip: frozenset[str] = frozenset(),
+) -> str:
+    """Mint a ticket for the nonce the device presents now, then sign.
 
     The proxy lives for exactly this window and is stopped by its own finally,
-    so no loopback listener outlives the signing step.
+    so no loopback listener outlives the mint.
     """
     signer = _signing_module()
     try:
@@ -291,17 +320,10 @@ def sign_restore_set(context: Context, root: Path, irecovery: str, staging: Path
     ap_nonce = signer.read_ap_nonce(irecovery)
     sep_nonce = signer.read_sep_nonce(irecovery)
     print(
-        "[*] signing for the device nonce in iBSS recovery "
+        "[*] signing for the device nonce the phone now presents "
         f"(SEP nonce {'present' if sep_nonce else 'absent'})",
         flush=True,
     )
-    output_names = {
-        component: output_name for component, output_name, _ in
-        selected_passthrough(
-            context.components, "restore",
-            optional_firmware=context.optional_passthrough_firmware,
-        )
-    }
     with signer.managed_tss_proxy(context, euicc_retry=False) as proxy_url:
         ticket = _write_ticket(context, signer.request_ticket(
             context,
@@ -312,27 +334,36 @@ def sign_restore_set(context: Context, root: Path, irecovery: str, staging: Path
         ))
         try:
             print("[*] signing the restore boot set", flush=True)
-            for name, relative in sorted(document["unsigned"].items()):
-                output = staging / f"{name}.img4"
-                create_img4(
-                    context, root / relative, ticket, output,
-                    fourcc=RESTORE_FOURCC[name],
-                )
-                _assert_nonce(context, output, ap_nonce)
-            for component, record in sorted(document["signedFromSource"].items()):
-                output_name = output_names.get(component)
-                if output_name is None:
-                    raise WorkflowError(f"restore boot manifest signs an unselected member: {component}")
-                output = staging / output_name
-                create_img4(
-                    context, _source_member_path(context, record["path"]), ticket,
-                    output, fourcc=record["fourcc"],
-                )
-                _assert_nonce(context, output, ap_nonce)
+            _sign_members(context, root, staging, document, ticket, ap_nonce, skip=skip)
         finally:
             # The ticket has served its purpose and stays nowhere on disk.
             ticket.unlink(missing_ok=True)
     return ap_nonce
+
+
+def sign_restore_set(context: Context, root: Path, irecovery: str, staging: Path) -> str:
+    """Sign every restore member for the device nonce, and return that nonce.
+
+    The nonce is read here, in iBSS recovery, because iBEC itself has to carry a
+    ticket for the nonce the device verifies it against, and nothing can be read
+    from iBEC recovery until iBEC is running. `boot()` re-reads the nonce after
+    iBEC takes over and, when it changed, calls `remint_restore_set`: two mints
+    per boot, one for iBEC and one for everything behind it, is what an
+    unmodified iBEC needs. A read before `bootx` still refuses to boot a set
+    whose nonce has moved again, because nothing can be re-signed once the
+    kernel is on the device.
+    """
+    return _mint_and_sign(context, root, irecovery, staging)
+
+
+def remint_restore_set(context: Context, root: Path, irecovery: str, staging: Path) -> str:
+    """Re-sign the unsent members for the nonce iBEC now presents.
+
+    iBEC is already on the device, so it is neither re-signed nor re-uploaded.
+    """
+    return _mint_and_sign(
+        context, root, irecovery, staging, skip=frozenset({"iBEC"})
+    )
 
 
 def send(irecovery: str, root: Path, name: str, command: str) -> None:
@@ -396,12 +427,17 @@ def boot() -> None:
         send(irecovery, upload_root, "iBEC.img4", "go")
         time.sleep(2)
 
-        if staging is not None:
-            # d331 runs Apple's unmodified iBEC, so the nonce is only settled
-            # once iBEC has taken over. Nothing beyond iBEC has been sent, so
-            # stopping here leaves the device in recovery with nothing stale on
-            # it.
-            _require_nonce(irecovery, ap_nonce, "after iBEC took over")
+        # d331 runs Apple's unmodified iBEC, so the nonce is only settled once
+        # iBEC has taken over: idevicerestore re-requests TSS in the same
+        # situation for IMG3. Nothing beyond iBEC has been sent, so the unsent
+        # members can be re-signed for the new nonce.
+        if staging is not None and _signing_module().read_ap_nonce(irecovery) != ap_nonce:
+            print(
+                "[*] iBEC presents a new nonce; re-minting the ticket for "
+                "the remaining components",
+                flush=True,
+            )
+            ap_nonce = remint_restore_set(context, root, irecovery, staging)
 
         print("[*] stage 3: display and firmware", flush=True)
         run([irecovery, "-c", "bgcolor 0 191 255"])
@@ -427,7 +463,8 @@ def boot() -> None:
         print("[*] stage 6: bootx", flush=True)
         if staging is not None:
             # A re-enumerated device presenting a new nonce invalidates every
-            # container already sent, so booting from them would be pointless.
+            # container already sent, and nothing can be re-signed once the
+            # kernel is on the device, so this one stays a hard refusal.
             _require_nonce(irecovery, ap_nonce, "before bootx")
             # idevicerestore also sends a zero-length 0x21,1 USB class request
             # first (recovery.c:510); the irecovery CLI has no equivalent, and
