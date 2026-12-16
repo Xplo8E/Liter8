@@ -167,9 +167,10 @@ encoder, fails even though no patch ID moved.
   `vm-map-protect`, `current_thread_ro` for `sandbox`) have no fixture: they
   fail before producing records. They are off the `boot-jit` path. A skip in
   `survey` is a composition decision, not evidence about the binary.
-  Concretely, `boot-jit` on this build is `boot-public` plus two records,
-  `kernel.exception-port.behavior-enforcement` and
-  `kernel.amfi.launch-constraints.landing` (131 vs 129). It does **not**
+  Concretely, `boot-jit` on this build is `boot-public` plus exactly one
+  record, `kernel.exception-port.behavior-enforcement` (131 vs 130);
+  `kernel.amfi.launch-constraints.landing` also reaches this plan, through
+  `kernel/restore`, which `boot-public` already composes. It does **not**
   carry a code-signing relaxation: no 11417 variant registers
   `kernel-codesign-invalid`, so there is no `ppl-allow-invalid`,
   `vm-fault-cs-bypass` or `vm-map-protect` record. Runtime patching of a signed
