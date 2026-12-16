@@ -1,0 +1,20 @@
+{
+  "expectedOutputSHA256" : "17770f67d2cf7b023017466ac681c90a6d2abc521d07288cb5dd1b08cc76fc4d",
+  "expectedPatches" : [
+    {
+      "id" : "kernel.ppl.loaded-trust-cache-result",
+      "offset" : 23281648,
+      "originalBytes" : "e0179f1a",
+      "replacementBytes" : "20008052"
+    }
+  ],
+  "expectedSize" : 58114048,
+  "resolver" : "kernel-ppl-trust-cache",
+  "sha256" : "181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "kernelcache.release.iphone11",
+    "device" : "iPhone XS"
+  }
+}

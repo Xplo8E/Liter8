@@ -1,5 +1,5 @@
 {
-  "expectedOutputSHA256" : "513fa6dfcff2c5b1a088ba683d05b5a4222d8bc9f4425bd0e83a32b83cd1b5cb",
+  "expectedOutputSHA256" : "4044e2dce11e0618c1dd7b4af6c28ae45bea86ee3f164027d26645dba140ce40",
   "expectedPatches" : [
     {
       "id" : "kernel.identity.0",
@@ -125,6 +125,12 @@
       "id" : "kernel.amfi.dyld-policy.1",
       "offset" : 35208288,
       "originalBytes" : "9dddff97",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.ppl.loaded-trust-cache-result",
+      "offset" : 23281648,
+      "originalBytes" : "e0179f1a",
       "replacementBytes" : "20008052"
     },
     {

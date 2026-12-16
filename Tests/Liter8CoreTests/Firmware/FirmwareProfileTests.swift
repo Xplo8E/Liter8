@@ -642,15 +642,23 @@ final class FirmwareProfileTests: XCTestCase {
             profile.embeddedFingerprint,
             "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020"
         )
-        // The credential-manager family is recovered from this build's own kext
-        // metadata and is named here. tfp0 is not: its iOS 27 shape has not been
-        // recovered for XNU 11417, so it stays unnamed and refused rather than
-        // guessed from a neighbouring build.
-        XCTAssertEqual(Set(profile.resolverVariants.keys), [KernelCredentialManagerResolver.name])
+        // The credential-manager family and the PPL trust-cache variant are
+        // recovered for this build and named here. tfp0 is not: its iOS 27
+        // shape has not been recovered for XNU 11417, so it stays unnamed and
+        // refused rather than guessed from a neighbouring build.
+        XCTAssertEqual(
+            Set(profile.resolverVariants.keys),
+            [KernelCredentialManagerResolver.name, KernelPPLTrustCacheResolver.name]
+        )
         let acm = try XCTUnwrap(profile.variants(for: KernelCredentialManagerResolver.name))
         XCTAssertEqual(acm.signature, "ios18_7_12-22H390-acm-v1")
         XCTAssertEqual(acm.payload, "acm-return-success-v1")
         XCTAssertEqual(acm.support, .supported)
+
+        let pplTrustCache = try XCTUnwrap(profile.variants(for: KernelPPLTrustCacheResolver.name))
+        XCTAssertEqual(pplTrustCache.signature, "t8020-loaded-trust-cache-xnu11417-v1")
+        XCTAssertEqual(pplTrustCache.payload, "loaded-trust-cache-true-v1")
+        XCTAssertEqual(pplTrustCache.support, .supported)
 
         // Selected by the fingerprint alone, surrounded by unrelated bytes as
         // in a real kernelcache.

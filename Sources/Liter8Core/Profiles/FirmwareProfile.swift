@@ -117,8 +117,10 @@ public enum KernelResolverProfileRegistry {
             // its iOS 27 shape has not been recovered for XNU 11417, so it must
             // stay refused rather than be guessed from a neighbouring build.
             //
-            // Validation state: static resolution only. Nothing on this build
-            // has been restored, provisioned or booted.
+            // Validation state: static resolution plus partial SSHRD bring-up
+            // (live SSHRD boot reached launchd PID 1 before
+            // com.apple.restored_external failed with OS_REASON_EXEC). No
+            // completed restore, provisioning or normal boot has been recorded.
             id: "ios18_7_12-22H390-d331",
             productVersion: "18.7.12",
             builds: ["22H390"],
@@ -130,6 +132,15 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone11",
             embeddedFingerprint: "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020",
             resolverVariants: [
+                // Measured on 22H390: a live SSHRD boot reached launchd (PID 1)
+                // and failed com.apple.restored_external with OS_REASON_EXEC,
+                // matching the T8020 PPL loaded-trust-cache check. The helper
+                // and its unique direct `cbz w0` / `mov w8, #8` caller were
+                // measured on `kernelcache.release.iphone11`.
+                KernelPPLTrustCacheResolver.name: ResolverVariantProfile(
+                    signature: "t8020-loaded-trust-cache-xnu11417-v1",
+                    payload: "loaded-trust-cache-true-v1"
+                ),
                 // Twenty-five methods, not twenty-six: `updateAnalytics` was
                 // added to AppleSEPCredentialManager after 18.7.12 and is
                 // recorded absent, which the resolver re-proves against the
