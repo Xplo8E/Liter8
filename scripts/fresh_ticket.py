@@ -65,9 +65,7 @@ SKIPPED_COMPONENTS = frozenset({
 # Everything else tss_parameters_add_from_manifest copies (:190-334) lands in
 # the parameter dict only: baseband, vinyl, cryptex and local-policy builders
 # consume those, so those keys never belong on the wire. On the restore (-e)
-# path Liter8 uses, get_tss_response calls none of them; MODE_NORMAL adds
-# baseband and vinyl tags from the device preflight info instead
-# (src/idevicerestore.c:2488-2511), never from these manifest keys.
+# path Liter8 uses, get_tss_response calls none of them.
 # Source: libtatsu src/tss.c @ 5d31f58.
 WIRE_IDENTITY_KEYS = (
     "Ap,OSEnvironment", "Ap,OSLongVersion", "Ap,OSReleaseType",

@@ -198,8 +198,8 @@ identity's top level, `src/tss.c:190-334`):
   `eUICC,ChipID`, every `Timer,*`, every `Cryptex1,*`, every
   `USBPortController1,*`. `tss_parameters_add_from_manifest`
   (`src/tss.c:190-334`) copies them for baseband, vinyl, cryptex and
-  local-policy builders that `get_tss_response` never calls, so
-  `scripts/fresh_ticket.py` must not send them.
+  local-policy builders that `get_tss_response` does not call on the restore
+  (`-e`) path, so `scripts/fresh_ticket.py` must not send them.
 - From `Info`: only `RequiresUIDMode` (`src/tss.c:322-325`).
 
 `ApChipID`, `ApBoardID`, `ApSecurityDomain` and `UniqueBuildID` must come from
@@ -314,12 +314,9 @@ reference client puts on the wire in three ways. Sources are libtatsu
    `Ap,SDKPlatform`, `Ap,Target`, `Ap,TargetType`, `Ap,Timestamp`
    (`src/tss.c:343-351`), `ApSecurityDomain` (`src/tss.c:441`), and
    `NeRDEpoch`, `PearlCertificationRootPub`, `AllowNeRDBoot` (`src/tss.c:376-378`).
-   On the restore (`-e`) path Liter8 uses, `get_tss_response` calls none of the
-   baseband, vinyl, cryptex or local-policy builders, so those keys never belong
-   in the request. In `MODE_NORMAL` idevicerestore does add baseband and vinyl
-   tags, but from the device's own preflight info
-   (`vendor/idevicerestore/src/idevicerestore.c:2488-2511`), never from the
-   BuildManifest `tss_parameters_add_from_manifest` keys. The eUICC retry is
+   On the restore (`-e`) path Liter8 uses (`scripts/restore_cfw.py:117`),
+   `get_tss_response` calls none of the baseband, vinyl, cryptex or local-policy
+   builders, so those keys never reach the wire there. The eUICC retry is
    not a factor either way: the boot-rd proxy runs with `--no-euicc-retry` by
    design (`scripts/device_boot.py:352`, `scripts/fresh_ticket.py:191-193`,
    section 4.3).
