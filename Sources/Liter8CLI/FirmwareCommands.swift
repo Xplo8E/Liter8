@@ -413,7 +413,9 @@ struct Firmware: ParsableCommand {
             Needs network access to Apple's TSS server: the APTicket is minted \
             for the APNonce the device presents in iBEC recovery, exactly like \
             `fw restore-cfw`, so there is no ticket argument and no cached \
-            ticket is reused.
+            ticket is reused. `--serial` must match the flag `fw get-rd` built \
+            the set with, because the boot set is checked against the context's \
+            boot-argument literal before anything is sent.
             """
         )
 
@@ -425,9 +427,10 @@ struct Firmware: ParsableCommand {
 
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var serial: SerialConsoleOption
 
         func run() throws {
-            var environment: [String: String] = [:]
+            var environment = serial.environment
             if let irecovery { environment["LITER8_IRECOVERY"] = irecovery }
             try runPreparedFirmwareAction(
                 "boot-rd", common: common, prepared: prepared, environment: environment

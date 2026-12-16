@@ -92,6 +92,7 @@ expect_help "fw boot --help names --irecovery"       "--irecovery" fw boot --hel
 expect_help "fw get-rd --help names --serial"        "--serial" fw get-rd --help
 expect_help "fw get-rd --help names boot-rd"         "boot-rd" fw get-rd --help
 expect_help "fw boot-rd --help names TSS"            "TSS" fw boot-rd --help
+expect_help "fw boot-rd --help names --serial"       "--serial" fw boot-rd --help
 expect_help "fw provision --help names --rootfs"     "--rootfs" fw provision --help
 expect_help "fw prepare --help names --file"         "--file" fw prepare --help
 expect_help "fw setup-debugger --help names --check" "--check" fw setup-debugger --help
@@ -120,6 +121,9 @@ print -r -- ""; print -r -- "== help does NOT offer options that do not apply ==
 expect_fail "fw boot rejects --rootfs"           fw boot --rootfs /tmp
 expect_fail "fw get-rd rejects --ticket"        fw get-rd --ticket /tmp//apticket.im4m
 expect_fail "fw boot-rd rejects --ticket"      fw boot-rd --ticket /tmp//apticket.im4m
+# Accepted, not merely listed: an unknown option exits non-zero even with
+# --help, and boot-rd has to express the same literal get-rd built the set with.
+expect_ok "fw boot-rd accepts --serial"        fw boot-rd --serial --help
 expect_fail "fw boot rejects --check"            fw boot --check
 expect_fail "fw make-cfw rejects --check"        fw make-cfw --check
 expect_fail "fw boot rejects --idevicerestore"   fw boot --idevicerestore /bin/true
