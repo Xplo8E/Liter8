@@ -1,0 +1,593 @@
+"""Mint an ApImg4Ticket for the APNonce a device presents in recovery.
+
+`fw boot-rd` uploads no artifact signed by a stale ticket: it reads the nonce
+from the booted iBEC, asks Apple for a manifest bound to that nonce, and proves
+the reply carries the same nonce before anything is signed. Design and its
+citations: docs/design/TSS_FRESH_TICKET_SIGNING.md.
+
+TSS request and response bodies contain device signing material, so nothing in
+this module prints, logs or records them. The nonce is not printed either.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from apticket import publish_ticket, ticket_from_tss_response, validate_im4m
+from liter8_workflow import Context, WorkflowError, runnable_tool
+from tss_proxy import tss_status
+
+TSS_PATH = "/TSS/controller?action=2"
+
+# libtatsu's TSS_CLIENT_VERSION_STRING is "libauthinstall-" plus its release
+# (src/tss.c:52, configure.ac AC_INIT); Apple records it but does not act on it.
+TSS_CLIENT_VERSION = "libauthinstall-1.1.1"
+
+# libirecovery parses the `NONC`/`SNON` tags out of USB string descriptor index
+# 1 and prints them as contiguous lowercase hex (libirecovery.c:697,721).
+_HEX = re.compile(r"^[0-9a-f]+$")
+NONCE_MIN_BYTES = 16
+NONCE_MAX_BYTES = 64
+
+# libtatsu's DER walker must not recurse without a bound (matches the committed
+# Swift IMG4Signing.manifestNonce depth cap).
+DER_DEPTH_LIMIT = 12
+
+# libtatsu skips these component names whatever the identity says
+# (src/tss.c:727-751): they belong to baseband, recovery-OS or diag requests.
+SKIPPED_COMPONENTS = frozenset({
+    "BasebandFirmware", "SE,UpdatePayload", "BaseSystem", "Diags", "Ap,ExclaveOS",
+})
+
+# Scalar identity keys libtatsu copies through unchanged
+# (tss_parameters_add_from_manifest, src/tss.c:190-330). Missing optional keys
+# are skipped; the required ones are checked separately.
+IDENTITY_KEYS = (
+    "Ap,OSEnvironment", "Ap,OSLongVersion", "Ap,OSReleaseType",
+    "Ap,ProductMarketingVersion", "Ap,ProductType", "Ap,SDKPlatform",
+    "Ap,Target", "Ap,TargetType", "Ap,Timestamp", "ApSecurityDomain",
+    "BMU,BoardID", "BMU,ChipID", "BbChipID", "BbProvisioningManifestKeyHash",
+    "BbActivationManifestKeyHash", "BbCalibrationManifestKeyHash",
+    "BbFactoryActivationManifestKeyHash", "BbFDRSecurityKeyHash", "BbSkeyId",
+    "SE,ChipID", "Savage,ChipID", "Savage,PatchEpoch", "Yonkers,BoardID",
+    "Yonkers,ChipID", "Yonkers,PatchEpoch", "Rap,BoardID", "Rap,ChipID",
+    "Rap,SecurityDomain", "Baobab,BoardID", "Baobab,ChipID",
+    "Baobab,ManifestEpoch", "Baobab,SecurityDomain", "eUICC,ChipID",
+    "NeRDEpoch", "PearlCertificationRootPub", "AllowNeRDBoot",
+    "Timer,BoardID,1", "Timer,BoardID,2", "Timer,ChipID,1", "Timer,ChipID,2",
+    "Timer,SecurityDomain,1", "Timer,SecurityDomain,2",
+    "Cryptex1,ChipID", "Cryptex1,Type", "Cryptex1,SubType",
+    "Cryptex1,ProductClass", "Cryptex1,UseProductClass", "Cryptex1,NonceDomain",
+    "Cryptex1,Version", "Cryptex1,PreauthorizationVersion", "Cryptex1,FakeRoot",
+    "Cryptex1,SystemOS", "Cryptex1,SystemVolume", "Cryptex1,SystemTrustCache",
+    "Cryptex1,AppOS", "Cryptex1,AppVolume", "Cryptex1,AppTrustCache",
+    "Cryptex1,MobileAssetBrainOS", "Cryptex1,MobileAssetBrainVolume",
+    "Cryptex1,MobileAssetBrainTrustCache",
+    "USBPortController1,BoardID", "USBPortController1,ChipID",
+    "USBPortController1,SecurityDomain",
+)
+
+
+# --- device reads ----------------------------------------------------------
+
+
+def _query(irecovery: str) -> dict[str, str]:
+    """Read the recovery-mode descriptor tags without echoing any of them."""
+    try:
+        result = subprocess.run(
+            [irecovery, "-q"], capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise WorkflowError(f"could not query the device: {error}") from error
+    if result.returncode:
+        # `-q` also prints the serial number and ECID; never reproduce it.
+        raise WorkflowError(f"device query exited with status {result.returncode}")
+    fields: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        name, separator, value = line.partition(":")
+        if separator:
+            fields[name.strip()] = value.strip()
+    return fields
+
+
+def _nonce(fields: dict[str, str], tag: str, description: str) -> str | None:
+    """Validate one nonce tag; None when the device reports none."""
+    value = fields.get(tag)
+    if value is None or value in ("", "N/A"):
+        return None
+    lowered = value.lower()
+    if len(lowered) % 2 or not _HEX.match(lowered):
+        raise WorkflowError(f"device reported a malformed {description}")
+    length = len(lowered) // 2
+    if not NONCE_MIN_BYTES <= length <= NONCE_MAX_BYTES:
+        raise WorkflowError(
+            f"device reported an implausible {description} length: {length} bytes"
+        )
+    return lowered
+
+
+def _valid_nonce(value: str, description: str) -> str:
+    """Normalize a caller-supplied nonce, refusing anything unreportable."""
+    checked = _nonce({"value": value}, "value", description)
+    if checked is None:
+        raise WorkflowError(f"refusing to request a ticket for a malformed {description}")
+    return checked
+
+
+def read_ap_nonce(irecovery: str) -> str:
+    """Return the ApNonce the device presents, as lowercase contiguous hex."""
+    nonce = _nonce(_query(irecovery), "NONC", "APNonce")
+    if nonce is None:
+        raise WorkflowError("device reported no APNonce; the NONC tag was absent or N/A")
+    return nonce
+
+
+def read_sep_nonce(irecovery: str) -> str | None:
+    """Return the SepNonce, or None when this device or mode reports none."""
+    return _nonce(_query(irecovery), "SNON", "SepNonce")
+
+
+def read_ecid(irecovery: str) -> int:
+    """Return the device ECID a personalized ticket has to be bound to."""
+    value = _query(irecovery).get("ECID", "")
+    if not value.isdigit():
+        raise WorkflowError("device reported no usable ECID")
+    ecid = int(value)
+    if ecid <= 0:
+        raise WorkflowError("device reported no usable ECID")
+    return ecid
+
+
+# --- managed proxy ---------------------------------------------------------
+
+
+@contextmanager
+def managed_tss_proxy(context: Context, *, euicc_retry: bool = True) -> Iterator[str]:
+    """Run the bundled loopback proxy for exactly one signing operation.
+
+    `euicc_retry=False` is the boot-rd path: the proxy's reviewable eUICC
+    fields describe one specific device, so retrying a 168 there would sign
+    against another device's eUICC (TSS_FRESH_TICKET_SIGNING.md section 4.3).
+    """
+    proxy_script = context.resources / "scripts/tss_proxy.py"
+    if not proxy_script.is_file():
+        raise WorkflowError(f"bundled TSS proxy is missing: {proxy_script}")
+
+    with tempfile.TemporaryDirectory(prefix="tss-proxy-", dir=context.state) as directory:
+        ready_file = Path(directory) / "ready.json"
+        pid_file = context.state / "tss-proxy.pid"
+        command = [
+            sys.executable, "-u", proxy_script,
+            "--bind", "127.0.0.1", "--port", "0",
+            "--ready-file", ready_file,
+            "--ticket-directory", context.state,
+            "--profile-id", context.profile_id,
+        ]
+        if not euicc_retry:
+            command.append("--no-euicc-retry")
+        process = subprocess.Popen(command, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            ready = None
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise WorkflowError(
+                        f"managed TSS proxy exited with status {process.returncode} before readiness"
+                    )
+                if ready_file.is_file():
+                    try:
+                        ready = json.loads(ready_file.read_text())
+                    except (OSError, ValueError):
+                        ready = None
+                    if ready is not None:
+                        break
+                time.sleep(0.05)
+
+            if ready is None:
+                raise WorkflowError("managed TSS proxy did not become ready within 10 seconds")
+            if ready.get("pid") != process.pid:
+                raise WorkflowError("managed TSS proxy published an unexpected PID")
+            port = ready.get("port")
+            if not isinstance(port, int) or not 0 < port < 65536:
+                raise WorkflowError("managed TSS proxy published an invalid port")
+
+            # Keep a visible PID for diagnostics during signing. The owning
+            # parent removes it only after it has reaped this exact process.
+            pid_file.write_text(f"{process.pid}\n")
+            url = f"http://127.0.0.1:{port}"
+            print(f"[+] managed TSS proxy ready: pid {process.pid}, {url}", flush=True)
+            yield url
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            try:
+                if pid_file.read_text().strip() == str(process.pid):
+                    pid_file.unlink()
+            except FileNotFoundError:
+                pass
+            print(f"[+] managed TSS proxy stopped: pid {process.pid}", flush=True)
+
+
+# --- build identity --------------------------------------------------------
+
+
+def _integer(value: object) -> int | None:
+    """BuildManifest numbers appear as integers or as 0x/decimal strings."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return int(text[2:], 16) if text[:2].lower() == "0x" else int(text, 10)
+        except ValueError:
+            return None
+    return None
+
+
+def _component_paths(identity: dict) -> dict[str, str]:
+    manifest = identity.get("Manifest")
+    if not isinstance(manifest, dict):
+        return {}
+    paths: dict[str, str] = {}
+    for name, entry in manifest.items():
+        info = entry.get("Info") if isinstance(entry, dict) else None
+        path = info.get("Path") if isinstance(info, dict) else None
+        if isinstance(path, str):
+            paths[name] = path
+    return paths
+
+
+def _tss_field(context: Context, name: str, kind: type) -> object:
+    tss = getattr(context, "tss", None)
+    if not isinstance(tss, dict):
+        raise WorkflowError("Liter8 context carries no TSS identity")
+    value = tss.get(name)
+    if isinstance(value, bool) or not isinstance(value, kind):
+        raise WorkflowError(f"Liter8 context TSS identity has no usable {name}")
+    return value
+
+
+def build_identity_from_manifest(context: Context) -> dict:
+    """Select the one identity Swift selected, identified by its output.
+
+    Matching the component map avoids restating the erase/research variant
+    predicate in Python; the device fields keep a same-paths identity that
+    belongs to another board from being accepted.
+    """
+    bundle = context.source / "BuildManifest.plist"
+    try:
+        document = plistlib.loads(bundle.read_bytes())
+    except (OSError, plistlib.InvalidFileException) as error:
+        raise WorkflowError(f"cannot read BuildManifest.plist: {bundle.name}") from error
+    identities = document.get("BuildIdentities") if isinstance(document, dict) else None
+    if not isinstance(identities, list):
+        raise WorkflowError("BuildManifest.plist contains no build identities")
+
+    expected = {name: str(path) for name, path in context.components.items()}
+    device_class = _tss_field(context, "deviceClass", str)
+    board_id = _tss_field(context, "boardID", int)
+    chip_id = _tss_field(context, "chipID", int)
+
+    matches = [
+        identity for identity in identities
+        if isinstance(identity, dict)
+        and isinstance(identity.get("Info"), dict)
+        and identity["Info"].get("DeviceClass") == device_class
+        and _integer(identity.get("ApBoardID")) == board_id
+        and _integer(identity.get("ApChipID")) == chip_id
+        and _component_paths(identity) == expected
+    ]
+    if len(matches) != 1:
+        raise WorkflowError(
+            "expected exactly one BuildManifest identity matching the Liter8 "
+            f"context; found {len(matches)}"
+        )
+    return matches[0]
+
+
+# --- TSS request -----------------------------------------------------------
+
+
+def _component_entries(identity: dict) -> dict[str, dict]:
+    """Turn each identity `Manifest` node into one request entry.
+
+    Mirrors tss_request_add_ap_tags (libtatsu src/tss.c:710-827): the entry is
+    the manifest node without `Info`, plus the restore-request-rule result, or
+    EPRO/ESEC mirroring the production/security mode we request.
+    """
+    manifest = identity.get("Manifest")
+    if not isinstance(manifest, dict):
+        raise WorkflowError("selected build identity has no Manifest")
+    entries: dict[str, dict] = {}
+    for name, node in manifest.items():
+        if name in SKIPPED_COMPONENTS or not isinstance(node, dict):
+            continue
+        info = node.get("Info")
+        if not isinstance(info, dict):
+            continue
+        trusted = node.get("Trusted") is True
+        rules = info.get("RestoreRequestRules")
+        # image4 is always requested, and such an entry is only signed when the
+        # manifest asks for it explicitly or marks it trusted.
+        if rules is None and not trusted:
+            continue
+        if info.get("IsFTAB") is True:
+            continue
+        entry = {key: value for key, value in node.items() if key != "Info"}
+        if rules is not None:
+            _apply_restore_request_rules(entry, rules)
+        else:
+            entry["EPRO"] = True
+            entry["ESEC"] = True
+        if trusted and "Digest" not in node:
+            entry["Digest"] = b""
+        if entry:
+            entries[name] = entry
+    return entries
+
+
+def _apply_restore_request_rules(entry: dict, rules: object) -> None:
+    """Apply the identity's restore rules to one entry.
+
+    Conditions name the parameters we request, which are production and
+    security mode on with image4 support; `DemotionPolicy` is the research
+    `--demote-ap` experiment and is never requested here, so a rule depending on
+    it does not apply. An unknown condition therefore never fabricates a value.
+    """
+    if not isinstance(rules, list):
+        return
+    parameters = {
+        "ApRawProductionMode": True,
+        "ApCurrentProductionMode": True,
+        "ApRawSecurityMode": True,
+        "ApRequiresImage4": True,
+    }
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        conditions = rule.get("Conditions")
+        actions = rule.get("Actions")
+        if not isinstance(conditions, dict) or not isinstance(actions, dict):
+            continue
+        if any(key not in parameters or parameters[key] != value
+               for key, value in conditions.items()):
+            continue
+        for key, value in actions.items():
+            if isinstance(value, bool):
+                entry[key] = value
+
+
+def _request_body(
+    identity: dict, *, ecid: int, nonce: bytes, sep_nonce: bytes | None
+) -> dict[str, object]:
+    """Assemble the request libtatsu would send for this identity."""
+    unique_build_id = identity.get("UniqueBuildID")
+    if not isinstance(unique_build_id, bytes):
+        raise WorkflowError("selected build identity has no UniqueBuildID")
+    chip_id = _integer(identity.get("ApChipID"))
+    board_id = _integer(identity.get("ApBoardID"))
+    if chip_id is None or board_id is None:
+        raise WorkflowError("selected build identity has no ApChipID/ApBoardID")
+
+    request: dict[str, object] = {
+        "@HostPlatformInfo": "mac",
+        "@VersionInfo": TSS_CLIENT_VERSION,
+        "@UUID": str(uuid.uuid4()).upper(),
+        "@ApImg4Ticket": True,
+        "ApECID": ecid,
+        "ApNonce": nonce,
+        "ApSecurityMode": True,
+        "ApProductionMode": True,
+        "ApChipID": chip_id,
+        "ApBoardID": board_id,
+        "UniqueBuildID": unique_build_id,
+    }
+    if sep_nonce is not None:
+        request["ApSepNonce"] = sep_nonce
+    for key in IDENTITY_KEYS:
+        if key in identity:
+            request[key] = identity[key]
+    # libtatsu: a NeRDEpoch implies an empty PermitNeRDPivot (src/tss.c:311-313),
+    # and a UID-mode identity is asked to confirm it is not in UID mode.
+    if "NeRDEpoch" in identity:
+        request["PermitNeRDPivot"] = b""
+    info = identity.get("Info")
+    if isinstance(info, dict) and info.get("RequiresUIDMode") is True:
+        request["UID_MODE"] = False
+        request["Ap,SikaFuse"] = 0
+    request.update(_component_entries(identity))
+    return request
+
+
+def _post(proxy_url: str, body: bytes) -> bytes:
+    # The URL comes from our own proxy context manager; refuse anything else so
+    # a wrong argument cannot send signing material somewhere unexpected.
+    if not proxy_url.startswith("http://127.0.0.1:"):
+        raise WorkflowError(f"refusing to send a TSS request to {proxy_url}")
+    request = urllib.request.Request(  # noqa: S310 - loopback only, checked above
+        proxy_url.rstrip("/") + TSS_PATH,
+        data=body,
+        headers={
+            "Content-Type": "text/xml; charset=utf-8",
+            "Cache-Control": "no-cache",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+            return response.read()
+    except urllib.error.HTTPError as error:
+        raise WorkflowError(
+            f"managed TSS proxy returned HTTP {error.code}"
+        ) from error
+    except OSError as error:
+        raise WorkflowError(f"could not reach the managed TSS proxy: {error}") from error
+
+
+def request_ticket(
+    context: Context,
+    *,
+    ap_nonce: str,
+    sep_nonce: str | None,
+    proxy_url: str,
+    build_identity: dict,
+    ecid: int | None = None,
+) -> bytes:
+    """Mint, verify and publish the ApImg4Ticket for `ap_nonce`.
+
+    `ecid` is optional only so a caller can pass an ECID it already read; when
+    it is absent the device is queried once more. Nothing is published until
+    the reply's BNCH equals the nonce the device presented.
+    """
+    nonce = bytes.fromhex(_valid_nonce(ap_nonce, "APNonce"))
+    sep = (
+        bytes.fromhex(_valid_nonce(sep_nonce, "SepNonce"))
+        if sep_nonce is not None
+        else None
+    )
+    device_ecid = ecid if ecid is not None else read_ecid(_required_irecovery())
+    if not isinstance(device_ecid, int) or isinstance(device_ecid, bool) or device_ecid <= 0:
+        raise WorkflowError("refusing to request a ticket without a device ECID")
+
+    body = plistlib.dumps(
+        _request_body(build_identity, ecid=device_ecid, nonce=nonce, sep_nonce=sep),
+        fmt=plistlib.FMT_XML,
+    )
+    response = _post(proxy_url, body)
+    status = tss_status(response)
+    if status != "0":
+        raise WorkflowError(
+            f"TSS refused the request bound to the device nonce: STATUS={status or 'absent'}"
+        )
+    ticket = ticket_from_tss_response(response)
+    if ticket is None:
+        raise WorkflowError("TSS reply carried no ApImg4Ticket")
+    validate_im4m(ticket)
+    assert_ticket_nonce(ticket, ap_nonce)
+    publish_ticket(
+        ticket,
+        context.work,
+        source="apple-tss-fresh",
+        metadata={"profileID": context.profile_id, "mode": "restore"},
+    )
+    return ticket
+
+
+def _required_irecovery() -> str:
+    """Locate `irecovery` the way device_boot does, so the ECID can be read.
+
+    The caller passes the nonce it already read but no ECID, so this module
+    resolves the tool rather than duplicating a device query into the API.
+    """
+    configured = os.environ.get("LITER8_IRECOVERY")
+    if configured:
+        # A wrong path fails closed in _query, which reports only the status.
+        return configured
+    found = runnable_tool("irecovery")
+    if found is None:
+        raise WorkflowError("irecovery is required to read the device ECID")
+    return found
+
+
+# --- BNCH ------------------------------------------------------------------
+
+
+def _der_element(data: bytes, offset: int) -> tuple[int, int, int]:
+    """Return (identifier octet, payload start, payload end) of one element."""
+    if offset + 2 > len(data):
+        raise WorkflowError("APTicket DER ends inside an element header")
+    identifier = data[offset]
+    position = offset + 1
+    if identifier & 0x1F == 0x1F:
+        # High tag number: continuation octets, then one that clears the bit.
+        while position < len(data) and data[position] & 0x80:
+            position += 1
+            if position - offset > 6:
+                raise WorkflowError("APTicket DER has an oversized tag")
+        position += 1
+    if position >= len(data):
+        raise WorkflowError("APTicket DER ends inside a tag")
+    length = data[position]
+    position += 1
+    if length & 0x80:
+        octets = length & 0x7F
+        if octets == 0 or octets > 4 or position + octets > len(data):
+            raise WorkflowError("APTicket DER has an invalid length")
+        length = int.from_bytes(data[position:position + octets], "big")
+        position += octets
+    if position + length > len(data):
+        raise WorkflowError("APTicket DER ends inside an element")
+    return identifier, position, position + length
+
+
+def _der_children(data: bytes, start: int, end: int) -> list[tuple[int, int, int]]:
+    children = []
+    offset = start
+    while offset < end:
+        tag, payload_start, payload_end = _der_element(data, offset)
+        children.append((tag, payload_start, payload_end))
+        offset = payload_end
+    return children
+
+
+def _collect_nonces(data: bytes, start: int, end: int, depth: int, found: list[bytes]) -> None:
+    """Collect every BNCH property value under one constructed element.
+
+    A property is a private-class wrapper around `SEQUENCE { IA5String "BNCH",
+    OCTET STRING }` (img4tool `parsePrivTag`, vendored img4.c:745-775), so the
+    shape is matched rather than one fixed tag number or nesting depth.
+    """
+    if depth > DER_DEPTH_LIMIT:
+        raise WorkflowError("APTicket DER nests deeper than the parser allows")
+    for tag, payload_start, payload_end in _der_children(data, start, end):
+        if not tag & 0x20:
+            continue
+        inner = _der_children(data, payload_start, payload_end)
+        if (
+            len(inner) == 2
+            and inner[0][0] == 0x16
+            and data[inner[0][1]:inner[0][2]] == b"BNCH"
+            and not inner[1][0] & 0x20
+            and 1 <= inner[1][2] - inner[1][1] <= NONCE_MAX_BYTES
+        ):
+            found.append(data[inner[1][1]:inner[1][2]])
+        _collect_nonces(data, payload_start, payload_end, depth + 1, found)
+
+
+def ticket_nonces(ticket: bytes) -> list[bytes]:
+    """Return the BNCH values in an Image4 manifest."""
+    validate_im4m(ticket)
+    found: list[bytes] = []
+    _collect_nonces(ticket, 0, len(ticket), 0, found)
+    return found
+
+
+def assert_ticket_nonce(ticket: bytes, ap_nonce: str) -> None:
+    """Fail unless the ticket's single BNCH is exactly the device nonce."""
+    nonces = ticket_nonces(ticket)
+    if not nonces:
+        raise WorkflowError("APTicket contains no BNCH nonce property")
+    if len(nonces) != 1:
+        raise WorkflowError(f"APTicket contains {len(nonces)} BNCH nonce properties")
+    if nonces[0] != bytes.fromhex(ap_nonce):
+        raise WorkflowError("APTicket BNCH does not match the device APNonce")
