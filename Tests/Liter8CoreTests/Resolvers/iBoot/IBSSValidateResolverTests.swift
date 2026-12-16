@@ -189,6 +189,10 @@ extension IBSSValidateResolverTests {
     /// target is the `__stack_chk_fail` call that then falls through to the
     /// "Unknown ASN1 type" print (which is why the string xref alone misleads).
     ///
+    ///   0x0F00 PACIBSP                          ; frame prologue
+    ///   0x0F04 SUB  SP,SP,#0xE0
+    ///   0x0F08 STP  X29,X30,[SP,#0xD0]          ; pairs with the epilogue LDP
+    ///   0x1068 MOVN W20,#-1                     ; default-error status `x20`
     ///   0x106C LDUR X8,[X29,#-0x58]
     ///   0x1070 ADRP X9, page
     ///   0x1074 ADD  X9,X9,#imm
@@ -211,6 +215,14 @@ extension IBSSValidateResolverTests {
             data.replaceSubrange(0x2800..<0x2800 + anchor.count, with: Data(anchor))
         }
 
+        // Function prologue the epilogue's frame reload pairs with.
+        writeWord(0xD503_237F, 0x0F00, into: &data) // PACIBSP
+        writeWord(0xD103_83FF, 0x0F04, into: &data) // SUB SP,SP,#0xE0
+        writeWord(0xA90D_7BFD, 0x0F08, into: &data) // STP X29,X30,[SP,#0xD0]
+        // The default-error status `x20` that flows out through MOV X0,X20.
+        writeWord(0x1280_0014, 0x1068, into: &data) // MOVN W20,#-1
+
+        // The canary block feeding the compare.
         // The canary block feeding the compare.
         writeWord(0xF85A_83A8, 0x106C, into: &data) // LDUR X8,[X29,#-0x58]
         writeWord(try XCTUnwrap(ARM64.encodeADRP(register: 9, instructionOffset: 0x1070, target: 0x1000)), 0x1070, into: &data)
@@ -260,6 +272,40 @@ extension IBSSValidateResolverTests {
     func testStackCanaryEpilogueRejectsNonCallBranchTarget() throws {
         var (data, _) = try canaryEpilogueBytes()
         writeWord(ARM64.nop, 0x1100, into: &data)
+        let image = BinaryImage(data: data)
+        XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: image)) { error in
+            XCTAssertEqual(error as? PatchfinderError, .noCandidate(IBSSValidateResolver.name))
+        }
+    }
+
+    /// A second direct branch into the fail call breaks the "no other direct
+    /// branch targets it" proof, even with the canary block intact and the
+    /// default-error status present.
+    func testStackCanaryEpilogueRejectsSecondBrancherToFailCall() throws {
+        var (data, _) = try canaryEpilogueBytes()
+        writeWord(branch(from: 0x1000, to: 0x1100), 0x1000, into: &data) // B 0x1100
+        let image = BinaryImage(data: data)
+        XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: image)) { error in
+            XCTAssertEqual(error as? PatchfinderError, .noCandidate(IBSSValidateResolver.name))
+        }
+    }
+
+    /// The corroborator is load-bearing: without the `movn w20,#-1` the pair
+    /// could be an unrelated canary check whose fail block precedes the print.
+    func testStackCanaryEpilogueRejectsMissingDefaultErrorStatus() throws {
+        var (data, _) = try canaryEpilogueBytes()
+        writeWord(ARM64.nop, 0x1068, into: &data)
+        let image = BinaryImage(data: data)
+        XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: image)) { error in
+            XCTAssertEqual(error as? PatchfinderError, .noCandidate(IBSSValidateResolver.name))
+        }
+    }
+
+    /// No frame prologue in reach: the body cannot be delimited, so the site
+    /// must fail closed instead of trusting a nearby `movn w20,#-1`.
+    func testStackCanaryEpilogueRejectsMissingFramePrologue() throws {
+        var (data, _) = try canaryEpilogueBytes()
+        writeWord(ARM64.nop, 0x0F00, into: &data)
         let image = BinaryImage(data: data)
         XCTAssertThrowsError(try IBSSValidateResolver().resolve(in: image)) { error in
             XCTAssertEqual(error as? PatchfinderError, .noCandidate(IBSSValidateResolver.name))
@@ -341,4 +387,9 @@ private func writeWord(_ word: UInt32, _ offset: Int, into data: inout Data) {
 private func branchIfNotEqual(from: Int, to: Int) -> UInt32 {
     // B.cond: 0x54000000 | imm19 << 5 | cond, cond 0b0001 = NE.
     0x5400_0000 | (UInt32(bitPattern: Int32((to - from) / 4)) & 0x7_FFFF) << 5 | 1
+}
+
+/// Unconditional `B` between two offsets inside the same synthetic buffer.
+private func branch(from: Int, to: Int) -> UInt32 {
+    0x1400_0000 | (UInt32(bitPattern: Int32((to - from) / 4)) & 0x03FF_FFFF)
 }

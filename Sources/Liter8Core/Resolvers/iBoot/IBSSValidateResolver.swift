@@ -41,12 +41,26 @@ public struct IBSSValidateResolver: Sendable {
     /// - `cmp x9,x8`: the 22H390 form, preceded by the inline canary load
     ///   `ldur x8,[x29,#-0x58]; adrp x9; add x9,x9,#imm; ldr x9,[x9]`
     ///   (registers fixed, immediates variable). Proved by the branch target
-    ///   being a `bl` whose only direct brancher in the whole image is this
-    ///   `b.ne`, i.e. a CFG leaf entered only here.
+    ///   being a `bl` that no other direct branch in the image targets, and by
+    ///   a `movn w20,#-1` inside the same function body: that word is the
+    ///   callback's default-error status, which is what makes `x20` — and so
+    ///   this `mov x0,x20` — the validation result rather than an unrelated
+    ///   canary check whose fail block happens to precede the anchor print.
     ///
     /// Both forms additionally require `mov x0,x20` next and
     /// `ldp x29,x30,[sp,#0xd0]` in the epilogue. Zero or several surviving
     /// sites fail closed.
+    ///
+    /// Cost of the 22H390 form: NOPing this `b.ne` removes the canary abort. An
+    /// overflow past `[x29,#-0x58]` no longer reaches `__stack_chk_fail`, and the
+    /// function returns normally through `retab` instead of panicking. The frame
+    /// itself stays protected because `pacibsp` (function entry, 0x2bf20 on
+    /// d331p) and `retab` (0x2c87c) authenticate the saved LR independently of
+    /// the canary, and T8020 is ARMv8.3, so PAC is enforced. The branch is
+    /// patched only to keep control flowing into the record below, which is the
+    /// load-bearing one: `.result` sets `x0 = 0`, the success value this
+    /// callback's caller reads. NOPing the branch alone would still return the
+    /// fail tail's `-1`.
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         // The diagnostic string is the stable semantic anchor. The known
         // beta-4 patch offset is intentionally absent from production code.
@@ -115,7 +129,8 @@ public struct IBSSValidateResolver: Sendable {
         case .stackCanary:
             "preceding inline stack-canary check "
                 + "(ldur x8,[x29,#-0x58]; adrp x9; add x9,x9,#imm; ldr x9,[x9]; cmp x9,x8), "
-                + "branch target is a BL whose only direct brancher in the image is this b.ne, "
+                + "branch target is a BL that no other direct branch in the image targets, "
+                + "a movn w20,#-1 inside the same function body makes x20 the default-error status, "
                 + "and following mov x0,x20 / ldp x29,x30,[sp,#0xd0]"
         }
         let evidence = commonEvidence + [shape]
@@ -174,7 +189,7 @@ public struct IBSSValidateResolver: Sendable {
                   instruction: try image.readUInt32(at: branchOffset), at: branchOffset
               ),
               destination + 8 == referenceOffset,
-              try reloadsFrame(instructions.dropFirst(3), disassembler: disassembler)
+              reloadsFrame(instructions.dropFirst(3), disassembler: disassembler)
         else { return nil }
 
         if previous.mnemonic == "bl" {
@@ -184,10 +199,13 @@ public struct IBSSValidateResolver: Sendable {
         // The 22H390 shape: the branch leaves the canary compare for the
         // callback's `__stack_chk_fail` call, which then falls through to the
         // anchor print. Requiring the canary block keeps this from matching the
-        // 553 unrelated `cmp x9,x8; b.ne` pairs in the same image.
+        // 553 unrelated `cmp x9,x8; b.ne` pairs in the same image, and the two
+        // corroborators below keep it from being an unrelated canary check
+        // whose fail block merely precedes the anchor print.
         guard try hasInlineCanaryCheck(branchOffset: branchOffset, in: image),
               try image.readUInt32(at: destination) & 0xFC00_0000 == 0x9400_0000,
-              try directBranchers(to: destination, in: image) == [branchOffset]
+              try directBranchers(to: destination, in: image) == [branchOffset],
+              try hasDefaultErrorStatus(inside: branchOffset - 20, in: image)
         else { return nil }
         return .stackCanary
     }
@@ -197,7 +215,7 @@ public struct IBSSValidateResolver: Sendable {
     private func reloadsFrame(
         _ instructions: ArraySlice<Instruction>,
         disassembler: ARM64Disassembler
-    ) throws -> Bool {
+    ) -> Bool {
         instructions.contains { instruction in
             guard instruction.mnemonic == "ldp",
                   disassembler.registerName(of: instruction, operandAt: 0) == "x29",
@@ -227,23 +245,70 @@ public struct IBSSValidateResolver: Sendable {
             && words[4] == 0xEB08_013F                   // cmp x9,x8
     }
 
+    /// Does the function ending at `functionEnd` (its canary-load entry) carry
+    /// `movn w20,#-1` in its own body?
+    ///
+    /// `x20` is the callback's status register: the fail arms force it to the
+    /// default error (`-1`, word `12800014`) so the epilogue's `mov x0,x20`
+    /// returns it. Finding that word inside this function is what proves the
+    /// `b.ne`/`mov x0,x20` pair under test is the validation-result gate, not an
+    /// unrelated canary check whose fail block happens to precede the anchor.
+    ///
+    /// The body is bounded by its own frame prologue — `pacibsp; sub sp,sp,#0xe0`
+    /// — which must also save the `x29,x30` pair the epilogue reloads with
+    /// `ldp x29,x30,[sp,#0xd0]`. Measured distance on 22H390 is 0x924 bytes; the
+    /// 0x2000 cap only bounds the search when no prologue exists, and a missing
+    /// prologue fails closed.
+    private func hasDefaultErrorStatus(inside functionEnd: UInt64, in image: BinaryImage) throws -> Bool {
+        let cap: UInt64 = 0x2000
+        let floor = functionEnd > cap ? functionEnd - cap : 0
+        var prologue: UInt64?
+        var cursor = functionEnd & ~UInt64(3)
+        while cursor >= floor &+ 8, prologue == nil {
+            cursor -= 4
+            let words = try readWords(in: image, at: cursor, count: 2)
+            if words.count == 2,
+               words[0] == 0xD503_237F,   // pacibsp
+               words[1] == 0xD103_83FF {  // sub sp,sp,#0xe0
+                prologue = cursor
+            }
+        }
+        guard let prologue else { return false }
+
+        var savesFrame = false
+        var setsDefaultError = false
+        var scan = prologue + 8
+        while scan < functionEnd {
+            let word = try image.readUInt32(at: scan)
+            if word == 0xA90D_7BFD { savesFrame = true }        // stp x29,x30,[sp,#0xd0]
+            if word == 0x1280_0014 { setsDefaultError = true }  // movn w20,#-1
+            scan += 4
+        }
+        return savesFrame && setsDefaultError
+    }
+
     /// Offsets of every direct control transfer that lands exactly on `target`:
     /// `B`, `B.cond`, `CBZ`/`CBNZ` and `TBZ`/`TBNZ`. `BL` is excluded because a
-    /// call does not enter the target block; the branch count is what proves the
-    /// `__stack_chk_fail` call is reached only from the patched `b.ne`.
+    /// call does not enter the target block. The result is the complete set for
+    /// the image, so an exact match proves no other direct branch enters the
+    /// fail call's first instruction.
+    ///
+    /// One whole-image pass: fine for a ~2 MB iBoot payload, would need a
+    /// streaming scan on a kernelcache-sized input.
     private func directBranchers(to target: UInt64, in image: BinaryImage) throws -> [UInt64] {
         let data = try image.bytes(at: 0, count: image.count)
         var found: [UInt64] = []
-        var offset: UInt64 = 0
-        while offset &+ 4 <= UInt64(image.count) {
-            let word = data.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: Int(offset), as: UInt32.self)
-            }.littleEndian
-            let destination: UInt64? = word & 0xFC00_0000 == 0x1400_0000
-                ? ARM64.directBranchTarget(instruction: word, at: offset)
-                : ARM64.anyConditionalTarget(instruction: word, at: offset)
-            if destination == target { found.append(offset) }
-            offset += 4
+        data.withUnsafeBytes { raw in
+            var offset = 0
+            while offset + 4 <= raw.count {
+                let word = raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian
+                let address = UInt64(offset)
+                let destination: UInt64? = word & 0xFC00_0000 == 0x1400_0000
+                    ? ARM64.directBranchTarget(instruction: word, at: address)
+                    : ARM64.anyConditionalTarget(instruction: word, at: address)
+                if destination == target { found.append(address) }
+                offset += 4
+            }
         }
         return found
     }
