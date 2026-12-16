@@ -38,6 +38,18 @@ def tss_status(response: bytes) -> str | None:
     return head.removeprefix("STATUS=").strip() if head.startswith("STATUS=") else None
 
 
+def tss_message(response: bytes) -> str | None:
+    """Read Apple's MESSAGE field, which explains a refusal.
+
+    Only the first few fields are searched: a success carries the ticket in a
+    later field and a request echo, and neither belongs in a log line.
+    """
+    for field in response.decode("utf-8", errors="replace").split("&")[:4]:
+        if field.startswith("MESSAGE="):
+            return field.removeprefix("MESSAGE=").strip()[:200]
+    return None
+
+
 def inject_euicc(request: bytes) -> bytes:
     """Insert the reviewed eUICC fields once into an XML plist request."""
     text = request.decode("utf-8", errors="strict")
@@ -112,6 +124,12 @@ class TSSProxyHandler(BaseHTTPRequestHandler):
                 print("[tss] captured and validated ApImg4Ticket", flush=True)
 
             print(f"[tss] upstream status: {status or 'unknown'}", flush=True)
+            if status not in (None, "0"):
+                # Apple states the reason in MESSAGE; without it a refusal is
+                # undiagnosable. Never log the body: a success carries a ticket.
+                message = tss_message(response)
+                if message:
+                    print(f"[tss] upstream message: {message}", flush=True)
             self.send_response(200)
             self.send_header("Content-Type", "application/x-www-form-urlencoded")
             self.send_header("Content-Length", str(len(response)))

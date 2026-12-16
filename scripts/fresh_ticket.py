@@ -29,7 +29,7 @@ from typing import TypedDict
 
 from apticket import publish_ticket, ticket_from_tss_response, validate_im4m
 from liter8_workflow import Context, WorkflowError, runnable_tool
-from tss_proxy import tss_status
+from tss_proxy import tss_message, tss_status
 
 TSS_PATH = "/TSS/controller?action=2"
 
@@ -532,8 +532,14 @@ def request_ticket(
     response = _post(proxy_url, body)
     status = tss_status(response)
     if status != "0":
+        # Carry Apple's own reason; STATUS alone has no documented meaning and
+        # a bare number sends the operator back to the device for another run.
+        message = tss_message(response)
+        detail = f"STATUS={status or 'absent'}"
+        if message:
+            detail += f" MESSAGE={message}"
         raise WorkflowError(
-            f"TSS refused the request bound to the device nonce: STATUS={status or 'absent'}"
+            f"TSS refused the request bound to the device nonce: {detail}"
         )
     ticket = ticket_from_tss_response(response)
     if ticket is None:
