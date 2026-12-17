@@ -916,6 +916,10 @@ public enum DeviceWorkflowRegistry {
         // list is refused by selected_passthrough, while WCHFirmwareUpdater
         // ships and stays mandatory - do not generalise the j171aap note above
         // to "A12".
+        //
+        // tfp0 is resolver-verified on the shared 22H390 kernelcache; no device
+        // runtime run yet, so both profiles stay experimental and hardware boot
+        // is unverified.
         DeviceWorkflowProfile(
             id: "iphone11,6-d331pap-22H390",
             productVersion: "18.7.12",
@@ -935,10 +939,14 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: [],
                 preservesIM4PCompression: true,
                 normalBootUsesStaticTrustCache: true,
+                supportsTFP0KernelTaskPort: true,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
         ),
         // iPhone XS (iPhone11,4), same IPSW: identical guards, own iBoot payload.
+        // Shares the 22H390 kernelcache and its resolver-verified tfp0 variant;
+        // no device runtime run yet, so it stays experimental and hardware boot
+        // is unverified.
         DeviceWorkflowProfile(
             id: "iphone11,4-d331ap-22H390",
             productVersion: "18.7.12",
@@ -958,6 +966,7 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: [],
                 preservesIM4PCompression: true,
                 normalBootUsesStaticTrustCache: true,
+                supportsTFP0KernelTaskPort: true,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
         ),

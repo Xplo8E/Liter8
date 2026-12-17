@@ -113,9 +113,12 @@ public enum KernelResolverProfileRegistry {
             // recovered from this build's own kext metadata, so it is named
             // here; `acm-probe` of `ios18_7_12-22H390-acm-v1` against the
             // clean kernelcache matches 25 of 25 recorded entries exactly and
-            // confirms `updateAnalytics` absent. tfp0 stays unnamed on purpose:
-            // its iOS 27 shape has not been recovered for XNU 11417, so it must
-            // stay refused rather than be guessed from a neighbouring build.
+            // confirms `updateAnalytics` absent. tfp0 is resolver-verified on
+            // the shared 22H390 kernelcache (signature
+            // ios18_7_12-22H390-tfp0-v1, payload task-for-pid-zero-slide-v3),
+            // but no device runtime run exists yet, so hardware boot remains
+            // unverified and it is not named here as a hardware-validated
+            // capability.
             //
             // Validation state: static resolution plus partial SSHRD bring-up
             // (live SSHRD boot reached launchd PID 1 before
@@ -167,6 +170,12 @@ public enum KernelResolverProfileRegistry {
                 "kernel-credential-manager": ResolverVariantProfile(
                     signature: "ios18_7_12-22H390-acm-v1",
                     payload: "acm-return-success-v1"
+                ),
+                // Resolver-verified on the shared 22H390 kernelcache; no
+                // device runtime run yet, so hardware boot is unverified.
+                KernelTFP0Resolver.variantKey: ResolverVariantProfile(
+                    signature: KernelTFP0Resolver.xnu11417SignatureID,
+                    payload: KernelTFP0Resolver.payloadID
                 ),
             ]
         ),

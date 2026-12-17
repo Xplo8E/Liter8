@@ -127,6 +127,7 @@ final class FirmwareProfileTests: XCTestCase {
             .flatMap(\.builds)
             .sorted()
         XCTAssertEqual(resolverBuilds, [
+            "22H390",
             "24A435", "24A437", "24A446",
             "24B119", "24B156", "24B5084k", "24B5089g", "24B5099f", "24B5110a",
             "24C5037i",
@@ -135,10 +136,14 @@ final class FirmwareProfileTests: XCTestCase {
         let enabledProfiles = DeviceWorkflowRegistry.profiles
             .filter { $0.bootPlan.supportsTFP0KernelTaskPort }
         XCTAssertTrue(enabledProfiles.allSatisfy {
-            $0.productType == "iPhone12,1" && $0.deviceClass == "n104ap"
+            ($0.productType == "iPhone12,1" && $0.deviceClass == "n104ap")
+                || ($0.build == "22H390"
+                    && ($0.deviceClass == "d331pap" || $0.deviceClass == "d331ap"))
         })
 
         XCTAssertEqual(enabledProfiles.map(\.id).sorted(), [
+            "iphone11,4-d331ap-22H390",
+            "iphone11,6-d331pap-22H390",
             "iphone12,1-n104ap-24A435",
             "iphone12,1-n104ap-24A446",
             "iphone12,1-n104ap-24B119",
@@ -149,6 +154,48 @@ final class FirmwareProfileTests: XCTestCase {
             "iphone12,1-n104ap-24B5110a",
             "iphone12,1-n104ap-24C5037i",
         ])
+    }
+
+    /// tfp0 gating is per exact device profile, not per kernel capability.
+    ///
+    /// 22H390's shared kernelcache has a resolver-verified tfp0 variant, so both
+    /// d331 boards enable it and stay experimental until a device runtime run
+    /// exists. The 27.x Pro boards share an n104 kernel profile that does name
+    /// tfp0, yet their flag must stay false: the runtime evidence is n104-only.
+    func testTFP0GatingIsLimitedToResolverVerifiedBuilds() throws {
+        for id in ["iphone11,6-d331pap-22H390", "iphone11,4-d331ap-22H390"] {
+            let profile = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first { $0.id == id })
+            XCTAssertTrue(profile.bootPlan.supportsTFP0KernelTaskPort, id)
+            XCTAssertEqual(profile.validationState, .experimental, id)
+        }
+
+        let kernel = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.covers(build: "22H390") }
+        )
+        XCTAssertEqual(kernel.id, "ios18_7_12-22H390-d331")
+        let variant = try XCTUnwrap(kernel.variants(for: KernelTFP0Resolver.variantKey))
+        XCTAssertEqual(variant.signature, "ios18_7_12-22H390-tfp0-v1")
+        XCTAssertEqual(variant.payload, "task-for-pid-zero-slide-v3")
+        XCTAssertEqual(variant.support, .supported)
+
+        // Every enabled profile must sit on a kernel profile that names tfp0.
+        for profile in DeviceWorkflowRegistry.profiles
+            where profile.bootPlan.supportsTFP0KernelTaskPort {
+            let covering = try XCTUnwrap(
+                KernelResolverProfileRegistry.profiles.first { $0.covers(build: profile.build) },
+                "no kernel profile covers \(profile.id)"
+            )
+            XCTAssertNotNil(
+                covering.variants(for: KernelTFP0Resolver.variantKey),
+                "\(profile.id) enables tfp0 but \(covering.id) has no tfp0 variant"
+            )
+        }
+
+        let pro27 = DeviceWorkflowRegistry.profiles.filter {
+            $0.build != "22H390" && $0.deviceClass.hasPrefix("d4")
+        }
+        XCTAssertFalse(pro27.isEmpty)
+        XCTAssertTrue(pro27.allSatisfy { !$0.bootPlan.supportsTFP0KernelTaskPort })
     }
 
     /// Two builds must never claim one XNU string: `detect` returns nil on a
@@ -643,9 +690,8 @@ final class FirmwareProfileTests: XCTestCase {
             "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020"
         )
         // The credential-manager family and the PPL trust-cache variant are
-        // recovered for this build and named here. tfp0 is not: its iOS 27
-        // shape has not been recovered for XNU 11417, so it stays unnamed and
-        // refused rather than guessed from a neighbouring build.
+        // recovered for this build and named here. tfp0 names the
+        // resolver-verified 22H390 variant: no device runtime run yet.
         XCTAssertEqual(
             Set(profile.resolverVariants.keys),
             [
@@ -653,12 +699,18 @@ final class FirmwareProfileTests: XCTestCase {
                 KernelPPLTrustCacheResolver.name,
                 KernelPPLRestrictedEntitlementsResolver.name,
                 KernelMountSuidResolver.name,
+                KernelTFP0Resolver.variantKey,
             ]
         )
         let acm = try XCTUnwrap(profile.variants(for: KernelCredentialManagerResolver.name))
         XCTAssertEqual(acm.signature, "ios18_7_12-22H390-acm-v1")
         XCTAssertEqual(acm.payload, "acm-return-success-v1")
         XCTAssertEqual(acm.support, .supported)
+
+        let tfp0 = try XCTUnwrap(profile.variants(for: KernelTFP0Resolver.variantKey))
+        XCTAssertEqual(tfp0.signature, "ios18_7_12-22H390-tfp0-v1")
+        XCTAssertEqual(tfp0.payload, "task-for-pid-zero-slide-v3")
+        XCTAssertEqual(tfp0.support, .supported)
 
         let pplTrustCache = try XCTUnwrap(profile.variants(for: KernelPPLTrustCacheResolver.name))
         XCTAssertEqual(pplTrustCache.signature, "t8020-loaded-trust-cache-xnu11417-v1")

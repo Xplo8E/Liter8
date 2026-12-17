@@ -128,6 +128,9 @@ expect_help "fw actions --help works"                "OVERVIEW" fw actions --hel
 expect_help "fw make-cfw --help names --serial"      "--serial" fw make-cfw --help
 expect_help "fw get-boot --help names --demote-ap"  "--demote-ap" fw get-boot --help
 expect_help "fw get-boot --help names --tfp0"       "--tfp0" fw get-boot --help
+expect_help "fw get-boot --tfp0 help covers iPhone 11" "iPhone 11" fw get-boot --help
+expect_help "fw get-boot --tfp0 help covers iPhone XS Max/XS" "iPhone XS Max/XS" fw get-boot --help
+expect_help "fw get-boot --tfp0 help covers 22H390" "22H390" fw get-boot --help
 expect_help "fw get-boot --help names --with-sep"   "--with-sep" fw get-boot --help
 expect_help "fw get-boot --help names --fresh-ticket" "--fresh-ticket" fw get-boot --help
 expect_help "fw restore-cfw --help names the option" "--idevicerestore" fw restore-cfw --help
@@ -170,6 +173,12 @@ expect_fail "fw boot rejects --with-sep"           fw boot --with-sep
 expect_fail "fw prepare rejects --with-sep"        fw prepare --with-sep
 expect_fail "fw make-cfw rejects --with-sep"       fw make-cfw --with-sep
 expect_fail "fw get-rd rejects --with-sep"         fw get-rd --with-sep
+expect_fail "fw restore-cfw rejects --with-sep"    fw restore-cfw --with-sep
+expect_fail "fw boot-rd rejects --with-sep"        fw boot-rd --with-sep
+expect_fail "fw boot rejects --tfp0"               fw boot --tfp0
+expect_fail "fw get-rd rejects --tfp0"             fw get-rd --tfp0
+expect_fail "fw restore-cfw rejects --tfp0"        fw restore-cfw --tfp0
+expect_fail "fw boot-rd rejects --tfp0"            fw boot-rd --tfp0
 expect_ok "fw get-boot accepts --with-sep"         fw get-boot --with-sep --help
 expect_ok "fw provision accepts --with-sep"        fw provision --with-sep --help
 expect_ok "fw finalize accepts --with-sep"         fw finalize --with-sep --help
@@ -276,6 +285,7 @@ print -r -- ""; print -r -- "== the CommCenter data-activation plan is wired up 
 # after an SSHRD trip has already been spent.
 expect_contains "userland lists commcenter" "commcenter" resolve userland nope /dev/null
 expect_contains "kernel lists boot-sep" "boot-sep" resolve kernel nope /dev/null
+expect_contains "kernel lists boot-tfp0" "boot-tfp0" resolve kernel nope /dev/null
 expect_contains "kernel lists boot-sep-tfp0" "boot-sep-tfp0" resolve kernel nope /dev/null
 expect_contains "devicetree lists normal-sep" "normal-sep" resolve devicetree nope /dev/null
 expect_contains "apply devicetree lists normal-sep" "normal-sep" apply devicetree nope /dev/null /tmp/liter8-assert-dt.bin

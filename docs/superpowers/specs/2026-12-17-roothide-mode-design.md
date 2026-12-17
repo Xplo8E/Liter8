@@ -38,7 +38,7 @@ Liter8 currently implements a rootless jailbreak layout anchored at `/var/jb` (`
 8. **Comprehensive host-verified test coverage:** Swift unit tests, host-compiled C unit tests (macOS clang + iPhoneOS SDK cross-compile checks), Python workflow/guard/symlink/userspace-reboot tests, and CLI scope assertions.
 
 ### Non-Goals
-- **No kernel R/W `dyldhook`, `jbserver`, `hookd`, or `unsandbox()`:** Liter8 is a static-patch tethered/semi-tethered workflow without runtime `tfp0` in normal boot (`--tfp0` is mutually exclusive with `--with-sep` and unsupported on A12 `22H390`). Physical `.jbroot` symlinks + `lhook` Seatbelt extensions solve `@loader_path/.jbroot` cleanly without kernel R/W.
+- **No kernel R/W `dyldhook`, `jbserver`, `hookd`, or `unsandbox()`:** Liter8 is a static-patch tethered/semi-tethered workflow without runtime `tfp0` in default normal boot (`--tfp0` is opt-in and combinable with `--with-sep` as `boot-sep-tfp0`; A12 `22H390` is resolver-verified but hardware runtime unverified). Physical `.jbroot` symlinks + `lhook` Seatbelt extensions solve `@loader_path/.jbroot` cleanly without kernel R/W.
 - **No runtime C text-hooking daemon hooks (`roothidehooks` `cfprefsd.x`/`lsd.x`/`springboard.x` via `MSHookFunction`):** These require runtime `__TEXT` page modification, which faults with `CODESIGNING / Invalid Page` on A12 `22H390` (PPL without `kernel-codesign-invalid`). Future pure-data ObjC daemon hiding hooks are out of scope for this milestone.
 - **No dual-container `/var` relocation to `AppGroup` in v1:** Keeping `<jbroot>/var` inside `/private/var/containers/Bundle/Application/.jbroot-<16HEX>` lets a single pair of `lhook` Seatbelt extensions (`com.apple.app-sandbox.read` + `com.apple.sandbox.executable`) cover the entire `<jbroot>` tree, simplifies SSHRD provisioning and `finalize.sh`, and avoids an extra AppGroup container surface. (Can be added later if a specific sandboxed app needs writable `<jbroot>/var`.)
 - **No hardware validation claims:** No device-mutating commands are run; on-device RootHide execution is explicitly labeled **hardware-unverified**.
@@ -57,7 +57,7 @@ Liter8 currently implements a rootless jailbreak layout anchored at `/var/jb` (`
 
 ### Approach A: Port Upstream `Dopamine2-roothide` (`dyldhook` + `jbserver` + `hookd` + `unsandbox()`)
 - **How it works:** Replace Liter8's `lhook` with Dopamine2's kernel-R/W `launchdhook`, `dyldhook` Mach check-in, virtual `/usr/lib/systemhook-<16HEX>.dylib` via kernel `unsandbox()`, and `hookd` for code patching.
-- **Trade-offs:** Provides full upstream `roothidehooks` (`cfprefsd`/`lsd`/`SpringBoard` XPC hiding) and dynamic `@loader_path/.jbroot` without disk symlinks. **However**, it fundamentally conflicts with Liter8's architecture: Liter8 has no runtime kernel R/W in normal boot (and refuses `tfp0` on `--with-sep` and A12 `22H390`), and `roothidehooks`/`hookd` crash under A12 `22H390` PPL (`CODESIGNING / Invalid Page`).
+- **Trade-offs:** Provides full upstream `roothidehooks` (`cfprefsd`/`lsd`/`SpringBoard` XPC hiding) and dynamic `@loader_path/.jbroot` without disk symlinks. **However**, it fundamentally conflicts with Liter8's architecture: Liter8 has no runtime kernel R/W in default normal boot (`--tfp0` is opt-in and now combinable with `--with-sep` as `boot-sep-tfp0`; A12 `22H390` is resolver-verified but hardware runtime unverified), and `roothidehooks`/`hookd` crash under A12 `22H390` PPL (`CODESIGNING / Invalid Page`).
 - **Verdict:** Rejected.
 
 ### Approach B: Compile-Time Static `.jbroot-<16HEX>` Baked Into System Binaries

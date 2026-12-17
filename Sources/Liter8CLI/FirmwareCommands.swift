@@ -393,7 +393,12 @@ struct Firmware: ParsableCommand {
 
         @Flag(
             name: .customLong("tfp0"),
-            help: "Add the iPhone 11 task_for_pid(0) patches for libkrw0-tfp0."
+            help: """
+            Add the task_for_pid(0) kernel patches for libkrw0-tfp0 on \
+            profiles whose boot plan supports them (iPhone 11 on iOS 27, \
+            iPhone XS Max/XS on 22H390). Refused on any other profile. \
+            Off by default.
+            """
         )
         var tfp0 = false
 
