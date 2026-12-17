@@ -896,6 +896,15 @@ if [[ "$JB_MODE" == "roothide" && "$RESUME" -eq 1 ]]; then
     DEV_VAR="$DEV_SECONDARY/var"
 fi
 
+# Upstream Procursus-roothide 1900 ships ./Library with mode 0775 (group-writable),
+# which sshrd_provision.sh's tweak-destination safety guard rightly refuses.
+if [[ "$JB_MODE" == "roothide" ]]; then
+    sshdev "if [ -d '$DEV_JB/Library' ] && [ ! -L '$DEV_JB/Library' ]; then \
+                /bin/chmod go-w '$DEV_JB/Library'; \
+            fi" \
+        || { print -u2 "[!] failed to tighten $DEV_JB/Library permissions"; exit 1; }
+fi
+
 # Outside the branch on purpose. A run that died between transfer and move
 # leaves the archive and the staging tree behind, and the next run takes the
 # resume path, so cleanup placed inside the branch above would never reach them
