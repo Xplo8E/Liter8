@@ -9,12 +9,19 @@
  * would drop the tethered jailbreak via a full hardware reboot or panic.
  *
  * Because kern.bootsessionuuid stays constant across a userspace reboot,
- * l8reboot unlinks LHOOK_ENABLE_PATH (/var/jb/.lhook_enabled) before calling
- * reboot3() so lhook does not inject into early launchd spawns during PID 1
- * re-exec. When /var/jb/.lhook_autoenable is configured, com.jbboot -> l8boot
- * safely re-enables injection after SpringBoard settles.
+ * l8reboot unlinks <jbroot>/.lhook_enabled before calling reboot3() so lhook
+ * does not inject into early launchd spawns during PID 1 re-exec. When
+ * <jbroot>/.lhook_autoenable is configured, com.jbboot -> l8boot safely
+ * re-enables injection after SpringBoard settles.
  */
+#ifdef LHOOK_ENABLE_PATH
+#define L8REBOOT_HAS_STATIC_ENABLE_PATH 1
+#else
+#define L8REBOOT_HAS_STATIC_ENABLE_PATH 0
+#endif
+
 #include "lhook_session.h"
+#include "../common/l8_jbroot.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -56,9 +63,66 @@ static int is_patched_kernel(void) {
     return version != NULL && strstr(version, "/PATCHED_ARM64_") != NULL;
 }
 
+static int resolve_enable_path(char *out_buf, size_t out_size, int *out_has_jbroot) {
+#if L8REBOOT_HAS_STATIC_ENABLE_PATH
+    *out_has_jbroot = 1;
+    int n = snprintf(out_buf, out_size, "%s", LHOOK_ENABLE_PATH);
+    if (n < 0 || (size_t)n >= out_size) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+#else
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_roothide = 0;
+    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_roothide) != 0) {
+        if (errno == ENOENT) {
+            *out_has_jbroot = 0;
+            out_buf[0] = '\0';
+            return 0;
+        }
+        return -1;
+    }
+    *out_has_jbroot = 1;
+    return l8_jbroot_join(out_buf, out_size, jbroot, ".lhook_enabled");
+#endif
+}
+
+static int session_enabled_at(const char *enable_path) {
+    if (strcmp(enable_path, LHOOK_ENABLE_PATH) == 0) {
+        return lhook_session_enabled();
+    }
+    char current[64] = {0}, stored[64] = {0};
+    if (!lhook_boot_id(current)) {
+        return 0;
+    }
+    int fd = open(enable_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) {
+        return 0;
+    }
+    ssize_t n = read(fd, stored, sizeof(stored));
+    close(fd);
+    if (n != 36 && !(n == 37 && stored[36] == '\n')) {
+        return 0;
+    }
+    stored[36] = '\0';
+    return !strcmp(current, stored);
+}
+
 static int cmd_status(void) {
     int jailbroken = is_patched_kernel();
-    int session_on = lhook_session_enabled();
+    char enable_path[L8_JBROOT_SCRATCH_MAX];
+    int has_jbroot = 0;
+    if (resolve_enable_path(enable_path, sizeof(enable_path), &has_jbroot) != 0) {
+        int err = errno;
+        fprintf(stderr, "l8reboot: cannot resolve jailbreak root: %s\n",
+                strerror(err));
+        printf("%s\neuid=%lu lhook_session=error\n",
+               jailbroken ? "JAILBROKEN" : "NOT_JAILBROKEN",
+               (unsigned long)geteuid());
+        return 1;
+    }
+    int session_on = has_jbroot ? session_enabled_at(enable_path) : 0;
     printf("%s\neuid=%lu lhook_session=%s\n",
            jailbroken ? "JAILBROKEN" : "NOT_JAILBROKEN",
            (unsigned long)geteuid(),
@@ -79,9 +143,25 @@ static int cmd_reboot(void) {
         return 1;
     }
 
-    if (unlink(LHOOK_ENABLE_PATH) != 0 && errno != ENOENT) {
+    char enable_path[L8_JBROOT_SCRATCH_MAX];
+    int has_jbroot = 0;
+    if (resolve_enable_path(enable_path, sizeof(enable_path), &has_jbroot) != 0) {
+        int err = errno;
+        if (err == EEXIST) {
+            fprintf(stderr,
+                    "l8reboot: refusing userspace reboot: mixed or ambiguous jailbreak roots (%s)\n",
+                    strerror(err));
+        } else {
+            fprintf(stderr,
+                    "l8reboot: refusing userspace reboot: failed to discover jailbreak root: %s\n",
+                    strerror(err));
+        }
+        return 1;
+    }
+
+    if (has_jbroot && unlink(enable_path) != 0 && errno != ENOENT) {
         fprintf(stderr, "l8reboot: failed to remove %s: %s\n",
-                LHOOK_ENABLE_PATH, strerror(errno));
+                enable_path, strerror(errno));
         return 1;
     }
 
