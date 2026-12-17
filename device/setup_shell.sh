@@ -65,6 +65,7 @@ put()    { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "cat > $2" < "$1" }
 RPATH='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin'
 JBROOT="/var/jb"
 ZSH_BIN="/var/jb/bin/zsh"
+HOST_ROOT=""
 
 validate_roothide_probe() {
     python3 -c '
@@ -196,6 +197,9 @@ if [[ "$JB_MODE" == "roothide" ]]; then
     JBROOT=$(print -r -- "$PROBE_RAW" | validate_roothide_probe roothide) || exit 1
     RPATH="export PATH=${JBROOT}/usr/bin:${JBROOT}/usr/sbin:${JBROOT}/bin:${JBROOT}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
     ZSH_BIN="${JBROOT}/bin/zsh"
+    # Procursus-roothide binaries (cp, chmod, sha256sum, zsh) redirect /var/* into
+    # <jbroot>/var/* unless prefixed with /rootfs, while System /bin/sh uses /var/*.
+    HOST_ROOT="/rootfs"
     ok "RootHide jbroot: $JBROOT"
 else
     print -r -- "$PROBE_RAW" | validate_roothide_probe rootless >/dev/null || exit 1
@@ -213,7 +217,7 @@ say "comparing"
 FAIL=0
 for f in profile zshrc; do
     want=$(shasum -a 256 "shell/$f" | awk '{print $1}')
-    got=$(sh_dev "$RPATH; sha256sum /var/root/.$f 2>/dev/null" | awk '{print $1}')
+    got=$(sh_dev "$RPATH; sha256sum ${HOST_ROOT}/var/root/.$f 2>/dev/null" | awk '{print $1}')
     if [[ "$want" == "$got" ]]; then
         ok ".$f up to date"
     elif [[ -z "$got" ]]; then
@@ -249,7 +253,7 @@ say "installing"
 sh_dev "$RPATH
 for f in .profile .zprofile .zshrc; do
     if [ -f /var/root/\$f ] && [ ! -f /var/root/\$f.orig ]; then
-        cp /var/root/\$f /var/root/\$f.orig || exit 1
+        cp ${HOST_ROOT}/var/root/\$f ${HOST_ROOT}/var/root/\$f.orig || exit 1
     fi
 done"
 ok "originals preserved as .orig (first run only)"
@@ -265,20 +269,25 @@ if [[ "$JB_MODE" == "roothide" ]]; then
     ZPROF_TMP=$(mktemp "${TMPDIR:-/tmp}/liter8-zprofile.XXXXXX") || exit 1
     sed -n '1,/^unset _l8_jbroot$/p' shell/zshrc > "$ZPROF_TMP"
     put "$ZPROF_TMP" /var/root/.zprofile
+    # Procursus-roothide zsh resolves HOME=/var/root to <jbroot>/var/root, so
+    # mirror .zprofile and .zshrc there too for interactive root zsh sessions.
+    sh_dev "$RPATH; mkdir -p /var/root"
+    put "$ZPROF_TMP" "${JBROOT}/var/root/.zprofile"
+    put shell/zshrc "${JBROOT}/var/root/.zshrc"
     rm -f "$ZPROF_TMP"
 else
     sh_dev "printf '%s\n' '$RPATH' > /var/root/.zprofile"
 fi
 ok "zprofile written"
 
-sh_dev "$RPATH; : > /var/log/lastlog && chmod 644 /var/log/lastlog"
+sh_dev "$RPATH; : > /var/log/lastlog && chmod 644 ${HOST_ROOT}/var/log/lastlog"
 ok "lastlog created"
 
 # ---------------------------------------------------------------- verify
 say "verifying"
 for f in profile zshrc; do
     want=$(shasum -a 256 "shell/$f" | awk '{print $1}')
-    got=$(sh_dev "$RPATH; sha256sum /var/root/.$f" | awk '{print $1}')
+    got=$(sh_dev "$RPATH; sha256sum ${HOST_ROOT}/var/root/.$f" | awk '{print $1}')
     [[ "$want" == "$got" ]] || die ".$f did not land intact"
     ok ".$f matches repo"
 done
@@ -286,8 +295,8 @@ done
 # A syntax error in either file would break every future login, so both are
 # parsed on the device before we call this done.
 sh_dev '/bin/sh -n /var/root/.profile'      || die ".profile has a syntax error, reverting is advised"
-sh_dev "'$ZSH_BIN' -n /var/root/.zprofile"  || die ".zprofile has a syntax error"
-sh_dev "'$ZSH_BIN' -n /var/root/.zshrc"     || die ".zshrc has a syntax error"
+sh_dev "'$ZSH_BIN' -n ${HOST_ROOT}/var/root/.zprofile"  || die ".zprofile has a syntax error"
+sh_dev "'$ZSH_BIN' -n ${HOST_ROOT}/var/root/.zshrc"     || die ".zshrc has a syntax error"
 ok "both parse on the device"
 
 printf '\n    Reconnect to pick it up. Expect:\n'
