@@ -294,8 +294,9 @@ Key behavioral differences from rootless mode:
   `lhookctl`, `systemhook_icon`, `sbextissue`, `l8boot`, `l8reboot`, `ddiwatch`,
   `l8sepbag`) call `l8_jbroot_discover()` and fail closed (`EEXIST`) if
   `/var/jb` coexists with `.jbroot-*`, multiple `.jbroot-*` directories exist, or
-  `.jbroot-*` is a symlink. All 7 `TweakInject` shims resolve their `.liter8-*`
-  markers and `etc/l8sepbag.kb` via `dladdr()` (`l8_jbroot_from_dso()`) and build
+  `.jbroot-*` is a symlink. All 7 marker-gated `TweakInject` shims resolve their
+  `.liter8-*` markers and `etc/l8sepbag.kb` via `dladdr()` (`l8_jbroot_from_dso()`),
+  and every bundled `TweakInject` dylib (including `l8rebootui.dylib`) builds
   with `-install_name @rpath/<name>.dylib`.
 - **PID 1 blacklist & env self-cleanup (`launchdhook/`):** `lhook` issues
   Seatbelt read/exec grants on `<jbroot>`, enforces `<jbroot>/etc/roothide.blacklist`
@@ -326,3 +327,56 @@ Key behavioral differences from rootless mode:
   `tools/sshdev 'lhookctl disable && killall SpringBoard'`) to stop injection
   without rebooting, or `rm <jbroot>/.liter8-localauth` to disable domestic
   passcode locking immediately without a passcode or reboot.
+
+### Settings "Userspace Reboot" row (`l8rebootui.dylib` + `pfwatch`, hardware-unverified)
+
+When the `tweaks` payload set is built and provisioned, `fw provision` installs
+`l8rebootui.dylib` (`device/rebootui/`) and its `TweakInject` filter to
+`<jbroot>/usr/lib/TweakInject/l8rebootui.{dylib,plist}` (`/var/jb/...` in
+rootless mode, or `.jbroot-...` with `@rpath/l8rebootui.dylib` install name in
+RootHide mode, via `TWEAK_SET`), and `com.jbboot` (`device/boot/jbboot.sh`) runs
+`exec /usr/local/bin/pfwatch`:
+
+- **`Preferences`-only, PPL-safe UI tweak (`l8rebootui.dylib`):**
+  `l8rebootui.plist` filters `Executables` strictly to `Preferences` (never
+  `com.apple.Foundation`), and runtime guards additionally require
+  `getprogname() == "Preferences"` and `access("/private/var/mobile", W_OK | X_OK) == 0`.
+  Built as a fat `arm64 + arm64e` dylib linked only against `Foundation` (no
+  `UIKit`, `Preferences`, or `GeneralSettingsUI` linkage and no `__DATA,__interpose`),
+  it is ad-hoc signed with identifier `com.liter8.l8rebootui` and **zero
+  entitlements**. It uses pure Objective-C `method_setImplementation` swizzling
+  only (guarded by exact argument-count and type-encoding checks on
+  `PSGGeneralController` methods `specifiers`,
+  `tableView:didSelectRowAtIndexPath:`, and `performButtonActionForSpecifier:`),
+  never modifying signed executable pages.
+- **Session-gated visibility:** Because `l8rebootui.dylib` loads through `lhook`
+  and `<jbroot>/usr/lib/TweakLoader.dylib`, the **Settings > General > Userspace
+  Reboot** row appears **only while `lhook` injection is enabled** for the
+  current boot session — via `lhookctl enable` or automatically after
+  SpringBoard settles when `<jbroot>/.lhook_autoenable` exists (created by
+  `fw finalize`; see
+  [`device/launchdhook/SESSION_GUARD.md`](launchdhook/SESSION_GUARD.md)).
+  Tapping the row presents a `UIAlertController` confirmation; canceling does
+  nothing, and confirming atomically writes `"1\n"` (`mkstemp`, `fchmod(0600)`,
+  `fsync`, `rename`) to `/private/var/mobile/.liter8-reboot-request`.
+- **`pfwatch` 2-second reboot-watch duty (`device/photoforce/pfwatch.m`, `pfwatch_reboot.h`):**
+  Alongside repairing `PosterBoard`, `pfwatch` polls
+  `/private/var/mobile/.liter8-reboot-request` every 2 seconds while preserving
+  `com.jbboot`'s launchd supervision and `PosterBoard` repair (`ensure_repaired`).
+  When a request appears, `pfwatch` opens it with `O_RDONLY | O_NOFOLLOW`,
+  validates via `fstat` that it is a single-link regular file (`S_ISREG`,
+  `st_nlink == 1`), not group/world-writable, and owned by `root` (`uid 0`) or
+  `mobile` (`uid 501`), and **unlinks the request file before acting** so a
+  persisted file cannot cause an infinite reboot loop. It then reads the pinned
+  `0600` root-owned SHA-256 digest from `/private/var/root/.liter8/l8reboot.sha256`,
+  opens `/usr/local/bin/l8reboot` with `O_RDONLY | O_NOFOLLOW` (`uid 0`, mode
+  `0755`), verifies its SHA-256 over the open descriptor with `timingsafe_bcmp`,
+  and `fork`/`execve`s `/usr/local/bin/l8reboot` directly (sanitized
+  environment, no shell and no `PATH` lookup), reaping the child via `waitpid`.
+- **Hardware-unverified status:** Neither `l8rebootui.dylib`, `pfwatch`'s
+  reboot-watch duty, nor `/usr/local/bin/l8reboot` has been executed on real
+  hardware (host self-tests, source/plist invariants, and iPhoneOS SDK
+  build/signature checks only). Whether `Preferences` Seatbelt on `22H390`
+  permits `access("/private/var/mobile", W_OK | X_OK)` and atomic writes to
+  `/private/var/mobile/.liter8-reboot-request` is also unverified on device; see
+  [the userspace reboot runbook](../docs/runs/UNTETHERED_RUNBOOK.md).

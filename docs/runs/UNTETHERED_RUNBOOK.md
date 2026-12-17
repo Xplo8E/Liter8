@@ -12,8 +12,9 @@
 This is a **runbook, not a run record**. The maintainer reports the `d331pap` /
 `22H390` restore, normal boot and reboot (including `--with-sep`) as hardware-tested
 on `main`, but no device-run record exists under `docs/runs/` yet, and the
-semi-tethered userspace-reboot path (`l8reboot` and `liter8 fw userspace-reboot`)
-has had no hardware run, so nothing here is claimed as observed. [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md) is
+semi-tethered userspace-reboot path (`l8reboot`, `liter8 fw userspace-reboot`,
+`l8rebootui.dylib`, and `pfwatch` reboot-watch) has had no hardware run, so
+nothing here is claimed as observed. [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md) is
 the form a completed run record takes, and
 [`IPHONE11_6_22H390_RUNBOOK.md`](IPHONE11_6_22H390_RUNBOOK.md) is the base
 `22H390` device runbook.
@@ -121,6 +122,26 @@ normally booted `d331pap`:
    /usr/local/bin/l8reboot status
    /usr/local/bin/l8reboot
    ```
+
+4. **Reboot from Settings (no Mac, RP2350, or terminal):**
+
+   Requires `lhook` injection to be active for the current boot session (either
+   `/var/jb/usr/bin/lhookctl enable` or `/var/jb/.lhook_autoenable` created by
+   `fw finalize`, per [`SESSION_GUARD.md`](../../device/launchdhook/SESSION_GUARD.md);
+   relaunch Settings if it was already open before enabling). Because
+   `l8rebootui.dylib` is a `TweakInject` dylib loaded via `lhook`, the
+   **Settings > General > Userspace Reboot** row appears **only while `lhook`
+   injection is enabled** (and `Preferences` can write `/private/var/mobile`).
+
+   - Open **Settings > General > Userspace Reboot**, confirm the alert, and wait
+     ~1 minute while userspace restarts (`l8rebootui.dylib` → `pfwatch` →
+     `/usr/local/bin/l8reboot`; **hardware-unverified**).
+   - Independent trigger without UI injection: creating a regular,
+     non-group/world-writable file at `/private/var/mobile/.liter8-reboot-request`
+     owned by `mobile` or `root` (for example,
+     `touch /private/var/mobile/.liter8-reboot-request`, mode `0600`/`0644`)
+     also triggers `pfwatch` within ~2 seconds without requiring `Preferences`
+     or `lhook` injection.
 
 *(If checking or upgrading an older provisioned device from **SSHRD** first,
 run Step 10 `fw prepare-rootfs`, `.build/release/liter8 fw provision --work-dir <work> --board d331pap --experimental --check`
@@ -389,12 +410,80 @@ item carries the smallest discriminating on-device test.
     screen or hangs until recovered from pwn DFU with
     `fw boot --work-dir <work> --board d331pap --experimental`.
 
+17. **`l8rebootui.dylib` loading in `Preferences` on `22H390` without `CODESIGNING / Invalid page`, `"Userspace Reboot"` row visibility, and `Preferences` Seatbelt writability to `/private/var/mobile`.**
+    `l8rebootui.dylib` (`com.liter8.l8rebootui`, zero entitlements) uses pure
+    Objective-C `method_setImplementation` swizzling on `PSGGeneralController`
+    rather than code-page rewriting, so it does not touch executable pages
+    itself; however, it still loads into `Preferences` via `lhook` + ElleKit
+    (`TweakLoader.dylib`) under A12 PPL on `22H390` (where `CODESIGNING /
+    Invalid page` kills runtime code-page writes). In addition, `l8_rebootui_init`
+    gates row insertion on `access("/private/var/mobile", W_OK | X_OK) == 0`,
+    and `l8_write_reboot_request` performs an atomic `mkstemp` + `fchmod(0600)`
+    + `rename` to `/private/var/mobile/.liter8-reboot-request`: it is unverified
+    on hardware whether `Preferences`'s Seatbelt sandbox on `22H390` permits
+    `access("/private/var/mobile", W_OK | X_OK)` and that atomic file write.
+    *Smallest test:* First confirm with `/var/jb/usr/bin/lhookctl status`
+    reporting `disabled for this boot` (relaunching Settings if needed) that
+    **Settings > General** shows no `"Userspace Reboot"` row. Then enable
+    `lhook` injection (`lhookctl enable`, or wait ~20–30 s after boot with
+    `/var/jb/.lhook_autoenable`), stream device logs with
+    `tools/logdev --info --debug`, force-close and reopen **Settings > General**,
+    and check `/bin/ps aux` and crash logs for `Preferences` staying alive with
+    no `CODESIGNING / Invalid page` kill. Inspect `oslog` for
+    `l8rebootui: hooked PSGGeneralController spec=1 select=1 btn=1` versus
+    `l8rebootui: request parent directory is not writable; hooks not installed`
+    (or sandbox `deny` entries on `/private/var/mobile`), and verify whether the
+    `"Userspace Reboot"` row is visible at the bottom of **Settings > General**.
+
+18. **Settings `"Userspace Reboot"` confirm alert, Cancel no-op, and Confirm → `pfwatch` → `/usr/local/bin/l8reboot` userspace reboot.**
+    It is unverified on hardware that tapping `"Userspace Reboot"` presents the
+    `UIAlertController` confirmation, that tapping **Cancel** leaves
+    `/private/var/mobile/.liter8-reboot-request` absent and does nothing, and
+    that tapping **Confirm** (`"Userspace Reboot"`) atomically writes
+    `/private/var/mobile/.liter8-reboot-request` (surviving `Preferences`
+    Seatbelt on `22H390`) and causes `pfwatch` to validate/unlink the request,
+    verify `/usr/local/bin/l8reboot` against `/private/var/root/.liter8/l8reboot.sha256`,
+    and exec `/usr/local/bin/l8reboot` cleanly.
+    *Smallest test:* With `pfwatch` running (`/bin/ps aux`), record the pre-test
+    `grep -c '^=== jbboot start ===$' /var/mobile/jbboot.log` count and confirm
+    `/private/var/mobile/.liter8-reboot-request` is absent. Tap
+    **Settings > General > Userspace Reboot** and verify the alert opens; tap
+    **Cancel**, wait >5 seconds, and verify over SSH that
+    `.liter8-reboot-request` was not created and `jbboot.log` is unchanged. Then
+    tap `"Userspace Reboot"` again and tap **Confirm** while streaming
+    `tools/logdev --info --debug`: observe `l8rebootui: requested userspace reboot`
+    (or `mkstemp`/`rename` `errno=...` if Seatbelt rejects the write), confirm
+    `.liter8-reboot-request` is unlinked before reboot, check
+    `/var/mobile/pfwatch.log` for `[pfwatch] l8reboot pid ... exited 0` (versus
+    `reboot rejected`), and confirm userspace restarts with `l8reboot status`
+    reporting `JAILBROKEN` and an incremented `jbboot.log` count. (If
+    `Preferences` Seatbelt blocks the file write, run
+    `touch /private/var/mobile/.liter8-reboot-request` as `mobile` or `root`
+    over SSH to isolate `pfwatch` → `l8reboot` from `Preferences` sandboxing.)
+
+19. **`pfwatch` continuing to repair `PosterBoard` (`ensure exit 0`) both before and after a `.liter8-reboot-request` userspace reboot.**
+    It is unverified on `22H390` hardware that adding the 2-second
+    `.liter8-reboot-request` watch loop (`pfwatch_reboot_poll_if_due`) leaves
+    `pfwatch`'s `PosterBoard` repair loop (`ensure_repaired`) intact both
+    before the reboot and after `com.jbboot` re-launches `pfwatch` following a
+    userspace reboot triggered via `/private/var/mobile/.liter8-reboot-request`.
+    *Smallest test:* Before triggering the reboot, confirm
+    `/var/mobile/pfwatch.log` shows `[pfwatch] pid <pid> started` and
+    `[pfwatch] target <posterboard_pid> ensure exit 0` (optionally kill
+    `PosterBoard` once to observe a live `ensure exit 0` line). Trigger a
+    userspace reboot via `/private/var/mobile/.liter8-reboot-request` (from
+    Settings or `touch`), then after userspace returns verify `/bin/ps aux`
+    shows a new `pfwatch` PID and `/var/mobile/pfwatch.log` records a new
+    `[pfwatch] pid <new_pid> started` and
+    `[pfwatch] target <new_posterboard_pid> ensure exit 0` (and kill
+    `PosterBoard` once if needed to verify an on-demand post-reboot repair).
+
 ## After a run
 
 Record what happened in a new run log under `docs/runs/` modeled on
 [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md): exact commands, elapsed
 times, observed device/USB/display behavior, and an **Observed** note for each
-of the 16 items above — without committing ECIDs, nonces, serials, tickets,
+of the 19 items above — without committing ECIDs, nonces, serials, tickets,
 pairing records, or credentials. Promote `validationState` from `.experimental`
 to `.reviewed` only after an erase restore, SSHRD provisioning, a normal boot, a
 repeat boot, and finalization have all passed on the exact board (`d331pap`),

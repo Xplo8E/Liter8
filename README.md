@@ -14,7 +14,7 @@ Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone 
 </div>
 
 > [!IMPORTANT]
-> **Semi-tethered.** Userspace reboots (`l8reboot` on device, or `liter8 fw userspace-reboot`) keep the patched kernel and jailbreak without the Mac or RP2350, and are **hardware-unverified** (the userspace-reboot path is unverified on every device; see [the userspace reboot runbook](docs/runs/UNTETHERED_RUNBOOK.md)). A **full reboot** (power-off, battery drain, kernel panic, DFU) drops the patched kernel and requires `fw boot` from pwn DFU with the Mac and RP2350 (whether a provisioned device can cold-boot stock iOS is unverified).
+> **Semi-tethered.** Userspace reboots (`l8reboot` on device, or `liter8 fw userspace-reboot`) keep the patched kernel and jailbreak without the Mac or RP2350, and are **hardware-unverified** (the userspace-reboot path is unverified on every device; see [the userspace reboot runbook](docs/runs/UNTETHERED_RUNBOOK.md)). When `lhook` injection is enabled, **Settings > General > Userspace Reboot** (`l8rebootui.dylib` + `pfwatch`) also triggers a userspace reboot on device (hardware-unverified). A **full reboot** (power-off, battery drain, kernel panic, DFU) drops the patched kernel and requires `fw boot` from pwn DFU with the Mac and RP2350 (whether a provisioned device can cold-boot stock iOS is unverified).
 >
 > **Hardware-tested devices:** iPhone 11 (`iPhone12,1`, `n104ap`, A13 on iOS 27) and iPhone XS Max (`iPhone11,6`, `d331pap`, A12 on iOS `18.7.12` / `22H390`, requiring `--experimental --board d331pap`). Other listed boards (`d331ap`, `d421ap`, `d431ap`) are experimental and unconfirmed on hardware.
 
