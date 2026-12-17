@@ -159,9 +159,12 @@ is_macho_or_dylib() {
 }
 
 # Pass 1: Validate symlinks against traversal/rootless leaks and normalize internal absolute links.
-find -H "$JBROOT" -type l | {
+find -H "$JBROOT" \
+    \( -path "$JBROOT/var" -o -path "$JBROOT/usr/share/man" -o -path "$JBROOT/usr/share/doc" -o -path "$JBROOT/usr/share/locale" -o -path "$JBROOT/usr/include" \) -prune \
+    -o -type l -print | {
     err=0
     while IFS= read -r link; do
+        [ "${link##*/}" = ".jbroot" ] && continue
         target=$(readlink "$link")
         if [ -z "$target" ]; then
             echo "roothide-fixlinks: empty symlink target at $link" >&2
@@ -294,6 +297,13 @@ find -H "$JBROOT" \
     while IFS= read -r file; do
         dir=${file%/*}
         [ "$dir" = "$last_dir" ] && continue
+        if [ -L "$dir/.jbroot" ]; then
+            rel_dir=${dir#"$JBROOT"}
+            rel_dir=${rel_dir#/}
+            ensure_jbroot_link "$dir" "$rel_dir" || err=1
+            last_dir=$dir
+            continue
+        fi
         if is_macho_or_dylib "$file"; then
             rel_dir=${dir#"$JBROOT"}
             rel_dir=${rel_dir#/}
