@@ -1461,8 +1461,16 @@ if wants injection && [ "$CHECK_ONLY" = 0 ]; then
     for binary in "$PAYLOAD_DIR/lhook.dylib" "$PAYLOAD_DIR/systemhook.dylib" \
                   "$PAYLOAD_DIR/sbextissue" "$PAYLOAD_DIR/lhookctl"; do
         codesign -v "$binary" || die "$binary signature verification failed"
-        [ -z "$("$LDID" -e "$binary")" ] \
-            || die "$binary unexpectedly carries entitlements"
+        case "$binary" in
+            */l8sepbag|*/lhookctl)
+                "$LDID" -e "$binary" | grep -q 'com.apple.private.security.storage.AppBundles' \
+                    || die "$binary missing AppBundles entitlement"
+                ;;
+            *)
+                [ -z "$("$LDID" -e "$binary")" ] \
+                    || die "$binary unexpectedly carries entitlements"
+                ;;
+        esac
         archs=$(lipo -archs "$binary")
         case " $archs " in *" arm64 "*)  ;; *) die "$binary is missing arm64"  ;; esac
         case " $archs " in *" arm64e "*) ;; *) die "$binary is missing arm64e" ;; esac
@@ -1818,8 +1826,16 @@ elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
         codesign -v "$binary" || die "$binary code-slot verification failed"
         codesign -dv "$binary" 2>&1 | grep -q 'flags=0x2(adhoc)' \
             || die "$binary is not ad-hoc signed"
-        [ -z "$("$LDID" -e "$binary")" ] \
-            || die "$binary unexpectedly carries entitlements"
+        case "$binary" in
+            */l8sepbag|*/lhookctl)
+                "$LDID" -e "$binary" | grep -q 'com.apple.private.security.storage.AppBundles' \
+                    || die "$binary missing AppBundles entitlement"
+                ;;
+            *)
+                [ -z "$("$LDID" -e "$binary")" ] \
+                    || die "$binary unexpectedly carries entitlements"
+                ;;
+        esac
         archs=$(lipo -archs "$binary")
         case " $archs " in *" arm64 "*)  ;; *) die "$binary is missing arm64"  ;; esac
         case " $archs " in *" arm64e "*) ;; *) die "$binary is missing arm64e" ;; esac

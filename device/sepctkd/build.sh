@@ -49,14 +49,19 @@ rm -f "$BASE/l8ctkd_arm64.dylib" "$BASE/l8ctkd_arm64e.dylib"
 
 lipo -create "$BASE/l8sepbag_arm64" "$BASE/l8sepbag_arm64e" -output "$HELPER"
 rm -f "$BASE/l8sepbag_arm64" "$BASE/l8sepbag_arm64e"
-"$LDID" -S -Icom.liter8.l8sepbag -Cadhoc "$HELPER"
+"$LDID" -S"$BASE/l8sepbag.entitlements" -Icom.liter8.l8sepbag -Cadhoc "$HELPER"
 
 for bin in "$OUT" "$HELPER"; do
     archs=$(lipo -archs "$bin")
     case " $archs " in *" arm64 "*)  ;; *) echo "[!] $bin missing arm64"  >&2; exit 1 ;; esac
     case " $archs " in *" arm64e "*) ;; *) echo "[!] $bin missing arm64e" >&2; exit 1 ;; esac
-    [ -z "$("$LDID" -e "$bin")" ] \
-        || { echo "[!] $bin unexpectedly carries entitlements" >&2; exit 1; }
+    if [ "$bin" = "$OUT" ]; then
+        [ -z "$("$LDID" -e "$bin")" ] \
+            || { echo "[!] $bin unexpectedly carries entitlements" >&2; exit 1; }
+    else
+        "$LDID" -e "$bin" | grep -q 'com.apple.private.security.storage.AppBundles' \
+            || { echo "[!] $bin missing AppBundles entitlement" >&2; exit 1; }
+    fi
     codesign -dv "$bin" 2>&1 | grep -q 'flags=0x2(adhoc)' \
         || { echo "[!] $bin is not ad-hoc signed" >&2; exit 1; }
     codesign -v "$bin" \

@@ -83,6 +83,7 @@ build_universal() {
     name=$1
     source=$2
     kind=$3
+    ent_plist=${4:-}
     for arch in arm64 arm64e; do
         extra=""
         [ "$kind" = dylib ] && extra="-dynamiclib -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/systemhook.dylib"
@@ -95,15 +96,28 @@ build_universal() {
     done
     lipo -create "$OUT_DIR/${name}_arm64" "$OUT_DIR/${name}_arm64e" -output "$OUT_DIR/$name"
     rm -f "$OUT_DIR/${name}_arm64" "$OUT_DIR/${name}_arm64e"
-    "$LDID" -S -Cadhoc "$OUT_DIR/$name"
-    verify_adhoc_no_ent "$OUT_DIR/$name" "$name"
+    if [ -n "$ent_plist" ]; then
+        "$LDID" -S"$ent_plist" -Cadhoc "$OUT_DIR/$name"
+        archs=$(lipo -archs "$OUT_DIR/$name")
+        case " $archs " in *" arm64 "*) ;; *) echo "[!] $name lacks arm64" >&2; exit 1 ;; esac
+        case " $archs " in *" arm64e "*) ;; *) echo "[!] $name lacks arm64e" >&2; exit 1 ;; esac
+        "$LDID" -e "$OUT_DIR/$name" | grep -q 'com.apple.private.security.storage.AppBundles' \
+            || { echo "[!] $name missing AppBundles entitlement" >&2; exit 1; }
+        codesign -dv "$OUT_DIR/$name" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+            || { echo "[!] $name is not ad-hoc signed (flags=0x2)" >&2; exit 1; }
+        codesign -v "$OUT_DIR/$name" \
+            || { echo "[!] $name codesign verification failed" >&2; exit 1; }
+    else
+        "$LDID" -S -Cadhoc "$OUT_DIR/$name"
+        verify_adhoc_no_ent "$OUT_DIR/$name" "$name"
+    fi
     archs=$(lipo -archs "$OUT_DIR/$name")
     echo "[+] $OUT_DIR/$name ($archs)"
 }
 
 build_universal systemhook.dylib systemhook_icon.c dylib
 build_universal sbextissue sbextissue.c executable
-build_universal lhookctl lhookctl.c executable
+build_universal lhookctl lhookctl.c executable "$BASE/lhookctl.entitlements"
 
 verify_deps "$OUT_DIR/systemhook.dylib" systemhook "/usr/lib/systemhook.dylib
 /usr/lib/libSystem.B.dylib"
