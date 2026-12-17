@@ -2,10 +2,9 @@
 
 # Liter8
 
-Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
+Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 
-![iOS](https://img.shields.io/badge/iOS-18.7.12%20%7C%2027.0%20to%2027.3%20beta%201-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/devices-iPhone%2011%20%28n104ap%29%20%7C%20iPhone%20XS%20Max%20%28d331pap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
-
+![iOS](https://img.shields.io/badge/iOS-18.7.12%20%7C%2027.0%20to%2027.3%20beta%201-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/devices-iPhone%2011%20%28n104ap%29%20%7C%20iPhone%20XS%20Max%20%28d331pap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-semi--tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/images/hero-dark.png">
   <img src="./docs/images/hero-light.png" alt="iPhone 11 on iOS 27.2.1: fastfetch over root SSH, Sileo, and the home screen with Sileo and TrollStore Lite">
@@ -14,7 +13,7 @@ Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 </div>
 
 > [!IMPORTANT]
-> **Tethered.** The phone only boots from pwn DFU with `fw boot`, so the Mac has to be there every single time. No Mac, no boot.
+> **Semi-tethered.** Userspace reboots (`l8reboot` on device, or `liter8 fw userspace-reboot`) keep the patched kernel and jailbreak without the Mac or RP2350 (hardware-unverified; see [the userspace reboot runbook](docs/runs/UNTETHERED_RUNBOOK.md)). A **full reboot** (power-off, battery drain, kernel panic, DFU) boots stock and still requires `fw boot` from pwn DFU with the Mac and RP2350.
 >
 > **Hardware-tested devices:** iPhone 11 (`iPhone12,1`, `n104ap`, A13 on iOS 27) and iPhone XS Max (`iPhone11,6`, `d331pap`, A12 on iOS `18.7.12` / `22H390`, requiring `--experimental --board d331pap`). Other listed boards (`d331ap`, `d421ap`, `d431ap`) are experimental and unconfirmed on hardware.
 
@@ -252,6 +251,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 ## Docs
 
 **Using it**
+- [Userspace reboot runbook](docs/runs/UNTETHERED_RUNBOOK.md) (operator-only; hardware-unverified)
 - [Using the tweak loader](docs/USING_TWEAKS.md)
 - [Device provisioning, `--with-sep` shims, and domestic passcode](device/README.md)
 - [Debugging platform daemons](docs/design/DEBUGGING_PLATFORM_DAEMONS.md)

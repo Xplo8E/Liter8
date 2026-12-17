@@ -33,7 +33,14 @@ Commands have deliberately narrow device states:
   installs `/usr/local/bin/l8boot` (`boothelper/`), which that job runs every
   boot: it links Dropbear's `/tmp/bin` and `/tmp/usr/bin` PATH entries into
   `/var/jb`, and enables injection after SpringBoard is up when
-  `/var/jb/.lhook_autoenable` exists, which `fw finalize` creates.
+  `/var/jb/.lhook_autoenable` exists, which `fw finalize` creates. It also
+  installs `/usr/local/bin/l8reboot` (`reboot/`), a universal ad-hoc-signed
+  System helper (entitled with `com.apple.private.xpc.launchd.userspace-reboot`
+  and `platform-application`) verified by host SHA-256 readback and
+  `codesign -v`, and stores its pinned SHA-256 at
+  `/private/var/root/.liter8/l8reboot.sha256` (`0600` under `0700`
+  `/private/var/root/.liter8`); `fw provision --check` verifies both the
+  binary and the pin.
 - `liter8 fw setup-shell` runs only after a normal boot and installs the root
   shell profiles on the writable Data volume.
 - `liter8 fw finalize` runs once after the first normal boot. It explicitly
@@ -41,7 +48,24 @@ Commands have deliberately narrow device states:
   and shells, installs the root profile, installs the dpkg hook that re-signs
   TweakInject dylibs ad-hoc (`tweaksign/`), performs the guarded one-time System
   application registration, restarts SpringBoard and verifies `com.jbboot`.
-  It refuses registration when container applications already exist.
+  It refuses registration when container applications already exist. It also
+  installs the rootless POSIX wrapper `/var/jb/usr/bin/l8reboot`
+  (`reboot/l8reboot-wrapper.sh`) with SHA-256 readback and `0755`
+  root-ownership verification, re-checked by `fw finalize --check`.
+- `liter8 fw userspace-reboot [--check]` runs only over normal-boot SSH
+  (refusing SSHRD). It verifies `/usr/local/bin/l8reboot` against
+  `/private/var/root/.liter8/l8reboot.sha256`, checks `/var/jb/usr/bin/l8reboot`,
+  and checks `l8reboot status` (`JAILBROKEN` via `/PATCHED_ARM64_` in
+  `uname.version`). Without `--check`, it triggers `/usr/local/bin/l8reboot`
+  (unlinking `/var/jb/.lhook_enabled` before `reboot3(RB2_USERREBOOT)` so
+  `lhook` does not fire prematurely while `kern.bootsessionuuid` stays
+  unchanged), polls Dropbear SSH (5s interval, 600s timeout), and verifies that
+  `l8reboot status` reports `JAILBROKEN`, `com.jbboot` re-ran in
+  `/var/mobile/jbboot.log`, and `pfwatch` is running. Userspace reboots keep the
+  patched kernel without the Mac or RP2350, whereas a full reboot still requires
+  `fw boot` from pwn DFU. This userspace-reboot path is **hardware-unverified**
+  until an operator runs it on a real device (see
+  [the userspace reboot runbook](../docs/runs/UNTETHERED_RUNBOOK.md)).
 
 Provisioning also installs the os_log reader as `/var/root/oslog`. A normally
 booted device has no `/usr/bin/log`, so this is the only way to read what a

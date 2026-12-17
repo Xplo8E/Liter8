@@ -17,7 +17,7 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 | `Tests/Liter8CoreTests` | same split as Sources |
 | `fixtures/<build>/<board>` | exact-build oracles |
 | `scripts` | the Python: mounting, staging, signing, tool calls, device sequencing |
-| `device` | what gets installed on the phone from SSHRD, and the scripts that do it |
+| `device` | what gets installed on the phone from SSHRD (including `device/reboot/` for `l8reboot`), and the scripts that do it |
 | `payloads` | `ssh.tar.gz` and the sftp entitlements, both hash-pinned |
 | `tools` | `usbliter8ctl`, plus `ldid`/`gtar`/`sshpass` fallbacks for hosts without them, plus the `idevicerestore` `make setup` builds |
 | `docs` | porting procedure, design notes, device evidence |
@@ -55,6 +55,8 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 5. Patch and sign into a staging set.
 6. Verify the output hashes, publish the set atomically.
 7. Send the restore, SSHRD or normal-boot sequence.
+
+For an already-booted jailbroken device, `fw userspace-reboot [--check]` dispatches through `scripts/device_userspace_reboot.py` to verify and run `/usr/local/bin/l8reboot` over normal-boot SSH without the Mac or RP2350 (hardware-unverified; a full reboot still requires step 7 from pwn DFU).
 
 ## Supported builds
 
