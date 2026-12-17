@@ -1779,7 +1779,7 @@ if wants jbtools && [ "$CHECK_ONLY" = 0 ]; then
     say "per-boot tools into System /usr/local and /var/jb"
     mkdir -p payload/.work
     for required in boot/jbboot.sh spawnprobe/personaalloc ddiwatch/ddiwatch boothelper/l8boot \
-                    photoforce/pfwatch photoforce/pfruntimeprobe payload/uicache; do
+                    reboot/l8reboot photoforce/pfwatch photoforce/pfruntimeprobe payload/uicache; do
         [ -f "$required" ] || die "$required absent; run ./fetch_payloads.sh helpers"
     done
     sh_dev "mkdir -p /mnt1/usr/local/bin /mnt2/jb/bin /mnt2/jb/usr/bin" >/dev/null
@@ -1833,6 +1833,75 @@ mv -f /mnt2/jb/usr/bin/ddiwatch.usbl8r-new /mnt2/jb/usr/bin/ddiwatch
     codesign -v payload/.work/l8boot.readback \
         || die "l8boot readback signature verification failed"
     ok "l8boot ($l8boot_sha)"
+
+    # Userspace reboot helper on System volume and its root-only SHA-256 pin on Data.
+    [ -f reboot/l8reboot ] && [ ! -L reboot/l8reboot ] \
+        || die "reboot/l8reboot is missing or a symlink; run ./fetch_payloads.sh helpers"
+    codesign -dv reboot/l8reboot 2>&1 | grep -q 'flags=0x2(adhoc)' \
+        || die "reboot/l8reboot is not ad-hoc signed"
+    codesign -v reboot/l8reboot >/dev/null 2>&1 \
+        || die "reboot/l8reboot signature verification failed"
+    l8reboot_sha=$(shasum -a 256 reboot/l8reboot | awk '{print $1}')
+    [ "${#l8reboot_sha}" = 64 ] && printf '%s\n' "$l8reboot_sha" | grep -qx '[0-9a-f]*' \
+        || die "unexpected l8reboot sha256: ${l8reboot_sha:-empty}"
+
+    must_dev "RAMDISK_CHOWN='$RAMDISK_CHOWN'; "'
+[ -x "$RAMDISK_CHOWN" ] || { echo "no $RAMDISK_CHOWN on this ramdisk"; exit 1; }
+if [ -L /mnt1/usr/local/bin ]; then echo "symlink /mnt1/usr/local/bin"; exit 1; fi
+rm -f /mnt1/usr/local/bin/l8reboot.usbl8r-new || exit 1
+echo DONE_OK
+' "could not prepare /mnt1/usr/local/bin for l8reboot"
+    put reboot/l8reboot /mnt1/usr/local/bin/l8reboot.usbl8r-new
+    sh_dev '/bin/cat /mnt1/usr/local/bin/l8reboot.usbl8r-new' > payload/.work/l8reboot.staged \
+        || die "could not read back staged l8reboot"
+    [ "$(shasum -a 256 payload/.work/l8reboot.staged | awk '{print $1}')" = "$l8reboot_sha" ] \
+        || die "staged l8reboot readback hash mismatch; original left untouched"
+    codesign -v payload/.work/l8reboot.staged \
+        || die "staged l8reboot readback signature verification failed; original left untouched"
+    must_dev "RAMDISK_CHOWN='$RAMDISK_CHOWN'; "'
+[ -x "$RAMDISK_CHOWN" ] || { echo "no $RAMDISK_CHOWN on this ramdisk"; exit 1; }
+if [ -L /mnt1/usr/local/bin/l8reboot.usbl8r-new ]; then echo "symlink staged l8reboot"; exit 1; fi
+if [ -d /mnt1/usr/local/bin/l8reboot ]; then echo "/mnt1/usr/local/bin/l8reboot is a directory"; exit 1; fi
+"$RAMDISK_CHOWN" 0:0 /mnt1/usr/local/bin/l8reboot.usbl8r-new || exit 1
+chmod 0755 /mnt1/usr/local/bin/l8reboot.usbl8r-new || exit 1
+mv -f /mnt1/usr/local/bin/l8reboot.usbl8r-new /mnt1/usr/local/bin/l8reboot || exit 1
+echo DONE_OK
+' "could not activate l8reboot"
+    sh_dev '/bin/cat /mnt1/usr/local/bin/l8reboot' > payload/.work/l8reboot.readback \
+        || die "could not read back l8reboot"
+    [ "$(shasum -a 256 payload/.work/l8reboot.readback | awk '{print $1}')" = "$l8reboot_sha" ] \
+        || die "l8reboot readback hash mismatch"
+    codesign -v payload/.work/l8reboot.readback \
+        || die "l8reboot readback signature verification failed"
+    ok "l8reboot ($l8reboot_sha)"
+
+    printf '%s\n' "$l8reboot_sha" > payload/.work/l8reboot.sha256
+    must_dev "RAMDISK_CHOWN='$RAMDISK_CHOWN'; "'
+[ -x "$RAMDISK_CHOWN" ] || { echo "no $RAMDISK_CHOWN on this ramdisk"; exit 1; }
+if [ -L /mnt2/root ]; then echo "symlink /mnt2/root"; exit 1; fi
+if [ -L /mnt2/root/.liter8 ]; then echo "symlink /mnt2/root/.liter8"; exit 1; fi
+if [ -e /mnt2/root/.liter8 ] && [ ! -d /mnt2/root/.liter8 ]; then echo "/mnt2/root/.liter8 is not a directory"; exit 1; fi
+mkdir -p /mnt2/root/.liter8 || exit 1
+"$RAMDISK_CHOWN" 0:0 /mnt2/root/.liter8 || exit 1
+chmod 0700 /mnt2/root/.liter8 || exit 1
+rm -f /mnt2/root/.liter8/l8reboot.sha256.usbl8r-new || exit 1
+echo DONE_OK
+' "could not prepare /mnt2/root/.liter8"
+    put payload/.work/l8reboot.sha256 /mnt2/root/.liter8/l8reboot.sha256.usbl8r-new
+    must_dev "RAMDISK_CHOWN='$RAMDISK_CHOWN'; "'
+[ -x "$RAMDISK_CHOWN" ] || { echo "no $RAMDISK_CHOWN on this ramdisk"; exit 1; }
+if [ -L /mnt2/root/.liter8/l8reboot.sha256.usbl8r-new ]; then echo "symlink staged l8reboot.sha256"; exit 1; fi
+if [ -d /mnt2/root/.liter8/l8reboot.sha256 ]; then echo "/mnt2/root/.liter8/l8reboot.sha256 is a directory"; exit 1; fi
+"$RAMDISK_CHOWN" 0:0 /mnt2/root/.liter8/l8reboot.sha256.usbl8r-new || exit 1
+chmod 0600 /mnt2/root/.liter8/l8reboot.sha256.usbl8r-new || exit 1
+mv -f /mnt2/root/.liter8/l8reboot.sha256.usbl8r-new /mnt2/root/.liter8/l8reboot.sha256 || exit 1
+echo DONE_OK
+' "could not activate l8reboot.sha256"
+    sh_dev '/bin/cat /mnt2/root/.liter8/l8reboot.sha256' > payload/.work/l8reboot.sha256.readback \
+        || die "could not read back l8reboot.sha256"
+    cmp -s payload/.work/l8reboot.sha256 payload/.work/l8reboot.sha256.readback \
+        || die "l8reboot.sha256 readback mismatch"
+    ok "l8reboot.sha256 ($l8reboot_sha)"
 
     # Preserve the Procursus copy once, then install the iOS 27 transport. Package upgrades
     # can replace this file, so normal-boot verification checks its hash explicitly.
@@ -2509,6 +2578,74 @@ else
     l8boot_state=MISSING
 fi
 note "l8boot System" "$l8boot_state"
+if [ -f reboot/l8reboot ] && [ ! -L reboot/l8reboot ]; then
+    expected_l8reboot=$(shasum -a 256 reboot/l8reboot | awk '{print $1}')
+    l8reboot_meta=$(sh_dev '
+P=/mnt1/usr/local/bin/l8reboot
+if [ -L "$P" ]; then echo UNSAFE_SYMLINK; exit 0; fi
+if [ ! -f "$P" ]; then echo ABSENT; exit 0; fi
+set -- $(ls -ln "$P")
+m=${1%[.+@]}
+[ "$m" = -rwxr-xr-x ] || { echo "MISMATCH_MODE_$m"; exit 0; }
+[ "$3" = 0 ] || { echo "UNSAFE_UID_$3"; exit 0; }
+echo OK' 2>/dev/null | tr -d '\r')
+    case "$l8reboot_meta" in
+        OK|ABSENT|UNSAFE_*|MISMATCH_*) ;;
+        *) l8reboot_meta="UNREADABLE${l8reboot_meta:+ ($l8reboot_meta)}" ;;
+    esac
+    if [ "$l8reboot_meta" != OK ]; then
+        l8reboot_state=$l8reboot_meta
+    else
+        sh_dev '/bin/cat /mnt1/usr/local/bin/l8reboot' \
+            > payload/.work/verify.l8reboot 2>/dev/null || true
+        if [ -s payload/.work/verify.l8reboot ] && \
+           [ "$(shasum -a 256 payload/.work/verify.l8reboot | awk '{print $1}')" = "$expected_l8reboot" ] && \
+           codesign -v payload/.work/verify.l8reboot >/dev/null 2>&1; then
+            l8reboot_state=OK
+        else
+            l8reboot_state=MISMATCH
+        fi
+    fi
+
+    l8reboot_pin_meta=$(sh_dev '
+D=/mnt2/root/.liter8
+P=/mnt2/root/.liter8/l8reboot.sha256
+if [ -L "$D" ]; then echo "UNSAFE dir symlink"; exit 0; fi
+if [ ! -d "$D" ]; then echo "MISSING dir"; exit 0; fi
+set -- $(ls -ldn "$D")
+dm=${1%[.+@]}
+[ "$dm" = drwx------ ] || { echo "UNSAFE dir mode $dm"; exit 0; }
+[ "$3" = 0 ] || { echo "UNSAFE dir uid $3"; exit 0; }
+if [ -L "$P" ]; then echo "UNSAFE symlink"; exit 0; fi
+if [ ! -f "$P" ]; then echo "MISSING"; exit 0; fi
+set -- $(ls -ln "$P")
+pm=${1%[.+@]}
+[ "$pm" = -rw------- ] || { echo "MISMATCH mode $pm"; exit 0; }
+[ "$3" = 0 ] || { echo "MISMATCH uid $3"; exit 0; }
+echo OK' 2>/dev/null | tr -d '\r')
+    case "$l8reboot_pin_meta" in
+        OK|MISSING|"MISSING dir"|"UNSAFE "*|"MISMATCH "*) ;;
+        *) l8reboot_pin_meta="UNREADABLE${l8reboot_pin_meta:+ ($l8reboot_pin_meta)}" ;;
+    esac
+    if [ "$l8reboot_pin_meta" != OK ]; then
+        l8reboot_pin_state=$l8reboot_pin_meta
+    else
+        printf '%s\n' "$expected_l8reboot" > payload/.work/verify.l8reboot.sha256.want
+        sh_dev '/bin/cat /mnt2/root/.liter8/l8reboot.sha256' \
+            > payload/.work/verify.l8reboot.sha256 2>/dev/null || true
+        if [ -s payload/.work/verify.l8reboot.sha256 ] && \
+           cmp -s payload/.work/verify.l8reboot.sha256.want payload/.work/verify.l8reboot.sha256; then
+            l8reboot_pin_state=OK
+        else
+            l8reboot_pin_state=MISMATCH
+        fi
+    fi
+else
+    l8reboot_state=MISSING
+    l8reboot_pin_state=MISSING
+fi
+note "l8reboot System" "$l8reboot_state"
+note "l8reboot pin" "$l8reboot_pin_state"
 note "sbextissue System"  "$(sh_dev '[ -x /mnt1/usr/local/bin/sbextissue ] && echo present || echo ABSENT' | tr -d '\r')"
 note "pfruntimeprobe"     "$(sh_dev '[ -x /mnt2/jb/usr/bin/pfruntimeprobe ] && echo present || echo ABSENT' | tr -d '\r')"
 

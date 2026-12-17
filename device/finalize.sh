@@ -44,6 +44,8 @@ sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
 
 [[ -x "$SSHPASS" ]] || die "missing $SSHPASS"
 [[ -x setup_shell.sh ]] || die "setup_shell.sh is missing beside finalize.sh"
+[[ -f reboot/l8reboot-wrapper.sh && ! -L reboot/l8reboot-wrapper.sh ]] \
+    || die "reboot/l8reboot-wrapper.sh is missing beside finalize.sh"
 
 say "normal-boot connection"
 
@@ -553,6 +555,58 @@ else
             || die "these TweakInject dylibs could not be re-signed: ${TS_PENDING[*]}"
         ok "re-signed the TweakInject dylibs that were not ad-hoc"
     fi
+fi
+
+# Rootless wrapper for /usr/local/bin/l8reboot. Installed under /var/jb/usr/bin
+# so terminal apps and scripts on the default rootless PATH can run `l8reboot`
+# directly without hardcoding /usr/local/bin, and verified by exact SHA-256 +
+# root ownership + 0755 permissions on every finalize / --check pass.
+say "userspace reboot wrapper"
+L8REBOOT_WRAPPER_SRC=reboot/l8reboot-wrapper.sh
+L8REBOOT_WRAPPER_DEV=/var/jb/usr/bin/l8reboot
+L8REBOOT_WRAPPER_SHA=$(shasum -a 256 "$L8REBOOT_WRAPPER_SRC" | awk '{print $1}')
+[[ ${#L8REBOOT_WRAPPER_SHA} -eq 64 ]] \
+    || die "could not compute SHA-256 of $L8REBOOT_WRAPPER_SRC"
+
+l8reboot_wrapper_installed() {
+    local meta readback got_sha
+    meta=$(sh_dev "$RPATH
+        [ -d '${L8REBOOT_WRAPPER_DEV:h}' ] && [ ! -L '${L8REBOOT_WRAPPER_DEV:h}' ] || exit 1
+        [ -f '$L8REBOOT_WRAPPER_DEV' ] && [ ! -L '$L8REBOOT_WRAPPER_DEV' ] || exit 1
+        set -- \$(ls -ln '$L8REBOOT_WRAPPER_DEV')
+        [ \"\${1%[.+@]}\" = -rwxr-xr-x ] && [ \"\$3\" = 0 ] || exit 1
+        echo META_OK" < /dev/null 2>/dev/null) || return 1
+    [[ "$meta" == *META_OK* ]] || return 1
+    readback=$(mktemp "${TMPDIR:-/tmp}/liter8-l8reboot-wrapper.XXXXXX")
+    if ! sh_dev "$RPATH; [ -f '$L8REBOOT_WRAPPER_DEV' ] && [ ! -L '$L8REBOOT_WRAPPER_DEV' ] && cat '$L8REBOOT_WRAPPER_DEV'" \
+        < /dev/null > "$readback" 2>/dev/null; then
+        rm -f "$readback"
+        return 1
+    fi
+    got_sha=$(shasum -a 256 "$readback" | awk '{print $1}')
+    rm -f "$readback"
+    [[ "$got_sha" == "$L8REBOOT_WRAPPER_SHA" ]]
+}
+
+if l8reboot_wrapper_installed; then
+    skip "userspace reboot wrapper already installed"
+elif (( CHECK_ONLY )); then
+    skip "PENDING: $L8REBOOT_WRAPPER_DEV is missing, differs from $L8REBOOT_WRAPPER_SRC, or is not root-owned 0755"
+    FINALIZE_INCOMPLETE=1
+else
+    sh_dev "$RPATH
+        if [ -L '${L8REBOOT_WRAPPER_DEV:h}' ]; then echo 'symlink parent directory' >&2; exit 1; fi
+        mkdir -p '${L8REBOOT_WRAPPER_DEV:h}' &&
+        if [ -d '$L8REBOOT_WRAPPER_DEV' ]; then echo 'destination is a directory' >&2; exit 1; fi
+        rm -f '$L8REBOOT_WRAPPER_DEV.new' &&
+        cat > '$L8REBOOT_WRAPPER_DEV.new' &&
+        chown 0:0 '$L8REBOOT_WRAPPER_DEV.new' &&
+        chmod 0755 '$L8REBOOT_WRAPPER_DEV.new' &&
+        mv -f '$L8REBOOT_WRAPPER_DEV.new' '$L8REBOOT_WRAPPER_DEV'" \
+        < "$L8REBOOT_WRAPPER_SRC" || die "could not install $L8REBOOT_WRAPPER_DEV"
+    l8reboot_wrapper_installed \
+        || die "$L8REBOOT_WRAPPER_DEV does not read back as installed"
+    ok "userspace reboot wrapper installed at $L8REBOOT_WRAPPER_DEV ($L8REBOOT_WRAPPER_SHA)"
 fi
 
 # Injection is on by default: at every boot l8boot, run by the com.jbboot job,

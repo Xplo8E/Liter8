@@ -710,6 +710,17 @@ if wants helpers; then
     else
         die "per-boot helper build failed"
     fi
+    if ( cd reboot && ./build.sh >/dev/null 2>&1 ); then
+        [ -f reboot/l8reboot ] \
+            || die "reboot/l8reboot missing after build"
+        codesign -dv reboot/l8reboot 2>&1 | grep -q 'flags=0x2(adhoc)' \
+            || die "reboot/l8reboot is not ad-hoc signed"
+        codesign -v reboot/l8reboot >/dev/null 2>&1 \
+            || die "reboot/l8reboot code-slot verification failed"
+        ok "userspace reboot helper built (reboot/l8reboot)"
+    else
+        die "userspace reboot helper build failed"
+    fi
 
     uicache_asset="$WORK/uicache27-$UICACHE_VER"
     fetch_cached "$uicache_asset" "$UICACHE_URL" \
@@ -841,7 +852,7 @@ for p in "$OUT/Sileo.app/Sileo" "$OUT/Sileo.app/giveMeRoot" \
          "$OUT/tweaks/l8sepbag" \
          photodiag/photodiag spawnprobe/personaalloc appreg/appreg \
          photoforce/pfruntimeprobe photoforce/pfwatch ddiwatch/ddiwatch boothelper/l8boot \
-         "$OUT/debugserver"; do
+         reboot/l8reboot "$OUT/debugserver"; do
     if [ -f "$p" ]; then
         # "$BASE" quoted separately inside ${..}: unquoted it is treated as a
         # glob pattern, so a path containing [ or * would strip the wrong prefix

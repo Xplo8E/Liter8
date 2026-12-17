@@ -22,6 +22,7 @@ device/photoforce/pfruntimeprobe
 device/photoforce/pfwatch
 device/ddiwatch/ddiwatch
 device/boothelper/l8boot
+device/reboot/l8reboot
 .ios272/
 .ios272b2/
 

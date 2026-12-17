@@ -696,6 +696,7 @@ class WorkspaceHarness:
         payload.mkdir(parents=True, exist_ok=True)
         (self.device_dir / "ddiwatch").mkdir(parents=True, exist_ok=True)
         (self.device_dir / "boothelper").mkdir(parents=True, exist_ok=True)
+        (self.device_dir / "reboot").mkdir(parents=True, exist_ok=True)
 
         # Preboot
         (preboot / "sep-firmware.img4").write_bytes(b"sep")
@@ -813,6 +814,18 @@ class WorkspaceHarness:
         l8boot = b"l8boot-bin"
         (self.device_dir / "boothelper/l8boot").write_bytes(l8boot)
         (sysvol / "usr/local/bin/l8boot").write_bytes(l8boot)
+
+        l8reboot = b"l8reboot-bin"
+        (self.device_dir / "reboot/l8reboot").write_bytes(l8reboot)
+        dev_l8reboot = sysvol / "usr/local/bin/l8reboot"
+        dev_l8reboot.write_bytes(l8reboot)
+        dev_l8reboot.chmod(0o755)
+        liter8_dir = datavol / "root/.liter8"
+        liter8_dir.mkdir(parents=True, exist_ok=True)
+        liter8_dir.chmod(0o700)
+        l8reboot_pin = liter8_dir / "l8reboot.sha256"
+        l8reboot_pin.write_text(sha256_bytes(l8reboot) + "\n", encoding="utf-8")
+        l8reboot_pin.chmod(0o600)
 
         uicache = b"uicache-bin"
         (payload / "uicache").write_bytes(uicache)
@@ -1401,6 +1414,110 @@ class Finding4LaunchdCacheGuardTests(unittest.TestCase):
         self.assertIn("l8icloud/l8cdp first boot", armed_res.stdout)
         self.assertIn("ENABLED", armed_res.stdout)
         marker.unlink()
+
+
+class L8RebootProvisionGuardTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="l8-reboot-prov-")
+        self.addCleanup(tmp.cleanup)
+        self.h = WorkspaceHarness(Path(tmp.name))
+
+    def _populate_host_jbtools(self) -> None:
+        for rel in (
+            "boot/jbboot.sh",
+            "spawnprobe/personaalloc",
+            "photoforce/pfwatch",
+            "photoforce/pfruntimeprobe",
+        ):
+            p = self.h.device_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"#!/bin/sh\n")
+            p.chmod(0o755)
+
+    def test_sshrd_provision_jbtools_installs_l8reboot_and_pin_atomically(self):
+        self.h.populate_valid_device_for_provision()
+        self._populate_host_jbtools()
+        sysvol = self.h.vol("disk1s1")
+        datavol = self.h.vol("disk1s2")
+
+        dev_bin = sysvol / "usr/local/bin/l8reboot"
+        dev_bin.unlink()
+        shutil.rmtree(datavol / "root/.liter8")
+
+        self.h.set_mounts({})
+        res = self.h.run_script("sshrd_provision.sh", ["jbtools"])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        expected_bytes = (self.h.device_dir / "reboot/l8reboot").read_bytes()
+        expected_sha = sha256_bytes(expected_bytes)
+        self.assertTrue(dev_bin.is_file() and not dev_bin.is_symlink())
+        self.assertEqual(dev_bin.read_bytes(), expected_bytes)
+        self.assertEqual(dev_bin.stat().st_mode & 0o777, 0o755)
+        self.assertFalse((sysvol / "usr/local/bin/l8reboot.usbl8r-new").exists())
+
+        liter8_dir = datavol / "root/.liter8"
+        pin_file = liter8_dir / "l8reboot.sha256"
+        self.assertTrue(liter8_dir.is_dir() and not liter8_dir.is_symlink())
+        self.assertEqual(liter8_dir.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(pin_file.is_file() and not pin_file.is_symlink())
+        self.assertEqual(pin_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(pin_file.read_text(encoding="utf-8"), expected_sha + "\n")
+        self.assertFalse((liter8_dir / "l8reboot.sha256.usbl8r-new").exists())
+
+    def test_sshrd_provision_check_fails_closed_on_l8reboot_and_pin_tampering(self):
+        sysvol = self.h.vol("disk1s1")
+        datavol = self.h.vol("disk1s2")
+
+        def reset_valid() -> None:
+            for p in (
+                sysvol / "usr/local/bin/l8reboot",
+                datavol / "root/.liter8/l8reboot.sha256",
+            ):
+                if p.is_symlink() or p.exists():
+                    p.unlink()
+            self.h.populate_valid_device_for_provision()
+            self.h.set_mounts({})
+
+        def tamper_missing_bin():
+            (sysvol / "usr/local/bin/l8reboot").unlink()
+
+        def tamper_wrong_bin_bytes():
+            (sysvol / "usr/local/bin/l8reboot").write_bytes(b"tampered")
+
+        def tamper_symlink_bin():
+            target = sysvol / "usr/local/bin/l8boot"
+            p = sysvol / "usr/local/bin/l8reboot"
+            p.unlink()
+            p.symlink_to(target)
+
+        def tamper_missing_pin():
+            (datavol / "root/.liter8/l8reboot.sha256").unlink()
+
+        def tamper_pin_mode():
+            (datavol / "root/.liter8/l8reboot.sha256").chmod(0o644)
+
+        def tamper_dir_mode():
+            (datavol / "root/.liter8").chmod(0o755)
+
+        def tamper_pin_hash():
+            (datavol / "root/.liter8/l8reboot.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+
+        cases = [
+            ("missing_bin", tamper_missing_bin, "ABSENT"),
+            ("wrong_bin_bytes", tamper_wrong_bin_bytes, "MISMATCH"),
+            ("symlink_bin", tamper_symlink_bin, "UNSAFE"),
+            ("missing_pin", tamper_missing_pin, "MISSING"),
+            ("pin_mode_0644", tamper_pin_mode, "MISMATCH mode"),
+            ("dir_mode_0755", tamper_dir_mode, "UNSAFE dir mode"),
+            ("wrong_pin_hash", tamper_pin_hash, "MISMATCH"),
+        ]
+        for label, mutator, expected_text in cases:
+            with self.subTest(case=label):
+                reset_valid()
+                mutator()
+                res = self.h.run_script("sshrd_provision.sh", ["--check"])
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertIn(expected_text, res.stdout)
 
 
 if __name__ == "__main__":
