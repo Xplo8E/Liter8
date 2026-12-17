@@ -25,6 +25,7 @@ enum FirmwareScriptRunner {
         "setup-shell": "device_provision.py",
         "setup-debugger": "device_provision.py",
         "unmount-rootfs": "rootfs.py",
+        "userspace-reboot": "device_userspace_reboot.py",
         "verify-cfw": "verify_cfw.py",
     ]
 

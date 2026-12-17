@@ -100,6 +100,10 @@ expect_help "fw provision --help names --with-sep"   "--with-sep" fw provision -
 expect_help "fw finalize --help names --with-sep"    "--with-sep" fw finalize --help
 expect_help "fw prepare --help names --file"         "--file" fw prepare --help
 expect_help "fw setup-debugger --help names --check" "--check" fw setup-debugger --help
+expect_help "fw --help lists userspace-reboot"        "userspace-reboot" fw --help
+expect_help "fw -h lists userspace-reboot"           "userspace-reboot" fw -h
+expect_help "fw userspace-reboot --help names --check" "--check" fw userspace-reboot --help
+expect_help "fw userspace-reboot --help explains fw boot" "fw boot" fw userspace-reboot --help
 expect_help "resolve --help names <component>"       "component" resolve --help
 expect_help "apply --help names --records-out"       "--records-out" apply --help
 expect_help "inspect --help lists the modes"         "pattern-at" inspect --help
@@ -166,10 +170,18 @@ expect_ok "fw provision accepts --with-sep"        fw provision --with-sep --hel
 expect_ok "fw finalize accepts --with-sep"         fw finalize --with-sep --help
 expect_ok "fw boot accepts --fresh-ticket --serial" fw boot --fresh-ticket --serial --help
 expect_ok "fw get-boot accepts --fresh-ticket"      fw get-boot --fresh-ticket --help
+expect_ok "fw userspace-reboot accepts --check"     fw userspace-reboot --check --help
+expect_fail "fw userspace-reboot rejects --ticket"  fw userspace-reboot --ticket /tmp/x
+expect_contains "fw userspace-reboot --ticket fails at parse time" "Unknown option '--ticket'" fw userspace-reboot --ticket /tmp/x
+expect_fail "fw userspace-reboot rejects --serial"  fw userspace-reboot --serial
+expect_contains "fw userspace-reboot --serial fails at parse time" "Unknown option '--serial'" fw userspace-reboot --serial
+expect_fail "fw userspace-reboot rejects --fresh-ticket" fw userspace-reboot --fresh-ticket
+expect_fail "fw userspace-reboot rejects --rootfs"  fw userspace-reboot --rootfs /tmp
 
 print -r -- ""; print -r -- "== read-only commands still work =="
 expect_ok "profiles"                      profiles
 expect_ok "fw actions"                    fw actions
+expect_contains "fw actions lists userspace-reboot" "userspace-reboot" fw actions
 if have "$KC"; then
 expect_ok "inspect segments"              inspect "$KC" segments
 expect_ok "inspect strings"               inspect "$KC" strings vm_fault_enter_prepare

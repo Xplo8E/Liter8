@@ -154,6 +154,30 @@ handoff = {
 (work.parent / "resources" / "scripts" / "get_boot.py").write_text(boot_stub)
 (work.parent / "resources" / "scripts" / "device_boot.py").write_text(boot_stub)
 (work.parent / "resources" / "scripts" / "device_provision.py").write_text(boot_stub)
+
+userspace_reboot_stub = '''
+import json
+import os
+from pathlib import Path
+
+expected = Path.cwd() / "iPhone12,1_27.0_24A5390f_Restore"
+assert Path(os.environ["IPSW_SRC"]).resolve() == expected.resolve()
+assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resolve().parent.parent
+context = Path(os.environ["LITER8_CONTEXT"])
+assert context.resolve() == (Path.cwd() / "context.json").resolve()
+handoff = {
+    "action": os.environ.get("LITER8_FW_ACTION"),
+    "check_only": os.environ.get("LITER8_CHECK_ONLY"),
+    "has_ap_ticket": "LITER8_AP_TICKET" in os.environ,
+    "fresh_ticket": os.environ.get("LITER8_FRESH_TICKET"),
+    "has_launchd_sha": "LITER8_LAUNCHD_SHA" in os.environ,
+    "has_launchd_cache_sha": "LITER8_LAUNCHD_CACHE_SHA" in os.environ,
+    "has_launchd_cache_daemons": "LITER8_LAUNCHD_CACHE_DAEMONS" in os.environ,
+    "has_setup_methods": "LITER8_SETUP_METHODS" in os.environ,
+}
+(Path.cwd() / "stub-handoff.json").write_text(json.dumps(handoff))
+'''
+(work.parent / "resources" / "scripts" / "device_userspace_reboot.py").write_text(userspace_reboot_stub)
 PY
 
 # Resource discovery and firmware outputs must not depend on the directory from
@@ -286,6 +310,24 @@ elif mode == "boot-fresh-no-serial":
     assert handoff["has_ap_ticket"] is False
     assert "serial=3" not in context["bootArguments"]["normal"]
     assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
+elif mode == "userspace-reboot-default":
+    assert handoff["action"] == "userspace-reboot"
+    assert handoff["check_only"] is None
+    assert handoff["has_ap_ticket"] is False
+    assert handoff["fresh_ticket"] == "0"
+    assert handoff["has_launchd_sha"] is False
+    assert handoff["has_launchd_cache_sha"] is False
+    assert handoff["has_launchd_cache_daemons"] is False
+    assert handoff["has_setup_methods"] is False
+elif mode == "userspace-reboot-check":
+    assert handoff["action"] == "userspace-reboot"
+    assert handoff["check_only"] == "1"
+    assert handoff["has_ap_ticket"] is False
+    assert handoff["fresh_ticket"] == "0"
+    assert handoff["has_launchd_sha"] is False
+    assert handoff["has_launchd_cache_sha"] is False
+    assert handoff["has_launchd_cache_daemons"] is False
+    assert handoff["has_setup_methods"] is False
 else:
     raise AssertionError(f"unknown mode: {mode}")
 PY
@@ -463,5 +505,30 @@ if grep -qE 'unknown plan|unknown resolver' "$TEST_ROOT/kernel-boot-sep.log"; th
     echo "kernel boot-sep was not dispatched to KernelBootWithSEPResolver" >&2
     exit 1
 fi
+
+# 12. fw userspace-reboot dispatches to device_userspace_reboot.py without
+#    LITER8_CHECK_ONLY or rootfs-only LITER8_LAUNCHD_* variables.
+rm -f "$WORK_DIR/stub-handoff.json"
+LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+    "$PATCHER" fw userspace-reboot --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff userspace-reboot-default
+
+# 13. fw userspace-reboot --check passes LITER8_CHECK_ONLY=1 without rootfs-only env vars.
+rm -f "$WORK_DIR/stub-handoff.json"
+"$PATCHER" fw userspace-reboot --check --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff userspace-reboot-check
+
+# 14. fw userspace-reboot enforces the experimental gate before launching Python.
+rm -f "$D431_WORK_DIR/stub-handoff.json"
+if "$PATCHER" fw userspace-reboot --work-dir "$D431_WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/userspace-reboot-experimental.log" 2>&1; then
+    echo "fw userspace-reboot unexpectedly accepted experimental profile without --experimental" >&2
+    exit 1
+fi
+grep -q 'is experimental; rerun with --experimental' "$TEST_ROOT/userspace-reboot-experimental.log"
+test ! -e "$D431_WORK_DIR/stub-handoff.json"
 
 echo "fw workflow integration: passed"

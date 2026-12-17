@@ -215,6 +215,7 @@ struct Firmware: ParsableCommand {
             Finalize.self,
             SetupShell.self,
             SetupDebugger.self,
+            UserspaceReboot.self,
         ]
     )
 
@@ -672,6 +673,28 @@ struct Firmware: ParsableCommand {
         func run() throws {
             try runPreparedFirmwareAction(
                 "setup-debugger", common: common, prepared: prepared, environment: check.environment
+            )
+        }
+    }
+
+    struct UserspaceReboot: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "userspace-reboot",
+            abstract: "Semi-tethered userspace reboot over normal-boot SSH.",
+            discussion: """
+            Triggers an on-device userspace reboot (`l8reboot`) over normal-boot \
+            SSH, keeping the patched kernel without the Mac or RP2350. A full \
+            reboot (power-off, battery drain, panic, or DFU) boots stock and \
+            still requires `fw boot`.
+            """
+        )
+        @OptionGroup var common: FirmwareCommonOptions
+        @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var check: CheckOnlyOption
+
+        func run() throws {
+            try runPreparedFirmwareAction(
+                "userspace-reboot", common: common, prepared: prepared, environment: check.environment
             )
         }
     }
