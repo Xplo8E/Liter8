@@ -491,13 +491,19 @@ PY
             rm -rf "$rb_dir"
             return 1
         fi
-        if [[ -f "payload-roothide/Sileo.app/Sileo" ]] && ! cmp -s "payload-roothide/Sileo.app/Sileo" "$sileo_rb"; then
+        if [[ -f "payload-roothide/Sileo.app/Sileo" ]]; then
+            if ! cmp -s "payload-roothide/Sileo.app/Sileo" "$sileo_rb" \
+                || ! codesign -v "payload-roothide/Sileo.app" >/dev/null 2>&1; then
+                rm -rf "$rb_dir"
+                return 1
+            fi
+        fi
+        if ! codesign -v "$gmr_rb" >/dev/null 2>&1; then
             rm -rf "$rb_dir"
             return 1
         fi
         for rb in "$sileo_rb" "$gmr_rb"; do
-            if ! codesign -v "$rb" >/dev/null 2>&1 \
-                || ! codesign -dv "$rb" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
+            if ! codesign -dv "$rb" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
                 rm -rf "$rb_dir"
                 return 1
             fi
