@@ -58,11 +58,13 @@ struct FirmwareWorkflowContextTests {
             == ["Ap,SecurePageTableMonitor", "PMP"])
         // Measured on hardware (2026-12-16): d331 iBoot refused the re-encoded
         // uncompressed iBEC while the still-compressed patched iBSS booted, so
-        // this profile keeps the shipped LZFSE. The static trust cache and
-        // tfp0 remain unmeasured on 22H390 and stay false.
+        // this profile keeps the shipped LZFSE. The static trust cache is
+        // measured on hardware; tfp0 is resolver-verified on the shared 22H390
+        // kernelcache with no device runtime run yet, and both profiles stay
+        // experimental.
         #expect(bootPlan["preservesIM4PCompression"] as? Bool == true)
         #expect(bootPlan["normalBootUsesStaticTrustCache"] as? Bool == true)
-        #expect(bootPlan["supportsTFP0KernelTaskPort"] as? Bool == false)
+        #expect(bootPlan["supportsTFP0KernelTaskPort"] as? Bool == true)
 
         let decoded = try JSONDecoder().decode(
             FirmwareWorkflowContext.self, from: Data(contentsOf: url)

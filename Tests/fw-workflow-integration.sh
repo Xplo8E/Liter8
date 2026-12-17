@@ -161,8 +161,12 @@ import json
 import os
 from pathlib import Path
 
-expected = Path.cwd() / "iPhone12,1_27.0_24A5390f_Restore"
-assert Path(os.environ["IPSW_SRC"]).resolve() == expected.resolve()
+expected = Path(os.environ["IPSW_SRC"]).resolve()
+assert expected.parent == Path.cwd().resolve()
+assert expected.name in {
+    "iPhone12,1_27.0_24A5390f_Restore",
+    "iPhone12,1_27.0_24A435_Restore",
+}
 assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resolve().parent.parent
 context = Path(os.environ["LITER8_CONTEXT"])
 assert context.resolve() == (Path.cwd() / "context.json").resolve()
@@ -176,6 +180,7 @@ handoff = {
     "fresh_ticket": os.environ.get("LITER8_FRESH_TICKET"),
     "serial": os.environ.get("LITER8_SERIAL"),
     "with_sep": os.environ.get("LITER8_WITH_SEP"),
+    "tfp0": os.environ.get("LITER8_TFP0"),
     "has_jb_mode": "LITER8_JB_MODE" in os.environ,
     "jb_mode": os.environ.get("LITER8_JB_MODE"),
     "boot_arguments_normal": document["bootArguments"]["normal"],
@@ -304,15 +309,24 @@ if mode == "get-boot-default":
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "0"
+    assert handoff["tfp0"] == "0"
     assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
+elif mode == "get-boot-with-sep-tfp0":
+    assert handoff["action"] == "get-boot"
+    assert handoff["fresh_ticket"] == "1"
+    assert handoff["with_sep"] == "1"
+    assert handoff["tfp0"] == "1"
+    assert handoff["has_jb_mode"] is False
+    assert handoff["has_ap_ticket"] is False
 elif mode == "get-boot-with-sep":
     expected_ticket = Path(sys.argv[5]).resolve()
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "1"
+    assert handoff["tfp0"] == "0"
     assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
@@ -322,6 +336,7 @@ elif mode in ("provision-default", "provision-with-sep", "finalize-default", "fi
     want_sep = "1" if mode.endswith("-with-sep") else "0"
     assert handoff["action"] == want_action
     assert handoff["with_sep"] == want_sep
+    assert handoff["tfp0"] == "0"
     assert handoff["has_jb_mode"] is True
     assert handoff["jb_mode"] == "rootless"
 elif mode == "jb-mode":
@@ -334,6 +349,7 @@ elif mode == "get-boot-fresh":
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "1"
     assert handoff["with_sep"] == "0"
+    assert handoff["tfp0"] == "0"
     assert handoff["has_ap_ticket"] is False
     assert isinstance(context["bootArguments"]["normal"], str)
     assert context["bootArguments"]["normal"]
@@ -342,6 +358,7 @@ elif mode == "boot-default":
     assert handoff["action"] == "boot"
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "0"
+    assert handoff["tfp0"] == "0"
     assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is False
     assert handoff["serial"] == "0"
@@ -428,9 +445,9 @@ assert_handoff() {
 }
 
 # 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1, LITER8_WITH_SEP=1,
-#    and LITER8_JB_MODE=roothide, and passes --ticket.
+#    LITER8_TFP0=1 and LITER8_JB_MODE=roothide, and passes --ticket.
 rm -f "$WORK_DIR/stub-handoff.json"
-LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_JB_MODE=roothide \
+LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_TFP0=1 LITER8_JB_MODE=roothide \
     "$PATCHER" fw get-boot --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff get-boot-default "$REAL_TICKET"
@@ -445,7 +462,7 @@ assert_handoff get-boot-fresh
 
 # 3. Default fw boot scrubs inherited LITER8_FRESH_TICKET=1, LITER8_AP_TICKET, and LITER8_JB_MODE.
 rm -f "$WORK_DIR/stub-handoff.json"
-LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_JB_MODE=roothide \
+LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_TFP0=1 LITER8_JB_MODE=roothide \
     "$PATCHER" fw boot --work-dir "$WORK_DIR" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff boot-default
@@ -506,6 +523,13 @@ rm -f "$WORK_DIR/stub-handoff.json"
 "$PATCHER" fw get-boot --with-sep --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff get-boot-with-sep "$REAL_TICKET"
+
+# 9a. fw get-boot --with-sep --tfp0 passes both flags on a tfp0-supporting
+#     profile (24A435) and selects the combined plan through the handoff.
+rm -f "$RC_WORK_DIR/stub-handoff.json"
+"$PATCHER" fw get-boot --fresh-ticket --with-sep --tfp0 --work-dir "$RC_WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$RC_WORK_DIR" get-boot-with-sep-tfp0
 
 # 9b. fw provision and fw finalize propagate --with-sep explicitly and scrub
 #     any inherited LITER8_WITH_SEP=1 when the flag is omitted.

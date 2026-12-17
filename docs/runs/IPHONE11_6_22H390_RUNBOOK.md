@@ -51,9 +51,9 @@ from the measured input sizes. They are not measurements of this build.
 | 8 | `liter8 fw boot-rd --work-dir <work> --board d331pap --experimental [--irecovery <path>]` | `usbliter8ctl` + `irecovery` on PATH; pwned DFU; **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`) for the ticket it mints for the nonce the device presents, and a second ticket when iBEC presents a new nonce; consumes `liter8-boot.json` mode `restore` | no, but **this is the first point a wrong artifact reaches the phone** | 5–15 min |
 | 9 | `liter8 fw bootstrap --work-dir <work> --board d331pap --experimental --check` (report only), then the same command **without** `--check` to install | live SSHRD | no, but the mutating form writes the 103 MB Procursus rootless bootstrap into `/var/jb` (`/mnt2/jb` from SSHRD): 6529 entries, 1151 symlinks, 8 setuid binaries, **files only** — `prep_bootstrap.sh` still needs a booted device (step 15) | 5–15 min |
 | 10 | `liter8 fw prepare-rootfs --work-dir <work> --board d331pap --experimental` | **~8.3 GB free**; `ipsw` + `aea`; network only if the local AEA key table lacks 22H390; mounts the image and writes `<work>/rootfs/rootfs.json` | no | **20–45 min** |
-| 11 | `liter8 fw provision --work-dir <work> --board d331pap --experimental [--rootfs <dir>]` | live SSHRD **and** the rootfs mounted by step 10; enforces the four measured guards (launchd `e2323c09…`, cache `e1a88838…`, 628 daemons, 58 Setup controllers) | no (per-daemon verification, `--check`) | 15–30 min |
+| 11 | `liter8 fw provision --work-dir <work> --board d331pap --experimental [--rootfs <dir>] [--with-sep]` | live SSHRD **and** the rootfs mounted by step 10; enforces the four measured guards (launchd `e2323c09…`, cache `e1a88838…`, 628 daemons, 58 Setup controllers) | no (per-daemon verification, `--check`) | 15–30 min |
 | 12 | `liter8 fw unmount-rootfs --work-dir <work> --board d331pap --experimental` | — | no | <1 min |
-| 13 | `liter8 fw get-boot --work-dir <work> --board d331pap --experimental [--serial]` | APTicket; no network | no (publishes `Ramdisk` atomically) | 5–15 min |
+| 13 | `liter8 fw get-boot --work-dir <work> --board d331pap --experimental [--serial] [--with-sep] [--tfp0]` | APTicket; no network | no (publishes `Ramdisk` atomically) | 5–15 min |
 | 14 | `liter8 fw boot --work-dir <work> --board d331pap --experimental [--irecovery <path>]` | pwned DFU; `liter8-boot.json` mode `normal` | no, but a bad boot plan can cost another DFU cycle | 5–15 min + ~5 min before calling a black screen a failure |
 | 15 | `liter8 fw finalize --work-dir <work> --board d331pap --experimental --check` (report only), then the same command **without** `--check` to finish | booted, SSH reachable (refuses SSHRD) | no, but the mutating form runs `prep_bootstrap.sh`, the shell and app registration once; `uicache -a` is guarded to that one run and must never become a per-boot repair | 5–15 min |
 | 16 | optional: `liter8 fw setup-shell …`, `liter8 fw setup-debugger …` | booted, SSH | no | 2–5 min each |
@@ -70,17 +70,61 @@ keeps each step's precondition true.
 
 ### Refused / not applicable on this build
 
-- `fw get-boot --tfp0` → `tfp0 is not supported for firmware profile
-  iphone11,6-d331pap-22H390` (`FirmwareWorkflowRunner`). `boot-tfp0` also
-  refuses with `signature variant unregistered`.
 - `--demote-ap` → documented as non-booting research. Leave unset; it is
   written as an explicit `"0"` to the child environment so an inherited
   `LITER8_DEMOTE_AP=1` cannot enable it.
 - `--serial` moves the kernel console to UART and blanks the on-screen verbose
   log. Both n104 reference runs used it; the on-screen path is unverified here.
 - Step 13 previously could not compose at all (SEP/valeria unresolved). It now
-  does: `kernel-boot-jit` resolves 132 records on this kernelcache, and
+  does: `kernel-boot-jit` resolves 137 records on this kernelcache, and
   `fixtures/22H390/{d331pap,d331ap}/kernel-boot-jit-*.json` pins them.
+
+### tfp0 on 22H390 (resolver verified, hardware boot unverified)
+
+Both d331 boards share the same 22H390 kernelcache and the same kernel profile
+`ios18_7_12-22H390-d331`. That profile registers `kernel-tfp0` with signature
+`ios18_7_12-22H390-tfp0-v1` and payload `task-for-pid-zero-slide-v3`.
+Both device profiles (`iphone11,6-d331pap-22H390` and
+`iphone11,4-d331ap-22H390`) set `supportsTFP0KernelTaskPort: true`, so
+`fw get-boot --tfp0` passes the fail-closed runner gate and selects
+`boot-tfp0` (or `boot-sep-tfp0` when `--with-sep` is also passed).
+
+Every location is rediscovered semantically from the supplied kernelcache; the
+offsets below are observed evidence for this exact 22H390 input
+(`kernelcache.release.iphone11.bin`, 58,114,048 bytes, SHA-256
+`181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782`), not runtime
+constants. The five resolved records (`kernel/tfp0` fixture, 5 records):
+
+| Patch | File offset | Original | Replacement |
+| --- | ---: | --- | --- |
+| `kernel.tfp0.task-conversion` | `0xe9a31c` | `3f0100eb` (CMP X9,X0) | `ff031feb` (CMP XZR,XZR) |
+| `kernel.tfp0.pid-zero` | `0x132c768` | `370c0034` (CBZ W23) | `1f2003d5` (NOP) |
+| `kernel.tfp0.kernel-map` | `0xe9c454` | `41010054` (B.NE +0x28) | `0a000014` (B +0x28) |
+| `kernel.tfp0.dyld-info-cave` | `0xe45878` | 56 zero bytes | 14-word scoped slide shim |
+| `kernel.tfp0.dyld-info-slide-scoped` | `0xedb0a8` | `88fe41f9` (LDR X8,[X20,#0x3f8]) | `f4a9fd17` (B to cave) |
+
+`kernel_task` is recovered from the unique ADRP/LDR pair at the task-conversion
+site, `vm_kernel_slide` from the unique `KernelCache slide: 0x%016lx\n` log
+argument, and the 14-word cave from the zero-filled executable padding after
+the unique xnu-11417 predecessor tail and the Valeria reservation. The cave
+checks that the padding is zero, file-backed and executable, that no direct
+branch targets it, and that re-resolution is idempotent against an already
+applied shim.
+
+The combined plan `boot-sep-tfp0` resolves 202 records on this kernelcache:
+the `boot-sep` plan (197 records, including `kernel-mount-suid` and the SEP /
+AKS passthrough records) plus the 5 tfp0 records. `boot-tfp0` resolves 142
+records. `boot-jit` remains 137 and does not include tfp0.
+
+Resolver verification performed on the host (no device):
+
+```text
+.build/release/liter8 resolve kernel tfp0 <kernelcache>          exit 0, 5 records
+.build/release/liter8 resolve kernel boot-sep-tfp0 <kernelcache> exit 0, 202 records
+```
+
+Hardware runtime is **unverified**. No d331 device has booted with the 22H390
+tfp0 patches; see UNVERIFIED item 7.
 
 ## UNVERIFIED on hardware
 
@@ -143,6 +187,19 @@ has exercised. Each carries the smallest test that would discriminate.
    `MSHookFunction` in a trivial process and observe whether it survives. A
    kill with that message confirms the gap; survival means the 22H390 kernel
    does not enforce that page on this path, so the coverage claim may say so.
+
+7. **22H390 tfp0 runtime.** The five patches above were discovered from the
+   22H390 kernelcache and compose without overlap, but `task_for_pid(0)`,
+   the kernel_task-scoped slide shim, `TASK_DYLD_INFO` for normal tasks,
+   MobileKeyBag, and repeat boot have never run on a d331 device with them.
+   The iOS 27 runs found that an unscoped `TASK_DYLD_INFO` slide patch broke
+   every task's dyld info and wedged AppleKeyStore; this build keeps the
+   kernel_task-scoped cave, but that scoping is likewise unproven on A12.
+   *Smallest test:* boot normally with `--with-sep --tfp0`, then run a local
+   probe that calls `task_for_pid(0)`, queries `TASK_DYLD_INFO` for self,
+   launchd and the kernel task, and checks `MKBGetDeviceLockState`. A working
+   port plus real dyld info for self and launchd plus a responsive Settings
+   app is the evidence needed before this build is called tfp0-capable.
 
 ## After a run
 

@@ -132,6 +132,9 @@ enum FirmwareScriptRunner {
         // Scrub inherited fresh-ticket opt-in before applying workflowEnvironment so
         // only commands declaring --fresh-ticket can enable it.
         environment[FreshTicketOption.environmentKey] = "0"
+        // Scrub inherited LITER8_TFP0 before merging workflowEnvironment; only
+        // `fw get-boot` sets it from --tfp0 after this point.
+        environment["LITER8_TFP0"] = "0"
         // Device actions have a few transport-specific settings. Keep them in
         // the child environment so the generic Python helpers remain callable
         // from the same Swift-owned workflow boundary as artifact builders.
