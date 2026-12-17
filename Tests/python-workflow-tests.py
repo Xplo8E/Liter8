@@ -268,6 +268,7 @@ class FakeSigner:
         self.identities: list[dict | None] = []
         self.modes: list[str] = []
         self.euicc_retry = True
+        self.nonce_waits: list[float] = []
 
     def _next_nonce(self):
         """One `irecovery -q` worth of device state."""
@@ -286,7 +287,8 @@ class FakeSigner:
     def read_sep_nonce(self, _irecovery):
         return self.sep_nonce
 
-    def read_ap_nonce(self, _irecovery):
+    def read_ap_nonce(self, _irecovery, wait_seconds=0.0):
+        self.nonce_waits.append(wait_seconds)
         return self._next_nonce()
 
     def build_identity_from_manifest(self, _context):
@@ -2915,6 +2917,8 @@ class ContextTests(unittest.TestCase):
             boot_device()
 
         # Two mints, one per nonce, with the iBEC upload between them.
+        # Post-iBEC nonce check waits for USB re-enumeration; pre-bootx check stays immediate.
+        self.assertEqual(signer.nonce_waits, [signer.QUERY_WAIT_SECONDS, 0.0])
         self.assertEqual([event for event in events if event[0] == "mint"],
                          [("mint", boot_nonce), ("mint", later_nonce)])
         ibec_uploads = [
@@ -4702,6 +4706,26 @@ class FreshTicketTests(unittest.TestCase):
                 "/custom/irecovery", wait_seconds=fresh_ticket.QUERY_WAIT_SECONDS
             )
         self.assertEqual(run.call_count, 2)
+
+    def test_read_ap_nonce_forwards_wait_seconds_for_post_ibec_reenumeration(self):
+        descriptor = (
+            f"NONC: {self.NONCE}\n"
+            f"SNON: {self.SEP_NONCE}\n"
+            f"ECID: {self.ECID}\n"
+        )
+        attempts = [
+            subprocess.CompletedProcess([], 255, "", ""),
+            subprocess.CompletedProcess([], 0, descriptor, ""),
+        ]
+        with (
+            patch("fresh_ticket.subprocess.run", side_effect=attempts) as run,
+            patch("fresh_ticket.time.sleep"),
+        ):
+            nonce = fresh_ticket.read_ap_nonce(
+                "/custom/irecovery", wait_seconds=fresh_ticket.QUERY_WAIT_SECONDS
+            )
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(nonce, self.NONCE)
 
     def test_integer_wire_identity_keys_are_parsed_from_hex_strings(self):
         # Real Apple BuildManifest.plist files (including 22H390) encode

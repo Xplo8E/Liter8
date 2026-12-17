@@ -201,9 +201,9 @@ def read_device_identity(irecovery: str, wait_seconds: float = 0.0) -> DeviceIde
     }
 
 
-def read_ap_nonce(irecovery: str) -> str:
+def read_ap_nonce(irecovery: str, wait_seconds: float = 0.0) -> str:
     """Return the ApNonce the device presents, as lowercase contiguous hex."""
-    return read_device_identity(irecovery)["ap_nonce"]
+    return read_device_identity(irecovery, wait_seconds=wait_seconds)["ap_nonce"]
 
 
 def read_sep_nonce(irecovery: str) -> str | None:

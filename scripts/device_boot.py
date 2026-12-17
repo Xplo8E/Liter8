@@ -584,16 +584,22 @@ def boot() -> None:
         # cached-nonce patch can rotate NONC on handoff (idevicerestore
         # re-requests TSS in the same situation). Nothing beyond iBEC has been
         # sent, so the unsent members can be re-signed for the new nonce.
-        if staging is not None and _signing_module().read_ap_nonce(irecovery) != ap_nonce:
-            print(
-                "[*] iBEC presents a new nonce; re-minting the ticket for "
-                "the remaining components",
-                flush=True,
-            )
-            if mode == "normal":
-                ap_nonce = remint_normal_set(context, root, irecovery, staging)
-            else:
-                ap_nonce = remint_restore_set(context, root, irecovery, staging)
+        # Like iBSS, iBEC re-enumerates USB after `go`, so wait for recovery.
+        if staging is not None:
+            signer = _signing_module()
+            if (
+                signer.read_ap_nonce(irecovery, wait_seconds=signer.QUERY_WAIT_SECONDS)
+                != ap_nonce
+            ):
+                print(
+                    "[*] iBEC presents a new nonce; re-minting the ticket for "
+                    "the remaining components",
+                    flush=True,
+                )
+                if mode == "normal":
+                    ap_nonce = remint_normal_set(context, root, irecovery, staging)
+                else:
+                    ap_nonce = remint_restore_set(context, root, irecovery, staging)
 
         print("[*] stage 3: display and firmware", flush=True)
         run([irecovery, "-c", "bgcolor 0 191 255"])
