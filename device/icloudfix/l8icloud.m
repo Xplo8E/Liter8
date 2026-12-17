@@ -13,9 +13,10 @@
  * enforces a strict 3-layer gate:
  *
  *   1. Target process: getprogname() must be "akd" or "accountsd".
- *   2. Enable marker: /var/jb/.liter8-icloud or /usr/lib/.liter8-icloud
- *      must exist as a regular file via lstat, owned by uid 0 or geteuid(),
- *      with no group/other write bits ((st_mode & (S_IWGRP | S_IWOTH)) == 0).
+ *   2. Enable marker: <jbroot>/.liter8-icloud (resolved via
+ *      l8_jbroot_from_dso(), fallback /private/var/jb/.liter8-icloud) or
+ *      /usr/lib/.liter8-icloud must exist as a regular file via lstat, owned
+ *      by uid 0 or geteuid(), with no group/other write bits ((st_mode & (S_IWGRP | S_IWOTH)) == 0).
  *      Checked on every gated call so deleting the marker restores 100%
  *      stock behavior immediately without restart.
  *   3. Narrow rewrite predicate: only allocates a temporary mutable copy when
@@ -37,11 +38,15 @@
 #include <Security/Security.h>
 #include <objc/runtime.h>
 #include <os/log.h>
+#include <pthread.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "../common/l8_jbroot.h"
 
 #ifndef DYLD_INTERPOSE
 #define DYLD_INTERPOSE(_replacement, _replacee)                                      \
@@ -54,9 +59,7 @@
     };
 #endif
 
-#ifndef L8ICLOUD_MARKER_VARJB
-#define L8ICLOUD_MARKER_VARJB "/var/jb/.liter8-icloud"
-#endif
+#define L8ICLOUD_DEFAULT_MARKER_PATH "/private/var/jb/.liter8-icloud"
 
 #ifndef L8ICLOUD_MARKER_USRLIB
 #define L8ICLOUD_MARKER_USRLIB "/usr/lib/.liter8-icloud"
@@ -130,9 +133,37 @@ static bool l8icloud_marker_ok(const char *path)
     return (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
 
+#ifdef L8ICLOUD_MARKER_VARJB
+static const char *l8icloud_marker_jb_path(void)
+{
+    return L8ICLOUD_MARKER_VARJB;
+}
+#else
+static char g_l8icloud_marker_jb[L8_JBROOT_SCRATCH_MAX];
+static pthread_once_t g_l8icloud_marker_once = PTHREAD_ONCE_INIT;
+
+static void l8icloud_init_marker_jb(void)
+{
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_from_dso((const void *)&l8icloud_init_marker_jb, jbroot,
+                           sizeof(jbroot), NULL) != 0 ||
+        l8_jbroot_join(g_l8icloud_marker_jb, sizeof(g_l8icloud_marker_jb),
+                       jbroot, ".liter8-icloud") != 0) {
+        snprintf(g_l8icloud_marker_jb, sizeof(g_l8icloud_marker_jb), "%s",
+                 L8ICLOUD_DEFAULT_MARKER_PATH);
+    }
+}
+
+static const char *l8icloud_marker_jb_path(void)
+{
+    pthread_once(&g_l8icloud_marker_once, l8icloud_init_marker_jb);
+    return g_l8icloud_marker_jb;
+}
+#endif
+
 static bool l8icloud_marker_enabled(void)
 {
-    return l8icloud_marker_ok(L8ICLOUD_MARKER_VARJB) ||
+    return l8icloud_marker_ok(l8icloud_marker_jb_path()) ||
            l8icloud_marker_ok(L8ICLOUD_MARKER_USRLIB);
 }
 

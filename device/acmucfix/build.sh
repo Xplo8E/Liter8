@@ -19,9 +19,16 @@ fi
 SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 [ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
 
+JB_MODE="${LITER8_JB_MODE:-rootless}"
+case "$JB_MODE" in
+    rootless) INSTALL_NAME="/var/jb/usr/lib/TweakInject/l8acmuc.dylib" ;;
+    roothide) INSTALL_NAME="@rpath/l8acmuc.dylib" ;;
+    *) echo "[!] invalid LITER8_JB_MODE: $JB_MODE (expected rootless or roothide)" >&2; exit 1 ;;
+esac
+
 xcrun clang -isysroot "$SDK" -arch arm64 -arch arm64e \
     -miphoneos-version-min=15.0 -O2 -Wall -Wextra -dynamiclib \
-    -Wl,-not_for_dyld_shared_cache -install_name /var/jb/usr/lib/TweakInject/l8acmuc.dylib \
+    -Wl,-not_for_dyld_shared_cache -install_name "$INSTALL_NAME" \
     -framework CoreFoundation IOKit-client.tbd \
     l8acmuc.m -o l8acmuc.dylib
 
@@ -29,6 +36,9 @@ xcrun clang -isysroot "$SDK" -arch arm64 -arch arm64e \
 # including daemons that must never see ObjC classes appear early.
 otool -L l8acmuc.dylib | grep -qE '/Foundation\.framework/' \
     && { echo "[!] l8acmuc links Foundation (keep it Foundation-free)" >&2; exit 1; }
+install_name=$(otool -arch arm64 -D l8acmuc.dylib | tail -n 1)
+[ "$install_name" = "$INSTALL_NAME" ] \
+    || { echo "[!] unexpected install_name: $install_name (expected $INSTALL_NAME)" >&2; exit 1; }
 otool -l l8acmuc.dylib | grep -q "__interpose" \
     || { echo "[!] no __DATA,__interpose section emitted" >&2; exit 1; }
 "$LDID" -S -Icom.liter8.l8acmuc -Cadhoc l8acmuc.dylib

@@ -13,13 +13,17 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <dispatch/dispatch.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "../common/l8_jbroot.h"
 
 /* Shared swizzle serialization lock (defined in l8localauth.m). */
 extern pthread_mutex_t gL8SwizzleLock;
@@ -69,16 +73,30 @@ static inline BOOL l8_is_allowed_process(void) {
            l8_is_coreauthd_process();
 }
 
-#ifndef LITER8_LOCALAUTH_MARKER
-#define LITER8_LOCALAUTH_MARKER "/private/var/jb/.liter8-localauth"
-#endif
+#define LITER8_LOCALAUTH_DEFAULT_MARKER "/private/var/jb/.liter8-localauth"
 
 static inline const char *l8_marker_path(void) {
 #ifdef LITER8_LOCALAUTH_TEST
     const char *env = getenv("L8_LOCALAUTH_MARKER_PATH");
     if (env != NULL && env[0] != '\0') return env;
 #endif
+#ifdef LITER8_LOCALAUTH_MARKER
     return LITER8_LOCALAUTH_MARKER;
+#else
+    static char s_marker[L8_JBROOT_SCRATCH_MAX];
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        char jbroot[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_from_dso((const void *)&l8_marker_path, jbroot,
+                               sizeof(jbroot), NULL) != 0 ||
+            l8_jbroot_join(s_marker, sizeof(s_marker), jbroot,
+                           ".liter8-localauth") != 0) {
+            snprintf(s_marker, sizeof(s_marker), "%s",
+                     LITER8_LOCALAUTH_DEFAULT_MARKER);
+        }
+    });
+    return s_marker;
+#endif
 }
 
 /* Single source of truth for the runtime kill-switch marker:

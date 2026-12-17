@@ -1,9 +1,9 @@
 /*
- * l8sepbag — idempotent helper to create or verify /private/var/jb/etc/l8sepbag.kb
+ * l8sepbag — idempotent helper to create or verify <jbroot>/etc/l8sepbag.kb
  * for hardware SEPOS ctkd keybag persistence on --with-sep boots.
  *
  * Usage:
- *   l8sepbag [path]   (default: /private/var/jb/etc/l8sepbag.kb)
+ *   l8sepbag [path]   (default: <jbroot>/etc/l8sepbag.kb via l8_jbroot_discover)
  *
  * Behavior:
  *   - If the bag already exists as a trusted regular file, loads and unlocks it
@@ -25,7 +25,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define DEFAULT_BAG_PATH "/private/var/jb/etc/l8sepbag.kb"
+#include "../common/l8_jbroot.h"
+
 #define MAX_BAG_BYTES 65536u
 
 typedef int (*aks_create_bag_fn)(const void *, int, int32_t, int32_t *);
@@ -58,7 +59,38 @@ static int verify_bag_bytes(const void *buf, int len,
 
 int main(int argc, char **argv)
 {
-    const char *path = (argc > 1 && argv[1][0] != '\0') ? argv[1] : DEFAULT_BAG_PATH;
+#ifndef L8SEPBAG_DEFAULT_PATH
+    char discovered_jbroot[L8_JBROOT_SCRATCH_MAX];
+    char discovered_bag[L8_JBROOT_SCRATCH_MAX];
+#endif
+    const char *path = NULL;
+
+    if (argc > 1 && argv[1][0] != '\0') {
+        path = argv[1];
+    } else {
+#ifdef L8SEPBAG_DEFAULT_PATH
+        path = L8SEPBAG_DEFAULT_PATH;
+#else
+        if (l8_jbroot_discover(discovered_jbroot, sizeof(discovered_jbroot), NULL) != 0) {
+            if (errno == EEXIST) {
+                fprintf(stderr,
+                        "[!] conflicting jailbreak roots detected (mixed-mode); "
+                        "refusing default bag path\n");
+            } else {
+                fprintf(stderr, "[!] could not discover jailbreak root: %s\n",
+                        strerror(errno));
+            }
+            return 1;
+        }
+        if (l8_jbroot_join(discovered_bag, sizeof(discovered_bag),
+                           discovered_jbroot, "etc/l8sepbag.kb") != 0) {
+            fprintf(stderr, "[!] could not construct default bag path: %s\n",
+                    strerror(errno));
+            return 1;
+        }
+        path = discovered_bag;
+#endif
+    }
 
     void *aks = dlopen(
         "/System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore",

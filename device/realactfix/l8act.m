@@ -14,7 +14,8 @@
  *   1. Process-scoped strictly to "mobileactivationd" (both l8act.plist and
  *      getprogname()).
  *   2. Gated on every call by a root-owned, non-group/world-writable regular
- *      file at /private/var/jb/.liter8-real-activate (checked via lstat).
+ *      file at <jbroot>/.liter8-real-activate (resolved via l8_jbroot_from_dso(),
+ *      fallback /private/var/jb/.liter8-real-activate, checked via lstat).
  *      When the marker is absent or removed, every call forwards untouched to
  *      the original should_hactivate implementation.
  *   3. Validates method arity and return type encoding before swizzling and is
@@ -23,15 +24,17 @@
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <dispatch/dispatch.h>
 #include <os/log.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef L8ACT_MARKER_PATH
-#define L8ACT_MARKER_PATH "/private/var/jb/.liter8-real-activate"
-#endif
+#include "../common/l8_jbroot.h"
+
+#define L8ACT_DEFAULT_MARKER_PATH "/private/var/jb/.liter8-real-activate"
 
 #ifdef LITER8_ACT_TEST
 static const char *l8act_test_progname = NULL;
@@ -46,10 +49,31 @@ static bool l8act_is_target_process(void)
     return prog != NULL && strcmp(prog, "mobileactivationd") == 0;
 }
 
+static const char *l8act_marker_path(void)
+{
+#ifdef L8ACT_MARKER_PATH
+    return L8ACT_MARKER_PATH;
+#else
+    static char s_marker[L8_JBROOT_SCRATCH_MAX];
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        char jbroot[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_from_dso((const void *)&l8act_marker_path, jbroot,
+                               sizeof(jbroot), NULL) != 0 ||
+            l8_jbroot_join(s_marker, sizeof(s_marker), jbroot,
+                           ".liter8-real-activate") != 0) {
+            snprintf(s_marker, sizeof(s_marker), "%s",
+                     L8ACT_DEFAULT_MARKER_PATH);
+        }
+    });
+    return s_marker;
+#endif
+}
+
 static bool l8act_marker_enabled(void)
 {
     struct stat st;
-    if (lstat(L8ACT_MARKER_PATH, &st) != 0) {
+    if (lstat(l8act_marker_path(), &st) != 0) {
         return false;
     }
     if (!S_ISREG(st.st_mode)) {

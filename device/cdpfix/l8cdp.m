@@ -21,7 +21,8 @@
  *   1. Process-scoped to Preferences, Setup, akd, accountsd (both in
  *      l8cdp.plist and via getprogname()).
  *   2. Gated on every call by a root-owned, non-group/world-writable regular
- *      file at /private/var/jb/.liter8-icloud or /usr/lib/.liter8-icloud
+ *      file at <jbroot>/.liter8-icloud (resolved via l8_jbroot_from_dso(),
+ *      fallback /private/var/jb/.liter8-icloud) or /usr/lib/.liter8-icloud
  *      (checked via lstat). Removing the marker immediately restores 100%
  *      stock behavior without restart.
  *   3. Compiled with -fno-objc-arc so the objc_addLoadImageFunc callback is
@@ -40,18 +41,19 @@
 #include <os/log.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../common/l8_jbroot.h"
+
 #ifndef LITER8_CDP_TEST
 extern void objc_addLoadImageFunc(void (*func)(const struct mach_header *header));
 #endif
 
-#ifndef L8CDP_MARKER_VARJB
-#define L8CDP_MARKER_VARJB "/private/var/jb/.liter8-icloud"
-#endif
+#define L8CDP_DEFAULT_MARKER_PATH "/private/var/jb/.liter8-icloud"
 
 #ifndef L8CDP_MARKER_USRLIB
 #define L8CDP_MARKER_USRLIB "/usr/lib/.liter8-icloud"
@@ -103,9 +105,30 @@ static bool l8cdp_marker_ok(const char *path)
     return (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
 
+static const char *l8cdp_marker_jb_path(void)
+{
+#ifdef L8CDP_MARKER_VARJB
+    return L8CDP_MARKER_VARJB;
+#else
+    static char s_marker[L8_JBROOT_SCRATCH_MAX];
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        char jbroot[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_from_dso((const void *)&l8cdp_marker_jb_path, jbroot,
+                               sizeof(jbroot), NULL) != 0 ||
+            l8_jbroot_join(s_marker, sizeof(s_marker), jbroot,
+                           ".liter8-icloud") != 0) {
+            snprintf(s_marker, sizeof(s_marker), "%s",
+                     L8CDP_DEFAULT_MARKER_PATH);
+        }
+    });
+    return s_marker;
+#endif
+}
+
 static bool l8cdp_marker_enabled(void)
 {
-    return l8cdp_marker_ok(L8CDP_MARKER_VARJB) ||
+    return l8cdp_marker_ok(l8cdp_marker_jb_path()) ||
            l8cdp_marker_ok(L8CDP_MARKER_USRLIB);
 }
 

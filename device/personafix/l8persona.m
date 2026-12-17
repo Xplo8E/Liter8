@@ -27,8 +27,9 @@
  * together. None of that combination is verified on iPhone 11.
  *
  * Scope and safety:
- *   - Dormant unless the root-owned marker /var/jb/.liter8-persona exists, so
- *     it is a runtime kill switch (rm it to restore stock behaviour).
+ *   - Dormant unless the root-owned marker <jbroot>/.liter8-persona exists
+ *     (resolved via l8_jbroot_from_dso(), fallback /private/var/jb/.liter8-persona),
+ *     so it is a runtime kill switch (rm it to restore stock behaviour).
  *   - Only a failed resolution is touched; every success passes through.
  *   - A method swizzle in installd / installcoordinationd (see the plist), so
  *     it needs no code-signing patch.
@@ -53,16 +54,18 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach-o/loader.h>
 #include <os/log.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 
-#ifndef L8_PERSONA_MARKER
-#define L8_PERSONA_MARKER "/private/var/jb/.liter8-persona"
-#endif
+#include "../common/l8_jbroot.h"
+
+#define L8_PERSONA_DEFAULT_MARKER "/private/var/jb/.liter8-persona"
 #ifndef L8_PERSONA_OWNER
 #define L8_PERSONA_OWNER 0 /* root */
 #endif
@@ -88,9 +91,29 @@
 typedef BOOL (*ResolveIMP)(id, SEL, NSError **);
 static ResolveIMP gOriginalResolve;
 
+static const char *l8persona_marker_path(void) {
+#ifdef L8_PERSONA_MARKER
+    return L8_PERSONA_MARKER;
+#else
+    static char s_marker[L8_JBROOT_SCRATCH_MAX];
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        char jbroot[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_from_dso((const void *)&l8persona_marker_path, jbroot,
+                               sizeof(jbroot), NULL) != 0 ||
+            l8_jbroot_join(s_marker, sizeof(s_marker), jbroot,
+                           ".liter8-persona") != 0) {
+            snprintf(s_marker, sizeof(s_marker), "%s",
+                     L8_PERSONA_DEFAULT_MARKER);
+        }
+    });
+    return s_marker;
+#endif
+}
+
 static BOOL marker_enabled(void) {
     struct stat st;
-    if (lstat(L8_PERSONA_MARKER, &st) != 0) return NO;
+    if (lstat(l8persona_marker_path(), &st) != 0) return NO;
     return S_ISREG(st.st_mode) && st.st_uid == (uid_t)(L8_PERSONA_OWNER) &&
            (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
@@ -351,7 +374,7 @@ int main(void) {
         (void)image_loaded;
         install_if_ready();
         if (gOriginalResolve == NULL) return 1;
-        NSString *marker = @L8_PERSONA_MARKER;
+        NSString *marker = [NSString stringWithUTF8String:l8persona_marker_path()];
         [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
 
         L8TestAppIdentity *identity = [L8TestAppIdentity new];
