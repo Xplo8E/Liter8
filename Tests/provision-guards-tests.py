@@ -572,6 +572,7 @@ class WorkspaceHarness:
             "add_ddi_services.py",
             "patch_watchdogd_job.py",
             "ellekit.pin",
+            "ellekit-roothide.pin",
         ):
             src = DEVICE_SRC / name
             dst = self.device_dir / name
@@ -1518,6 +1519,1111 @@ class L8RebootProvisionGuardTests(unittest.TestCase):
                 res = self.h.run_script("sshrd_provision.sh", ["--check"])
                 self.assertNotEqual(res.returncode, 0, res.stdout)
                 self.assertIn(expected_text, res.stdout)
+
+
+VALID_JBROOT_NAME = ".jbroot-0123456789ABCDEF"
+VALID_JBROOT_NAME_2 = ".jbroot-1000000000000010"
+BAD_CHECKSUM_JBROOT_NAME = ".jbroot-0123456789ABCDEE"
+LOWERCASE_JBROOT_NAME = ".jbroot-0123456789abcdef"
+ZERO_JBROOT_NAME = ".jbroot-0000000000000000"
+
+
+class RootHideProvisionGuardTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="l8-rh-prov-")
+        self.addCleanup(tmp.cleanup)
+        self.h = WorkspaceHarness(Path(tmp.name))
+        write_executable(
+            self.h.fake_bin / "otool",
+            "#!/bin/sh\necho '  sectname __interpose'\nexit 0\n",
+        )
+
+    def _populate_valid_roothide_device(
+        self,
+        *,
+        jbroot_name: str = VALID_JBROOT_NAME,
+        include_tweaks: bool = True,
+        include_sileo: bool = True,
+        include_host_tweaks: bool = True,
+        include_host_sileo: bool = True,
+    ) -> Path:
+        """Populate host payload-roothide/ and device vols for RootHide provisioning."""
+        sysvol = self.h.vol("disk1s1")
+        datavol = self.h.vol("disk1s2")
+        preboot = self.h.vol("disk1s6")
+
+        payload = self.h.device_dir / "payload-roothide"
+        payload.mkdir(parents=True, exist_ok=True)
+        (self.h.device_dir / "ddiwatch").mkdir(parents=True, exist_ok=True)
+        (self.h.device_dir / "boothelper").mkdir(parents=True, exist_ok=True)
+        (self.h.device_dir / "reboot").mkdir(parents=True, exist_ok=True)
+        (self.h.device_dir / "launchdhook").mkdir(parents=True, exist_ok=True)
+        (self.h.device_dir / "launchdhook/lhook.deny").write_text("launchd\n", encoding="utf-8")
+
+        # Preboot
+        (preboot / "sep-firmware.img4").write_bytes(b"sep")
+
+        # System apps (Sileo.app must NOT exist under /mnt1/Applications)
+        for app in ("Camera", "MobileSafari", "Calculator", "Maps", "Photos"):
+            (sysvol / f"Applications/{app}.app").mkdir(parents=True, exist_ok=True)
+
+        # Setup
+        setup_dir = sysvol / "Applications/Setup.app"
+        setup_dir.mkdir(parents=True, exist_ok=True)
+        (setup_dir / "Setup").write_bytes(b"setup-patched")
+        (setup_dir / "Setup.orig").write_bytes(b"setup-orig")
+
+        # System /bin/sh
+        (sysvol / "bin").mkdir(parents=True, exist_ok=True)
+        sh_bin = sysvol / "bin/sh"
+        sh_bin.write_bytes(b"#!/bin/sh\n")
+        sh_bin.chmod(0o755)
+
+        # Userland daemons
+        daemons = {
+            "coreauthd": sysvol / "System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd",
+            "mobileactivationd": sysvol / "usr/libexec/mobileactivationd",
+            "ctkd": sysvol / "System/Library/Frameworks/CryptoTokenKit.framework/ctkd",
+            "lockdownd": sysvol / "usr/libexec/lockdownd",
+            "remotepairingdeviced": sysvol / "usr/libexec/remotepairingdeviced",
+            "wifid": sysvol / "usr/sbin/wifid",
+            "CommCenter": sysvol / "System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+        }
+        for path in daemons.values():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"daemon")
+            path.with_name(path.name + ".orig").write_bytes(b"daemon")
+
+        # System dylibs & markers
+        (sysvol / "usr/lib").mkdir(parents=True, exist_ok=True)
+        for name in (
+            "l8pair.dylib",
+            "l8remotepairing.dylib",
+            "l8coreauth.dylib",
+            "l8fdr.dylib",
+            "l8wifi.dylib",
+            "l8keychain.dylib",
+            "l8trustd.dylib",
+        ):
+            data = f"dylib:{name}".encode()
+            (payload / name).write_bytes(data)
+            (sysvol / "usr/lib" / name).write_bytes(data)
+
+        for marker in (
+            sysvol / "usr/lib/.liter8-fdr-sik-bypass",
+            sysvol / "usr/lib/.liter8-remotepairing-fallback",
+            sysvol / "usr/lib/.liter8-wifi-credentials",
+            sysvol / "usr/lib/.liter8-keychain",
+            sysvol / "usr/lib/.liter8-trustd",
+            datavol / "root/Library/Lockdown/.liter8-pairing-fallback",
+        ):
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_bytes(b"")
+            marker.chmod(0o644)
+
+        (datavol / "root/Library/Lockdown/liter8_pairing_key.der").write_bytes(b"der")
+
+        # securityd & trustd weak-load checks
+        (sysvol / "usr/libexec").mkdir(parents=True, exist_ok=True)
+        (sysvol / "usr/libexec/securityd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8keychain.dylib\x00"
+        )
+        (sysvol / "usr/libexec/trustd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8trustd.dylib\x00"
+        )
+
+        # passwd & keychain master
+        (sysvol / "private/etc").mkdir(parents=True, exist_ok=True)
+        (sysvol / "private/etc/passwd").write_text(
+            "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+            "_securityd:*:0:0:securityd:/var/empty:/usr/bin/false\n",
+            encoding="utf-8",
+        )
+        (datavol / "Keychains").mkdir(parents=True, exist_ok=True)
+        master = datavol / "Keychains/l8keychain.master"
+        master.write_bytes(b"k" * 32)
+        master.chmod(0o600)
+
+        # ScreenTime, ticket, resolv.conf
+        (datavol / "db/com.apple.xpc.launchd").mkdir(parents=True, exist_ok=True)
+        (datavol / "db/com.apple.xpc.launchd/disabled.plist").write_bytes(b"disabled")
+        (self.h.device_dir / "t8030_apticket.der").write_bytes(b"ticket")
+        (sysvol / "private/etc/resolv.conf").write_text("nameserver 1.1.1.1\n", encoding="utf-8")
+
+        # RootHide jbroot under datavol/containers/Bundle/Application
+        apps_dir = datavol / "containers/Bundle/Application"
+        apps_dir.mkdir(parents=True, exist_ok=True)
+        jbroot = apps_dir / jbroot_name
+        if jbroot.is_symlink():
+            jbroot.unlink()
+        elif jbroot.exists():
+            shutil.rmtree(jbroot)
+        jbroot.mkdir(parents=True, exist_ok=True)
+        (jbroot / ".jbroot").symlink_to(".")
+        (jbroot / ".procursus_strapped").write_bytes(b"")
+        (jbroot / ".thebootstrapped").write_text("5\n", encoding="utf-8")
+        (jbroot / ".installed_usbl8r").write_bytes(b"")
+        (jbroot / "bin").mkdir(parents=True, exist_ok=True)
+        (jbroot / "bin/.jbroot").symlink_to("../.jbroot")
+        (jbroot / "usr/bin").mkdir(parents=True, exist_ok=True)
+        (jbroot / "usr/bin/.jbroot").symlink_to("../../.jbroot")
+        (jbroot / "etc").mkdir(parents=True, exist_ok=True)
+        (jbroot / "etc/lhook.deny").write_text("launchd\n", encoding="utf-8")
+
+        # System & jbroot tools
+        (sysvol / "usr/local/bin").mkdir(parents=True, exist_ok=True)
+        for p in (
+            sysvol / "usr/local/bin/jbboot.sh",
+            sysvol / "usr/local/bin/personaalloc",
+            sysvol / "usr/local/bin/pfwatch",
+            jbroot / "bin/jbboot.sh",
+            jbroot / "usr/bin/pfruntimeprobe",
+        ):
+            p.write_bytes(b"#!/bin/sh\n")
+            p.chmod(0o755)
+        for rel in (
+            "boot/jbboot.sh",
+            "spawnprobe/personaalloc",
+            "photoforce/pfwatch",
+            "photoforce/pfruntimeprobe",
+        ):
+            hp = self.h.device_dir / rel
+            hp.parent.mkdir(parents=True, exist_ok=True)
+            hp.write_bytes(b"#!/bin/sh\n")
+            hp.chmod(0o755)
+
+        ddiwatch = b"ddiwatch-bin"
+        (self.h.device_dir / "ddiwatch/ddiwatch").write_bytes(ddiwatch)
+        (sysvol / "usr/local/bin/ddiwatch").write_bytes(ddiwatch)
+        (jbroot / "usr/bin/ddiwatch").write_bytes(ddiwatch)
+
+        l8boot = b"l8boot-bin"
+        (self.h.device_dir / "boothelper/l8boot").write_bytes(l8boot)
+        (sysvol / "usr/local/bin/l8boot").write_bytes(l8boot)
+
+        l8reboot = b"l8reboot-bin"
+        (self.h.device_dir / "reboot/l8reboot").write_bytes(l8reboot)
+        dev_l8reboot = sysvol / "usr/local/bin/l8reboot"
+        dev_l8reboot.write_bytes(l8reboot)
+        dev_l8reboot.chmod(0o755)
+        liter8_dir = datavol / "root/.liter8"
+        liter8_dir.mkdir(parents=True, exist_ok=True)
+        liter8_dir.chmod(0o700)
+        l8reboot_pin = liter8_dir / "l8reboot.sha256"
+        l8reboot_pin.write_text(sha256_bytes(l8reboot) + "\n", encoding="utf-8")
+        l8reboot_pin.chmod(0o600)
+
+        # Procursus uikittools 2.1.8 uicache (must NOT be overwritten in roothide mode)
+        uicache_rh = jbroot / "usr/bin/uicache"
+        uicache_rh.write_bytes(b"procursus-uikittools-2.1.8-uicache")
+        uicache_rh.chmod(0o755)
+
+        # Injection
+        (sysvol / "sbin").mkdir(parents=True, exist_ok=True)
+        hooked_launchd = b"synthetic-hooked-launchd"
+        (payload / "launchd.orig").write_bytes(self.h.launchd_orig_bytes)
+        (payload / "launchd.hooked").write_bytes(hooked_launchd)
+        (sysvol / "sbin/launchd").write_bytes(hooked_launchd)
+        (sysvol / "sbin/launchd").chmod(0o755)
+        (sysvol / "sbin/launchd.bak").write_bytes(self.h.launchd_orig_bytes)
+        (sysvol / "sbin/launchd.bak").chmod(0o755)
+
+        for name, dev_path in (
+            ("lhook.dylib", sysvol / "usr/lib/lhook"),
+            ("systemhook.dylib", sysvol / "usr/lib/systemhook.dylib"),
+            ("sbextissue", sysvol / "usr/local/bin/sbextissue"),
+            ("lhookctl", jbroot / "usr/bin/lhookctl"),
+        ):
+            blob = f"bin:{name}".encode()
+            (payload / name).write_bytes(blob)
+            dev_path.write_bytes(blob)
+            dev_path.chmod(0o755)
+
+        # Host Sileo.app in payload-roothide/
+        if include_host_sileo:
+            host_sileo = payload / "Sileo.app"
+            host_sileo.mkdir(parents=True, exist_ok=True)
+            (host_sileo / "Sileo").write_bytes(b"roothide-sileo-bin")
+            (host_sileo / "Sileo").chmod(0o755)
+            (host_sileo / "Info.plist").write_text("<plist/>", encoding="utf-8")
+            host_gmr = host_sileo / "giveMeRoot"
+            host_gmr.write_bytes(b"roothide-gmr")
+            host_gmr.chmod(0o4755)
+
+        if include_sileo:
+            dev_sileo = jbroot / "Applications/Sileo.app"
+            dev_sileo.mkdir(parents=True, exist_ok=True)
+            (dev_sileo / "Sileo").write_bytes(b"roothide-sileo-bin")
+            (dev_sileo / "Sileo").chmod(0o755)
+            (dev_sileo / "Info.plist").write_text("<plist/>", encoding="utf-8")
+            dev_gmr = dev_sileo / "giveMeRoot"
+            dev_gmr.write_bytes(b"roothide-gmr")
+            dev_gmr.chmod(0o4755)
+            (dev_sileo / ".jbroot").symlink_to("../../.jbroot")
+
+        # Host & device tweaks
+        host_tw = payload / "tweaks"
+        if include_host_tweaks:
+            (host_tw / "TweakInject").mkdir(parents=True, exist_ok=True)
+            for fname, data in (
+                ("libinjector.dylib", b"\xcf\xfa\xed\xfeinjector-rh"),
+                ("MobileSafety.dylib", b"\xcf\xfa\xed\xfesafety-rh"),
+                ("libellekit.dylib", b"\xcf\xfa\xed\xfeellekit-rh"),
+                ("LICENSE", b"BSD-3-Clause\n"),
+                ("l8sepbag", b"\xcf\xfa\xed\xfesepbag-rh"),
+            ):
+                p = host_tw / fname
+                p.write_bytes(data)
+                p.chmod(0o644 if fname == "LICENSE" else 0o755)
+            for tname in ("l8localauth", "l8persona", "l8icloud", "l8cdp", "l8ctkd", "l8act"):
+                d = host_tw / f"TweakInject/{tname}.dylib"
+                d.write_bytes(f"\xcf\xfa\xed\xfe{tname}".encode())
+                d.chmod(0o755)
+                pl = host_tw / f"TweakInject/{tname}.plist"
+                pl.write_bytes(
+                    plistlib.dumps({"Filter": {"Bundles": ["com.apple.springboard"]}})
+                )
+                pl.chmod(0o644)
+
+        if include_tweaks:
+            (jbroot / "usr/lib/ellekit").mkdir(parents=True, exist_ok=True)
+            (jbroot / "usr/lib/TweakInject").mkdir(parents=True, exist_ok=True)
+            (jbroot / "usr/share/doc/ellekit").mkdir(parents=True, exist_ok=True)
+            (jbroot / "Library/Frameworks/CydiaSubstrate.framework").mkdir(
+                parents=True, exist_ok=True
+            )
+            (jbroot / "usr/lib/.jbroot").symlink_to("../../.jbroot")
+            (jbroot / "usr/lib/ellekit/.jbroot").symlink_to("../../../.jbroot")
+            (jbroot / "usr/lib/TweakInject/.jbroot").symlink_to("../../../.jbroot")
+
+            for fname, dst, mode in (
+                ("libinjector.dylib", jbroot / "usr/lib/ellekit/libinjector.dylib", 0o755),
+                ("MobileSafety.dylib", jbroot / "usr/lib/ellekit/MobileSafety.dylib", 0o755),
+                ("libellekit.dylib", jbroot / "usr/lib/libellekit.dylib", 0o755),
+                ("LICENSE", jbroot / "usr/share/doc/ellekit/LICENSE", 0o644),
+                ("l8sepbag", jbroot / "usr/bin/l8sepbag", 0o755),
+            ):
+                dst.write_bytes((host_tw / fname).read_bytes() if include_host_tweaks else fname.encode())
+                dst.chmod(mode)
+
+            for tname in ("l8localauth", "l8persona", "l8icloud", "l8cdp", "l8ctkd", "l8act"):
+                d = jbroot / f"usr/lib/TweakInject/{tname}.dylib"
+                d.write_bytes(
+                    (host_tw / f"TweakInject/{tname}.dylib").read_bytes()
+                    if include_host_tweaks
+                    else tname.encode()
+                )
+                d.chmod(0o755)
+                pl = jbroot / f"usr/lib/TweakInject/{tname}.plist"
+                pl.write_bytes(
+                    (host_tw / f"TweakInject/{tname}.plist").read_bytes()
+                    if include_host_tweaks
+                    else b"<plist/>"
+                )
+                pl.chmod(0o644)
+
+            (jbroot / "usr/lib/TweakLoader.dylib").symlink_to("ellekit/libinjector.dylib")
+            (jbroot / "usr/lib/TweakInject.dylib").symlink_to("ellekit/libinjector.dylib")
+            (jbroot / "usr/lib/libsubstrate.dylib").symlink_to("libellekit.dylib")
+            (jbroot / "usr/lib/libhooker.dylib").symlink_to("libellekit.dylib")
+            (jbroot / "usr/lib/libblackjack.dylib").symlink_to("libellekit.dylib")
+            (jbroot / "Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate").symlink_to(
+                "../../../usr/lib/libellekit.dylib"
+            )
+
+        # launchd cache on device
+        xpc = sysvol / "System/Library/xpc"
+        xpc.mkdir(parents=True, exist_ok=True)
+        (xpc / "launchd.plist").write_bytes(self.h.patched_cache)
+        (xpc / "launchd.plist.sig").write_bytes(b"detached-sig")
+
+        return jbroot
+
+    def test_roothide_rejects_invalid_jb_mode_fail_closed(self):
+        for bad_mode in ("", "bogus", "ROOTHIDE", "roothide "):
+            with self.subTest(bad_mode=bad_mode):
+                res = self.h.run_script(
+                    "sshrd_provision.sh",
+                    ["--check"],
+                    extra_env={"LITER8_JB_MODE": bad_mode},
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("LITER8_JB_MODE", res.stdout + res.stderr)
+
+    def test_roothide_check_passes_valid_device_rdonly_and_skips_writes(self):
+        self._populate_valid_roothide_device()
+        self.h.set_mounts({})
+        before_sys = snapshot_dir(self.h.vol("disk1s1"))
+        before_data = snapshot_dir(self.h.vol("disk1s2"))
+        before_preboot = snapshot_dir(self.h.vol("disk1s6"))
+
+        res = self.h.run_script(
+            "sshrd_provision.sh",
+            ["--check"],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(snapshot_dir(self.h.vol("disk1s1")), before_sys)
+        self.assertEqual(snapshot_dir(self.h.vol("disk1s2")), before_data)
+        self.assertEqual(snapshot_dir(self.h.vol("disk1s6")), before_preboot)
+        self.assertIn("done, safe to reboot", res.stdout)
+        self.assertFalse((self.h.vol("disk1s2") / "jb").exists())
+        self.assertFalse((self.h.vol("disk1s1") / "Applications/Sileo.app").exists())
+
+    def test_roothide_fails_closed_if_var_jb_exists_dir_or_symlink(self):
+        datavol = self.h.vol("disk1s2")
+        jb_path = datavol / "jb"
+
+        for kind in ("dir", "symlink_to_jbroot", "dangling_symlink"):
+            with self.subTest(kind=kind):
+                if jb_path.is_symlink():
+                    jb_path.unlink()
+                elif jb_path.is_dir():
+                    shutil.rmtree(jb_path)
+                jbroot = self._populate_valid_roothide_device()
+                self.h.set_mounts({})
+
+                if kind == "dir":
+                    jb_path.mkdir(parents=True)
+                elif kind == "symlink_to_jbroot":
+                    jb_path.symlink_to(jbroot)
+                else:
+                    jb_path.symlink_to(datavol / "does-not-exist")
+
+                for args in (["--check"], ["resolv"]):
+                    res = self.h.run_script(
+                        "sshrd_provision.sh",
+                        args,
+                        extra_env={"LITER8_JB_MODE": "roothide"},
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+                    self.assertIn("/mnt2/jb", res.stdout + res.stderr)
+
+    def test_roothide_fails_closed_on_zero_two_symlink_or_bad_checksum_jbroot(self):
+        datavol = self.h.vol("disk1s2")
+        apps_dir = datavol / "containers/Bundle/Application"
+
+        def reset_apps() -> None:
+            if apps_dir.is_symlink():
+                apps_dir.unlink()
+            elif apps_dir.is_dir():
+                shutil.rmtree(apps_dir)
+            self._populate_valid_roothide_device()
+            self.h.set_mounts({})
+
+        # 1. Zero .jbroot-* dirs (only a 36-char App Store UUID dir)
+        reset_apps()
+        shutil.rmtree(apps_dir / VALID_JBROOT_NAME)
+        (apps_dir / "11111111-2222-3333-4444-555555555555").mkdir()
+        for args in (["--check"], ["resolv"]):
+            res = self.h.run_script(
+                "sshrd_provision.sh", args, extra_env={"LITER8_JB_MODE": "roothide"}
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+
+        # 2. Two valid .jbroot-* dirs
+        reset_apps()
+        (apps_dir / VALID_JBROOT_NAME_2).mkdir()
+        for args in (["--check"], ["resolv"]):
+            res = self.h.run_script(
+                "sshrd_provision.sh", args, extra_env={"LITER8_JB_MODE": "roothide"}
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+
+        # 3. Symlink .jbroot-* pointing to a real outside dir
+        reset_apps()
+        outside = datavol / "outside_jbroot"
+        outside.mkdir(exist_ok=True)
+        shutil.rmtree(apps_dir / VALID_JBROOT_NAME)
+        (apps_dir / VALID_JBROOT_NAME).symlink_to(outside)
+        for args in (["--check"], ["resolv"]):
+            res = self.h.run_script(
+                "sshrd_provision.sh", args, extra_env={"LITER8_JB_MODE": "roothide"}
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+
+        # 4. Bad XOR checksum, lowercase hex, or all-zero jbrand
+        for bad_name in (BAD_CHECKSUM_JBROOT_NAME, LOWERCASE_JBROOT_NAME, ZERO_JBROOT_NAME):
+            with self.subTest(bad_name=bad_name):
+                reset_apps()
+                (apps_dir / VALID_JBROOT_NAME).rename(apps_dir / bad_name)
+                for args in (["--check"], ["resolv"]):
+                    res = self.h.run_script(
+                        "sshrd_provision.sh", args, extra_env={"LITER8_JB_MODE": "roothide"}
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+
+    def test_roothide_sileo_installs_in_jbroot_and_check_rejects_system_sileo(self):
+        jbroot = self._populate_valid_roothide_device(include_sileo=False)
+        sysvol = self.h.vol("disk1s1")
+        (jbroot / ".installed_usbl8r").unlink()
+        self.h.set_mounts({})
+
+        # Install Sileo in roothide mode
+        res = self.h.run_script(
+            "sshrd_provision.sh",
+            ["sileo"],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        installed_sileo = jbroot / "Applications/Sileo.app"
+        self.assertTrue(installed_sileo.is_dir() and not installed_sileo.is_symlink())
+        self.assertTrue((installed_sileo / "Sileo").is_file())
+        self.assertEqual((installed_sileo / "giveMeRoot").stat().st_mode & 0o4777, 0o4755)
+        self.assertTrue((installed_sileo / ".jbroot").is_symlink())
+        self.assertEqual(os.readlink(installed_sileo / ".jbroot"), "../../.jbroot")
+        self.assertEqual((installed_sileo / ".jbroot").resolve(), jbroot.resolve())
+        self.assertTrue((jbroot / ".installed_usbl8r").is_file())
+        self.assertFalse((sysvol / "Applications/Sileo.app").exists())
+        self.assertFalse((sysvol / "Applications/Sileo.app").is_symlink())
+
+        # Negative --check: System /mnt1/Applications/Sileo.app present must fail closed
+        (sysvol / "Applications/Sileo.app").mkdir()
+        bad_sys = self.h.run_script(
+            "sshrd_provision.sh",
+            ["--check"],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+        )
+        self.assertNotEqual(bad_sys.returncode, 0, bad_sys.stdout)
+        shutil.rmtree(sysvol / "Applications/Sileo.app")
+
+        # Negative --check: missing Sileo.app/.jbroot must fail closed
+        (installed_sileo / ".jbroot").unlink()
+        bad_link = self.h.run_script(
+            "sshrd_provision.sh",
+            ["--check"],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+        )
+        self.assertNotEqual(bad_link.returncode, 0, bad_link.stdout)
+
+    def test_roothide_tweaks_injection_jbtools_install_symlinks_and_preserve_uicache(self):
+        jbroot = self._populate_valid_roothide_device(include_tweaks=False)
+        sysvol = self.h.vol("disk1s1")
+        datavol = self.h.vol("disk1s2")
+
+        # Remove items that injection/tweaks/jbtools should install
+        (jbroot / "etc/lhook.deny").unlink()
+        (jbroot / "usr/bin/lhookctl").unlink()
+        (jbroot / "bin/jbboot.sh").unlink()
+        (jbroot / "usr/bin/pfruntimeprobe").unlink()
+        (jbroot / ".lhook_enabled").write_text("stale-uuid\n", encoding="utf-8")
+        # Ensure rootless uicache is absent on host
+        self.assertFalse((self.h.device_dir / "payload/uicache").exists())
+        self.assertFalse((self.h.device_dir / "payload-roothide/uicache").exists())
+
+        self.h.set_mounts({})
+        res = self.h.run_script(
+            "sshrd_provision.sh",
+            ["injection", "tweaks", "jbtools"],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # Injection files landed in jbroot, and .lhook_enabled moved aside
+        self.assertTrue((jbroot / "etc/lhook.deny").is_file())
+        self.assertTrue((jbroot / "usr/bin/lhookctl").is_file())
+        self.assertFalse((jbroot / ".lhook_enabled").exists())
+        self.assertTrue((jbroot / ".lhook_enabled.pre-provision").exists())
+
+        # Procursus-roothide uicache preserved untouched
+        self.assertEqual(
+            (jbroot / "usr/bin/uicache").read_bytes(),
+            b"procursus-uikittools-2.1.8-uicache",
+        )
+        self.assertFalse((jbroot / "usr/bin/uicache.stock.bak").exists())
+
+        # ElleKit dylibs & TweakInject landed in jbroot
+        self.assertTrue((jbroot / "usr/lib/ellekit/libinjector.dylib").is_file())
+        self.assertTrue((jbroot / "usr/lib/ellekit/MobileSafety.dylib").is_file())
+        self.assertTrue((jbroot / "usr/lib/libellekit.dylib").is_file())
+        self.assertTrue((jbroot / "usr/lib/TweakInject/l8localauth.dylib").is_file())
+        self.assertTrue((jbroot / "usr/lib/TweakInject/l8localauth.plist").is_file())
+        self.assertTrue((jbroot / "bin/jbboot.sh").is_file())
+        self.assertTrue((jbroot / "usr/bin/pfruntimeprobe").is_file())
+
+        # Relative ElleKit compatibility symlinks
+        expected_links = {
+            "usr/lib/TweakLoader.dylib": "ellekit/libinjector.dylib",
+            "usr/lib/TweakInject.dylib": "ellekit/libinjector.dylib",
+            "usr/lib/libsubstrate.dylib": "libellekit.dylib",
+            "usr/lib/libhooker.dylib": "libellekit.dylib",
+            "usr/lib/libblackjack.dylib": "libellekit.dylib",
+            "Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate": "../../../usr/lib/libellekit.dylib",
+        }
+        for rel_link, target in expected_links.items():
+            p = jbroot / rel_link
+            self.assertTrue(p.is_symlink(), f"expected symlink at {rel_link}")
+            self.assertEqual(os.readlink(p), target)
+            self.assertTrue(p.exists(), f"dangling symlink at {rel_link}")
+
+        # .jbroot symlinks
+        expected_jbroots = {
+            ".jbroot": ".",
+            "usr/lib/.jbroot": "../../.jbroot",
+            "usr/lib/ellekit/.jbroot": "../../../.jbroot",
+            "usr/lib/TweakInject/.jbroot": "../../../.jbroot",
+            "Applications/Sileo.app/.jbroot": "../../.jbroot",
+        }
+        for rel_link, target in expected_jbroots.items():
+            p = jbroot / rel_link
+            self.assertTrue(p.is_symlink(), f"expected .jbroot symlink at {rel_link}")
+            self.assertEqual(os.readlink(p), target)
+            self.assertEqual(p.resolve(), jbroot.resolve())
+
+        self.assertFalse((datavol / "jb").exists())
+        self.assertFalse((sysvol / "Applications/Sileo.app").exists())
+
+    def test_roothide_check_fails_closed_on_wrong_symlinks_or_missing_jbroot_links(self):
+        jbroot = self._populate_valid_roothide_device()
+        self.h.set_mounts({})
+
+        # 1. Absolute TweakLoader.dylib symlink fails --check
+        tl = jbroot / "usr/lib/TweakLoader.dylib"
+        tl.unlink()
+        tl.symlink_to("/var/jb/usr/lib/ellekit/libinjector.dylib")
+        bad1 = self.h.run_script(
+            "sshrd_provision.sh", ["--check"], extra_env={"LITER8_JB_MODE": "roothide"}
+        )
+        self.assertNotEqual(bad1.returncode, 0, bad1.stdout)
+
+        # 2. Missing usr/lib/ellekit/.jbroot fails --check
+        tl.unlink()
+        tl.symlink_to("ellekit/libinjector.dylib")
+        (jbroot / "usr/lib/ellekit/.jbroot").unlink()
+        bad2 = self.h.run_script(
+            "sshrd_provision.sh", ["--check"], extra_env={"LITER8_JB_MODE": "roothide"}
+        )
+        self.assertNotEqual(bad2.returncode, 0, bad2.stdout)
+
+        # 3. Missing usr/lib/TweakInject/.jbroot fails --check
+        (jbroot / "usr/lib/ellekit/.jbroot").symlink_to("../../../.jbroot")
+        (jbroot / "usr/lib/TweakInject/.jbroot").unlink()
+        bad3 = self.h.run_script(
+            "sshrd_provision.sh", ["--check"], extra_env={"LITER8_JB_MODE": "roothide"}
+        )
+        self.assertNotEqual(bad3.returncode, 0, bad3.stdout)
+
+
+class RootHideFinalizeGuardTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="l8-rh-fin-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.device_dir = self.root / "device"
+        self.tools_dir = self.root / "tools"
+        self.fake_bin = self.root / "fake_bin"
+        self.dev_root = self.root / "dev_root"
+        self.log_path = self.root / "finalize_log.jsonl"
+
+        self.device_dir.mkdir(parents=True)
+        self.tools_dir.mkdir(parents=True)
+        self.fake_bin.mkdir(parents=True)
+        self.dev_root.mkdir(parents=True)
+        (self.dev_root / "private/var/dropbear").mkdir(parents=True)
+        (self.dev_root / "private/var/containers/Bundle/Application").mkdir(parents=True)
+        (self.dev_root / "private/var/mobile").mkdir(parents=True)
+        (self.dev_root / "private/var/tmp").mkdir(parents=True)
+        (self.dev_root / "private/var/root").mkdir(parents=True)
+        (self.dev_root / "var").symlink_to("private/var")
+        (self.dev_root / "tmp").symlink_to("private/var/tmp")
+        (self.dev_root / "Applications").mkdir(parents=True)
+        (self.dev_root / "usr/local/bin").mkdir(parents=True)
+        self.log_path.write_text("", encoding="utf-8")
+
+        shutil.copy2(DEVICE_SRC / "finalize.sh", self.device_dir / "finalize.sh")
+        (self.device_dir / "finalize.sh").chmod(0o755)
+        shutil.copy2(DEVICE_SRC / "askpass-sshpass", self.device_dir / "askpass-sshpass")
+        (self.device_dir / "askpass-sshpass").chmod(0o755)
+        shutil.copy2(DEVICE_SRC / "ellekit.pin", self.device_dir / "ellekit.pin")
+        shutil.copy2(DEVICE_SRC / "ellekit-roothide.pin", self.device_dir / "ellekit-roothide.pin")
+        (self.device_dir / "tweaksign").mkdir(parents=True)
+        for f in ("tweaksign.sh", "roothide-fixlinks.sh", "liter8-tweaksign.cfg"):
+            shutil.copy2(DEVICE_SRC / "tweaksign" / f, self.device_dir / "tweaksign" / f)
+        (self.device_dir / "reboot").mkdir(parents=True)
+        shutil.copy2(
+            DEVICE_SRC / "reboot/l8reboot-wrapper.sh",
+            self.device_dir / "reboot/l8reboot-wrapper.sh",
+        )
+        # Stub setup_shell.sh
+        write_executable(
+            self.device_dir / "setup_shell.sh",
+            (
+                "#!/bin/sh\n"
+                'printf \'{"kind":"setup_shell","mode":"%s","args":"%s"}\\n\' "${LITER8_JB_MODE:-}" "$*" >> "$FAKE_FIN_LOG"\n'
+                "exit 0\n"
+            ),
+        )
+
+        # Fake host tools
+        write_executable(
+            self.tools_dir / "ldid_macosx_arm64",
+            r"""#!/bin/sh
+for a in "$@"; do
+    case "$a" in
+        -v) echo "Link Identity Editor"; exit 1 ;;
+        -e)
+            last=""
+            for x in "$@"; do last="$x"; done
+            case "$last" in
+                *Sileo*|*giveMeRoot*)
+                    printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>platform-application</key><true/><key>com.apple.private.security.no-sandbox</key><true/></dict></plist>\n'
+                    exit 0
+                    ;;
+            esac
+            exit 0
+            ;;
+    esac
+done
+exit 0
+""",
+        )
+        write_executable(self.fake_bin / "codesign", FAKE_CODESIGN_SCRIPT)
+        write_executable(self.fake_bin / "iproxy", FAKE_IPROXY_SCRIPT)
+
+        # Fake SSH executing commands against self.dev_root
+        write_executable(
+            self.fake_bin / "ssh",
+            r"""#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+dev_root = Path(os.environ["FAKE_FIN_DEV"])
+log_path = Path(os.environ["FAKE_FIN_LOG"])
+fake_dev_bin = os.environ["FAKE_FIN_BIN"]
+
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] in ("-o", "-p", "-i", "-l", "-F", "-c"):
+        i += 2
+    elif args[i].startswith("-"):
+        i += 1
+    else:
+        break
+remote_cmd = " ".join(args[i + 1 :])
+
+with log_path.open("a", encoding="utf-8") as lf:
+    lf.write(json.dumps({"kind": "ssh", "cmd": remote_cmd}) + "\n")
+
+if remote_cmd.strip() == "exit 0":
+    sys.exit(0)
+if remote_cmd.strip() == "/sbin/mount":
+    print("/dev/disk1s1 on / (apfs, local, read-only)")
+    print("/dev/disk1s2 on /private/var (apfs, local, journaled)")
+    sys.exit(0)
+
+# Rewrite device root paths to fake sandbox dev_root
+cmd = remote_cmd
+for prefix in (
+    "/private/var",
+    "/var",
+    "/tmp",
+    "/Applications/Sileo.app",
+    "/usr/local/bin",
+):
+    cmd = re.sub(
+        r"(?<![A-Za-z0-9_.-])" + re.escape(prefix) + r"(?=/|\s|'|$|\")",
+        lambda m: str(dev_root) + m.group(0),
+        cmd,
+    )
+cmd = cmd.replace("/bin/ps aux", f"{fake_dev_bin}/ps aux")
+cmd = cmd.replace("/sbin/mount", f"{fake_dev_bin}/mount")
+cmd = cmd.replace("chown root:wheel", "true")
+cmd = cmd.replace("chown 0:0", "true")
+
+env = os.environ.copy()
+env["PATH"] = f"{fake_dev_bin}:{env.get('PATH', '')}"
+stdin_data = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+proc = subprocess.run(["/bin/sh", "-c", cmd], input=stdin_data, env=env)
+sys.exit(proc.returncode)
+""",
+        )
+
+        self.fake_dev_bin = self.root / "fake_dev_bin"
+        self.fake_dev_bin.mkdir(parents=True)
+        write_executable(
+            self.fake_dev_bin / "ls",
+            FAKE_LS_SCRIPT,
+        )
+        write_executable(
+            self.fake_dev_bin / "ps",
+            "#!/bin/sh\necho 'root 42 0.0 0.1 /usr/local/bin/pfwatch'\n",
+        )
+        write_executable(
+            self.fake_dev_bin / "sha256sum",
+            r"""#!/usr/bin/env python3
+import hashlib, sys
+for p in sys.argv[1:]:
+    with open(p, "rb") as f:
+        print(f"{hashlib.sha256(f.read()).hexdigest()}  {p}")
+""",
+        )
+        write_executable(
+            self.fake_dev_bin / "chown",
+            "#!/bin/sh\nexit 0\n",
+        )
+
+    def _populate_roothide_finalize_env(self) -> Path:
+        jbroot = (
+            self.dev_root
+            / "private/var/containers/Bundle/Application"
+            / VALID_JBROOT_NAME
+        )
+        jbroot.mkdir(parents=True, exist_ok=True)
+        (jbroot / ".jbroot").symlink_to(".")
+        (jbroot / ".procursus_strapped").write_bytes(b"")
+        (jbroot / ".installed_usbl8r").write_bytes(b"")
+        (jbroot / ".thebootstrapped").write_text("5\n", encoding="utf-8")
+
+        for k in ("rsa", "ecdsa", "dss"):
+            kf = self.dev_root / f"private/var/dropbear/dropbear_{k}_host_key"
+            kf.write_bytes(b"key")
+            kf.chmod(0o600)
+
+        (self.dev_root / "private/var/mobile/jbboot.log").write_text(
+            "persona 99 created\nicon read token ready\n", encoding="utf-8"
+        )
+        (self.dev_root / "private/var/tmp/sbext.token").write_text("tok", encoding="utf-8")
+        (self.dev_root / "usr/local/bin/l8boot").write_text("#!/bin/sh\n", encoding="utf-8")
+        (self.dev_root / "usr/local/bin/l8boot").chmod(0o755)
+        (self.dev_root / "usr/local/bin/l8reboot").write_text("#!/bin/sh\n", encoding="utf-8")
+        (self.dev_root / "usr/local/bin/l8reboot").chmod(0o755)
+
+        for d in ("bin", "usr/bin", "usr/sbin", "sbin", "etc", "usr/lib/ellekit", "usr/lib/TweakInject"):
+            (jbroot / d).mkdir(parents=True, exist_ok=True)
+        write_executable(jbroot / "bin/sh", "#!/bin/sh\nexec /bin/sh \"$@\"\n")
+        (jbroot / "usr/bin/zsh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (jbroot / "usr/bin/zsh").chmod(0o755)
+        (jbroot / "etc/master.passwd").write_text(
+            "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+            "mobile:*:501:501::0:0:Mobile:/var/mobile:/bin/sh\n",
+            encoding="utf-8",
+        )
+        (jbroot / "prep_bootstrap.sh").write_text(
+            f"""#!/bin/sh
+printf 'root:*:0:0::0:0:Admin:/var/root:/usr/bin/zsh\\nmobile:*:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\\n' > "{jbroot}/etc/master.passwd"
+printf 'db' > "{jbroot}/etc/pwd.db"
+printf 'sp' > "{jbroot}/etc/spwd.db"
+rm -f "{jbroot}/prep_bootstrap.sh"
+""",
+            encoding="utf-8",
+        )
+        (jbroot / "prep_bootstrap.sh").chmod(0o755)
+
+        # Tool stubs inside jbroot/usr/bin and fake_dev_bin
+        state_file = self.root / "dpkg_state.json"
+        state_file.write_text(json.dumps({"installed": {}, "holds": []}), encoding="utf-8")
+
+        write_executable(
+            jbroot / "usr/bin/lhookctl",
+            f'#!/bin/sh\nprintf \'{{"kind":"lhookctl","args":"%s"}}\\n\' "$*" >> "{self.log_path}"\nexit 0\n',
+        )
+        write_executable(
+            jbroot / "usr/bin/killall",
+            f'#!/bin/sh\nprintf \'{{"kind":"killall","args":"%s"}}\\n\' "$*" >> "{self.log_path}"\nexit 0\n',
+        )
+        write_executable(
+            jbroot / "usr/bin/uicache",
+            f'#!/bin/sh\nprintf \'{{"kind":"uicache","args":"%s"}}\\n\' "$*" >> "{self.log_path}"\nexit 0\n',
+        )
+        write_executable(
+            jbroot / "usr/bin/l8sepbag",
+            f'#!/bin/sh\nprintf \'synthetic-keybag\' > "$1"\nchmod 0644 "$1"\necho "[+] created synthetic keybag"\n',
+        )
+        write_executable(
+            jbroot / "usr/bin/ldid",
+            r"""#!/bin/sh
+for a in "$@"; do
+    case "$a" in
+        -h)
+            echo "CodeDirectory version=20400 flags=0x2(adhoc)"
+            echo "Identifier=com.liter8.stub"
+            exit 0
+            ;;
+    esac
+done
+exit 0
+""",
+        )
+        write_executable(
+            jbroot / "usr/bin/dpkg",
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+state_path = Path({str(state_file)!r})
+jbroot = Path({str(jbroot)!r})
+log_path = Path({str(self.log_path)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as lf:
+    lf.write(json.dumps({{"kind": "dpkg", "args": args}}) + "\\n")
+state = json.loads(state_path.read_text())
+if args and args[0] == "-i":
+    for arg in args[1:]:
+        name = Path(arg).name
+        if "ellekit" in name:
+            state["installed"]["ellekit"] = ("1.2-3", "install ok installed")
+            (jbroot / "usr/lib/ellekit").mkdir(parents=True, exist_ok=True)
+            for lib in ("ellekit/libinjector.dylib", "ellekit/MobileSafety.dylib", "libellekit.dylib"):
+                p = jbroot / "usr/lib" / lib
+                p.write_bytes(b"\\xcf\\xfa\\xed\\xfe" + lib.encode())
+                p.chmod(0o644)
+            (jbroot / "usr/lib/TweakLoader.dylib").unlink(missing_ok=True)
+            (jbroot / "usr/lib/TweakLoader.dylib").symlink_to("/usr/lib/ellekit/libinjector.dylib")
+            (jbroot / "usr/lib/TweakInject.dylib").unlink(missing_ok=True)
+            (jbroot / "usr/lib/TweakInject.dylib").symlink_to("/usr/lib/ellekit/libinjector.dylib")
+            for sym in ("libsubstrate.dylib", "libhooker.dylib", "libblackjack.dylib"):
+                (jbroot / "usr/lib" / sym).unlink(missing_ok=True)
+                (jbroot / "usr/lib" / sym).symlink_to("/usr/lib/libellekit.dylib")
+            cs = jbroot / "Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
+            cs.parent.mkdir(parents=True, exist_ok=True)
+            cs.unlink(missing_ok=True)
+            cs.symlink_to("/usr/lib/libellekit.dylib")
+        elif "libkrw0-dummy" in name:
+            state["installed"]["libkrw0-dummy"] = ("1.0", "install ok installed")
+        elif "sileo" in name:
+            state["installed"]["org.coolstar.sileo"] = ("2.5.1-14", "install ok installed")
+            sa = jbroot / "Applications/Sileo.app"
+            sa.mkdir(parents=True, exist_ok=True)
+            (sa / "Sileo").write_bytes(b"upstream-sileo-with-get-task-allow")
+            (sa / "giveMeRoot").write_bytes(b"upstream-gmr")
+    state_path.write_text(json.dumps(state))
+sys.exit(0)
+""",
+        )
+        write_executable(
+            jbroot / "usr/bin/dpkg-query",
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+state = json.loads(Path({str(state_file)!r}).read_text())
+args = sys.argv[1:]
+pkg = args[-1]
+fmt = ""
+for a in args:
+    if a.startswith("-f="):
+        fmt = a[3:]
+if pkg not in state["installed"]:
+    sys.exit(1)
+ver, status = state["installed"][pkg]
+out = fmt.replace("${{Version}}", ver).replace("${{Status}}", status).replace("\\\\n", "\\n")
+sys.stdout.write(out)
+""",
+        )
+        write_executable(
+            jbroot / "usr/bin/apt-get",
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+state = json.loads(Path({str(state_file)!r}).read_text())
+if "check" in sys.argv[1:]:
+    need = ("ellekit", "libkrw0-dummy", "org.coolstar.sileo")
+    sys.exit(0 if all(k in state["installed"] for k in need) else 1)
+sys.exit(0)
+""",
+        )
+        write_executable(
+            jbroot / "usr/bin/apt-mark",
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+state_path = Path({str(state_file)!r})
+state = json.loads(state_path.read_text())
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "hold":
+    for pkg in args[1:]:
+        if pkg not in state["holds"]:
+            state["holds"].append(pkg)
+    state_path.write_text(json.dumps(state))
+elif len(args) >= 1 and args[0] == "showhold":
+    want = set(args[1:])
+    for pkg in state["holds"]:
+        if not want or pkg in want:
+            print(pkg)
+sys.exit(0)
+""",
+        )
+
+        # Stage host payload-roothide artifacts
+        pr = self.device_dir / "payload-roothide"
+        (pr / "tweaks/TweakInject").mkdir(parents=True, exist_ok=True)
+        (pr / "tweaks/ellekit.deb").write_bytes(b"synthetic-ellekit-roothide-deb")
+        (pr / "libkrw0-dummy.deb").write_bytes(b"synthetic-libkrw0-dummy-deb")
+        (pr / "sileo-roothide.deb").write_bytes(b"synthetic-sileo-roothide-deb")
+        for fname in ("libinjector.dylib", "MobileSafety.dylib", "libellekit.dylib"):
+            (pr / "tweaks" / fname).write_bytes(b"\xcf\xfa\xed\xfe" + fname.encode())
+        (pr / "tweaks/l8sepbag").write_bytes(b"sepbag")
+        for shim in ("l8ctkd", "l8act", "l8icloud", "l8cdp"):
+            (jbroot / f"usr/lib/TweakInject/{shim}.dylib").write_bytes(b"shim")
+            (jbroot / f"usr/lib/TweakInject/{shim}.plist").write_text("<plist/>")
+
+        sa_host = pr / "Sileo.app"
+        sa_host.mkdir(parents=True, exist_ok=True)
+        (sa_host / "Sileo").write_bytes(b"sanitized-8ent-sileo")
+        (sa_host / "Sileo").chmod(0o755)
+        (sa_host / "giveMeRoot").write_bytes(b"sanitized-gmr")
+        (sa_host / "giveMeRoot").chmod(0o4755)
+
+        return jbroot
+
+    def _run_finalize(self, args=None, extra_env=None, use_deb_sha_shim=False):
+        env = {
+            "PATH": f"{self.fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root / "tmp"),
+            "FAKE_FIN_DEV": str(self.dev_root),
+            "FAKE_FIN_LOG": str(self.log_path),
+            "FAKE_FIN_BIN": str(self.fake_dev_bin),
+        }
+        (self.root / "tmp").mkdir(exist_ok=True)
+        if use_deb_sha_shim:
+            shim_dir = self.root / "sha_shim_bin"
+            shim_dir.mkdir(exist_ok=True)
+            write_executable(
+                shim_dir / "shasum",
+                r"""#!/usr/bin/env python3
+import hashlib, subprocess, sys
+args = sys.argv[1:]
+target = args[-1] if args and not args[-1].startswith("-") else None
+if target:
+    name = target.rsplit("/", 1)[-1]
+    if name == "ellekit.deb":
+        print(f"741d3ffd332290c12b06a28f12e79443132203876d5539c7dd92ad18ab6a14d3  {target}")
+        sys.exit(0)
+    if name == "libkrw0-dummy.deb":
+        print(f"2e0054419a379ba3ca8d42f5769cbdcd1b85e5e753a73cf1204039472e0388b4  {target}")
+        sys.exit(0)
+    if name == "sileo-roothide.deb":
+        print(f"ba1e5c2f07e58aadba1acfcff946472de74eb8a7d34fcc79f54101e6c22ff636  {target}")
+        sys.exit(0)
+res = subprocess.run(["/usr/bin/shasum", *args])
+sys.exit(res.returncode)
+""",
+            )
+            env["PATH"] = f"{shim_dir}:{env['PATH']}"
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [str(self.device_dir / "finalize.sh"), *(args or [])],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    def test_finalize_rootless_source_literals_preserved(self):
+        src = (DEVICE_SRC / "finalize.sh").read_text(encoding="utf-8")
+        self.assertIn("NO_PASSWORD_PROMPT=1 /var/jb/bin/sh /var/jb/prep_bootstrap.sh", src)
+        self.assertIn("/var/jb/usr/bin/uicache -a", src)
+        self.assertIn("/var/jb/usr/bin/l8reboot", src)
+
+    def test_finalize_roothide_fails_closed_on_invalid_mode_mixed_var_jb_or_bad_jbroot(self):
+        self._populate_roothide_finalize_env()
+        # Invalid LITER8_JB_MODE
+        bad_mode = self._run_finalize(["--check"], extra_env={"LITER8_JB_MODE": "invalid"})
+        self.assertNotEqual(bad_mode.returncode, 0)
+
+        # /var/jb exists in roothide mode -> fail closed
+        (self.dev_root / "private/var/jb").mkdir()
+        mixed = self._run_finalize(["--check"], extra_env={"LITER8_JB_MODE": "roothide"})
+        self.assertNotEqual(mixed.returncode, 0)
+        (self.dev_root / "private/var/jb").rmdir()
+
+        # 0 .jbroot-* dirs -> fail closed
+        apps = self.dev_root / "private/var/containers/Bundle/Application"
+        shutil.rmtree(apps / VALID_JBROOT_NAME)
+        zero = self._run_finalize(["--check"], extra_env={"LITER8_JB_MODE": "roothide"})
+        self.assertNotEqual(zero.returncode, 0)
+
+        # Corrupt .deb fails real SHA-256 check
+        (apps / VALID_JBROOT_NAME).mkdir()
+        (apps / VALID_JBROOT_NAME / "bin").mkdir()
+        (apps / VALID_JBROOT_NAME / "usr/bin").mkdir(parents=True)
+        write_executable(apps / VALID_JBROOT_NAME / "bin/sh", "#!/bin/sh\nexec /bin/sh \"$@\"\n")
+        (apps / VALID_JBROOT_NAME / "usr/bin/zsh").write_text("#!/bin/sh\n")
+        (apps / VALID_JBROOT_NAME / "usr/bin/zsh").chmod(0o755)
+        corrupt = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=False,
+        )
+        self.assertNotEqual(corrupt.returncode, 0)
+
+    def test_finalize_roothide_installs_and_verifies_check(self):
+        jbroot = self._populate_roothide_finalize_env()
+
+        res = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide", "LITER8_WITH_SEP": "1"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # Sanitized Sileo overlaid and held, System Sileo absent
+        self.assertEqual(
+            (jbroot / "Applications/Sileo.app/Sileo").read_bytes(),
+            b"sanitized-8ent-sileo",
+        )
+        self.assertEqual(
+            (jbroot / "Applications/Sileo.app/giveMeRoot").stat().st_mode & 0o4777,
+            0o4755,
+        )
+        self.assertEqual(
+            os.readlink(jbroot / "Applications/Sileo.app/.jbroot"),
+            "../../.jbroot",
+        )
+        self.assertFalse((self.dev_root / "Applications/Sileo.app").exists())
+        self.assertFalse((self.dev_root / "private/var/jb").exists())
+
+        # Both dpkg hooks installed and wired in order
+        self.assertTrue((jbroot / "usr/libexec/liter8/roothide-fixlinks").is_file())
+        self.assertTrue((jbroot / "usr/libexec/liter8/tweaksign").is_file())
+        self.assertIn(
+            f"post-invoke=/var/containers/Bundle/Application/{VALID_JBROOT_NAME}/usr/libexec/liter8/roothide-fixlinks",
+            (jbroot / "etc/dpkg/dpkg.cfg.d/liter8-roothide-fixlinks").read_text(),
+        )
+        self.assertIn(
+            f"post-invoke=/var/containers/Bundle/Application/{VALID_JBROOT_NAME}/usr/libexec/liter8/tweaksign",
+            (jbroot / "etc/dpkg/dpkg.cfg.d/liter8-tweaksign").read_text(),
+        )
+
+        # Relative ElleKit symlinks fixed by roothide-fixlinks after dpkg -i
+        self.assertEqual(
+            os.readlink(jbroot / "usr/lib/TweakLoader.dylib"),
+            "ellekit/libinjector.dylib",
+        )
+        self.assertEqual(
+            os.readlink(jbroot / "usr/lib/ellekit/.jbroot"),
+            "../../../.jbroot",
+        )
+
+        # Wrapper, autoenable, and --with-sep markers inside jbroot
+        self.assertTrue((jbroot / "usr/bin/l8reboot").is_file())
+        self.assertTrue((jbroot / ".lhook_autoenable").is_file())
+        self.assertTrue((jbroot / "etc/l8sepbag.kb").is_file())
+        for m in (".liter8-sep-ctkd", ".liter8-real-activate", ".liter8-icloud"):
+            self.assertTrue((jbroot / m).is_file(), f"missing {m}")
+
+        # Both uicache -a and uicache -p "<jbroot>/Applications/Sileo.app" ran
+        events = [json.loads(line) for line in self.log_path.read_text().splitlines() if line.strip()]
+        uicache_args = [e["args"] for e in events if e["kind"] == "uicache"]
+        self.assertIn("-a", uicache_args)
+        self.assertTrue(
+            any(a.startswith("-p ") and "Applications/Sileo.app" in a for a in uicache_args),
+            uicache_args,
+        )
+
+        # --check must pass after finalization
+        chk = self._run_finalize(
+            ["--check"],
+            extra_env={"LITER8_JB_MODE": "roothide", "LITER8_WITH_SEP": "1"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
 
 
 if __name__ == "__main__":

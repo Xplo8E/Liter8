@@ -27,18 +27,53 @@ PW=alpine
 # `-p <password> ssh|scp ...` call shape, so the call sites below are unchanged.
 # Its header has the measurements.
 SSHPASS=${0:A:h}/askpass-sshpass
+TOOLS_DIR=${0:A:h}/../tools
+LDID_HOST="$TOOLS_DIR/ldid_macosx_arm64"
+"$LDID_HOST" -v 2>&1 | grep -q "Link Identity Editor" || LDID_HOST=$(command -v ldid || true)
 CHECK_ONLY=0
 [[ "${1:-}" == "--check" ]] && CHECK_ONLY=1
 WITH_SEP=0
 [[ "${LITER8_WITH_SEP:-0}" == "1" ]] && WITH_SEP=1
 
+JB_MODE="${LITER8_JB_MODE-rootless}"
+case "$JB_MODE" in
+    rootless|roothide) ;;
+    *)
+        printf '    [!] unsupported LITER8_JB_MODE=%s (expected '\''rootless'\'' or '\''roothide'\'')\n' "$JB_MODE"
+        exit 1
+        ;;
+esac
+
+JBROOT=/var/jb
+JBROOT_NAME=""
 RPATH='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin'
 REGISTRATION_MARKER=/var/jb/.liter8-system-apps-registered
+SILEO_REG_MARKER=""
 
 say()  { printf '\n\033[1m==> %s\033[0m\n' "$1" }
 ok()   { printf '    [+] %s\n' "$1" }
 skip() { printf '    [=] %s\n' "$1" }
 die()  { printf '    [!] %s\n' "$1"; exit 1 }
+
+is_jbroot_name() {
+    local name="$1" hex b7 b6 b5 b4 b3 b2 b1 b0 rest xor
+    case "$name" in
+        .jbroot-[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
+        *) return 1 ;;
+    esac
+    hex=${name#.jbroot-}
+    [[ "$hex" == "0000000000000000" ]] && return 1
+    b7=${hex%??????????????}; rest=${hex#??}
+    b6=${rest%????????????}; rest=${rest#??}
+    b5=${rest%??????????}; rest=${rest#??}
+    b4=${rest%????????}; rest=${rest#??}
+    b3=${rest%??????}; rest=${rest#??}
+    b2=${rest%????}; rest=${rest#??}
+    b1=${rest%??}
+    b0=${rest#??}
+    xor=$(( (16#$b7 ^ 16#$b6 ^ 16#$b5 ^ 16#$b4 ^ 16#$b3 ^ 16#$b2 ^ 16#$b1) & 16#FF ))
+    (( xor == 16#$b0 ))
+}
 
 sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
 
@@ -47,6 +82,13 @@ sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
 [[ -f reboot/l8reboot-wrapper.sh && ! -L reboot/l8reboot-wrapper.sh ]] \
     || die "reboot/l8reboot-wrapper.sh is missing beside finalize.sh"
 
+[[ -f tweaksign/tweaksign.sh ]] || die "tweaksign/tweaksign.sh is missing beside finalize.sh"
+[[ -f tweaksign/liter8-tweaksign.cfg ]] || die "tweaksign/liter8-tweaksign.cfg is missing beside finalize.sh"
+if [[ "$JB_MODE" == roothide ]]; then
+    [[ -f tweaksign/roothide-fixlinks.sh ]] || die "tweaksign/roothide-fixlinks.sh is missing beside finalize.sh"
+fi
+
+# Note: keep this after the mode-specific checks above.
 say "normal-boot connection"
 
 # Reuse an operator-owned forward when one exists. Otherwise Liter8 owns this
@@ -78,18 +120,93 @@ sh_dev '[ -s /private/var/dropbear/dropbear_rsa_host_key ] &&
     || die "Dropbear connected but one or more per-device host keys are missing"
 ok "per-device Dropbear host keys present on Data"
 
-sh_dev "$RPATH; [ -x /var/jb/bin/sh ] && [ -x /var/jb/usr/bin/zsh ]" \
-    || die "bootstrap shells are missing under /var/jb"
+discover_roothide_jbroot() {
+    local probe line rest uid dpath bname found="" count=0 saw_done=0
+    probe=$(sh_dev '
+if [ -e /var/jb ] || [ -L /var/jb ] || [ -e /private/var/jb ] || [ -L /private/var/jb ]; then
+    echo "CONFLICT:/var/jb"
+    exit 0
+fi
+APPS=/var/containers/Bundle/Application
+if [ ! -d "$APPS" ] || [ -L "$APPS" ]; then
+    echo "NO_APPS_DIR"
+    exit 0
+fi
+for p in "$APPS"/.jbroot-*; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    if [ -L "$p" ]; then
+        echo "SYMLINK:$p"
+    elif [ -d "$p" ]; then
+        ls_out=$(ls -ldn "$p" 2>/dev/null) || { echo "STAT_ERR:$p"; continue; }
+        set -- $ls_out
+        echo "DIR:${3:-}:$p"
+    else
+        echo "OTHER:$p"
+    fi
+done
+echo "PROBE_DONE"' < /dev/null | tr -d '\r') || die "failed to probe RootHide jbroot on device"
+
+    for line in ${(f)probe}; do
+        case "$line" in
+            CONFLICT:*) die "forbidden rootless /var/jb exists on device in roothide mode (${line#CONFLICT:})" ;;
+            NO_APPS_DIR) die "/var/containers/Bundle/Application is missing or a symlink" ;;
+            SYMLINK:*) die "RootHide jbroot must not be a symlink: ${line#SYMLINK:}" ;;
+            OTHER:*) die "RootHide jbroot entry is not a directory: ${line#OTHER:}" ;;
+            STAT_ERR:*) die "could not inspect RootHide jbroot: ${line#STAT_ERR:}" ;;
+            DIR:*)
+                rest=${line#DIR:}
+                uid=${rest%%:*}
+                dpath=${rest#*:}
+                bname=${dpath##*/}
+                is_jbroot_name "$bname" || die "invalid RootHide jbroot name or XOR checksum: $bname"
+                if [[ "${LITER8_JBROOT_SKIP_UID_CHECK:-0}" != "1" && "$uid" != "0" ]]; then
+                    die "RootHide jbroot $bname is owned by uid ${uid:-unknown}, expected 0"
+                fi
+                count=$((count + 1))
+                (( count <= 1 )) || die "multiple valid RootHide .jbroot-* directories found on device"
+                found=$bname
+                ;;
+            PROBE_DONE) saw_done=1 ;;
+        esac
+    done
+    (( saw_done == 1 )) || die "incomplete RootHide jbroot probe output"
+    (( count == 1 )) || die "no valid RootHide .jbroot-* found under /var/containers/Bundle/Application"
+    JBROOT_NAME=$found
+    JBROOT="/var/containers/Bundle/Application/$JBROOT_NAME"
+    RPATH="export PATH=$JBROOT/usr/bin:$JBROOT/bin:$JBROOT/usr/sbin:$JBROOT/sbin:\${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+    REGISTRATION_MARKER="$JBROOT/.liter8-system-apps-registered"
+    SILEO_REG_MARKER="$JBROOT/.liter8-sileo-registered"
+}
+
+if [[ "$JB_MODE" == roothide ]]; then
+    discover_roothide_jbroot
+    ok "RootHide jailbreak root discovered: $JBROOT_NAME"
+    sh_dev "[ ! -e /var/jb ] && [ ! -L /var/jb ] && [ ! -e /private/var/jb ] && [ ! -L /private/var/jb ]" < /dev/null \
+        || die "mixed-mode conflict: /var/jb exists in roothide mode"
+fi
+
+sh_dev "$RPATH; [ -x '$JBROOT/bin/sh' ] && [ -x '$JBROOT/usr/bin/zsh' ]" \
+    || die "bootstrap shells are missing under $JBROOT"
 ok "bootstrap shells present"
 
 bootstrap_complete() {
-    sh_dev "$RPATH
-        [ ! -e /var/jb/prep_bootstrap.sh ] &&
-        [ -s /var/jb/etc/pwd.db ] &&
-        [ -s /var/jb/etc/spwd.db ] &&
-        grep -q '^root:.*:/var/jb/usr/bin/zsh$' /var/jb/etc/master.passwd &&
-        grep -q '^mobile:.*:/var/jb/usr/bin/zsh$' /var/jb/etc/master.passwd" \
-        >/dev/null 2>&1
+    if [[ "$JB_MODE" == roothide ]]; then
+        sh_dev "$RPATH
+            [ ! -e '$JBROOT/prep_bootstrap.sh' ] &&
+            [ -s '$JBROOT/etc/pwd.db' ] &&
+            [ -s '$JBROOT/etc/spwd.db' ] &&
+            grep -Eq '^root:.*:(${JBROOT})?/usr/bin/zsh$' '$JBROOT/etc/master.passwd' &&
+            grep -Eq '^mobile:.*:(${JBROOT})?/usr/bin/zsh$' '$JBROOT/etc/master.passwd'" \
+            >/dev/null 2>&1
+    else
+        sh_dev "$RPATH
+            [ ! -e /var/jb/prep_bootstrap.sh ] &&
+            [ -s /var/jb/etc/pwd.db ] &&
+            [ -s /var/jb/etc/spwd.db ] &&
+            grep -q '^root:.*:/var/jb/usr/bin/zsh$' /var/jb/etc/master.passwd &&
+            grep -q '^mobile:.*:/var/jb/usr/bin/zsh$' /var/jb/etc/master.passwd" \
+            >/dev/null 2>&1
+    fi
 }
 
 say "Procursus bootstrap"
@@ -98,6 +215,22 @@ if bootstrap_complete; then
 elif (( CHECK_ONLY )); then
     skip "PENDING: prep_bootstrap.sh has not completed"
     FINALIZE_INCOMPLETE=1
+elif [[ "$JB_MODE" == roothide ]]; then
+    sh_dev "$RPATH; [ -f '$JBROOT/prep_bootstrap.sh' ]" \
+        || die "bootstrap is incomplete but $JBROOT/prep_bootstrap.sh is absent"
+    sh_dev "$RPATH
+        cp '$JBROOT/prep_bootstrap.sh' '$JBROOT/prep_bootstrap.sh.liter8-backup' &&
+        NO_PASSWORD_PROMPT=1 '$JBROOT/bin/sh' '$JBROOT/prep_bootstrap.sh'" \
+        || die "prep_bootstrap.sh failed"
+    if ! bootstrap_complete; then
+        sh_dev "$RPATH
+            [ ! -f '$JBROOT/prep_bootstrap.sh.liter8-backup' ] ||
+            cp '$JBROOT/prep_bootstrap.sh.liter8-backup' '$JBROOT/prep_bootstrap.sh'" \
+            >/dev/null 2>&1 || true
+        die "bootstrap outputs failed verification; retry script was restored"
+    fi
+    sh_dev "$RPATH; rm -f '$JBROOT/prep_bootstrap.sh.liter8-backup'"
+    ok "packages, passwd databases and root/mobile zsh shells configured"
 else
     sh_dev "$RPATH; [ -f /var/jb/prep_bootstrap.sh ]" \
         || die "bootstrap is incomplete but prep_bootstrap.sh is absent"
@@ -123,13 +256,13 @@ fi
 
 say "root shell profile"
 if (( CHECK_ONLY )); then
-    if ./setup_shell.sh --check; then
+    if LITER8_JB_MODE="$JB_MODE" ./setup_shell.sh --check; then
         ok "shell profile complete"
     else
         FINALIZE_INCOMPLETE=1
     fi
 else
-    ./setup_shell.sh
+    LITER8_JB_MODE="$JB_MODE" ./setup_shell.sh
     ok "shell profile installed and parsed"
 fi
 
@@ -150,6 +283,479 @@ fi
 # It overwrites the injector and safe-mode payload provisioning installed, with
 # upstream's own unsigned copies. Measured: those load and run perfectly well, so
 # the overwrite is harmless.
+if [[ "$JB_MODE" == roothide ]]; then
+    say "RootHide packages, Sileo overlay, and dpkg hooks"
+    . ./ellekit-roothide.pin
+
+    KRW_SHA="2e0054419a379ba3ca8d42f5769cbdcd1b85e5e753a73cf1204039472e0388b4"
+    SILEO_SHA="ba1e5c2f07e58aadba1acfcff946472de74eb8a7d34fcc79f54101e6c22ff636"
+
+    rh_locate_deb() {
+        local candidate
+        for candidate in "payload-roothide/$1" "payload-roothide/tweaks/$1"; do
+            if [[ -f "$candidate" ]]; then
+                print -r -- "$candidate"
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    rh_pkg_status() {
+        sh_dev "$RPATH; dpkg-query -W -f='\${Status}\n' ${(q)1} 2>/dev/null" < /dev/null | tr -d '\r'
+    }
+
+    rh_pkg_version() {
+        sh_dev "$RPATH; dpkg-query -W -f='\${Version}\n' ${(q)1} 2>/dev/null" < /dev/null | tr -d '\r'
+    }
+
+    rh_stage_deb() {
+        local local_deb="$1" want_sha="$2" remote_deb="$3"
+        local got_sha rb_dir landed_sha
+        [[ -f "$local_deb" ]] || die "missing $local_deb"
+        got_sha=$(shasum -a 256 "$local_deb" | awk '{print $1}')
+        [[ "$got_sha" == "$want_sha" ]] \
+            || die "$local_deb does not match pinned SHA-256 ($want_sha); got $got_sha"
+        sh_dev "$RPATH; rm -f ${(q)remote_deb}" < /dev/null >/dev/null \
+            || die "could not clear $remote_deb on device"
+        sh_dev "$RPATH; tee ${(q)remote_deb} >/dev/null" < "$local_deb" \
+            || die "could not upload $local_deb to device"
+        rb_dir=$(mktemp -d "${TMPDIR:-/tmp}/liter8-rh-deb.XXXXXX")
+        if ! sh_dev "$RPATH; cat ${(q)remote_deb}" < /dev/null > "$rb_dir/${local_deb:t}"; then
+            rm -rf "$rb_dir"
+            die "could not read back $remote_deb from device"
+        fi
+        landed_sha=$(shasum -a 256 "$rb_dir/${local_deb:t}" | awk '{print $1}')
+        if [[ "$landed_sha" != "$want_sha" ]] || ! cmp -s "$local_deb" "$rb_dir/${local_deb:t}"; then
+            rm -rf "$rb_dir"
+            die "device copy of ${local_deb:t} failed SHA-256 readback check (${landed_sha:-empty})"
+        fi
+        rm -rf "$rb_dir"
+    }
+
+    rh_hook_installed() {
+        local script_dev="$1" cfg_dev="$2" script_sha="$3" cfg_sha="$4" got
+        got=$(sh_dev "$RPATH
+            [ -f '$script_dev' ] && [ ! -L '$script_dev' ] && [ -f '$cfg_dev' ] && [ ! -L '$cfg_dev' ] || exit 1
+            set -- \$(ls -ln '$script_dev'); [ \"\${1%[.+@]}\" = -rwxr-xr-x ] && [ \"\$3\" = 0 ] || exit 1
+            set -- \$(ls -ln '$cfg_dev'); [ \"\${1%[.+@]}\" = -rw-r--r-- ] && [ \"\$3\" = 0 ] || exit 1
+            sha256sum '$script_dev' '$cfg_dev'" < /dev/null 2>/dev/null) || return 1
+        [[ "$got" == *"$script_sha"* && "$got" == *"$cfg_sha"* ]]
+    }
+
+    rh_install_hook() {
+        local src_script="$1" cfg_text="$2" script_dev="$3" cfg_dev="$4"
+        local script_sha cfg_sha
+        script_sha=$(shasum -a 256 "$src_script" | awk '{print $1}')
+        cfg_sha=$(printf '%s' "$cfg_text" | shasum -a 256 | awk '{print $1}')
+        sh_dev "$RPATH
+            if [ -L '${script_dev:h}' ]; then echo 'symlink parent' >&2; exit 1; fi
+            mkdir -p '${script_dev:h}' && rm -f '${script_dev}.new' &&
+            cat > '${script_dev}.new' && chown 0:0 '${script_dev}.new' && chmod 0755 '${script_dev}.new' &&
+            mv -f '${script_dev}.new' '$script_dev'" < "$src_script" \
+            || die "could not install $script_dev"
+        printf '%s' "$cfg_text" | sh_dev "$RPATH
+            if [ -L '${cfg_dev:h}' ]; then echo 'symlink parent' >&2; exit 1; fi
+            mkdir -p '${cfg_dev:h}' && rm -f '${cfg_dev}.new' &&
+            cat > '${cfg_dev}.new' && chown 0:0 '${cfg_dev}.new' && chmod 0644 '${cfg_dev}.new' &&
+            mv -f '${cfg_dev}.new' '$cfg_dev'" \
+            || die "could not install $cfg_dev"
+        rh_hook_installed "$script_dev" "$cfg_dev" "$script_sha" "$cfg_sha" \
+            || die "installed hook failed verification: $script_dev"
+    }
+
+    rh_overlay_sileo() {
+        local sileo_src="payload-roothide/Sileo.app" sileo_tar ents bin_check
+        [[ -d "$sileo_src" && ! -L "$sileo_src" ]] \
+            || die "$sileo_src is missing; run ./fetch_payloads.sh --jb-mode roothide"
+        [[ -f "$sileo_src/Sileo" && -f "$sileo_src/giveMeRoot" ]] \
+            || die "$sileo_src is incomplete (missing Sileo or giveMeRoot)"
+        for bin_check in "$sileo_src/Sileo" "$sileo_src/giveMeRoot"; do
+            codesign -v "$bin_check" >/dev/null 2>&1 \
+                || die "$bin_check has an invalid signature"
+            codesign -dv "$bin_check" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+                || die "$bin_check is not ad-hoc signed"
+            if [[ -n "$LDID_HOST" ]]; then
+                ents=$("$LDID_HOST" -e "$bin_check" 2>/dev/null || true)
+                ! print -r -- "$ents" | grep -q 'get-task-allow' \
+                    || die "$bin_check unexpectedly contains get-task-allow; re-run fetch_payloads.sh --jb-mode roothide"
+            fi
+        done
+        sileo_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-sileo.XXXXXX.tar.gz")
+        python3 - "$sileo_tar" "payload-roothide" "Sileo.app" <<'PY' || { rm -f "$sileo_tar"; die "failed to archive sanitized Sileo.app"; }
+import os, stat, sys, tarfile
+
+out_tar, payload_dir, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
+src_root = os.path.join(payload_dir, bundle)
+
+def add_tree(tf, host_path, arcname):
+    st = os.lstat(host_path)
+    info = tarfile.TarInfo(name=arcname)
+    info.uid = 0
+    info.gid = 80
+    info.uname = "root"
+    info.gname = "admin"
+    info.mtime = int(st.st_mtime)
+    if stat.S_ISLNK(st.st_mode):
+        info.type = tarfile.SYMTYPE
+        info.linkname = os.readlink(host_path)
+        info.mode = 0o777
+        tf.addfile(info)
+    elif stat.S_ISDIR(st.st_mode):
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        tf.addfile(info)
+        for name in sorted(os.listdir(host_path)):
+            if name.startswith("._"):
+                continue
+            if arcname == bundle and name == ".jbroot":
+                continue
+            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
+    elif stat.S_ISREG(st.st_mode):
+        info.type = tarfile.REGTYPE
+        info.size = st.st_size
+        if arcname == f"{bundle}/giveMeRoot":
+            info.mode = 0o4755
+        elif st.st_mode & 0o111:
+            info.mode = 0o755
+        else:
+            info.mode = 0o644
+        with open(host_path, "rb") as f:
+            tf.addfile(info, f)
+
+with tarfile.open(out_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+    add_tree(tf, src_root, bundle)
+    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
+    jb_link.type = tarfile.SYMTYPE
+    jb_link.linkname = "../../.jbroot"
+    jb_link.mode = 0o777
+    jb_link.uid = 0
+    jb_link.gid = 80
+    jb_link.uname = "root"
+    jb_link.gname = "admin"
+    tf.addfile(jb_link)
+PY
+        sh_dev "$RPATH
+            if [ -e /Applications/Sileo.app ] || [ -L /Applications/Sileo.app ]; then
+                echo '/Applications/Sileo.app exists on System in roothide mode' >&2
+                exit 1
+            fi
+            if [ -L '$JBROOT/Applications' ]; then echo 'symlink Applications dir' >&2; exit 1; fi
+            mkdir -p '$JBROOT/Applications' &&
+            rm -rf '$JBROOT/Applications/.sileo-stage' &&
+            mkdir -p '$JBROOT/Applications/.sileo-stage'" < /dev/null \
+            || { rm -f "$sileo_tar"; die "could not prepare $JBROOT/Applications staging dir"; }
+        sh_dev "$RPATH; umask 022; cd '$JBROOT/Applications/.sileo-stage' && tar xzf - --numeric-owner" < "$sileo_tar" \
+            || { rm -f "$sileo_tar"; die "failed to extract sanitized Sileo.app into $JBROOT/Applications"; }
+        rm -f "$sileo_tar"
+        sh_dev "$RPATH
+            S='$JBROOT/Applications/.sileo-stage/Sileo.app'
+            B='$JBROOT/Applications/Sileo.app'
+            [ -d \"\$S\" ] && [ ! -L \"\$S\" ] || exit 1
+            chown 0:0 \"\$S/giveMeRoot\" && chmod 4755 \"\$S/giveMeRoot\" && [ -u \"\$S/giveMeRoot\" ] || exit 1
+            [ -L \"\$S/.jbroot\" ] || exit 1
+            rm -rf '$JBROOT/Applications/.Sileo.app.prev'
+            if [ -e \"\$B\" ] || [ -L \"\$B\" ]; then
+                mv -f \"\$B\" '$JBROOT/Applications/.Sileo.app.prev' || exit 1
+            fi
+            mv -f \"\$S\" \"\$B\" || exit 1
+            rm -rf '$JBROOT/Applications/.Sileo.app.prev' '$JBROOT/Applications/.sileo-stage'
+            rm -f '$JBROOT/.installed_usbl8r' && : > '$JBROOT/.installed_usbl8r' && chmod 0644 '$JBROOT/.installed_usbl8r'" < /dev/null \
+            || die "could not activate sanitized Sileo.app under $JBROOT/Applications"
+    }
+
+    rh_verify_sileo_app() {
+        local rb_dir sileo_rb gmr_rb ents hold_out sileo_meta jb_target
+        sileo_meta=$(sh_dev "$RPATH
+            [ ! -e /Applications/Sileo.app ] && [ ! -L /Applications/Sileo.app ] || { echo SYS_SILEO; exit 0; }
+            B='$JBROOT/Applications/Sileo.app'
+            [ -d \"\$B\" ] && [ ! -L \"\$B\" ] || { echo NO_DIR; exit 0; }
+            [ -f \"\$B/Sileo\" ] && [ ! -L \"\$B/Sileo\" ] || { echo NO_BIN; exit 0; }
+            [ -f \"\$B/giveMeRoot\" ] && [ ! -L \"\$B/giveMeRoot\" ] || { echo NO_GMR; exit 0; }
+            set -- \$(ls -ln \"\$B/giveMeRoot\")
+            [ \"\${1%[.+@]}\" = -rwsr-xr-x ] && [ \"\$3\" = 0 ] || { echo GMR_PERM; exit 0; }
+            [ -L \"\$B/.jbroot\" ] && [ -e \"\$B/.jbroot\" ] || { echo NO_JBLINK; exit 0; }
+            echo \"JBTARGET:\$(readlink \"\$B/.jbroot\")\"
+            echo SILEO_META_OK" < /dev/null 2>/dev/null | tr -d '\r') || return 1
+        [[ "$sileo_meta" == *SILEO_META_OK* ]] || return 1
+        jb_target=$(print -r -- "$sileo_meta" | sed -n 's/^JBTARGET://p' | sed -n '1p')
+        [[ "$jb_target" == "../../.jbroot" ]] || return 1
+        hold_out=$(sh_dev "$RPATH; apt-mark showhold org.coolstar.sileo 2>/dev/null" < /dev/null | tr -d '\r') || return 1
+        print -r -- "$hold_out" | grep -qx 'org.coolstar.sileo' || return 1
+
+        rb_dir=$(mktemp -d "${TMPDIR:-/tmp}/liter8-rh-sileo-rb.XXXXXX")
+        sileo_rb="$rb_dir/Sileo"
+        gmr_rb="$rb_dir/giveMeRoot"
+        if ! sh_dev "$RPATH; cat '$JBROOT/Applications/Sileo.app/Sileo'" < /dev/null > "$sileo_rb" \
+            || ! sh_dev "$RPATH; cat '$JBROOT/Applications/Sileo.app/giveMeRoot'" < /dev/null > "$gmr_rb"; then
+            rm -rf "$rb_dir"
+            return 1
+        fi
+        if [[ -f "payload-roothide/Sileo.app/Sileo" ]] && ! cmp -s "payload-roothide/Sileo.app/Sileo" "$sileo_rb"; then
+            rm -rf "$rb_dir"
+            return 1
+        fi
+        for rb in "$sileo_rb" "$gmr_rb"; do
+            if ! codesign -v "$rb" >/dev/null 2>&1 \
+                || ! codesign -dv "$rb" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
+                rm -rf "$rb_dir"
+                return 1
+            fi
+            if [[ -n "$LDID_HOST" ]]; then
+                ents=$("$LDID_HOST" -e "$rb" 2>/dev/null || true)
+                if print -r -- "$ents" | grep -q 'get-task-allow'; then
+                    rm -rf "$rb_dir"
+                    return 1
+                fi
+            fi
+        done
+        rm -rf "$rb_dir"
+        return 0
+    }
+
+    rh_verify_links_and_dylibs() {
+        local allow_host_resign="$1"
+        local spec link want got dir_faults rel rb_dir rb signed_rb want_mode
+        local -a rh_links
+        rh_links=(
+            "$JBROOT/usr/lib/TweakLoader.dylib:ellekit/libinjector.dylib"
+            "$JBROOT/usr/lib/TweakInject.dylib:ellekit/libinjector.dylib"
+            "$JBROOT/usr/lib/libsubstrate.dylib:libellekit.dylib"
+            "$JBROOT/usr/lib/libhooker.dylib:libellekit.dylib"
+            "$JBROOT/usr/lib/libblackjack.dylib:libellekit.dylib"
+            "$JBROOT/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate:../../../usr/lib/libellekit.dylib"
+            "$JBROOT/.jbroot:."
+            "$JBROOT/usr/lib/.jbroot:../../.jbroot"
+            "$JBROOT/usr/lib/ellekit/.jbroot:../../../.jbroot"
+            "$JBROOT/usr/lib/TweakInject/.jbroot:../../../.jbroot"
+            "$JBROOT/usr/bin/.jbroot:../../.jbroot"
+        )
+        for spec in "${rh_links[@]}"; do
+            link=${spec%%:*}
+            want=${spec#*:}
+            got=$(sh_dev "$RPATH; [ -L '$link' ] && [ -e '$link' ] && readlink '$link'" < /dev/null | tr -d '\r') || return 1
+            if [[ "$got" != "$want" ]]; then
+                print -r -- "link mismatch at $link: got '${got:-missing}', expected '$want'" >&2
+                return 1
+            fi
+        done
+        dir_faults=$(sh_dev "$RPATH
+            for d in '$JBROOT/usr/lib' '$JBROOT/usr/lib/TweakInject' '$JBROOT/usr/lib/ellekit'; do
+                if [ -L \"\$d\" ]; then echo \"symlink \$d\"; continue; fi
+                [ -d \"\$d\" ] || { echo \"absent \$d\"; continue; }
+                set -- \$(ls -ldn \"\$d\")
+                case \"\${1%[.+]}\" in ?????w*|????????w*) echo \"writable \$d\" ;; esac
+                [ \"\$3\" = 0 ] || echo \"uid \$3 \$d\"
+            done" < /dev/null | tr -d '\r') || return 1
+        if [[ -n "${dir_faults// /}" ]]; then
+            print -r -- "$dir_faults" >&2
+            return 1
+        fi
+        rb_dir=$(mktemp -d "${TMPDIR:-/tmp}/liter8-rh-ek.XXXXXX")
+        for rel in "${ELLEKIT_FILES[@]}"; do
+            rb="$rb_dir/${rel:t}"
+            got=$(sh_dev "$RPATH
+                P='$JBROOT/$rel'
+                [ -f \"\$P\" ] && [ ! -L \"\$P\" ] || { echo ABSENT; exit 0; }
+                set -- \$(ls -ln \"\$P\")
+                case \"\${1%[.+]}\" in -rwxr-xr-x|-rw-r--r--) ;; *) echo \"MODE:\$1\"; exit 0 ;; esac
+                [ \"\$3\" = 0 ] || { echo \"UID:\$3\"; exit 0; }
+                echo OK:\${1%[.+]}" < /dev/null | tr -d '\r') || { rm -rf "$rb_dir"; return 1; }
+            if [[ "$got" != OK:* ]]; then
+                print -r -- "ellekit dylib $rel check failed: $got" >&2
+                rm -rf "$rb_dir"
+                return 1
+            fi
+            want_mode=0755
+            [[ "$got" == "OK:-rw-r--r--" ]] && want_mode=0644
+            sh_dev "$RPATH; cat '$JBROOT/$rel'" < /dev/null > "$rb" || { rm -rf "$rb_dir"; return 1; }
+            if ! codesign -v "$rb" >/dev/null 2>&1 || ! codesign -dv "$rb" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
+                if [[ "$allow_host_resign" == "1" && -n "$LDID_HOST" ]]; then
+                    signed_rb="$rb.resigned"
+                    cp "$rb" "$signed_rb"
+                    "$LDID_HOST" -S "$signed_rb" || { rm -rf "$rb_dir"; return 1; }
+                    codesign -v "$signed_rb" >/dev/null 2>&1 && codesign -dv "$signed_rb" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+                        || { rm -rf "$rb_dir"; return 1; }
+                    sh_dev "$RPATH; rm -f '$JBROOT/$rel.new' && cat > '$JBROOT/$rel.new' && chown 0:0 '$JBROOT/$rel.new' && chmod $want_mode '$JBROOT/$rel.new' && mv -f '$JBROOT/$rel.new' '$JBROOT/$rel'" < "$signed_rb" \
+                        || { rm -rf "$rb_dir"; return 1; }
+                    sh_dev "$RPATH; cat '$JBROOT/$rel'" < /dev/null > "$rb" || { rm -rf "$rb_dir"; return 1; }
+                    codesign -v "$rb" >/dev/null 2>&1 && codesign -dv "$rb" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+                        || { rm -rf "$rb_dir"; return 1; }
+                else
+                    print -r -- "$JBROOT/$rel lacks flags=0x2(adhoc) signature" >&2
+                    rm -rf "$rb_dir"
+                    return 1
+                fi
+            fi
+        done
+        rm -rf "$rb_dir"
+        return 0
+    }
+
+    RF_SCRIPT="$JBROOT/usr/libexec/liter8/roothide-fixlinks"
+    RF_CFG="$JBROOT/etc/dpkg/dpkg.cfg.d/liter8-roothide-fixlinks"
+    RF_SCRIPT_SHA=$(shasum -a 256 tweaksign/roothide-fixlinks.sh | awk '{print $1}')
+    RF_CFG_TEXT="# Liter8: normalize internal symlinks and .jbroot links before tweaksign runs.
+post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
+"
+    RF_CFG_SHA=$(printf '%s' "$RF_CFG_TEXT" | shasum -a 256 | awk '{print $1}')
+
+    TS_SCRIPT="$JBROOT/usr/libexec/liter8/tweaksign"
+    TS_CFG="$JBROOT/etc/dpkg/dpkg.cfg.d/liter8-tweaksign"
+    TS_SCRIPT_SHA=$(shasum -a 256 tweaksign/tweaksign.sh | awk '{print $1}')
+    TS_CFG_TEXT=$(sed "s|/var/jb|$JBROOT|g" tweaksign/liter8-tweaksign.cfg)
+    TS_CFG_SHA=$(printf '%s' "$TS_CFG_TEXT" | shasum -a 256 | awk '{print $1}')
+
+    if (( CHECK_ONLY )); then
+        if [[ "$(rh_pkg_status libkrw0-dummy)" == "install ok installed" ]]; then
+            ok "libkrw0-dummy registered in dpkg"
+        else
+            skip "PENDING: libkrw0-dummy is not installed"
+            FINALIZE_INCOMPLETE=1
+        fi
+        if [[ "$(rh_pkg_status ellekit)" == "install ok installed" && "$(rh_pkg_version ellekit)" == "$ELLEKIT_VER" ]]; then
+            if rh_verify_links_and_dylibs 0; then
+                ok "ellekit $ELLEKIT_VER installed with flags=0x2 dylibs and relative symlinks"
+            else
+                skip "INCOMPLETE: ellekit $ELLEKIT_VER links, modes, or flags=0x2 signature failed check"
+                FINALIZE_INCOMPLETE=1
+            fi
+        else
+            skip "PENDING: ellekit $ELLEKIT_VER is not installed"
+            FINALIZE_INCOMPLETE=1
+        fi
+        if [[ "$(rh_pkg_status org.coolstar.sileo)" == "install ok installed" ]]; then
+            if rh_verify_sileo_app; then
+                ok "org.coolstar.sileo installed, held, sanitized, and verified in $JBROOT/Applications/Sileo.app"
+            else
+                skip "INCOMPLETE: Sileo.app hold, 8-entitlement overlay, setuid giveMeRoot, or .jbroot link failed verification"
+                FINALIZE_INCOMPLETE=1
+            fi
+        else
+            skip "PENDING: org.coolstar.sileo is not installed"
+            FINALIZE_INCOMPLETE=1
+        fi
+        if rh_hook_installed "$RF_SCRIPT" "$RF_CFG" "$RF_SCRIPT_SHA" "$RF_CFG_SHA"; then
+            ok "roothide-fixlinks dpkg hook installed"
+        else
+            skip "PENDING: roothide-fixlinks dpkg hook missing or modified"
+            FINALIZE_INCOMPLETE=1
+        fi
+        if rh_hook_installed "$TS_SCRIPT" "$TS_CFG" "$TS_SCRIPT_SHA" "$TS_CFG_SHA"; then
+            ok "tweaksign dpkg hook installed"
+            TS_LDID=$(sh_dev "$RPATH; command -v ldid >/dev/null && echo HAVE_LDID || echo NO_LDID" < /dev/null 2>/dev/null) || true
+            if [[ "$TS_LDID" == *HAVE_LDID* ]]; then
+                if ! TS_LIST=$(sh_dev "$RPATH; '$TS_SCRIPT' --list" < /dev/null | tr -d '\r'); then
+                    skip "INCOMPLETE: tweaksign --list check failed"
+                    FINALIZE_INCOMPLETE=1
+                else
+                    TS_PENDING=(${(f)TS_LIST})
+                    TS_PENDING=(${TS_PENDING:#})
+                    if (( ${#TS_PENDING} == 0 )); then
+                        ok "tweaksign reports all Mach-Os ad-hoc signed"
+                    else
+                        skip "INCOMPLETE: Mach-Os lacking flags=0x2: ${TS_PENDING[*]}"
+                        FINALIZE_INCOMPLETE=1
+                    fi
+                fi
+            elif [[ "$TS_LDID" == *NO_LDID* ]]; then
+                skip "ldid is not installed yet on device (readback flags=0x2 checks still apply)"
+            else
+                skip "INCOMPLETE: could not check device ldid availability"
+                FINALIZE_INCOMPLETE=1
+            fi
+        else
+            skip "PENDING: tweaksign dpkg hook missing or modified"
+            FINALIZE_INCOMPLETE=1
+        fi
+    else
+        # Install dpkg hooks first so dpkg -i triggers them cleanly, then also run explicitly below.
+        if ! rh_hook_installed "$RF_SCRIPT" "$RF_CFG" "$RF_SCRIPT_SHA" "$RF_CFG_SHA"; then
+            rh_install_hook tweaksign/roothide-fixlinks.sh "$RF_CFG_TEXT" "$RF_SCRIPT" "$RF_CFG"
+            ok "installed roothide-fixlinks dpkg post-invoke hook"
+        fi
+        if ! rh_hook_installed "$TS_SCRIPT" "$TS_CFG" "$TS_SCRIPT_SHA" "$TS_CFG_SHA"; then
+            rh_install_hook tweaksign/tweaksign.sh "$TS_CFG_TEXT" "$TS_SCRIPT" "$TS_CFG"
+            ok "installed tweaksign dpkg post-invoke hook"
+        fi
+
+        if [[ "$(rh_pkg_status libkrw0-dummy)" != "install ok installed" ]]; then
+            KRW_DEB=$(rh_locate_deb "libkrw0-dummy.deb") \
+                || die "payload-roothide/libkrw0-dummy.deb is missing"
+            rh_stage_deb "$KRW_DEB" "$KRW_SHA" "/var/root/libkrw0-dummy.deb"
+            sh_dev "$RPATH; dpkg -i /var/root/libkrw0-dummy.deb 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+            [[ "$(rh_pkg_status libkrw0-dummy)" == "install ok installed" ]] \
+                || die "libkrw0-dummy did not register as install ok installed"
+            ok "installed libkrw0-dummy"
+        else
+            skip "libkrw0-dummy already installed"
+        fi
+
+        EK_RH_STATUS=$(rh_pkg_status ellekit || true)
+        EK_RH_VER=$(rh_pkg_version ellekit || true)
+        if [[ "$EK_RH_STATUS" == "install ok installed" ]]; then
+            [[ "$EK_RH_VER" == "$ELLEKIT_VER" ]] \
+                || die "ellekit $EK_RH_VER is installed, expected $ELLEKIT_VER"
+            skip "ellekit $ELLEKIT_VER already installed in dpkg"
+        else
+            EK_DEB=$(rh_locate_deb "ellekit.deb") \
+                || die "payload-roothide/tweaks/ellekit.deb is missing"
+            rh_stage_deb "$EK_DEB" "$ELLEKIT_SHA" "/var/root/ellekit.deb"
+            sh_dev "$RPATH; dpkg -i /var/root/ellekit.deb 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+            [[ "$(rh_pkg_status ellekit)" == "install ok installed" ]] \
+                || die "ellekit did not reach install ok installed"
+            [[ "$(rh_pkg_version ellekit)" == "$ELLEKIT_VER" ]] \
+                || die "ellekit version mismatch, expected $ELLEKIT_VER"
+            ok "installed ellekit $ELLEKIT_VER"
+        fi
+
+        SILEO_INSTALLED_NOW=0
+        if [[ "$(rh_pkg_status org.coolstar.sileo)" != "install ok installed" ]]; then
+            SILEO_DEB=$(rh_locate_deb "sileo-roothide.deb") \
+                || die "payload-roothide/sileo-roothide.deb is missing"
+            rh_stage_deb "$SILEO_DEB" "$SILEO_SHA" "/var/root/sileo-roothide.deb"
+            sh_dev "$RPATH; dpkg -i /var/root/sileo-roothide.deb 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+            [[ "$(rh_pkg_status org.coolstar.sileo)" == "install ok installed" ]] \
+                || die "org.coolstar.sileo did not reach install ok installed"
+            SILEO_INSTALLED_NOW=1
+            ok "installed sileo-roothide.deb"
+        else
+            skip "org.coolstar.sileo already installed in dpkg"
+        fi
+
+        if (( SILEO_INSTALLED_NOW )) || ! rh_verify_sileo_app; then
+            sh_dev "$RPATH; apt-mark hold org.coolstar.sileo" < /dev/null >/dev/null \
+                || die "could not hold org.coolstar.sileo in apt"
+            rh_overlay_sileo
+            rh_verify_sileo_app \
+                || die "sanitized Sileo.app verification failed after overlay"
+            ok "overlaid host-sanitized 8-entitlement Sileo.app, held org.coolstar.sileo, and verified setuid + .jbroot"
+        else
+            skip "sanitized Sileo.app already overlaid and held"
+        fi
+
+        # Run both hooks immediately so ellekit relative symlinks, .jbroot links, and
+        # flags=0x2 signatures are normalized even if dpkg postinst/unpack bypassed hooks.
+        sh_dev "$RPATH; '$RF_SCRIPT'" < /dev/null | sed 's/^/        /' \
+            || die "roothide-fixlinks execution failed"
+        sh_dev "$RPATH; '$TS_SCRIPT'" < /dev/null | sed 's/^/        /' \
+            || die "tweaksign execution failed"
+        rh_verify_links_and_dylibs 1 \
+            || die "ellekit verification failed (flags=0x2 or relative symlinks / .jbroot links)"
+        TS_LDID=$(sh_dev "$RPATH; command -v ldid >/dev/null && echo HAVE_LDID || echo NO_LDID" < /dev/null 2>/dev/null) || true
+        if [[ "$TS_LDID" == *HAVE_LDID* ]]; then
+            TS_LIST=$(sh_dev "$RPATH; '$TS_SCRIPT' --list" < /dev/null | tr -d '\r') \
+                || die "could not verify tweaksign --list on device"
+            TS_PENDING=(${(f)TS_LIST})
+            TS_PENDING=(${TS_PENDING:#})
+            (( ${#TS_PENDING} == 0 )) \
+                || die "these Mach-Os could not be re-signed: ${TS_PENDING[*]}"
+            ok "roothide-fixlinks and tweaksign verified (all Mach-Os ad-hoc flags=0x2)"
+        else
+            ok "roothide-fixlinks and host flags=0x2 ElleKit verification complete"
+        fi
+    fi
+else
 say "ElleKit package"
 # Version and digest come from device/ellekit.pin, the same file fetch_payloads.sh
 # checked on download.
@@ -556,14 +1162,19 @@ else
         ok "re-signed the TweakInject dylibs that were not ad-hoc"
     fi
 fi
+fi
 
-# Rootless wrapper for /usr/local/bin/l8reboot. Installed under /var/jb/usr/bin
-# so terminal apps and scripts on the default rootless PATH can run `l8reboot`
-# directly without hardcoding /usr/local/bin, and verified by exact SHA-256 +
-# root ownership + 0755 permissions on every finalize / --check pass.
+# Wrapper for /usr/local/bin/l8reboot. Installed under /var/jb/usr/bin (rootless)
+# or <jbroot>/usr/bin (roothide) so terminal apps and scripts on the default PATH
+# can run `l8reboot` directly without hardcoding /usr/local/bin, and verified by
+# exact SHA-256 + root ownership + 0755 permissions on every finalize / --check pass.
 say "userspace reboot wrapper"
 L8REBOOT_WRAPPER_SRC=reboot/l8reboot-wrapper.sh
-L8REBOOT_WRAPPER_DEV=/var/jb/usr/bin/l8reboot
+if [[ "$JB_MODE" == roothide ]]; then
+    L8REBOOT_WRAPPER_DEV="$JBROOT/usr/bin/l8reboot"
+else
+    L8REBOOT_WRAPPER_DEV=/var/jb/usr/bin/l8reboot
+fi
 L8REBOOT_WRAPPER_SHA=$(shasum -a 256 "$L8REBOOT_WRAPPER_SRC" | awk '{print $1}')
 [[ ${#L8REBOOT_WRAPPER_SHA} -eq 64 ]] \
     || die "could not compute SHA-256 of $L8REBOOT_WRAPPER_SRC"
@@ -616,13 +1227,13 @@ fi
 # Removing the file stops the boot-time enable; that is a choice, not a fault,
 # so --check reports it rather than failing, and re-running finalize puts it back.
 say "injection auto-enable"
-AUTO_MARKER=/var/jb/.lhook_autoenable
+AUTO_MARKER="$JBROOT/.lhook_autoenable"
 auto_state=$(sh_dev "$RPATH
     [ -x /usr/local/bin/l8boot ] || echo NO_HELPER
-    if [ -L $AUTO_MARKER ]; then echo BAD
-    elif [ ! -e $AUTO_MARKER ]; then echo ABSENT
+    if [ -L '$AUTO_MARKER' ]; then echo BAD
+    elif [ ! -e '$AUTO_MARKER' ]; then echo ABSENT
     else
-        set -- \$(ls -ln $AUTO_MARKER); m=\${1%[.+]}
+        set -- \$(ls -ln '$AUTO_MARKER'); m=\${1%[.+]}
         case \"\$m\" in -*) ;; *) echo BAD; exit 0 ;; esac
         case \"\$m\" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
         [ \"\$3\" = 0 ] && echo OK || echo BAD
@@ -644,12 +1255,12 @@ elif (( CHECK_ONLY )); then
     skip "INCOMPLETE: $AUTO_MARKER is not a root-owned file that only root can write; l8boot ignores it"
     FINALIZE_INCOMPLETE=1
 else
-    sh_dev "$RPATH; rm -f $AUTO_MARKER && : > $AUTO_MARKER && chmod 0644 $AUTO_MARKER" < /dev/null \
+    sh_dev "$RPATH; rm -f '$AUTO_MARKER' && : > '$AUTO_MARKER' && chmod 0644 '$AUTO_MARKER'" < /dev/null \
         || die "could not create $AUTO_MARKER"
     ok "on: created $AUTO_MARKER; injection is enabled at every boot once SpringBoard is up"
     # l8boot checked the marker before it existed, so enable this boot here;
     # the SpringBoard restart below then loads tweaks without a reboot.
-    if sh_dev "$RPATH; /var/jb/usr/bin/lhookctl enable" < /dev/null >/dev/null 2>&1; then
+    if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' enable" < /dev/null >/dev/null 2>&1; then
         ok "injection enabled for this boot"
     else
         skip "could not enable injection for this boot; run lhookctl enable or reboot"
@@ -658,21 +1269,26 @@ fi
 
 if (( WITH_SEP )); then
     say "live hardware SEP and iCloud shims (--with-sep)"
-    sep_payload_out=$(sh_dev "$RPATH"'
-        for p in /var/jb/usr/bin/l8sepbag \
-                 /var/jb/usr/lib/TweakInject/l8ctkd.dylib \
-                 /var/jb/usr/lib/TweakInject/l8ctkd.plist \
-                 /var/jb/usr/lib/TweakInject/l8act.dylib \
-                 /var/jb/usr/lib/TweakInject/l8act.plist \
-                 /var/jb/usr/lib/TweakInject/l8icloud.dylib \
-                 /var/jb/usr/lib/TweakInject/l8icloud.plist \
-                 /var/jb/usr/lib/TweakInject/l8cdp.dylib \
-                 /var/jb/usr/lib/TweakInject/l8cdp.plist; do
+    if [[ "$JB_MODE" == roothide ]]; then
+        SEP_BASE="$JBROOT"
+    else
+        SEP_BASE="/private/var/jb"
+    fi
+    sep_payload_out=$(sh_dev "$RPATH; SEP_JB='$JBROOT'"'
+        for p in "$SEP_JB/usr/bin/l8sepbag" \
+                 "$SEP_JB/usr/lib/TweakInject/l8ctkd.dylib" \
+                 "$SEP_JB/usr/lib/TweakInject/l8ctkd.plist" \
+                 "$SEP_JB/usr/lib/TweakInject/l8act.dylib" \
+                 "$SEP_JB/usr/lib/TweakInject/l8act.plist" \
+                 "$SEP_JB/usr/lib/TweakInject/l8icloud.dylib" \
+                 "$SEP_JB/usr/lib/TweakInject/l8icloud.plist" \
+                 "$SEP_JB/usr/lib/TweakInject/l8cdp.dylib" \
+                 "$SEP_JB/usr/lib/TweakInject/l8cdp.plist"; do
             if [ -L "$p" ] || [ ! -f "$p" ]; then
                 echo "FAULT:$p"
                 continue
             fi
-            if [ "$p" = /var/jb/usr/bin/l8sepbag ] && [ ! -x "$p" ]; then
+            if [ "$p" = "$SEP_JB/usr/bin/l8sepbag" ] && [ ! -x "$p" ]; then
                 echo "FAULT:$p(not-exec)"
                 continue
             fi
@@ -703,9 +1319,8 @@ if (( WITH_SEP )); then
         fi
     fi
 
-    SEP_BAG=/private/var/jb/etc/l8sepbag.kb
-    sep_bag_state=$(sh_dev "$RPATH"'
-        p=/private/var/jb/etc/l8sepbag.kb
+    SEP_BAG="$SEP_BASE/etc/l8sepbag.kb"
+    sep_bag_state=$(sh_dev "$RPATH; p='$SEP_BAG'"'
         if [ -L "$p" ]; then echo BAD
         elif [ ! -e "$p" ]; then echo ABSENT
         elif [ ! -f "$p" ] || [ ! -s "$p" ]; then echo BAD
@@ -725,14 +1340,14 @@ if (( WITH_SEP )); then
     else
         # l8sepbag is idempotent: verifies an existing bag or creates one on live
         # hardware SEPOS. Fail closed before arming any markers if SEPOS is not live.
-        sep_bag_out=$(sh_dev "$RPATH; mkdir -p /private/var/jb/etc && /var/jb/usr/bin/l8sepbag '$SEP_BAG'" < /dev/null 2>&1) \
+        sep_bag_out=$(sh_dev "$RPATH; mkdir -p '$SEP_BASE/etc' && '$JBROOT/usr/bin/l8sepbag' '$SEP_BAG'" < /dev/null 2>&1) \
             || die "l8sepbag failed (${sep_bag_out:-no output}); confirm the device booted with 'fw get-boot --with-sep'"
         ok "${sep_bag_out//$'\r'/}"
     fi
 
-    for SEP_MARKER in /private/var/jb/.liter8-sep-ctkd \
-                      /private/var/jb/.liter8-real-activate \
-                      /private/var/jb/.liter8-icloud; do
+    for SEP_MARKER in "$SEP_BASE/.liter8-sep-ctkd" \
+                      "$SEP_BASE/.liter8-real-activate" \
+                      "$SEP_BASE/.liter8-icloud"; do
         m_state=$(sh_dev "$RPATH
             m='$SEP_MARKER'
             if [ -L \"\$m\" ]; then echo BAD
@@ -763,7 +1378,7 @@ if (( WITH_SEP )); then
     done
 
     if (( ! CHECK_ONLY )); then
-        sh_dev "$RPATH; /var/jb/usr/bin/lhookctl enable" < /dev/null >/dev/null 2>&1 \
+        sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' enable" < /dev/null >/dev/null 2>&1 \
             || die "could not enable lhook for this boot; cannot activate --with-sep shims"
         ok "injection session flag active for this boot"
     fi
@@ -793,9 +1408,9 @@ else
             rm -f /tmp/.liter8-apt.log
             exit \$rc" < /dev/null; then
             sh_dev "$RPATH
-                if [ -f /var/jb/Applications/Sileo.app/giveMeRoot ]; then
-                    chown root:wheel /var/jb/Applications/Sileo.app/giveMeRoot
-                    chmod 4755 /var/jb/Applications/Sileo.app/giveMeRoot
+                if [ -f '$JBROOT/Applications/Sileo.app/giveMeRoot' ]; then
+                    chown root:wheel '$JBROOT/Applications/Sileo.app/giveMeRoot'
+                    chmod 4755 '$JBROOT/Applications/Sileo.app/giveMeRoot'
                 fi" < /dev/null >/dev/null 2>&1 || true
             if sh_dev "$RPATH; apt-get check" < /dev/null >/dev/null 2>&1; then
                 ok "broken bootstrap dependencies repaired"
@@ -809,25 +1424,60 @@ else
 fi
 
 say "one-time System application registration"
-if sh_dev "$RPATH; [ -f '$REGISTRATION_MARKER' ]" >/dev/null 2>&1; then
-    skip "already completed"
-elif (( CHECK_ONLY )); then
-    skip "PENDING: System applications have not been registered by Liter8"
-    FINALIZE_INCOMPLETE=1
-else
-    # A rebuild is proven for the fresh beta-4 System-app population, but it is
-    # unsafe after user/container bundles exist. Refuse instead of guessing.
-    container_app=$(sh_dev "$RPATH
-        find /var/containers/Bundle/Application -mindepth 2 -maxdepth 2 \
-            -name '*.app' -print -quit 2>/dev/null" | tr -d '\r')
-    [[ -z "$container_app" ]] \
-        || die "container app already exists at $container_app; refusing one-time uicache -a"
+if [[ "$JB_MODE" == roothide ]]; then
+    if sh_dev "$RPATH; [ -f '$REGISTRATION_MARKER' ]" >/dev/null 2>&1; then
+        skip "System apps already registered"
+    elif (( CHECK_ONLY )); then
+        skip "PENDING: System applications have not been registered by Liter8"
+        FINALIZE_INCOMPLETE=1
+    else
+        container_app=$(sh_dev "$RPATH
+            find /var/containers/Bundle/Application -mindepth 2 -maxdepth 2 \
+                -name '*.app' -not -path '*/.jbroot-*/*' -print -quit 2>/dev/null" | tr -d '\r')
+        [[ -z "$container_app" ]] \
+            || die "container app already exists at $container_app; refusing one-time uicache -a"
 
-    sh_dev "$RPATH
-        /var/jb/usr/bin/uicache -a &&
-        touch '$REGISTRATION_MARKER' && chmod 0644 '$REGISTRATION_MARKER'" \
-        || die "System application registration failed"
-    ok "System applications registered; completion marker written"
+        sh_dev "$RPATH
+            '$JBROOT/usr/bin/uicache' -a &&
+            touch '$REGISTRATION_MARKER' && chmod 0644 '$REGISTRATION_MARKER'" \
+            || die "System application registration failed"
+        ok "System applications registered; completion marker written"
+    fi
+
+    if sh_dev "$RPATH; [ -f '$SILEO_REG_MARKER' ]" >/dev/null 2>&1; then
+        skip "Sileo.app already registered with Procursus uicache"
+    elif (( CHECK_ONLY )); then
+        skip "PENDING: $JBROOT/Applications/Sileo.app has not been registered with uicache -p"
+        FINALIZE_INCOMPLETE=1
+    else
+        sh_dev "$RPATH
+            [ -d '$JBROOT/Applications/Sileo.app' ] &&
+            '$JBROOT/usr/bin/uicache' -p '$JBROOT/Applications/Sileo.app' &&
+            touch '$SILEO_REG_MARKER' && chmod 0644 '$SILEO_REG_MARKER'" \
+            || die "Sileo.app registration via uicache -p failed"
+        ok "Sileo.app registered via uicache -p"
+    fi
+else
+    if sh_dev "$RPATH; [ -f '$REGISTRATION_MARKER' ]" >/dev/null 2>&1; then
+        skip "already completed"
+    elif (( CHECK_ONLY )); then
+        skip "PENDING: System applications have not been registered by Liter8"
+        FINALIZE_INCOMPLETE=1
+    else
+        # A rebuild is proven for the fresh beta-4 System-app population, but it is
+        # unsafe after user/container bundles exist. Refuse instead of guessing.
+        container_app=$(sh_dev "$RPATH
+            find /var/containers/Bundle/Application -mindepth 2 -maxdepth 2 \
+                -name '*.app' -print -quit 2>/dev/null" | tr -d '\r')
+        [[ -z "$container_app" ]] \
+            || die "container app already exists at $container_app; refusing one-time uicache -a"
+
+        sh_dev "$RPATH
+            /var/jb/usr/bin/uicache -a &&
+            touch '$REGISTRATION_MARKER' && chmod 0644 '$REGISTRATION_MARKER'" \
+            || die "System application registration failed"
+        ok "System applications registered; completion marker written"
+    fi
 fi
 
 say "automatic boot job"
@@ -860,6 +1510,21 @@ else
     FINALIZE_INCOMPLETE=1
 fi
 
+if [[ "$JB_MODE" == roothide ]]; then
+    leak_paths=$(sh_dev "$RPATH
+        for p in /var/jb /private/var/jb /Applications/Sileo.app /tmp/bin /tmp/usr/bin; do
+            if [ -e \"\$p\" ] || [ -L \"\$p\" ]; then
+                echo \"\$p\"
+            fi
+        done" < /dev/null 2>/dev/null | tr -d '\r') || true
+    if [[ -n "${leak_paths// /}" ]]; then
+        skip "INCOMPLETE: forbidden non-RootHide path(s) present: ${leak_paths//$'\n'/ }"
+        FINALIZE_INCOMPLETE=1
+    else
+        ok "no static /var/jb, /Applications/Sileo.app, or /tmp/{bin,usr/bin} paths present"
+    fi
+fi
+
 if (( CHECK_ONLY )); then
     if (( ${FINALIZE_INCOMPLETE:-0} )); then
         printf '\n    post-boot finalization is incomplete; run without --check\n'
@@ -877,13 +1542,13 @@ fi
 # not responsible for SSH, so the remote command should return normally while
 # the UI restarts and rereads the rebuilt application database.
 say "SpringBoard restart"
-sh_dev "$RPATH; /var/jb/usr/bin/killall -9 SpringBoard" \
+sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 SpringBoard" \
     || die "could not restart SpringBoard"
 ok "SpringBoard restart requested"
 
 if (( WITH_SEP )); then
     say "SEP and iCloud daemon restart (--with-sep)"
-    sh_dev "$RPATH; /var/jb/usr/bin/killall -9 ctkd mobileactivationd akd accountsd Preferences 2>/dev/null || true" < /dev/null
+    sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 ctkd mobileactivationd akd accountsd Preferences 2>/dev/null || true" < /dev/null
     ok "restarted ctkd, mobileactivationd, akd, accountsd, and Preferences under lhook"
 fi
 

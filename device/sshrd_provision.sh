@@ -116,6 +116,219 @@ ok()   { printf '    [+] %s\n' "$1"; }
 skip() { printf '    [=] %s\n' "$1"; }
 die()  { printf '    [!] %s\n' "$1"; exit 1; }
 
+JB_MODE="${LITER8_JB_MODE-rootless}"
+case "$JB_MODE" in
+    rootless)
+        PAYLOAD_DIR="payload"
+        ;;
+    roothide)
+        PAYLOAD_DIR="payload-roothide"
+        ;;
+    *)
+        die "unsupported LITER8_JB_MODE='$JB_MODE' (expected 'rootless' or 'roothide')"
+        ;;
+esac
+JBROOT=""
+JBROOT_NAME=""
+
+is_jbroot_name() {
+    _jbn=$1
+    case "$_jbn" in
+        .jbroot-[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
+        *) return 1 ;;
+    esac
+    _hex=${_jbn#.jbroot-}
+    [ "$_hex" = "0000000000000000" ] && return 1
+    _b7=${_hex%??????????????}; _rest=${_hex#??}
+    _b6=${_rest%????????????}; _rest=${_rest#??}
+    _b5=${_rest%??????????}; _rest=${_rest#??}
+    _b4=${_rest%????????}; _rest=${_rest#??}
+    _b3=${_rest%??????}; _rest=${_rest#??}
+    _b2=${_rest%????}; _rest=${_rest#??}
+    _b1=${_rest%??}
+    _b0=${_rest#??}
+    _xor=$(( (0x$_b7 ^ 0x$_b6 ^ 0x$_b5 ^ 0x$_b4 ^ 0x$_b3 ^ 0x$_b2 ^ 0x$_b1) & 0xFF ))
+    [ "$_xor" -eq "$((0x$_b0))" ]
+}
+
+discover_roothide_jbroot() {
+    _probe=$(sh_dev '
+if [ -e /mnt2/jb ] || [ -L /mnt2/jb ]; then
+    echo "CONFLICT:/mnt2/jb"
+    exit 0
+fi
+APPS=/mnt2/containers/Bundle/Application
+if [ ! -d "$APPS" ] || [ -L "$APPS" ]; then
+    echo "NO_APPS_DIR"
+    exit 0
+fi
+for p in "$APPS"/.jbroot-*; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    if [ -L "$p" ]; then
+        echo "SYMLINK:$p"
+    elif [ -d "$p" ]; then
+        ls_out=$(ls -ldn "$p" 2>/dev/null) || { echo "STAT_ERR:$p"; continue; }
+        set -- $ls_out
+        echo "DIR:${3:-}:$p"
+    else
+        echo "OTHER:$p"
+    fi
+done
+echo "PROBE_DONE"
+' | tr -d '\r') || die "failed to probe RootHide jbroot under /mnt2"
+
+    _rh_count=0
+    _saw_done=0
+    _found_name=""
+    _old_ifs=$IFS
+    IFS='
+'
+    for _line in $_probe; do
+        case "$_line" in
+            CONFLICT:*)
+                IFS=$_old_ifs
+                die "forbidden /mnt2/jb exists in roothide mode (${_line#CONFLICT:})"
+                ;;
+            NO_APPS_DIR)
+                IFS=$_old_ifs
+                die "/mnt2/containers/Bundle/Application is missing or a symlink; run liter8 fw bootstrap --jb-mode roothide first"
+                ;;
+            SYMLINK:*)
+                IFS=$_old_ifs
+                die "RootHide jbroot must not be a symlink: ${_line#SYMLINK:}"
+                ;;
+            OTHER:*)
+                IFS=$_old_ifs
+                die "RootHide jbroot entry is not a directory: ${_line#OTHER:}"
+                ;;
+            STAT_ERR:*)
+                IFS=$_old_ifs
+                die "could not inspect RootHide jbroot: ${_line#STAT_ERR:}"
+                ;;
+            DIR:*)
+                _drest=${_line#DIR:}
+                _duid=${_drest%%:*}
+                _dpath=${_drest#*:}
+                _bname=${_dpath##*/}
+                if ! is_jbroot_name "$_bname"; then
+                    IFS=$_old_ifs
+                    die "invalid RootHide jbroot name or XOR checksum: $_bname"
+                fi
+                if [ "${LITER8_JBROOT_SKIP_UID_CHECK:-0}" != 1 ] && [ "$_duid" != 0 ]; then
+                    IFS=$_old_ifs
+                    die "RootHide jbroot $_bname is owned by uid ${_duid:-unknown}, expected 0"
+                fi
+                _rh_count=$((_rh_count + 1))
+                if [ "$_rh_count" -gt 1 ]; then
+                    IFS=$_old_ifs
+                    die "multiple valid RootHide .jbroot-* directories found under /mnt2/containers/Bundle/Application"
+                fi
+                _found_name=$_bname
+                ;;
+            PROBE_DONE)
+                _saw_done=1
+                ;;
+        esac
+    done
+    IFS=$_old_ifs
+
+    [ "$_saw_done" = 1 ] || die "incomplete RootHide jbroot probe output"
+    [ "$_rh_count" = 1 ] || die "no valid RootHide .jbroot-* found under /mnt2/containers/Bundle/Application; run liter8 fw bootstrap --jb-mode roothide first"
+    JBROOT_NAME=$_found_name
+    JBROOT="/mnt2/containers/Bundle/Application/$JBROOT_NAME"
+}
+
+# Create/replace relative symlinks inside $JBROOT via a host-built tar.gz so
+# provisioning never relies on `ln` existing in the SSHRD ramdisk.
+# Arguments: alternating <rel_link_path> <target> pairs.
+install_jbroot_symlinks() {
+    _links_tar=payload/.work/roothide-links.tar.gz
+    mkdir -p payload/.work
+    rm -f "$_links_tar"
+    python3 - "$_links_tar" "$@" <<'PY' || die "failed to package RootHide symlinks"
+import io, os, sys, tarfile
+
+out_tar = sys.argv[1]
+args = sys.argv[2:]
+if len(args) % 2 != 0:
+    raise SystemExit("symlink args must be link/target pairs")
+
+with tarfile.open(out_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+    for i in range(0, len(args), 2):
+        link_rel = args[i].lstrip("/")
+        target = args[i + 1]
+        info = tarfile.TarInfo(name=link_rel)
+        info.type = tarfile.SYMTYPE
+        info.linkname = target
+        info.mode = 0o777
+        info.uid = 0
+        info.gid = 0
+        tf.addfile(info)
+PY
+    _rm_list=""
+    _dir_list=""
+    _is_link=1
+    for _arg in "$@"; do
+        if [ "$_is_link" = 1 ]; then
+            case "$_arg" in
+                */*) _dir_list="$_dir_list '${_arg%/*}'" ;;
+            esac
+            _rm_list="$_rm_list '$_arg'"
+            _is_link=0
+        else
+            _is_link=1
+        fi
+    done
+    must_dev "
+cd '$JBROOT' || { echo 'missing $JBROOT'; exit 1; }
+for d in $_dir_list; do
+    [ -L \"\$d\" ] && { echo \"symlink dir \$d\"; exit 1; }
+    mkdir -p \"\$d\" || exit 1
+done
+for l in $_rm_list; do
+    [ -d \"\$l\" ] && [ ! -L \"\$l\" ] && { echo \"directory blocks symlink \$l\"; exit 1; }
+    rm -f \"\$l\"
+done
+echo DONE_OK
+" "could not prepare RootHide symlink targets"
+    timeout 900 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" \
+        "umask 022; cd '$JBROOT' && tar xzf - --numeric-owner" < "$_links_tar" \
+        || die "failed to install RootHide symlinks"
+}
+
+check_jbroot_symlink() {
+    _link=$1
+    _want=$2
+    _res=$(sh_dev "P='$_link'
+if [ ! -e \"\$P\" ] && [ ! -L \"\$P\" ]; then echo 'STATE:ABSENT'; exit 0; fi
+if [ ! -L \"\$P\" ]; then echo 'STATE:NOT_SYMLINK'; exit 0; fi
+_ls=\$(ls -ldn \"\$P\" 2>/dev/null) || { echo 'STATE:UNREADABLE'; exit 0; }
+echo \"LS:\$_ls\"
+if [ ! -e \"\$P\" ]; then echo 'STATE:DANGLING'; else echo 'STATE:EXISTS'; fi" < /dev/null 2>/dev/null | tr -d '\r') || { echo "UNREADABLE"; return; }
+
+    case "$_res" in
+        *STATE:ABSENT*)      echo "ABSENT"; return ;;
+        *STATE:NOT_SYMLINK*) echo "MISMATCH (not a symlink)"; return ;;
+        *STATE:UNREADABLE*)  echo "UNREADABLE"; return ;;
+    esac
+
+    _ls=$(printf '%s\n' "$_res" | sed -n 's/^LS://p' | head -n 1)
+    [ -n "$_ls" ] || { echo "UNREADABLE"; return; }
+    _got=${_ls#*" -> "}
+    if [ "$_got" = "$_ls" ]; then
+        echo "UNREADABLE (no symlink target in ls output)"
+        return
+    fi
+    if [ "$_got" != "$_want" ]; then
+        echo "MISMATCH (points to $_got, expected $_want)"
+        return
+    fi
+    case "$_res" in
+        *STATE:EXISTS*) echo "OK" ;;
+        *)              echo "MISMATCH (dangling -> $_got)" ;;
+    esac
+}
+
 # SSHRD's old Dropbear occasionally rejects a valid password when the workflow
 # opens several connections back-to-back. Buffer each attempt independently so
 # a partial failed read cannot be concatenated with the successful retry.
@@ -248,7 +461,20 @@ mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
 echo DONE_OK
 " "could not mount the Preboot volume"
 if [ "$CHECK_ONLY" = 1 ]; then
-    must_dev '
+    if [ "$JB_MODE" = roothide ]; then
+        must_dev '
+mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
+/sbin/mount | /usr/bin/grep -q " on /mnt1 " || /sbin/mount_apfs -o rdonly /dev/disk1s1 /mnt1 2>/dev/null
+/sbin/mount | /usr/bin/grep -q " on /mnt2 " || /sbin/mount_apfs -o rdonly /dev/disk1s2 /mnt2 2>/dev/null
+/sbin/mount | /usr/bin/grep -q " on /mnt1 " || { echo "System volume not mounted"; exit 1; }
+/sbin/mount | /usr/bin/grep -q " on /mnt2 " || { echo "Data volume not mounted"; exit 1; }
+[ -d /mnt1/Applications ] || { echo "System volume not mounted"; exit 1; }
+if [ -e /mnt2/jb ] || [ -L /mnt2/jb ]; then echo "forbidden /mnt2/jb exists in roothide mode"; exit 1; fi
+[ -d /mnt2/containers/Bundle/Application ] && [ ! -L /mnt2/containers/Bundle/Application ] || { echo "RootHide bootstrap is absent; run liter8 fw bootstrap --jb-mode roothide first"; exit 1; }
+echo DONE_OK
+' "could not mount System and Data read-only"
+    else
+        must_dev '
 mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
 /sbin/mount | /usr/bin/grep -q " on /mnt1 " || /sbin/mount_apfs -o rdonly /dev/disk1s1 /mnt1 2>/dev/null
 /sbin/mount | /usr/bin/grep -q " on /mnt2 " || /sbin/mount_apfs -o rdonly /dev/disk1s2 /mnt2 2>/dev/null
@@ -258,9 +484,27 @@ mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
 [ -d /mnt2/jb ] || { echo "bootstrap is absent at /mnt2/jb; run liter8 fw bootstrap first"; exit 1; }
 echo DONE_OK
 ' "could not mount System and Data read-only"
+    fi
     ok "System, Data and Preboot mounted (read-only)"
 else
-    must_dev '
+    if [ "$JB_MODE" = roothide ]; then
+        must_dev '
+mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
+/sbin/mount_apfs /dev/disk1s1 /mnt1 2>/dev/null
+/sbin/mount_apfs /dev/disk1s2 /mnt2 2>/dev/null
+/sbin/mount -u -o rw /dev/disk1s1 2>/dev/null
+/sbin/mount -u -o rw /dev/disk1s2 2>/dev/null
+[ -d /mnt1/Applications ] || { echo "System volume not mounted"; exit 1; }
+if [ -e /mnt2/jb ] || [ -L /mnt2/jb ]; then echo "forbidden /mnt2/jb exists in roothide mode"; exit 1; fi
+[ -d /mnt2/containers/Bundle/Application ] && [ ! -L /mnt2/containers/Bundle/Application ] || { echo "RootHide bootstrap is absent; run liter8 fw bootstrap --jb-mode roothide first"; exit 1; }
+touch /mnt1/Applications/.wtest 2>/dev/null || { echo "System volume NOT writable"; exit 1; }
+rm -f /mnt1/Applications/.wtest
+touch /mnt2/.wtest 2>/dev/null || { echo "Data volume NOT writable"; exit 1; }
+rm -f /mnt2/.wtest
+echo DONE_OK
+' "could not mount System and Data read-write"
+    else
+        must_dev '
 mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
 /sbin/mount_apfs /dev/disk1s1 /mnt1 2>/dev/null
 /sbin/mount_apfs /dev/disk1s2 /mnt2 2>/dev/null
@@ -274,6 +518,7 @@ touch /mnt2/.wtest 2>/dev/null || { echo "Data volume NOT writable"; exit 1; }
 rm -f /mnt2/.wtest
 echo DONE_OK
 ' "could not mount System and Data read-write"
+    fi
     ok "System and Data rw, Preboot mounted"
 fi
 # /mnt1 and /mnt2 are still mounted by fixed partition number. That number is
@@ -289,6 +534,10 @@ mounted_data=$(sh_dev "/sbin/mount | /usr/bin/grep ' on /mnt2 ' | /usr/bin/sed -
 [ "$mounted_data" = "$data_device" ] \
     || die "/mnt2 is '$mounted_data', but the APFS Data role is '$data_device'"
 ok "Data volume matches its APFS role"
+if [ "$JB_MODE" = roothide ]; then
+    discover_roothide_jbroot
+    ok "RootHide jbroot validated: $JBROOT_NAME"
+fi
 if [ "$CHECK_ONLY" = 0 ]; then
     sh_dev "mkdir -p $STAGE" >/dev/null
 fi
@@ -433,7 +682,7 @@ echo DONE_OK
 }
 
 deploy_pairing_library() {
-    P_LOCAL=payload/l8pair.dylib
+    P_LOCAL="$PAYLOAD_DIR/l8pair.dylib"
     P_DEVICE=/mnt1/usr/lib/l8pair.dylib
     P_STAGED=$P_DEVICE.liter8-new
     P_READBACK=payload/.work/userland/l8pair.readback
@@ -457,7 +706,7 @@ echo DONE_OK
 }
 
 deploy_remotepairing_library() {
-    R_LOCAL=payload/l8remotepairing.dylib
+    R_LOCAL="$PAYLOAD_DIR/l8remotepairing.dylib"
     R_DEVICE=/mnt1/usr/lib/l8remotepairing.dylib
     R_STAGED=$R_DEVICE.liter8-new
     R_READBACK=payload/.work/userland/l8remotepairing.readback
@@ -483,7 +732,7 @@ echo DONE_OK
 }
 
 deploy_coreauth_library() {
-    C_LOCAL=payload/l8coreauth.dylib
+    C_LOCAL="$PAYLOAD_DIR/l8coreauth.dylib"
     C_DEVICE=/mnt1/usr/lib/l8coreauth.dylib
     C_STAGED=$C_DEVICE.liter8-new
     C_READBACK=payload/.work/userland/l8coreauth.readback
@@ -507,7 +756,7 @@ echo DONE_OK
 }
 
 deploy_wifi_library() {
-    W_LOCAL=payload/l8wifi.dylib
+    W_LOCAL="$PAYLOAD_DIR/l8wifi.dylib"
     # Sealed System volume on purpose: see the comment in userland_fixups.py.
     W_DEVICE=/mnt1/usr/lib/l8wifi.dylib
     W_STAGED=$W_DEVICE.liter8-new
@@ -612,7 +861,7 @@ echo DONE_OK
 }
 
 deploy_fdr_library() {
-    F_LOCAL=payload/l8fdr.dylib
+    F_LOCAL="$PAYLOAD_DIR/l8fdr.dylib"
     # Sealed System volume on purpose: see the comment in userland_fixups.py.
     F_DEVICE=/mnt1/usr/lib/l8fdr.dylib
     F_STAGED=$F_DEVICE.liter8-new
@@ -794,7 +1043,7 @@ fi
 # master key persists on Data so items survive reboots. See
 # docs/aks-research/E04 and the research story document.
 deploy_keychain_library() {
-    K_LOCAL=payload/l8keychain.dylib
+    K_LOCAL="$PAYLOAD_DIR/l8keychain.dylib"
     K_DEVICE=/mnt1/usr/lib/l8keychain.dylib
     K_STAGED=$K_DEVICE.liter8-new
     K_READBACK=payload/.work/userland/l8keychain.readback
@@ -971,7 +1220,7 @@ fi
 # not a tweak: trustd is in lhook's compiled-in kHardDeny list, so TweakInject
 # can never load into it and provision appends the weak load instead.
 deploy_truststore_library() {
-    T_LOCAL=payload/l8trustd.dylib
+    T_LOCAL="$PAYLOAD_DIR/l8trustd.dylib"
     T_DEVICE=/mnt1/usr/lib/l8trustd.dylib
     T_STAGED=$T_DEVICE.liter8-new
     T_READBACK=payload/.work/userland/l8trustd.readback
@@ -1145,46 +1394,54 @@ fi
 # --------------------------------------------------------------- injection
 if wants injection && [ "$CHECK_ONLY" = 0 ]; then
     say "launchd injection bootstrap"
+    if [ "$JB_MODE" = roothide ]; then
+        INJ_JBROOT=$JBROOT
+    else
+        INJ_JBROOT=/mnt2/jb
+    fi
+    [ -n "$INJ_JBROOT" ] || die "jailbreak root is unset for injection step"
     # launchd.hooked-legacy is deliberately absent on a build whose launchd has
     # under 48 bytes of load-command slack, because the previous 48-byte hook
     # path could never have fitted there and so is not a state to recognise.
     # fetch_payloads.sh skips it on exactly that condition; requiring it here
     # would move the same abort one stage later.
-    for required in payload/launchd.orig payload/launchd.hooked \
-                    payload/lhook.dylib payload/systemhook.dylib payload/sbextissue payload/lhookctl \
+    for required in "$PAYLOAD_DIR/launchd.orig" "$PAYLOAD_DIR/launchd.hooked" \
+                    "$PAYLOAD_DIR/lhook.dylib" "$PAYLOAD_DIR/systemhook.dylib" \
+                    "$PAYLOAD_DIR/sbextissue" "$PAYLOAD_DIR/lhookctl" \
                     launchdhook/lhook.deny; do
         [ -f "$required" ] || die "$required absent; run ./fetch_payloads.sh injection"
     done
 
-    stock_sha=$(shasum -a 256 payload/launchd.orig | awk '{print $1}')
-    hooked_sha=$(shasum -a 256 payload/launchd.hooked | awk '{print $1}')
+    stock_sha=$(shasum -a 256 "$PAYLOAD_DIR/launchd.orig" | awk '{print $1}')
+    hooked_sha=$(shasum -a 256 "$PAYLOAD_DIR/launchd.hooked" | awk '{print $1}')
     # An unset legacy hash can never equal a real one, so the recognition case
     # below simply never fires where no legacy image exists.
     legacy_sha=
-    [ -f payload/launchd.hooked-legacy ] \
-        && legacy_sha=$(shasum -a 256 payload/launchd.hooked-legacy | awk '{print $1}')
-    hook_sha=$(shasum -a 256 payload/lhook.dylib | awk '{print $1}')
-    systemhook_sha=$(shasum -a 256 payload/systemhook.dylib | awk '{print $1}')
-    sbextissue_sha=$(shasum -a 256 payload/sbextissue | awk '{print $1}')
-    lhookctl_sha=$(shasum -a 256 payload/lhookctl | awk '{print $1}')
+    [ -f "$PAYLOAD_DIR/launchd.hooked-legacy" ] \
+        && legacy_sha=$(shasum -a 256 "$PAYLOAD_DIR/launchd.hooked-legacy" | awk '{print $1}')
+    hook_sha=$(shasum -a 256 "$PAYLOAD_DIR/lhook.dylib" | awk '{print $1}')
+    systemhook_sha=$(shasum -a 256 "$PAYLOAD_DIR/systemhook.dylib" | awk '{print $1}')
+    sbextissue_sha=$(shasum -a 256 "$PAYLOAD_DIR/sbextissue" | awk '{print $1}')
+    lhookctl_sha=$(shasum -a 256 "$PAYLOAD_DIR/lhookctl" | awk '{print $1}')
     [ "$stock_sha" = "$LAUNCHD_SHA" ] \
-        || die "payload/launchd.orig does not match the selected firmware profile"
-    python3 launchdhook/verify_diff.py payload/launchd.orig payload/launchd.hooked >/dev/null \
+        || die "$PAYLOAD_DIR/launchd.orig does not match the selected firmware profile"
+    python3 launchdhook/verify_diff.py "$PAYLOAD_DIR/launchd.orig" "$PAYLOAD_DIR/launchd.hooked" >/dev/null \
         || die "launchd payload byte-diff verification failed"
-    codesign -v payload/launchd.hooked \
+    codesign -v "$PAYLOAD_DIR/launchd.hooked" \
         || die "launchd payload code-slot verification failed"
     # The previous-path image is never installed, only recognised, so it is
     # verified by the same rules before its hash is allowed to mean anything.
     if [ -n "$legacy_sha" ]; then
-        python3 launchdhook/verify_diff.py payload/launchd.orig payload/launchd.hooked-legacy \
+        python3 launchdhook/verify_diff.py "$PAYLOAD_DIR/launchd.orig" "$PAYLOAD_DIR/launchd.hooked-legacy" \
             /usr/lib/lhook.dylib >/dev/null \
             || die "previous-path launchd byte-diff verification failed"
-        codesign -v payload/launchd.hooked-legacy \
+        codesign -v "$PAYLOAD_DIR/launchd.hooked-legacy" \
             || die "previous-path launchd code-slot verification failed"
         [ "$legacy_sha" != "$hooked_sha" ] \
             || die "the two hook paths hash identically; the path change is not in effect"
     fi
-    for binary in payload/lhook.dylib payload/systemhook.dylib payload/sbextissue payload/lhookctl; do
+    for binary in "$PAYLOAD_DIR/lhook.dylib" "$PAYLOAD_DIR/systemhook.dylib" \
+                  "$PAYLOAD_DIR/sbextissue" "$PAYLOAD_DIR/lhookctl"; do
         codesign -v "$binary" || die "$binary signature verification failed"
         [ -z "$("$LDID" -e "$binary")" ] \
             || die "$binary unexpectedly carries entitlements"
@@ -1192,7 +1449,7 @@ if wants injection && [ "$CHECK_ONLY" = 0 ]; then
         case " $archs " in *" arm64 "*)  ;; *) die "$binary is missing arm64"  ;; esac
         case " $archs " in *" arm64e "*) ;; *) die "$binary is missing arm64e" ;; esac
     done
-    otool -l payload/lhook.dylib | grep -q __interpose \
+    otool -l "$PAYLOAD_DIR/lhook.dylib" | grep -q __interpose \
         || die "lhook has no __interpose section"
     ok "host payload verified before any boot-critical write"
 
@@ -1226,15 +1483,19 @@ if wants injection && [ "$CHECK_ONLY" = 0 ]; then
         sh_dev 'cp /mnt1/sbin/launchd /mnt1/sbin/launchd.bak' \
             || die "could not back up stock launchd"
     else
-        put payload/launchd.orig /mnt1/sbin/launchd.bak
+        put "$PAYLOAD_DIR/launchd.orig" /mnt1/sbin/launchd.bak
     fi
     sh_dev 'chmod 0755 /mnt1/sbin/launchd.bak' \
         || die "could not make launchd backup executable"
     ok "exact stock backup preserved at /sbin/launchd.bak"
 
-    sh_dev 'mkdir -p /mnt1/usr/lib /mnt1/usr/local/bin /mnt2/jb/etc /mnt2/jb/usr/bin' \
-        || die "could not create injection directories"
-    must_dev '
+    must_dev "INJ_JBROOT='$INJ_JBROOT'; "'
+if [ -L "$INJ_JBROOT/etc" ] || [ -L "$INJ_JBROOT/usr/bin" ]; then
+    echo "unsafe symlink blocking injection directory"; exit 1
+fi
+mkdir -p /mnt1/usr/lib /mnt1/usr/local/bin "$INJ_JBROOT/etc" "$INJ_JBROOT/usr/bin" || exit 1
+echo DONE_OK' "could not create injection directories"
+    must_dev "INJ_JBROOT='$INJ_JBROOT'; "'
 if [ -f /mnt1/usr/lib/lhook ] && [ ! -f /mnt1/usr/lib/lhook.orig ]; then
     cp /mnt1/usr/lib/lhook /mnt1/usr/lib/lhook.orig
 fi
@@ -1244,22 +1505,22 @@ fi
 if [ -f /mnt1/usr/local/bin/sbextissue ] && [ ! -f /mnt1/usr/local/bin/sbextissue.orig ]; then
     cp /mnt1/usr/local/bin/sbextissue /mnt1/usr/local/bin/sbextissue.orig
 fi
-if [ -f /mnt2/jb/etc/lhook.deny ] && [ ! -f /mnt2/jb/etc/lhook.deny.orig ]; then
-    cp /mnt2/jb/etc/lhook.deny /mnt2/jb/etc/lhook.deny.orig
+if [ -f "$INJ_JBROOT/etc/lhook.deny" ] && [ ! -f "$INJ_JBROOT/etc/lhook.deny.orig" ]; then
+    cp "$INJ_JBROOT/etc/lhook.deny" "$INJ_JBROOT/etc/lhook.deny.orig"
 fi
 echo DONE_OK
 ' "could not preserve existing injection files"
-    put payload/launchd.hooked /mnt1/sbin/launchd.usbl8r-new
-    put payload/lhook.dylib /mnt1/usr/lib/lhook.usbl8r-new
-    put payload/systemhook.dylib /mnt1/usr/lib/systemhook.dylib.usbl8r-new
-    put payload/sbextissue /mnt1/usr/local/bin/sbextissue.usbl8r-new
-    put payload/lhookctl /mnt2/jb/usr/bin/lhookctl.new
-    put launchdhook/lhook.deny /mnt2/jb/etc/lhook.deny.new
+    put "$PAYLOAD_DIR/launchd.hooked" /mnt1/sbin/launchd.usbl8r-new
+    put "$PAYLOAD_DIR/lhook.dylib" /mnt1/usr/lib/lhook.usbl8r-new
+    put "$PAYLOAD_DIR/systemhook.dylib" /mnt1/usr/lib/systemhook.dylib.usbl8r-new
+    put "$PAYLOAD_DIR/sbextissue" /mnt1/usr/local/bin/sbextissue.usbl8r-new
+    put "$PAYLOAD_DIR/lhookctl" "$INJ_JBROOT/usr/bin/lhookctl.new"
+    put launchdhook/lhook.deny "$INJ_JBROOT/etc/lhook.deny.new"
     sh_dev 'cat /mnt1/sbin/launchd.usbl8r-new' > payload/.work/launchd.staged
     sh_dev 'cat /mnt1/usr/lib/lhook.usbl8r-new' > payload/.work/lhook.staged
     sh_dev 'cat /mnt1/usr/lib/systemhook.dylib.usbl8r-new' > payload/.work/systemhook.staged
     sh_dev 'cat /mnt1/usr/local/bin/sbextissue.usbl8r-new' > payload/.work/sbextissue.staged
-    sh_dev 'cat /mnt2/jb/usr/bin/lhookctl.new' > payload/.work/lhookctl.staged
+    sh_dev "cat '$INJ_JBROOT/usr/bin/lhookctl.new'" > payload/.work/lhookctl.staged
     [ "$(shasum -a 256 payload/.work/lhookctl.staged | awk '{print $1}')" = "$lhookctl_sha" ] \
         || die "staged lhookctl hash mismatch; original is still active"
     [ "$(shasum -a 256 payload/.work/launchd.staged | awk '{print $1}')" = "$hooked_sha" ] \
@@ -1270,19 +1531,19 @@ echo DONE_OK
         || die "staged systemhook hash mismatch; original is still active"
     [ "$(shasum -a 256 payload/.work/sbextissue.staged | awk '{print $1}')" = "$sbextissue_sha" ] \
         || die "staged sbextissue hash mismatch; original is still active"
-    must_dev '
+    must_dev "INJ_JBROOT='$INJ_JBROOT'; "'
 chmod 0755 /mnt1/sbin/launchd.usbl8r-new /mnt1/usr/lib/lhook.usbl8r-new
 chmod 0755 /mnt1/usr/lib/systemhook.dylib.usbl8r-new /mnt1/usr/local/bin/sbextissue.usbl8r-new
-chmod 0644 /mnt2/jb/etc/lhook.deny.new
-chmod 0755 /mnt2/jb/usr/bin/lhookctl.new
-mv -f /mnt2/jb/usr/bin/lhookctl.new /mnt2/jb/usr/bin/lhookctl
+chmod 0644 "$INJ_JBROOT/etc/lhook.deny.new"
+chmod 0755 "$INJ_JBROOT/usr/bin/lhookctl.new"
+mv -f "$INJ_JBROOT/usr/bin/lhookctl.new" "$INJ_JBROOT/usr/bin/lhookctl"
 mv -f /mnt1/sbin/launchd.usbl8r-new /mnt1/sbin/launchd
 mv -f /mnt1/usr/lib/lhook.usbl8r-new /mnt1/usr/lib/lhook
 mv -f /mnt1/usr/lib/systemhook.dylib.usbl8r-new /mnt1/usr/lib/systemhook.dylib
 mv -f /mnt1/usr/local/bin/sbextissue.usbl8r-new /mnt1/usr/local/bin/sbextissue
-mv -f /mnt2/jb/etc/lhook.deny.new /mnt2/jb/etc/lhook.deny
-if [ -e /mnt2/jb/.lhook_enabled ]; then
-    mv -f /mnt2/jb/.lhook_enabled /mnt2/jb/.lhook_enabled.pre-provision
+mv -f "$INJ_JBROOT/etc/lhook.deny.new" "$INJ_JBROOT/etc/lhook.deny"
+if [ -e "$INJ_JBROOT/.lhook_enabled" ]; then
+    mv -f "$INJ_JBROOT/.lhook_enabled" "$INJ_JBROOT/.lhook_enabled.pre-provision"
 fi
 echo DONE_OK
 ' "could not install injection payload"
@@ -1292,7 +1553,7 @@ echo DONE_OK
     sh_dev 'cat /mnt1/usr/lib/lhook' > payload/.work/lhook.readback
     sh_dev 'cat /mnt1/usr/lib/systemhook.dylib' > payload/.work/systemhook.readback
     sh_dev 'cat /mnt1/usr/local/bin/sbextissue' > payload/.work/sbextissue.readback
-    sh_dev 'cat /mnt2/jb/usr/bin/lhookctl' > payload/.work/lhookctl.readback
+    sh_dev "cat '$INJ_JBROOT/usr/bin/lhookctl'" > payload/.work/lhookctl.readback
     [ "$(shasum -a 256 payload/.work/lhookctl.readback | awk '{print $1}')" = "$lhookctl_sha" ] \
         || die "lhookctl readback hash mismatch"
     [ "$(shasum -a 256 payload/.work/launchd.readback | awk '{print $1}')" = "$hooked_sha" ] \
@@ -1305,6 +1566,9 @@ echo DONE_OK
         || die "systemhook readback hash mismatch"
     [ "$(shasum -a 256 payload/.work/sbextissue.readback | awk '{print $1}')" = "$sbextissue_sha" ] \
         || die "sbextissue readback hash mismatch"
+    if [ "$JB_MODE" = roothide ]; then
+        install_jbroot_symlinks .jbroot . usr/bin/.jbroot ../../.jbroot
+    fi
     ok "installed launch hook and icon grant payload; first-boot injection is disabled"
 fi
 
@@ -1315,34 +1579,46 @@ fi
 #
 # Installing this changes no behaviour on its own. Injection still needs
 # lhookctl enable for the current boot session, and l8localauth stays dormant
-# until the root-owned /var/jb/.liter8-localauth marker exists. Two separate
-# switches, neither of which this step touches.
+# until the root-owned .liter8-localauth marker exists inside the active jbroot.
+# Two separate switches, neither of which this step touches.
 #
 # local:device:mode:package-form, declared here rather than inside the step
 # because the verification at the bottom of this script reads the same table.
 # Two copies drifted: one listed the mode and the other did not check it.
-#
-# libinjector lands twice: at the canonical path it names internally, and at the
-# loader path lhook dlopens. Two copies rather than a symlink because nothing
-# else in these scripts creates one, so ln is not a tool the ramdisk is known to
-# have, and a copy is hash-verifiable.
-#
-# The fourth field is what ElleKit's own deb puts at that path, because
-# finalize.sh installs that deb on a booted device and its dpkg -i replaces
-# some of them. Verification has to accept both forms: requiring the
-# bytes and mode provisioning wrote reported a correctly finalized device
-# MISMATCH, and re-provisioning then overwrote package-owned files, after which
-# the next finalize saw ellekit registered and never put them back.
-#
-#   pkg=<member>      the package ships a regular file; this is its tar member
-#   pkglink=<member>  the package ships a symlink resolving to that member
-#   -                 not in the package, so only the provisioned form is valid
-#
-# Taken from the package: ar x, then tar tvf on data.tar.xz. The two ellekit/
-# dylibs are its own unsigned 0644 copies and TweakLoader.dylib is a symlink to
-# ellekit/libinjector.dylib. The mode is not re-checked for those three: dpkg
-# owns them after finalize and this script is not the authority on them.
-TWEAK_SET="
+if [ "$JB_MODE" = roothide ]; then
+    TWEAK_JBROOT=$JBROOT
+    . ./ellekit-roothide.pin
+    if [ -f "$PAYLOAD_DIR/tweaks/ellekit.deb" ]; then
+        ek_got=$(shasum -a 256 "$PAYLOAD_DIR/tweaks/ellekit.deb" | awk '{print $1}')
+        [ "$ek_got" = "$ELLEKIT_SHA" ] \
+            || die "$PAYLOAD_DIR/tweaks/ellekit.deb does not match the pinned digest; got $ek_got"
+    fi
+    TWEAK_SET="
+$PAYLOAD_DIR/tweaks/libinjector.dylib:$JBROOT/usr/lib/ellekit/libinjector.dylib:0755:pkg=dylib
+$PAYLOAD_DIR/tweaks/MobileSafety.dylib:$JBROOT/usr/lib/ellekit/MobileSafety.dylib:0755:pkg=dylib
+$PAYLOAD_DIR/tweaks/libellekit.dylib:$JBROOT/usr/lib/libellekit.dylib:0755:pkg=dylib
+$PAYLOAD_DIR/tweaks/TweakInject/l8localauth.dylib:$JBROOT/usr/lib/TweakInject/l8localauth.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8localauth.plist:$JBROOT/usr/lib/TweakInject/l8localauth.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8persona.dylib:$JBROOT/usr/lib/TweakInject/l8persona.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8persona.plist:$JBROOT/usr/lib/TweakInject/l8persona.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8icloud.dylib:$JBROOT/usr/lib/TweakInject/l8icloud.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8icloud.plist:$JBROOT/usr/lib/TweakInject/l8icloud.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8cdp.dylib:$JBROOT/usr/lib/TweakInject/l8cdp.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8cdp.plist:$JBROOT/usr/lib/TweakInject/l8cdp.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8ctkd.dylib:$JBROOT/usr/lib/TweakInject/l8ctkd.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8ctkd.plist:$JBROOT/usr/lib/TweakInject/l8ctkd.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8act.dylib:$JBROOT/usr/lib/TweakInject/l8act.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8act.plist:$JBROOT/usr/lib/TweakInject/l8act.plist:0644:-
+$PAYLOAD_DIR/tweaks/l8sepbag:$JBROOT/usr/bin/l8sepbag:0755:-
+"
+    if [ -f "$PAYLOAD_DIR/tweaks/LICENSE" ]; then
+        TWEAK_SET="$TWEAK_SET
+$PAYLOAD_DIR/tweaks/LICENSE:$JBROOT/usr/share/doc/ellekit/LICENSE:0644:pkg=doc
+"
+    fi
+else
+    TWEAK_JBROOT=/mnt2/jb
+    TWEAK_SET="
 payload/tweaks/libinjector.dylib:/mnt2/jb/usr/lib/ellekit/libinjector.dylib:0755:pkg=./var/jb/usr/lib/ellekit/libinjector.dylib
 payload/tweaks/libinjector.dylib:/mnt2/jb/usr/lib/TweakLoader.dylib:0755:pkglink=./var/jb/usr/lib/ellekit/libinjector.dylib
 payload/tweaks/MobileSafety.dylib:/mnt2/jb/usr/lib/ellekit/MobileSafety.dylib:0755:pkg=./var/jb/usr/lib/ellekit/MobileSafety.dylib
@@ -1361,6 +1637,13 @@ payload/tweaks/TweakInject/l8act.dylib:/mnt2/jb/usr/lib/TweakInject/l8act.dylib:
 payload/tweaks/TweakInject/l8act.plist:/mnt2/jb/usr/lib/TweakInject/l8act.plist:0644:-
 payload/tweaks/l8sepbag:/mnt2/jb/usr/bin/l8sepbag:0755:-
 "
+    . ./ellekit.pin
+    if [ -f payload/tweaks/ellekit.deb ]; then
+        ek_got=$(shasum -a 256 payload/tweaks/ellekit.deb | awk '{print $1}')
+        [ "$ek_got" = "$ELLEKIT_SHA" ] \
+            || die "payload/tweaks/ellekit.deb does not match the pinned digest; got $ek_got"
+    fi
+fi
 
 # Split one table entry into tweak_src/tweak_dst/tweak_mode/tweak_pkg. Written
 # once because four colon-separated fields parsed inline three times is where
@@ -1382,20 +1665,6 @@ for entry in $TWEAK_SET; do
     if [ -f "${entry%%:*}" ]; then tweak_any=1; else TWEAK_PAYLOAD=partial; fi
 done
 [ "$tweak_any" = 1 ] || TWEAK_PAYLOAD=none
-
-# The deb is the oracle for the post-finalize form of the three paths dpkg owns,
-# so it has to be the pinned archive and not whatever is sitting in a mutable
-# work directory. Without this, replacing payload/tweaks/ellekit.deb made the
-# check agree with a device carrying the same replaced bytes. Same pin
-# fetch_payloads.sh verifies on download and finalize.sh verifies before
-# installing; checked here at the top because the comparison itself runs inside
-# a command substitution, where a die would only end the subshell.
-. ./ellekit.pin
-if [ -f payload/tweaks/ellekit.deb ]; then
-    ek_got=$(shasum -a 256 payload/tweaks/ellekit.deb | awk '{print $1}')
-    [ "$ek_got" = "$ELLEKIT_SHA" ] \
-        || die "payload/tweaks/ellekit.deb does not match the pinned digest; got $ek_got"
-fi
 
 # The package members the table refers to, deduplicated. Derived from TWEAK_SET
 # so the extraction below and the comparisons above cannot ask for different
@@ -1420,29 +1689,11 @@ tweak_pkg_mode() {
 # recognise the post-finalize form of the three paths dpkg owns. Prints nothing
 # when the deb is absent, which the callers treat as "cannot compare".
 tweak_pkg_hash() {
+    [ "$JB_MODE" = rootless ] || return 0
     [ -f payload/tweaks/ellekit.deb ] || return 0
-    # Keyed on a marker written only after the extraction finished and every
-    # member was checked present. The directory's own existence was the key
-    # before, so an extraction interrupted after its mkdir left an empty
-    # directory that every later run took for a finished cache: this returned
-    # nothing, a correctly finalized device was reported MISMATCH, and
-    # `fw provision --check` refused to call the boot safe until someone deleted
-    # the directory by hand. Testing for the members instead is not enough
-    # either, because tar interrupted mid-member leaves a short file that exists.
-    # The marker carries the digest it was extracted from, not just its own
-    # existence. A persistent work directory survives a pin bump, so a marker
-    # that said only "finished" kept serving the previous package's members as
-    # the oracle and would have accepted a device still on the old layout.
     if [ "$(cat payload/.work/ekpkg/.complete 2>/dev/null)" != "$ELLEKIT_SHA" ]; then
         rm -rf payload/.work/ekpkg
         mkdir -p payload/.work/ekpkg || return 0
-        # Named members only, for the reason fetch_payloads.sh gives: the full
-        # payload would also unpack symlinks pointing at absolute /var/jb paths
-        # that do not exist on a Mac, and a dangling one under device/ breaks
-        # the copytree in prepare_runtime.
-        # The member list comes from the same helper the check above uses, so a
-        # path added to the table cannot be verified against a file this never
-        # extracts.
         # shellcheck disable=SC2046  # one tar argument per member, so it must split
         ( cd payload/.work/ekpkg \
             && ar x "$PWD/../../tweaks/ellekit.deb" \
@@ -1457,22 +1708,14 @@ tweak_pkg_hash() {
     shasum -a 256 "payload/.work/ekpkg/$1" | awk '{print $1}'
 }
 
-# Which of the two valid layouts the device is in. finalize.sh installs
-# ElleKit's deb on a booted device, and its dpkg -i replaces three of the seven
-# paths with the package's own copies, TweakLoader.dylib among them as a
-# symlink. A symlink there is therefore the one observable that says dpkg has
-# been through, since provisioning only ever writes a regular file.
-#
-# Read from the device, not assumed: this is the post-finalize form the package
-# ships, and the transition itself has not been watched on hardware yet.
-#
-# ssh's status is checked before the answer is matched. This ended in a pipe
-# into tr, which exits 0 whatever sh_dev did, so an exhausted retry returned an
-# empty string: not `finalized`, so the install loop below took the provisioned
-# branch and overwrote the files dpkg owns.
 tweak_stage() {
-    ts_out=$(sh_dev '[ -L /mnt2/jb/usr/lib/TweakLoader.dylib ] && echo finalized || echo provisioned') \
-        || { echo unreadable; return; }
+    if [ "$JB_MODE" = roothide ]; then
+        ts_out=$(sh_dev "[ -f '$JBROOT/var/lib/dpkg/info/ellekit.list' ] && echo finalized || echo provisioned") \
+            || { echo unreadable; return; }
+    else
+        ts_out=$(sh_dev '[ -L /mnt2/jb/usr/lib/TweakLoader.dylib ] && echo finalized || echo provisioned') \
+            || { echo unreadable; return; }
+    fi
     # Matched as substrings so a trailing carriage return needs no stripping.
     case "$ts_out" in
         *finalized*)   echo finalized ;;
@@ -1481,16 +1724,14 @@ tweak_stage() {
     esac
 }
 
-# Why the three tweak destinations are unacceptable, or nothing. lhook loads
-# whatever ends up under them into root processes, so a symlink or a directory
-# another account can write replaces a verified tweak.
-#
-# Shared with the verify step, which is the finding: this ran only on the
-# install path, so `--check` called a symlinked or mode-0777 TweakInject clean.
-# Absent is not a fault here; the per-entry content checks report that.
 tweak_dir_faults() {
-    td_out=$(sh_dev '
-for d in /mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit /mnt2/jb/usr/bin; do
+    if [ "$JB_MODE" = roothide ]; then
+        _tweak_dirs="'$JBROOT/usr' '$JBROOT/usr/lib' '$JBROOT/usr/lib/ellekit' '$JBROOT/usr/lib/TweakInject' '$JBROOT/usr/share/doc/ellekit' '$JBROOT/usr/bin' '$JBROOT/Library' '$JBROOT/Library/Frameworks' '$JBROOT/Library/Frameworks/CydiaSubstrate.framework'"
+    else
+        _tweak_dirs="/mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit /mnt2/jb/usr/bin"
+    fi
+    td_out=$(sh_dev "
+for d in $_tweak_dirs; do "'
     if [ -L "$d" ]; then echo "symlink $d"; continue; fi
     [ -e "$d" ] || continue
     if [ ! -d "$d" ]; then echo "not a directory $d"; continue; fi
@@ -1509,37 +1750,20 @@ echo CHECKED_OK') || { echo "could not read the tweak destinations"; return; }
     printf '%s\n' "$td_out" | tr -d '\r' | grep -v CHECKED_OK || true
 }
 
-# Same policy the injection step applies to .lhook_enabled: a provision leaves
-# the device inert, so an armed marker from a previous run is set aside rather
-# than carried into a boot nobody asked to arm. Both tweaks read their own
-# marker, so both are set aside.
-#
-# Shared with the nothing-to-install path below, which is the case that made
-# this a function. Having it only on the install path meant a device that had
-# been provisioned before, revisited from a fresh work directory with no host
-# payload, kept whatever marker was already armed: the run reported no loader
-# installed while leaving a tweak live for the next boot.
 set_aside_tweak_markers() {
-    must_dev '
+    must_dev "TWEAK_JBROOT='$TWEAK_JBROOT'; "'
 for m in .liter8-localauth .liter8-persona .liter8-icloud .liter8-sep-ctkd .liter8-real-activate; do
-    if [ -e "/mnt2/jb/$m" ]; then
-        mv -f "/mnt2/jb/$m" "/mnt2/jb/$m.pre-provision"
+    if [ -e "$TWEAK_JBROOT/$m" ] || [ -L "$TWEAK_JBROOT/$m" ]; then
+        mv -f "$TWEAK_JBROOT/$m" "$TWEAK_JBROOT/$m.pre-provision"
     fi
 done
 echo DONE_OK
 ' "could not set aside an existing tweak marker"
 }
 
-# Nothing built, rather than a bad build: fetch_payloads.sh skips the whole set
-# when ellekit.space is unreachable instead of ending a provision before
-# Dropbear is installed, so this skips to match. A set that is partly there is
-# a different thing and still stops the run below.
 if wants tweaks && [ "$CHECK_ONLY" = 0 ] && [ "$TWEAK_PAYLOAD" = none ]; then
     say "tweak loader and TweakInject payloads"
-    skip "payload/tweaks absent; run ./fetch_payloads.sh tweaks with network"
-    # Nothing to install is not nothing to do. The device may already carry a
-    # loader and an armed marker from an earlier provision, so report what is
-    # actually there and leave the markers disarmed either way.
+    skip "$PAYLOAD_DIR/tweaks absent; run ./fetch_payloads.sh tweaks with network"
     skip "installed loader: $(tweak_stage)"
     set_aside_tweak_markers
     skip "any armed tweak marker has been set aside; injection needs lhookctl enable"
@@ -1550,17 +1774,13 @@ elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
         [ -f "$required" ] || die "$required absent; run ./fetch_payloads.sh tweaks"
     done
 
-    for binary in payload/tweaks/libinjector.dylib payload/tweaks/MobileSafety.dylib \
-                  payload/tweaks/TweakInject/l8localauth.dylib \
-                  payload/tweaks/TweakInject/l8persona.dylib \
-                  payload/tweaks/TweakInject/l8icloud.dylib \
-                  payload/tweaks/TweakInject/l8cdp.dylib \
-                  payload/tweaks/TweakInject/l8ctkd.dylib \
-                  payload/tweaks/TweakInject/l8act.dylib \
-                  payload/tweaks/l8sepbag; do
+    for entry in $TWEAK_SET; do
+        binary=${entry%%:*}
+        case "$binary" in
+            *.dylib|*/l8sepbag) ;;
+            *) continue ;;
+        esac
         codesign -v "$binary" || die "$binary code-slot verification failed"
-        # ElleKit ships its dylibs at flags=0x0, which needs a trust cache this
-        # device does not have. fetch_payloads.sh re-signs them; assert it ran.
         codesign -dv "$binary" 2>&1 | grep -q 'flags=0x2(adhoc)' \
             || die "$binary is not ad-hoc signed"
         [ -z "$("$LDID" -e "$binary")" ] \
@@ -1569,54 +1789,34 @@ elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
         case " $archs " in *" arm64 "*)  ;; *) die "$binary is missing arm64"  ;; esac
         case " $archs " in *" arm64e "*) ;; *) die "$binary is missing arm64e" ;; esac
     done
-    for filter in payload/tweaks/TweakInject/*.plist; do
+    for filter in "$PAYLOAD_DIR"/tweaks/TweakInject/*.plist; do
         plutil -lint "$filter" >/dev/null || die "$filter does not lint"
     done
     ok "host payload verified: ad-hoc, both slices, no entitlements, filters lint"
 
     mkdir -p payload/.work
-    # Real directories, not links to them. mkdir -p is happy with an existing
-    # symlink, and every upload and root readback then follows it: point
-    # TweakInject at /mnt1/usr/lib and the payloads land on the System volume
-    # while verification reads them back through the same link and says OK.
-    # Create, then judge with the same function verify uses. The link test is
-    # before mkdir -p, which is happy with an existing symlink; the fault check
-    # is after it, because mkdir keeps an existing directory's permissions.
-    must_dev '
-for d in /mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit /mnt2/jb/usr/bin; do
-    if [ -L "$d" ]; then echo "SYMLINK $d"; exit 1; fi
-    mkdir -p "$d" || exit 1
+    if [ "$JB_MODE" = roothide ]; then
+        _mkdir_dirs="'$JBROOT/usr/lib/ellekit' '$JBROOT/usr/lib/TweakInject' '$JBROOT/usr/share/doc/ellekit' '$JBROOT/usr/bin' '$JBROOT/Library/Frameworks/CydiaSubstrate.framework'"
+        _parent_symlinks="'$JBROOT/usr' '$JBROOT/usr/lib' '$JBROOT/Library' '$JBROOT/Library/Frameworks'"
+    else
+        _mkdir_dirs="/mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit /mnt2/jb/usr/bin"
+        _parent_symlinks=""
+    fi
+    must_dev "
+for p in $_parent_symlinks $_mkdir_dirs; do
+    if [ -L \"\$p\" ]; then echo \"SYMLINK \$p\"; exit 1; fi
+done
+for d in $_mkdir_dirs; do
+    mkdir -p \"\$d\" || exit 1
 done
 echo DONE_OK
-' "could not create a tweak destination directory"
+" "could not create a tweak destination directory"
     tweak_dirs=$(tweak_dir_faults)
-    # Deliberately not repaired here: a directory another account could write
-    # may already hold a planted dylib, and fixing its mode would keep it. A run
-    # from before the umask fix leaves these 0777; check their contents, then
-    # chmod go-w them and rerun.
     [ -z "$tweak_dirs" ] || {
         printf '%s\n' "$tweak_dirs" | sed 's/^/        /'
         die "a tweak destination is unsafe or could not be read (if a pre-umask-fix run made it 0777, check its contents, chmod go-w, rerun)"
     }
 
-    # TWEAK_SET above is deliberately the minimum that makes injection work with
-    # no network and no dpkg: the injector, the safe-mode payload it names, and
-    # the two tweaks. Both tweaks are Objective-C method swizzles linking only
-    # Foundation, so none of it needs the hooking library.
-    #
-    # The hooking library, the substrate compatibility names and the dpkg record
-    # that lets a repo tweak declare Depends: mobilesubstrate all arrive when
-    # finalize.sh installs ElleKit's own deb on a booted device. They cannot come
-    # from here: the names have to be symlinks and ln is not a tool the ramdisk
-    # is known to have, and dpkg needs a booted bootstrap.
-    # After finalize, dpkg owns four of these eight. Writing our re-signed
-    # copies back over them puts unowned content under the package's name, turns
-    # the symlink the package wants at TweakLoader.dylib back into a regular
-    # file, and the next finalize sees ellekit registered so it never restores
-    # either. The four TweakInject payloads are ours and always install.
-    # Checked here rather than inside tweak_stage, where a die would only end
-    # the command substitution's subshell. The layout decides whether four paths
-    # are left to dpkg or overwritten, so a failed read stops the step.
     TWEAK_AT=$(tweak_stage)
     case "$TWEAK_AT" in
         finalized|provisioned) ;;
@@ -1624,26 +1824,22 @@ echo DONE_OK
     esac
     [ "$TWEAK_AT" = finalized ] \
         && skip "ellekit's deb is installed; the files it owns are left to dpkg"
-    # Before the first write, not after the last. Any failure in the loop below
-    # exits the script, so disarming afterwards left an armed marker over a
-    # half-replaced tweak set: the next lhookctl enable would activate whatever
-    # mixture of old and new files the run happened to stop at. The promise is
-    # that a provisioned device is inert, and that has to hold on the failure
-    # paths too.
     set_aside_tweak_markers
     for entry in $TWEAK_SET; do
         tweak_fields "$entry"
         src=$tweak_src
         dst=$tweak_dst
         mode=$tweak_mode
+        if [ "$JB_MODE" = roothide ]; then
+            _disp="$JBROOT_NAME${dst#"$JBROOT"}"
+        else
+            _disp="/var/jb${dst#/mnt2/jb}"
+        fi
         if [ "$TWEAK_AT" = finalized ] && [ "$tweak_pkg" != - ]; then
-            skip "/var/jb${dst#/mnt2/jb} (package owned)"
+            skip "$_disp (package owned)"
             continue
         fi
         want=$(shasum -a 256 "$src" | awk '{print $1}')
-        # Unlinked first: put writes with `cat > $dst.new`, which follows a
-        # symlink already sitting there and would have root overwrite its
-        # target. Also clears a stale .new left by an interrupted run.
         must_dev "rm -f '$dst.new' && echo DONE_OK" "could not clear $dst.new"
         put "$src" "$dst.new"
         sh_dev "cat '$dst.new'" > payload/.work/tweak.staged
@@ -1654,8 +1850,24 @@ echo DONE_OK
         sh_dev "cat '$dst'" > payload/.work/tweak.readback
         [ "$(shasum -a 256 payload/.work/tweak.readback | awk '{print $1}')" = "$want" ] \
             || die "$dst readback hash mismatch"
-        ok "/var/jb${dst#/mnt2/jb} ($mode)"
+        ok "$_disp ($mode)"
     done
+
+    if [ "$JB_MODE" = roothide ]; then
+        install_jbroot_symlinks \
+            .jbroot . \
+            usr/lib/.jbroot ../../.jbroot \
+            usr/lib/ellekit/.jbroot ../../../.jbroot \
+            usr/lib/TweakInject/.jbroot ../../../.jbroot \
+            usr/bin/.jbroot ../../.jbroot \
+            usr/lib/TweakLoader.dylib ellekit/libinjector.dylib \
+            usr/lib/TweakInject.dylib ellekit/libinjector.dylib \
+            usr/lib/libsubstrate.dylib libellekit.dylib \
+            usr/lib/libhooker.dylib libellekit.dylib \
+            usr/lib/libblackjack.dylib libellekit.dylib \
+            Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate ../../../usr/lib/libellekit.dylib
+        ok "$JBROOT_NAME ElleKit compatibility symlinks and .jbroot links installed"
+    fi
 
     ok "loader in place; injection needs lhookctl enable, each tweak needs its marker"
 fi
@@ -1776,23 +1988,35 @@ fi
 
 # ----------------------------------------------------------------- jbtools
 if wants jbtools && [ "$CHECK_ONLY" = 0 ]; then
-    say "per-boot tools into System /usr/local and /var/jb"
+    if [ "$JB_MODE" = roothide ]; then
+        TOOLS_JBROOT=$JBROOT
+        REQUIRED_JBTOOLS="boot/jbboot.sh spawnprobe/personaalloc ddiwatch/ddiwatch boothelper/l8boot reboot/l8reboot photoforce/pfwatch photoforce/pfruntimeprobe"
+        say "per-boot tools into System /usr/local and $JBROOT_NAME"
+    else
+        TOOLS_JBROOT=/mnt2/jb
+        REQUIRED_JBTOOLS="boot/jbboot.sh spawnprobe/personaalloc ddiwatch/ddiwatch boothelper/l8boot reboot/l8reboot photoforce/pfwatch photoforce/pfruntimeprobe payload/uicache"
+        say "per-boot tools into System /usr/local and /var/jb"
+    fi
     mkdir -p payload/.work
-    for required in boot/jbboot.sh spawnprobe/personaalloc ddiwatch/ddiwatch boothelper/l8boot \
-                    reboot/l8reboot photoforce/pfwatch photoforce/pfruntimeprobe payload/uicache; do
+    for required in $REQUIRED_JBTOOLS; do
         [ -f "$required" ] || die "$required absent; run ./fetch_payloads.sh helpers"
     done
-    sh_dev "mkdir -p /mnt1/usr/local/bin /mnt2/jb/bin /mnt2/jb/usr/bin" >/dev/null
+    must_dev "TOOLS_JBROOT='$TOOLS_JBROOT'; "'
+if [ -L "$TOOLS_JBROOT/bin" ] || [ -L "$TOOLS_JBROOT/usr/bin" ]; then
+    echo "unsafe symlink blocking $TOOLS_JBROOT tool directories"; exit 1
+fi
+mkdir -p /mnt1/usr/local/bin "$TOOLS_JBROOT/bin" "$TOOLS_JBROOT/usr/bin" || exit 1
+echo DONE_OK' "could not create jbtools directories" >/dev/null
     put boot/jbboot.sh /mnt1/usr/local/bin/jbboot.sh
     sh_dev 'chmod 755 /mnt1/usr/local/bin/jbboot.sh'
-    put boot/jbboot.sh /mnt2/jb/bin/jbboot.sh
-    sh_dev 'chmod 755 /mnt2/jb/bin/jbboot.sh'
+    put boot/jbboot.sh "$TOOLS_JBROOT/bin/jbboot.sh"
+    sh_dev "chmod 755 '$TOOLS_JBROOT/bin/jbboot.sh'"
     ok "jbboot.sh"
     for b in spawnprobe/personaalloc photodiag/photodiag spawnprobe/personaprobe; do
         [ -f "$b" ] || continue
         n=$(basename "$b")
-        put "$b" "/mnt2/jb/usr/bin/$n"
-        sh_dev "chmod 755 /mnt2/jb/usr/bin/$n"
+        put "$b" "$TOOLS_JBROOT/usr/bin/$n"
+        sh_dev "chmod 755 '$TOOLS_JBROOT/usr/bin/$n'"
         ok "$n"
     done
     put spawnprobe/personaalloc /mnt1/usr/local/bin/personaalloc
@@ -1800,20 +2024,20 @@ if wants jbtools && [ "$CHECK_ONLY" = 0 ]; then
     ok "personaalloc (System copy)"
     put photoforce/pfwatch /mnt1/usr/local/bin/pfwatch
     sh_dev 'chmod 755 /mnt1/usr/local/bin/pfwatch'
-    put photoforce/pfwatch /mnt2/jb/usr/bin/pfwatch
-    sh_dev 'chmod 755 /mnt2/jb/usr/bin/pfwatch'
+    put photoforce/pfwatch "$TOOLS_JBROOT/usr/bin/pfwatch"
+    sh_dev "chmod 755 '$TOOLS_JBROOT/usr/bin/pfwatch'"
     ok "pfwatch"
-    put photoforce/pfruntimeprobe /mnt2/jb/usr/bin/pfruntimeprobe
-    sh_dev 'chmod 755 /mnt2/jb/usr/bin/pfruntimeprobe'
+    put photoforce/pfruntimeprobe "$TOOLS_JBROOT/usr/bin/pfruntimeprobe"
+    sh_dev "chmod 755 '$TOOLS_JBROOT/usr/bin/pfruntimeprobe'"
     ok "pfruntimeprobe"
     ddiwatch_sha=$(shasum -a 256 ddiwatch/ddiwatch | awk '{print $1}')
     put ddiwatch/ddiwatch /mnt1/usr/local/bin/ddiwatch.usbl8r-new
-    put ddiwatch/ddiwatch /mnt2/jb/usr/bin/ddiwatch.usbl8r-new
-    sh_dev '
-chmod 755 /mnt1/usr/local/bin/ddiwatch.usbl8r-new /mnt2/jb/usr/bin/ddiwatch.usbl8r-new
+    put ddiwatch/ddiwatch "$TOOLS_JBROOT/usr/bin/ddiwatch.usbl8r-new"
+    sh_dev "
+chmod 755 /mnt1/usr/local/bin/ddiwatch.usbl8r-new '$TOOLS_JBROOT/usr/bin/ddiwatch.usbl8r-new'
 mv -f /mnt1/usr/local/bin/ddiwatch.usbl8r-new /mnt1/usr/local/bin/ddiwatch
-mv -f /mnt2/jb/usr/bin/ddiwatch.usbl8r-new /mnt2/jb/usr/bin/ddiwatch
-'
+mv -f '$TOOLS_JBROOT/usr/bin/ddiwatch.usbl8r-new' '$TOOLS_JBROOT/usr/bin/ddiwatch'
+"
     sh_dev '/bin/cat /mnt1/usr/local/bin/ddiwatch' > payload/.work/ddiwatch.readback
     [ "$(shasum -a 256 payload/.work/ddiwatch.readback | awk '{print $1}')" = "$ddiwatch_sha" ] \
         || die "ddiwatch readback hash mismatch"
@@ -1822,7 +2046,7 @@ mv -f /mnt2/jb/usr/bin/ddiwatch.usbl8r-new /mnt2/jb/usr/bin/ddiwatch
     ok "ddiwatch ($ddiwatch_sha)"
 
     # System copy only: jbboot.sh runs it from the com.jbboot job, and launchd
-    # cannot exec anything under /var/jb.
+    # cannot exec anything under /var/jb or .jbroot-*.
     l8boot_sha=$(shasum -a 256 boothelper/l8boot | awk '{print $1}')
     put boothelper/l8boot /mnt1/usr/local/bin/l8boot.usbl8r-new
     sh_dev 'chmod 755 /mnt1/usr/local/bin/l8boot.usbl8r-new && mv -f /mnt1/usr/local/bin/l8boot.usbl8r-new /mnt1/usr/local/bin/l8boot' \
@@ -1903,18 +2127,32 @@ echo DONE_OK
         || die "l8reboot.sha256 readback mismatch"
     ok "l8reboot.sha256 ($l8reboot_sha)"
 
-    # Preserve the Procursus copy once, then install the iOS 27 transport. Package upgrades
-    # can replace this file, so normal-boot verification checks its hash explicitly.
-    sh_dev '[ ! -f /mnt2/jb/usr/bin/uicache ] || [ -f /mnt2/jb/usr/bin/uicache.stock.bak ] || cp /mnt2/jb/usr/bin/uicache /mnt2/jb/usr/bin/uicache.stock.bak' \
-        || die "could not preserve the bootstrap uicache"
-    put payload/uicache /mnt2/jb/usr/bin/uicache.usbl8r-new
-    uicache_sha=$(shasum -a 256 payload/uicache | awk '{print $1}')
-    sh_dev 'cat /mnt2/jb/usr/bin/uicache.usbl8r-new' > payload/.work/uicache.staged
-    [ "$(shasum -a 256 payload/.work/uicache.staged | awk '{print $1}')" = "$uicache_sha" ] \
-        || die "staged uicache hash mismatch"
-    sh_dev 'chmod 755 /mnt2/jb/usr/bin/uicache.usbl8r-new && mv -f /mnt2/jb/usr/bin/uicache.usbl8r-new /mnt2/jb/usr/bin/uicache' \
-        || die "could not activate the iOS 27 uicache"
-    ok "uicache (iOS 27 containerized registration)"
+    if [ "$JB_MODE" = roothide ]; then
+        # Procursus-roothide 1900 ships uikittools 2.1.8 uicache which uses
+        # standard APIs and supports both System apps (`-a`) and Data-volume
+        # `<jbroot>/Applications/Sileo.app` (`-p`). Do NOT overwrite it with
+        # rootless uicache27 or touch uicache.stock.bak.
+        must_dev "JBROOT='$JBROOT'; "'
+U="$JBROOT/usr/bin/uicache"
+[ -x "$U" ] && [ ! -L "$U" ] || { echo "Procursus-roothide uicache missing or symlinked at $U"; exit 1; }
+[ ! -e "$U.stock.bak" ] || { echo "unexpected $U.stock.bak in roothide mode"; exit 1; }
+echo DONE_OK' "Procursus-roothide uicache validation failed"
+        install_jbroot_symlinks .jbroot . bin/.jbroot ../.jbroot usr/bin/.jbroot ../../.jbroot
+        ok "Procursus uicache preserved at $JBROOT_NAME/usr/bin/uicache"
+    else
+        # Preserve the Procursus copy once, then install the iOS 27 transport. Package upgrades
+        # can replace this file, so normal-boot verification checks its hash explicitly.
+        sh_dev '[ ! -f /mnt2/jb/usr/bin/uicache ] || [ -f /mnt2/jb/usr/bin/uicache.stock.bak ] || cp /mnt2/jb/usr/bin/uicache /mnt2/jb/usr/bin/uicache.stock.bak' \
+            || die "could not preserve the bootstrap uicache"
+        put payload/uicache /mnt2/jb/usr/bin/uicache.usbl8r-new
+        uicache_sha=$(shasum -a 256 payload/uicache | awk '{print $1}')
+        sh_dev 'cat /mnt2/jb/usr/bin/uicache.usbl8r-new' > payload/.work/uicache.staged
+        [ "$(shasum -a 256 payload/.work/uicache.staged | awk '{print $1}')" = "$uicache_sha" ] \
+            || die "staged uicache hash mismatch"
+        sh_dev 'chmod 755 /mnt2/jb/usr/bin/uicache.usbl8r-new && mv -f /mnt2/jb/usr/bin/uicache.usbl8r-new /mnt2/jb/usr/bin/uicache' \
+            || die "could not activate the iOS 27 uicache"
+        ok "uicache (iOS 27 containerized registration)"
+    fi
 fi
 
 # ----------------------------------------------------------------- logging
@@ -1924,16 +2162,8 @@ if wants logging && [ "$CHECK_ONLY" = 0 ]; then
 fi
 
 # ----------------------------------------------------------------- bundles
-# Sileo comes from payload/, built by fetch_payloads.sh from the upstream
-# release. It used to be scraped off the device (installed via dpkg, then pulled
-# back and re-signed), which made provisioning depend on the device already being
-# half-configured and meant a fresh clone could not reproduce it.
-#
-# TrollStore used to be installed here too. It is not any more: anything placed
-# in /Applications lives on the sealed System volume and cannot be updated
-# without another DFU trip, and the build that went here was the full TrollStore
-# renamed to TrollStoreLite.app, whose helper cannot register apps on iOS 27.
-# It now installs after first boot from a deb. See COMMANDS.md.
+# Sileo comes from payload/ (rootless) or payload-roothide/ (roothide), built by
+# fetch_payloads.sh from the upstream release.
 #
 # Sent as a tar with ownership baked in, because the ramdisk has no chown, and
 # extracted device-side as root so modes survive. giveMeRoot's setuid bit is the
@@ -1943,18 +2173,107 @@ for pair in "Sileo.app:sileo"; do
     wants "$step" || continue
     [ "$CHECK_ONLY" = 0 ] || continue
     say "$bundle"
-    if [ ! -d "payload/$bundle" ]; then
-        skip "payload/$bundle absent; run ./fetch_payloads.sh first"
+    if [ ! -d "$PAYLOAD_DIR/$bundle" ]; then
+        skip "$PAYLOAD_DIR/$bundle absent; run ./fetch_payloads.sh first"
         continue
     fi
     TARB="payload/.work/$bundle.tar.gz"
     mkdir -p payload/.work
-    "$GTAR" czf "$TARB" --owner=0 --group=80 --numeric-owner --no-xattrs \
-        -C payload "$bundle"
-    timeout 900 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" \
-        "cd /mnt1/Applications && tar xzf - --numeric-owner" < "$TARB" \
-        || die "failed to extract $bundle on the device"
-    must_dev "
+    if [ "$JB_MODE" = roothide ]; then
+        rm -f "$TARB"
+        python3 - "$TARB" "$PAYLOAD_DIR" "$bundle" <<'PY' || die "failed to package RootHide $bundle"
+import os, stat, sys, tarfile
+
+out_tar, payload_dir, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
+src_root = os.path.join(payload_dir, bundle)
+
+def add_tree(tf, host_path, arcname):
+    st = os.lstat(host_path)
+    info = tarfile.TarInfo(name=arcname)
+    info.uid = 0
+    info.gid = 80
+    info.uname = "root"
+    info.gname = "admin"
+    info.mtime = int(st.st_mtime)
+    if stat.S_ISLNK(st.st_mode):
+        info.type = tarfile.SYMTYPE
+        info.linkname = os.readlink(host_path)
+        info.mode = 0o777
+        tf.addfile(info)
+    elif stat.S_ISDIR(st.st_mode):
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        tf.addfile(info)
+        for name in sorted(os.listdir(host_path)):
+            if name.startswith("._"):
+                continue
+            if arcname == bundle and name == ".jbroot":
+                continue
+            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
+    elif stat.S_ISREG(st.st_mode):
+        info.type = tarfile.REGTYPE
+        info.size = st.st_size
+        if arcname == f"{bundle}/giveMeRoot":
+            info.mode = 0o4755
+        elif st.st_mode & 0o111:
+            info.mode = 0o755
+        else:
+            info.mode = 0o644
+        with open(host_path, "rb") as f:
+            tf.addfile(info, f)
+
+with tarfile.open(out_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+    add_tree(tf, src_root, bundle)
+    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
+    jb_link.type = tarfile.SYMTYPE
+    jb_link.linkname = "../../.jbroot"
+    jb_link.mode = 0o777
+    jb_link.uid = 0
+    jb_link.gid = 80
+    jb_link.uname = "root"
+    jb_link.gname = "admin"
+    tf.addfile(jb_link)
+PY
+        must_dev "JBROOT='$JBROOT'; "'
+if [ -e /mnt1/Applications/Sileo.app ] || [ -L /mnt1/Applications/Sileo.app ]; then
+    echo "/mnt1/Applications/Sileo.app exists in roothide mode"; exit 1
+fi
+if [ -L "$JBROOT/Applications" ]; then
+    echo "symlink $JBROOT/Applications"; exit 1
+fi
+mkdir -p "$JBROOT/Applications" || exit 1
+rm -rf "$JBROOT/Applications/.sileo-stage" || exit 1
+mkdir -p "$JBROOT/Applications/.sileo-stage" || exit 1
+echo DONE_OK' "could not prepare $JBROOT/Applications for $bundle"
+        timeout 900 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" \
+            "umask 022; cd '$JBROOT/Applications/.sileo-stage' && tar xzf - --numeric-owner" < "$TARB" \
+            || die "failed to extract $bundle into $JBROOT/Applications"
+        must_dev "JBROOT='$JBROOT'; BUNDLE='$bundle'; "'
+S="$JBROOT/Applications/.sileo-stage/$BUNDLE"
+B="$JBROOT/Applications/$BUNDLE"
+[ -d "$S" ] && [ ! -L "$S" ] || { echo "$BUNDLE missing after staged extract"; exit 1; }
+[ -L "$S/.jbroot" ] || { echo "$BUNDLE/.jbroot symlink missing after extract"; exit 1; }
+if [ -f "$S/giveMeRoot" ]; then
+    chmod 4755 "$S/giveMeRoot"
+    [ -u "$S/giveMeRoot" ] || { echo "giveMeRoot LOST its setuid bit"; exit 1; }
+fi
+rm -rf "$JBROOT/Applications/.$BUNDLE.prev"
+if [ -e "$B" ] || [ -L "$B" ]; then
+    mv -f "$B" "$JBROOT/Applications/.$BUNDLE.prev" || exit 1
+fi
+mv -f "$S" "$B" || exit 1
+rm -rf "$JBROOT/Applications/.$BUNDLE.prev" "$JBROOT/Applications/.sileo-stage"
+: > "$JBROOT/.installed_usbl8r"
+chmod 0644 "$JBROOT/.installed_usbl8r"
+echo DONE_OK' "$bundle did not land correctly in $JBROOT/Applications"
+        ok "$bundle deployed into $JBROOT_NAME/Applications/$bundle"
+    else
+        "$GTAR" czf "$TARB" --owner=0 --group=80 --numeric-owner --no-xattrs \
+            -C payload "$bundle"
+        timeout 900 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" \
+            "cd /mnt1/Applications && tar xzf - --numeric-owner" < "$TARB" \
+            || die "failed to extract $bundle on the device"
+        must_dev "
 B=/mnt1/Applications/$bundle
 [ -d \$B ] || { echo '$bundle missing after extract'; exit 1; }
 if [ -f \$B/giveMeRoot ]; then
@@ -1973,7 +2292,8 @@ if [ -d /mnt2/jb ]; then
 fi
 echo DONE_OK
 " "$bundle did not land correctly"
-    ok "$bundle deployed"
+        ok "$bundle deployed"
+    fi
 done
 
 # ------------------------------------------------------------------ resolv
@@ -2158,33 +2478,28 @@ symbolic_mode() {
 # device, which is the normal end state of the documented workflow.
 tweak_entry_fault() {
     tweak_fields "$1"
-    # Which path the content is read from. Normally the entry's own, but not for
-    # a path the package replaced with a symlink: ElleKit's link text is the
-    # absolute /var/jb/usr/lib/ellekit/libinjector.dylib, and in SSHRD /var is
-    # the ramdisk's own read-only tree while the Data volume is /mnt2 (the same
-    # mapping install_bootstrap.sh records). Following it from here lands in the
-    # wrong root and returns nothing, so a correctly finalized loader read as
-    # absent. The link names an image that is itself an entry in this table, so
-    # its target is translated to the mounted path and read there.
     tf_read=$tweak_dst
     tf_islink=0
-    case "$tweak_pkg" in
-        pkglink=*)
-            if sh_dev "[ -L '$tweak_dst' ]" >/dev/null 2>&1; then
-                tf_islink=1
-                tf_read=/mnt2/jb${tweak_pkg#*=./var/jb}
-            fi ;;
-    esac
+    tf_link_probe=$(sh_dev "P='$tweak_dst'; [ -L \"\$P\" ] && echo L || echo N" < /dev/null 2>/dev/null | tr -d '\r') || { echo "unreadable"; return; }
+    if [ "$JB_MODE" = rootless ]; then
+        case "$tweak_pkg" in
+            pkglink=*)
+                if [ "$tf_link_probe" = L ]; then
+                    tf_islink=1
+                    tf_read=/mnt2/jb${tweak_pkg#*=./var/jb}
+                fi ;;
+        esac
+    else
+        if [ "$tf_link_probe" = L ]; then
+            echo "unexpected symlink"
+            return
+        fi
+    fi
     sh_dev "cat '$tf_read'" > payload/.work/verify.tweak 2>/dev/null || true
     [ -s payload/.work/verify.tweak ] || { echo absent; return; }
     tf_got=$(shasum -a 256 payload/.work/verify.tweak | awk '{print $1}')
 
-    # Content alone is not enough: these reads run as root over ssh, so cat of a
-    # mode-000 loader returns the right bytes while dlopen from every ordinary
-    # process fails. Compared symbolically because `ls -ln` is what this ramdisk
-    # can be relied on to produce; see marker_state above for why not stat(1).
-    # GNU ls appends '.' or '+' for an ACL, so a trailing one is dropped.
-    tf_ls=$(sh_dev "ls -ln '$tweak_dst'" | tr -d '\r')
+    tf_ls=$(sh_dev "ls -ldn '$tweak_dst'" | tr -d '\r')
     tf_mode=$(printf '%s\n' "$tf_ls" | awk '{print $1}')
     tf_mode=${tf_mode%[.+]}
     tf_uid=$(printf '%s\n' "$tf_ls" | awk '{print $3}')
@@ -2193,6 +2508,29 @@ tweak_entry_fault() {
     # The form provisioning writes. Its mode is ours to require.
     if [ "$tf_got" = "$(shasum -a 256 "$tweak_src" | awk '{print $1}')" ]; then
         [ "$tf_mode" = "$(symbolic_mode "$tweak_mode")" ] || echo "mode $tf_mode"
+        return
+    fi
+
+    if [ "$JB_MODE" = roothide ]; then
+        case "$tweak_pkg" in
+            pkg=*) ;;
+            *) echo content; return ;;
+        esac
+        [ "${TWEAK_AT_VERIFY:-}" = finalized ] \
+            || { echo "content before finalize"; return; }
+        case "$tf_mode" in
+            -rwxr-xr-x|-rw-r--r--) ;;
+            *) echo "unsafe mode $tf_mode"; return ;;
+        esac
+        if [ "$tweak_pkg" = "pkg=dylib" ]; then
+            codesign -v payload/.work/verify.tweak >/dev/null 2>&1 \
+                || { echo "package dylib invalid signature"; return; }
+            codesign -dv payload/.work/verify.tweak 2>&1 | grep -q 'flags=0x2(adhoc)' \
+                || { echo "package dylib missing ad-hoc signature"; return; }
+            tf_archs=$(lipo -archs payload/.work/verify.tweak 2>/dev/null || true)
+            case " $tf_archs " in *" arm64 "*) ;; *) echo "package dylib missing arm64"; return ;; esac
+            case " $tf_archs " in *" arm64e "*) ;; *) echo "package dylib missing arm64e"; return ;; esac
+        fi
         return
     fi
 
@@ -2206,11 +2544,6 @@ tweak_entry_fault() {
     [ -n "$tf_pkg" ] \
         || { echo "content, and no ellekit.deb here to compare the package form"; return; }
     [ "$tf_got" = "$tf_pkg" ] || { echo content; return; }
-    # The mode is the package's to choose, but not anyone else's to change. An
-    # earlier comment here said it was dpkg's business and checked nothing,
-    # which accepted a mode-000 injector that no ordinary process can load,
-    # exactly as the provisioned form did before it was checked. The expectation
-    # is the one finalize.sh uses, out of ellekit.pin.
     tf_want=$(tweak_pkg_mode "/var/jb${tweak_pkg#*=./var/jb}")
     if [ -n "$tf_want" ] && [ "$tf_islink" = 0 ] && [ "$tf_mode" != "$tf_want" ]; then
         echo "mode $tf_mode, the package ships $tf_want"
@@ -2220,16 +2553,6 @@ tweak_entry_fault() {
         pkglink=*)
             [ "$tf_islink" = 1 ] \
                 || { echo "the package ships a symlink here, found $tf_mode"; return; }
-            # Where the link actually points, not just that it is one. Reading
-            # the declared canonical path rather than following the link fixed
-            # the wrong-root problem but stopped checking the link at all: a
-            # loader repointed at MobileSafety.dylib still produced the expected
-            # injector hash and passed, while the next normal boot followed the
-            # wrong link and loaded no injector.
-            #
-            # Taken from the `ls -ln` already fetched above, which prints
-            # "... name -> target" for a symlink, so this needs no readlink;
-            # that tool is not part of this ramdisk's known set.
             tf_target=${tf_ls#*" -> "}
             [ "$tf_target" != "$tf_ls" ] \
                 || { echo "could not read the link target from: $tf_ls"; return; }
@@ -2240,11 +2563,22 @@ tweak_entry_fault() {
 mkdir -p payload/.work
 
 note "/Applications bundles"  "$(sh_dev 'ls /mnt1/Applications | wc -l' | tr -d ' \r')"
-for b in Sileo.app; do
-    note "$b" "$(sh_dev "[ -d /mnt1/Applications/$b ] && echo present || echo ABSENT" | tr -d '\r')"
-done
-note "giveMeRoot setuid" "$(sh_dev '[ -u /mnt1/Applications/Sileo.app/giveMeRoot ] && echo OK || echo LOST' | tr -d '\r')"
-note "Sileo private marker" "$(sh_dev '[ -f /mnt2/jb/.installed_usbl8r ] && echo present || echo ABSENT' | tr -d '\r')"
+if [ "$JB_MODE" = roothide ]; then
+    note "RootHide jbroot" "$(is_jbroot_name "$JBROOT_NAME" && echo "$JBROOT_NAME" || echo MISMATCH)"
+    note "RootHide .jbroot link" "$(check_jbroot_symlink "$JBROOT/.jbroot" ".")"
+    note "rootless /var/jb absent" "$(sh_dev '[ ! -e /mnt2/jb ] && [ ! -L /mnt2/jb ] && echo OK || echo UNSAFE_VAR_JB_EXISTS' | tr -d '\r')"
+    note "System Sileo absent" "$(sh_dev '[ ! -e /mnt1/Applications/Sileo.app ] && [ ! -L /mnt1/Applications/Sileo.app ] && echo OK || echo UNSAFE_SYSTEM_SILEO_PRESENT' | tr -d '\r')"
+    note "Sileo.app" "$(sh_dev "[ -d '$JBROOT/Applications/Sileo.app' ] && [ ! -L '$JBROOT/Applications/Sileo.app' ] && echo present || echo ABSENT" | tr -d '\r')"
+    note "Sileo .jbroot link" "$(check_jbroot_symlink "$JBROOT/Applications/Sileo.app/.jbroot" "../../.jbroot")"
+    note "giveMeRoot setuid" "$(sh_dev "[ -u '$JBROOT/Applications/Sileo.app/giveMeRoot' ] && echo OK || echo LOST" | tr -d '\r')"
+    note "Sileo private marker" "$(sh_dev "[ -f '$JBROOT/.installed_usbl8r' ] && echo present || echo ABSENT" | tr -d '\r')"
+else
+    for b in Sileo.app; do
+        note "$b" "$(sh_dev "[ -d /mnt1/Applications/$b ] && echo present || echo ABSENT" | tr -d '\r')"
+    done
+    note "giveMeRoot setuid" "$(sh_dev '[ -u /mnt1/Applications/Sileo.app/giveMeRoot ] && echo OK || echo LOST' | tr -d '\r')"
+    note "Sileo private marker" "$(sh_dev '[ -f /mnt2/jb/.installed_usbl8r ] && echo present || echo ABSENT' | tr -d '\r')"
+fi
 sh_dev '/bin/cat /mnt1/Applications/Setup.app/Setup' > payload/.work/verify.Setup 2>/dev/null || true
 sh_dev '/bin/cat /mnt1/Applications/Setup.app/Setup.orig' > payload/.work/verify.Setup.orig 2>/dev/null || true
 if [ -s payload/.work/verify.Setup ] && \
@@ -2385,10 +2719,10 @@ esac
 verify_userland_patch CommCenter \
     /mnt1/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter
 
-verify_system_dylib "l8pair dylib" payload/l8pair.dylib /mnt1/usr/lib/l8pair.dylib
-verify_system_dylib "l8remotepairing dylib" payload/l8remotepairing.dylib /mnt1/usr/lib/l8remotepairing.dylib
-verify_system_dylib "l8coreauth dylib" payload/l8coreauth.dylib /mnt1/usr/lib/l8coreauth.dylib
-verify_system_dylib "l8fdr dylib" payload/l8fdr.dylib /mnt1/usr/lib/l8fdr.dylib
+verify_system_dylib "l8pair dylib" "$PAYLOAD_DIR/l8pair.dylib" /mnt1/usr/lib/l8pair.dylib
+verify_system_dylib "l8remotepairing dylib" "$PAYLOAD_DIR/l8remotepairing.dylib" /mnt1/usr/lib/l8remotepairing.dylib
+verify_system_dylib "l8coreauth dylib" "$PAYLOAD_DIR/l8coreauth.dylib" /mnt1/usr/lib/l8coreauth.dylib
+verify_system_dylib "l8fdr dylib" "$PAYLOAD_DIR/l8fdr.dylib" /mnt1/usr/lib/l8fdr.dylib
 # Reported separately from the dylib: with the dylib present and the marker gone the
 # bypass is deliberately inert, which is a recovery state rather than a broken one.
 note "FDR sik bypass marker" "$(required_marker /mnt1/usr/lib/.liter8-fdr-sik-bypass)"
@@ -2404,7 +2738,7 @@ case "$W_RETIRED" in
         note "l8wifi dylib" "retired (absent by design)"
         ;;
     *)
-        verify_system_dylib "l8wifi dylib" payload/l8wifi.dylib /mnt1/usr/lib/l8wifi.dylib
+        verify_system_dylib "l8wifi dylib" "$PAYLOAD_DIR/l8wifi.dylib" /mnt1/usr/lib/l8wifi.dylib
         note "AirPort credential marker" "$(required_marker /mnt1/usr/lib/.liter8-wifi-credentials)"
         ;;
 esac
@@ -2647,18 +2981,24 @@ fi
 note "l8reboot System" "$l8reboot_state"
 note "l8reboot pin" "$l8reboot_pin_state"
 note "sbextissue System"  "$(sh_dev '[ -x /mnt1/usr/local/bin/sbextissue ] && echo present || echo ABSENT' | tr -d '\r')"
-note "pfruntimeprobe"     "$(sh_dev '[ -x /mnt2/jb/usr/bin/pfruntimeprobe ] && echo present || echo ABSENT' | tr -d '\r')"
-
-if [ -f payload/uicache ]; then
-    expected_uicache=$(shasum -a 256 payload/uicache | awk '{print $1}')
-    sh_dev 'cat /mnt2/jb/usr/bin/uicache' > payload/.work/verify.uicache 2>/dev/null || true
-    [ -s payload/.work/verify.uicache ] && \
-        [ "$(shasum -a 256 payload/.work/verify.uicache | awk '{print $1}')" = "$expected_uicache" ] \
-        && uicache_state=OK || uicache_state=MISMATCH
+if [ "$JB_MODE" = roothide ]; then
+    note "jbboot.sh jbroot" "$(sh_dev "[ -x '$JBROOT/bin/jbboot.sh' ] && [ ! -L '$JBROOT/bin/jbboot.sh' ] && echo present || echo ABSENT" | tr -d '\r')"
+    note "pfruntimeprobe" "$(sh_dev "[ -x '$JBROOT/usr/bin/pfruntimeprobe' ] && echo present || echo ABSENT" | tr -d '\r')"
+    note "Procursus uicache" "$(sh_dev "[ -x '$JBROOT/usr/bin/uicache' ] && [ ! -L '$JBROOT/usr/bin/uicache' ] && [ ! -e '$JBROOT/usr/bin/uicache.stock.bak' ] && echo OK || echo MISMATCH" | tr -d '\r')"
 else
-    uicache_state=MISSING
+    note "pfruntimeprobe"     "$(sh_dev '[ -x /mnt2/jb/usr/bin/pfruntimeprobe ] && echo present || echo ABSENT' | tr -d '\r')"
+
+    if [ -f payload/uicache ]; then
+        expected_uicache=$(shasum -a 256 payload/uicache | awk '{print $1}')
+        sh_dev 'cat /mnt2/jb/usr/bin/uicache' > payload/.work/verify.uicache 2>/dev/null || true
+        [ -s payload/.work/verify.uicache ] && \
+            [ "$(shasum -a 256 payload/.work/verify.uicache | awk '{print $1}')" = "$expected_uicache" ] \
+            && uicache_state=OK || uicache_state=MISMATCH
+    else
+        uicache_state=MISSING
+    fi
+    note "uicache iOS 27" "$uicache_state"
 fi
-note "uicache iOS 27" "$uicache_state"
 
 # One device build output against its staged copy: same hash and executable.
 # lhook, systemhook.dylib and sbextissue are build outputs that do not depend
@@ -2676,16 +3016,16 @@ staged_output_state() {
     fi
 }
 
-if [ -f payload/launchd.orig ] && [ -f payload/launchd.hooked ] && \
-   [ -f payload/lhook.dylib ] && [ -f payload/systemhook.dylib ] && \
-   [ -f payload/sbextissue ]; then
-    verify_stock=$(shasum -a 256 payload/launchd.orig | awk '{print $1}')
-    verify_hooked=$(shasum -a 256 payload/launchd.hooked | awk '{print $1}')
-    verify_lhook=$(shasum -a 256 payload/lhook.dylib | awk '{print $1}')
-    verify_systemhook=$(shasum -a 256 payload/systemhook.dylib | awk '{print $1}')
-    verify_sbextissue=$(shasum -a 256 payload/sbextissue | awk '{print $1}')
+if [ -f "$PAYLOAD_DIR/launchd.orig" ] && [ -f "$PAYLOAD_DIR/launchd.hooked" ] && \
+   [ -f "$PAYLOAD_DIR/lhook.dylib" ] && [ -f "$PAYLOAD_DIR/systemhook.dylib" ] && \
+   [ -f "$PAYLOAD_DIR/sbextissue" ]; then
+    verify_stock=$(shasum -a 256 "$PAYLOAD_DIR/launchd.orig" | awk '{print $1}')
+    verify_hooked=$(shasum -a 256 "$PAYLOAD_DIR/launchd.hooked" | awk '{print $1}')
+    verify_lhook=$(shasum -a 256 "$PAYLOAD_DIR/lhook.dylib" | awk '{print $1}')
+    verify_systemhook=$(shasum -a 256 "$PAYLOAD_DIR/systemhook.dylib" | awk '{print $1}')
+    verify_sbextissue=$(shasum -a 256 "$PAYLOAD_DIR/sbextissue" | awk '{print $1}')
     if [ "$verify_stock" != "$LAUNCHD_SHA" ] || \
-       ! python3 launchdhook/verify_diff.py payload/launchd.orig payload/launchd.hooked >/dev/null; then
+       ! python3 launchdhook/verify_diff.py "$PAYLOAD_DIR/launchd.orig" "$PAYLOAD_DIR/launchd.hooked" >/dev/null; then
         # The five verdicts below compare the device against the staged
         # payload copies, so a stale reference reports the healthy device as
         # MISMATCH without a word of why. A --check run re-stages the workflow
@@ -2768,41 +3108,32 @@ note "launchd stock backup" "$injection_backup"
 note "lhook.dylib" "$injection_hook"
 note "icon systemhook" "$injection_systemhook"
 note "icon token issuer" "$injection_sbextissue"
-note "lhook deny policy" "$(sh_dev '[ -s /mnt2/jb/etc/lhook.deny ] && ! grep -qx xpcproxy /mnt2/jb/etc/lhook.deny && echo OK || echo MISSING' | tr -d '\r')"
+if [ "$JB_MODE" = roothide ]; then
+    V_JBROOT=$JBROOT
+else
+    V_JBROOT=/mnt2/jb
+fi
+note "lhook deny policy" "$(sh_dev "[ -s '$V_JBROOT/etc/lhook.deny' ] && ! grep -qx xpcproxy '$V_JBROOT/etc/lhook.deny' && echo OK || echo MISSING" | tr -d '\r')"
 
-if [ -f payload/lhookctl ]; then
-    verify_lhookctl=$(shasum -a 256 payload/lhookctl | awk '{print $1}')
-    sh_dev 'cat /mnt2/jb/usr/bin/lhookctl' > payload/.work/verify.lhookctl 2>/dev/null || true
+if [ -f "$PAYLOAD_DIR/lhookctl" ]; then
+    verify_lhookctl=$(shasum -a 256 "$PAYLOAD_DIR/lhookctl" | awk '{print $1}')
+    sh_dev "cat '$V_JBROOT/usr/bin/lhookctl'" > payload/.work/verify.lhookctl 2>/dev/null || true
     [ -s payload/.work/verify.lhookctl ] && \
         [ "$(shasum -a 256 payload/.work/verify.lhookctl | awk '{print $1}')" = "$verify_lhookctl" ] && \
-        sh_dev '[ -x /mnt2/jb/usr/bin/lhookctl ]' \
+        sh_dev "[ -x '$V_JBROOT/usr/bin/lhookctl' ]" \
         && lhookctl_state=OK || lhookctl_state=MISMATCH
 else
     lhookctl_state=MISSING
 fi
-# Without the controller the session-bound hook cannot be enabled through the
-# documented interface, so --check reporting the injection setup complete while
-# it is absent is a false pass. The write path hashed it; this is the path that
-# runs on its own.
 note "lhookctl" "$lhookctl_state"
 
-# A marker observed from the ramdisk is stale by construction: it holds the UUID
-# of a boot session that has already ended, and kern.bootsessionuuid is new on
-# every boot, so the guard in lhook_session.h cannot match it. Reporting its
-# presence as ENABLED made `fw provision --check` call a safe device unsafe,
-# because --check runs only mounts and verify and so never reaches the step that
-# moves the marker aside. Report the file, not a verdict the guard contradicts.
-note "lhook first boot" "$(sh_dev '[ -e /mnt2/jb/.lhook_enabled ] && echo "stale marker, guard disables it" || echo disabled' | tr -d '\r')"
+note "lhook first boot" "$(sh_dev "[ -e '$V_JBROOT/.lhook_enabled' ] && echo 'stale marker, guard disables it' || echo disabled" | tr -d '\r')"
 
-# The tweak set. Every file compared byte-for-byte against what the host built,
-# including the second copy of the loader at the path lhook dlopens: that one is
-# the whole point, and a missing TweakLoader.dylib is exactly the state where
-# injection silently does nothing.
+if [ "$JB_MODE" = roothide ]; then
+    TWEAK_AT_VERIFY=$(tweak_stage)
+fi
+
 if [ "$TWEAK_PAYLOAD" = none ]; then
-    # Not a failure. fetch_payloads.sh skips the whole set when ellekit.space is
-    # unreachable and the provisioning step skips with it, so an operator who
-    # ran without network has no tweak stack by design. Nothing on the device
-    # needs one to boot, and calling this MISSING failed a run that is fine.
     tweak_state="not built"
 elif [ "$TWEAK_PAYLOAD" = partial ]; then
     tweak_state="MISSING part of the host tweak payload"
@@ -2812,32 +3143,43 @@ else
         tweak_fields "$entry"
         v_fault=$(tweak_entry_fault "$entry")
         [ -z "$v_fault" ] || {
-            tweak_state="MISMATCH /var/jb${tweak_dst#/mnt2/jb} ($v_fault)"
+            if [ "$JB_MODE" = roothide ]; then
+                _v_disp="$JBROOT_NAME${tweak_dst#"$JBROOT"}"
+            else
+                _v_disp="/var/jb${tweak_dst#/mnt2/jb}"
+            fi
+            tweak_state="MISMATCH $_v_disp ($v_fault)"
             break
         }
     done
 fi
 note "tweak loader set" "$tweak_state"
 
-# The directories, not just their contents: a verified tweak in a directory
-# another account can write is one rename away from being replaced.
+if [ "$JB_MODE" = roothide ]; then
+    note "TweakLoader.dylib link" "$(check_jbroot_symlink "$JBROOT/usr/lib/TweakLoader.dylib" "ellekit/libinjector.dylib")"
+    note "TweakInject.dylib link" "$(check_jbroot_symlink "$JBROOT/usr/lib/TweakInject.dylib" "ellekit/libinjector.dylib")"
+    note "libsubstrate.dylib link" "$(check_jbroot_symlink "$JBROOT/usr/lib/libsubstrate.dylib" "libellekit.dylib")"
+    note "libhooker.dylib link" "$(check_jbroot_symlink "$JBROOT/usr/lib/libhooker.dylib" "libellekit.dylib")"
+    note "libblackjack.dylib link" "$(check_jbroot_symlink "$JBROOT/usr/lib/libblackjack.dylib" "libellekit.dylib")"
+    note "CydiaSubstrate link" "$(check_jbroot_symlink "$JBROOT/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate" "../../../usr/lib/libellekit.dylib")"
+    note "usr/lib .jbroot" "$(check_jbroot_symlink "$JBROOT/usr/lib/.jbroot" "../../.jbroot")"
+    note "ellekit .jbroot" "$(check_jbroot_symlink "$JBROOT/usr/lib/ellekit/.jbroot" "../../../.jbroot")"
+    note "TweakInject .jbroot" "$(check_jbroot_symlink "$JBROOT/usr/lib/TweakInject/.jbroot" "../../../.jbroot")"
+    note "bin .jbroot" "$(check_jbroot_symlink "$JBROOT/bin/.jbroot" "../.jbroot")"
+    note "usr/bin .jbroot" "$(check_jbroot_symlink "$JBROOT/usr/bin/.jbroot" "../../.jbroot")"
+fi
+
 tweak_dirs=$(tweak_dir_faults)
 if [ -n "$tweak_dirs" ]; then
     note "tweak destinations" "UNSAFE $(printf '%s' "$tweak_dirs" | tr '\n' ',')"
 else
     note "tweak destinations" "no symlink, nothing writable by another account"
 fi
-# ENABLED is a failure for these two but not for .lhook_enabled above, and the
-# difference is real rather than an oversight. The injection marker is session
-# bound: it carries a boot-session UUID the guard compares, so a leftover one is
-# inert. These two have no session to compare, so a well-formed leftover is live
-# on the next boot. Nothing neutralises them, which is why a provision sets them
-# aside and why finding one here is a genuine anomaly.
-note "l8localauth first boot" "$(tweak_marker /mnt2/jb/.liter8-localauth)"
-note "l8persona first boot" "$(tweak_marker /mnt2/jb/.liter8-persona)"
-note "l8icloud/l8cdp first boot" "$(tweak_marker /mnt2/jb/.liter8-icloud)"
-note "l8ctkd first boot" "$(tweak_marker /mnt2/jb/.liter8-sep-ctkd)"
-note "l8act first boot" "$(tweak_marker /mnt2/jb/.liter8-real-activate)"
+note "l8localauth first boot" "$(tweak_marker "$V_JBROOT/.liter8-localauth")"
+note "l8persona first boot" "$(tweak_marker "$V_JBROOT/.liter8-persona")"
+note "l8icloud/l8cdp first boot" "$(tweak_marker "$V_JBROOT/.liter8-icloud")"
+note "l8ctkd first boot" "$(tweak_marker "$V_JBROOT/.liter8-sep-ctkd")"
+note "l8act first boot" "$(tweak_marker "$V_JBROOT/.liter8-real-activate")"
 
 # The cache is the one file that can be the right SIZE and still be wrong, and
 # it is what provides SSH on a normal boot. Pull it back and check its contents.
@@ -2895,7 +3237,17 @@ if [ "$FAIL" != 0 ]; then
 fi
 
 say "done, safe to reboot"
-if [ "$WITH_SEP" = 1 ]; then
+if [ "$JB_MODE" = roothide ]; then
+    if [ "$WITH_SEP" = 1 ]; then
+        echo "    next: pwn DFU, then  liter8 fw get-boot --with-sep && liter8 fw boot"
+        echo "    first normal boot:  liter8 fw finalize --jb-mode roothide --with-sep --check"
+        echo "                        liter8 fw finalize --jb-mode roothide --with-sep"
+    else
+        echo "    next: pwn DFU, then  liter8 fw get-boot && liter8 fw boot"
+        echo "    first normal boot:  liter8 fw finalize --jb-mode roothide --check"
+        echo "                        liter8 fw finalize --jb-mode roothide"
+    fi
+elif [ "$WITH_SEP" = 1 ]; then
     echo "    next: pwn DFU, then  liter8 fw get-boot --with-sep && liter8 fw boot"
     echo "    first normal boot:  liter8 fw finalize --with-sep --check"
     echo "                        liter8 fw finalize --with-sep"
