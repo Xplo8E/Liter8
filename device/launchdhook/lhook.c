@@ -1,22 +1,26 @@
 /* Liter8's launchd bootstrap and process-local tweak loader.
  * Only this System-volume image is inserted by dyld. Its constructor consumes
- * /private/var/jb sandbox extensions (read, and map-executable) before
+ * <jbroot> sandbox extensions (read, and map-executable) before
  * dlopening ElleKit.
  * PID 1 and xpcproxy propagate launch state but never load tweaks.
  */
 #include <dlfcn.h>
 #include <errno.h>
-#include <stdint.h>
-#include <os/log.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "../common/l8_jbroot.h"
 #include "lhook_session.h"
+#include "lhook_blacklist.h"
 
 #define DYLD_INTERPOSE(_replacement, _replacee)                                        \
     __attribute__((used)) static struct {                                              \
@@ -29,19 +33,14 @@
 
 /* On the System volume, so it resolves before the Data volume is mounted.
  *
- * Overridable at build time only so the interpose logic can be exercised from /var/jb on
- * a running device. Testing this code by deploying it to PID 1 first would mean a DFU
- * trip per iteration, and the whole point of the guards is that they are verified before
- * they ever run in launchd. The production build takes the default. */
+ * Overridable at build time only so the interpose logic can be exercised from a
+ * writable test directory. Testing this code by deploying it to PID 1 first would
+ * mean a DFU trip per iteration, and the whole point of the guards is that they are
+ * verified before they ever run in launchd. The production build takes the default. */
 #ifndef LHOOK_SELF_PATH
 #define LHOOK_SELF_PATH "/usr/lib/lhook"
 #endif
-static const char *kSelf       = LHOOK_SELF_PATH;
-
-#ifndef LHOOK_PAYLOAD_C
-#define LHOOK_PAYLOAD_C "/var/jb/usr/lib/TweakLoader.dylib"
-#endif
-static const char *kLoader = LHOOK_PAYLOAD_C;
+static const char *kSelf = LHOOK_SELF_PATH;
 
 /* The rootless-icon payload (systemhook_icon.c), on the System volume for the
  * same reason as kSelf. It is inserted directly rather than loaded through
@@ -54,12 +53,12 @@ static const char *kLoader = LHOOK_PAYLOAD_C;
 #define LHOOK_PAYLOAD_A "/usr/lib/systemhook.dylib"
 #endif
 static const char *kIcons = LHOOK_PAYLOAD_A;
+
 /* Sandbox grants the parent mints for an injected child, one environment
- * variable each. Read lets a sandboxed process open /private/var/jb; the
+ * variable each. Read lets a sandboxed process open <jbroot>; the
  * container profile checks mapping a dylib executable separately
  * (file-map-executable), so dlopen of TweakLoader and the tweaks also needs
- * the executable class, as other rootless loaders issue for their root. */
-static const char *kGrantRoot = "/private/var/jb";
+ * the executable class, as other loaders issue for their root. */
 static const struct grant { const char *key; const char *cls; } kGrants[] = {
     { "LITER8_SANDBOX_READ_TOKEN=", "com.apple.app-sandbox.read" },
     { "LITER8_SANDBOX_EXEC_TOKEN=", "com.apple.sandbox.executable" },
@@ -68,20 +67,11 @@ static const struct grant { const char *key; const char *cls; } kGrants[] = {
 typedef char *(*issue_file_fn)(const char *, const char *, uint32_t);
 typedef int64_t (*consume_fn)(const char *);
 
-static const char *kDebugFile  = "/var/jb/.lhook_debug";
-static const char *kLogFile    = "/var/jb/tmp/lhook.log";
-
-/* The tunable denylist, on the Data volume so it can be edited over SSH. This exists
- * because the first version compiled the list into this dylib, which lives on the sealed
- * System volume, making a one-word policy change cost a DFU trip. */
-static const char *kDenyFile   = "/var/jb/etc/lhook.deny";
-
 static const char *kMarkerPaths[] = {
-    "/var/jb/tmp/lhook.log",
     "/var/tmp/lhook.log",
     "/tmp/lhook.log",
 };
-static const int kMarkerPathCount = 3;
+static const int kMarkerPathCount = 2;
 
 /* The Data volume appears well within a minute of PID 1 starting, and a thread that
  * lives forever inside launchd is not something to leave behind. */
@@ -93,7 +83,7 @@ static const unsigned kRetryMicroseconds = 500000;
  * to fix it. dropbear and sshd are here for that second reason: they are the only way in.
  *
  * Nothing tunable belongs in this list. If an entry here turns out to be wrong it costs a
- * DFU trip to change, which is exactly the problem kDenyFile exists to solve. */
+ * DFU trip to change, which is exactly the problem lhook.deny exists to solve. */
 static const char *kHardDeny[] = {
     "launchd", "amfid", "trustd", "securityd", "configd",
     "notifyd", "logd", "opendirectoryd", "keybagd", "watchdogd",
@@ -111,9 +101,104 @@ static const char *kDefaultDeny[] = {
     NULL
 };
 
+static pthread_mutex_t g_jbroot_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_jbroot_cached = 0;
+static int g_jbroot_is_roothide = 0;
+static char g_cached_jbroot[L8_JBROOT_SCRATCH_MAX];
+static char *g_saved_tokens[GRANT_COUNT] = {0};
+
 static int file_exists(const char *path) {
     struct stat st;
     return stat(path, &st) == 0;
+}
+
+/* Discover or return cached validated jailbreak root.
+ * In child processes, checks transient __LHOOK_ROOT before scanning disk.
+ * In PID 1, retries while Data volume is unmounted (ENOENT) and fails closed on
+ * mixed-mode or duplicate-root conflicts (EEXIST).
+ */
+static int lhook_get_jbroot(char *out, size_t out_size, int *out_is_roothide) {
+    if (!out || out_size == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_jbroot_mutex);
+    if (g_jbroot_cached) {
+        int rc = l8_jbroot_copy_out(out, out_size, g_cached_jbroot, strlen(g_cached_jbroot));
+        if (rc == 0 && out_is_roothide) {
+            *out_is_roothide = g_jbroot_is_roothide;
+        }
+        pthread_mutex_unlock(&g_jbroot_mutex);
+        return rc;
+    }
+
+    if (getpid() != 1) {
+        const char *env_root = getenv(L8_JBROOT_ENV_ROOT);
+        int is_rh = 0;
+        if (env_root && env_root[0] != '\0' && l8_jbroot_is_valid_path(env_root, &is_rh)) {
+            if (l8_jbroot_copy_out(g_cached_jbroot, sizeof(g_cached_jbroot),
+                                   env_root, strlen(env_root)) == 0) {
+                g_jbroot_is_roothide = is_rh;
+                g_jbroot_cached = 1;
+                int rc = l8_jbroot_copy_out(out, out_size, g_cached_jbroot,
+                                            strlen(g_cached_jbroot));
+                if (rc == 0 && out_is_roothide) {
+                    *out_is_roothide = g_jbroot_is_roothide;
+                }
+                pthread_mutex_unlock(&g_jbroot_mutex);
+                return rc;
+            }
+        }
+    }
+
+    char discovered[L8_JBROOT_SCRATCH_MAX];
+    int is_rh = 0;
+    if (l8_jbroot_discover(discovered, sizeof(discovered), &is_rh) != 0) {
+        int saved = errno;
+        pthread_mutex_unlock(&g_jbroot_mutex);
+        errno = saved;
+        return -1;
+    }
+
+    if (l8_jbroot_copy_out(g_cached_jbroot, sizeof(g_cached_jbroot),
+                           discovered, strlen(discovered)) != 0) {
+        int saved = errno;
+        pthread_mutex_unlock(&g_jbroot_mutex);
+        errno = saved;
+        return -1;
+    }
+    g_jbroot_is_roothide = is_rh;
+    g_jbroot_cached = 1;
+
+    int rc = l8_jbroot_copy_out(out, out_size, g_cached_jbroot, strlen(g_cached_jbroot));
+    if (rc == 0 && out_is_roothide) {
+        *out_is_roothide = g_jbroot_is_roothide;
+    }
+    pthread_mutex_unlock(&g_jbroot_mutex);
+    return rc;
+}
+
+/* Exported so co-inserted System dylibs (systemhook.dylib) can recover the
+ * validated jailbreak root in-process after lhook_init() scrubs __LHOOK_ROOT. */
+const char *liter8_jbroot_path(void) {
+    pthread_mutex_lock(&g_jbroot_mutex);
+    const char *res = g_jbroot_cached ? g_cached_jbroot : NULL;
+    pthread_mutex_unlock(&g_jbroot_mutex);
+    return res;
+}
+
+static int loader_path_for_root(const char *jbroot, char *out, size_t out_size) {
+#ifdef LHOOK_PAYLOAD_C
+    (void)jbroot;
+    return l8_jbroot_copy_out(out, out_size, LHOOK_PAYLOAD_C, strlen(LHOOK_PAYLOAD_C));
+#else
+    if (!jbroot || jbroot[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    return l8_jbroot_join(out, out_size, jbroot, "/usr/lib/TweakLoader.dylib");
+#endif
 }
 
 /* Guard #3. With no payload present there is nothing to inject, and injecting kSelf alone
@@ -122,10 +207,13 @@ static int file_exists(const char *path) {
  * Both payloads count, not just the loader. The icon payload is inserted directly and
  * works on its own, so a device with it installed and no ElleKit still has a reason to
  * inject: measured on n104, where provisioning installs systemhook.dylib but nothing
- * installs /var/jb/usr/lib/TweakLoader.dylib, so gating on the loader alone left
+ * installs <jbroot>/usr/lib/TweakLoader.dylib, so gating on the loader alone left
  * iconservicesagent unpatched and every rootless icon blank. */
-static int any_payload_exists(void) {
-    return file_exists(kLoader) || file_exists(kIcons);
+static int any_payload_exists(const char *jbroot) {
+    char loader[L8_JBROOT_SCRATCH_MAX];
+    int has_loader = (jbroot && loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
+                      file_exists(loader));
+    return has_loader || file_exists(kIcons);
 }
 
 static int name_in(const char **list, const char *name) {
@@ -139,7 +227,7 @@ static int name_in(const char **list, const char *name) {
  * The file is re-read per spawn rather than cached. That is deliberate: a cache needs
  * invalidation and a lock, launchd is multithreaded, and a locking bug in the spawn path
  * of PID 1 is far more expensive than a few microseconds of file read. It is also only
- * ever reached once injection is enabled, which cannot happen before /var/jb is mounted,
+ * ever reached once injection is enabled, which cannot happen before Data is mounted,
  * so it never runs during early boot.
  *
  * Format: one process name per line. Blank lines and lines starting with # are ignored,
@@ -147,8 +235,8 @@ static int name_in(const char **list, const char *name) {
  *
  * Returns 1 deny, 0 allow, -1 if the file is absent and the caller should use the default.
  */
-static int denied_by_file(const char *name) {
-    FILE *file = fopen(kDenyFile, "r");
+static int denied_by_file_at(const char *name, const char *deny_path) {
+    FILE *file = fopen(deny_path, "r");
     if (!file) return -1;
 
     char line[256];
@@ -181,24 +269,40 @@ static int denied_by_file(const char *name) {
     return result;
 }
 
-static int denied(const char *path) {
+static int denied_at(const char *path, const char *jbroot) {
     if (!path) return 1;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
 
-    /* Checked first and unconditionally, so no edit to the file can reach these. */
+    /* Checked first and unconditionally, so no edit to any file can reach these. */
     if (name_in(kHardDeny, base)) return 1;
 
-    int from_file = denied_by_file(base);
-    if (from_file >= 0) return from_file;
-    return name_in(kDefaultDeny, base);
+    char deny_path[L8_JBROOT_SCRATCH_MAX];
+    int from_file = -1;
+    if (jbroot && l8_jbroot_join(deny_path, sizeof(deny_path), jbroot, "etc/lhook.deny") == 0) {
+        from_file = denied_by_file_at(base, deny_path);
+    }
+    int base_denied = (from_file >= 0) ? from_file : name_in(kDefaultDeny, base);
+    if (base_denied) return 1;
+
+    if (jbroot && lhook_is_blacklisted(path, jbroot)) return 1;
+    return 0;
 }
 
-/* Off unless kDebugFile exists. Checked per call rather than cached so it can be turned
- * on over SSH without a reboot, which matters because a reboot here is a DFU trip. */
-static void trace(const char *fmt, const char *arg) {
-    if (!file_exists(kDebugFile)) return;
-    FILE *log = fopen(kLogFile, "a");
+/* Off unless <jbroot>/.lhook_debug exists. Checked per call rather than cached so it can
+ * be turned on over SSH without a reboot, which matters because a reboot here is a DFU trip. */
+static void trace(const char *jbroot, const char *fmt, const char *arg) {
+    if (!jbroot || jbroot[0] == '\0') return;
+    char debug_path[L8_JBROOT_SCRATCH_MAX];
+    char log_path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(debug_path, sizeof(debug_path), jbroot, ".lhook_debug") != 0 ||
+        !file_exists(debug_path)) {
+        return;
+    }
+    if (l8_jbroot_join(log_path, sizeof(log_path), jbroot, "tmp/lhook.log") != 0) {
+        return;
+    }
+    FILE *log = fopen(log_path, "a");
     if (!log) return;
     fprintf(log, fmt, arg);
     fclose(log);
@@ -242,13 +346,13 @@ static int write_to(const char *path, const char *message, int length) {
     return 1;
 }
 
-/* TMPDIR is the only path an app-sandboxed process can write. Every fixed path in
- * kMarkerPaths is outside the container and is refused regardless of file mode, which is
+/* TMPDIR is the only path an app-sandboxed process can write. Every shared path
+ * is outside the container and is refused regardless of file mode, which is
  * why injection into Safari and Geekbench looked like a total failure: the variable was
  * delivered correctly and there was simply nowhere to say so.
  *
- * Tried FIRST, and the shared path is still attempted afterwards, so a daemon keeps
- * logging where the daemon log has always been while an app finally gets a voice. */
+ * Tried FIRST, and <jbroot>/tmp/lhook.log is attempted afterwards, so a daemon keeps
+ * logging where the daemon log lives while an app finally gets a voice. */
 static int try_write_marker(const char *message, int length) {
     int wrote = 0;
 
@@ -260,6 +364,15 @@ static int try_write_marker(const char *message, int length) {
             memcpy(local, tmpdir, n);
             memcpy(local + n, "/lhook.log", sizeof("/lhook.log"));
             wrote |= write_to(local, message, length);
+        }
+    }
+
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0) {
+        char jb_log[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_join(jb_log, sizeof(jb_log), jbroot, "tmp/lhook.log") == 0 &&
+            write_to(jb_log, message, length)) {
+            return 1;
         }
     }
 
@@ -288,12 +401,18 @@ static void *marker_thread(void *unused) {
 /* Insert only System-volume images. Data-volume libraries must wait until the
  * new process has consumed its sandbox extension, which is why TweakLoader is
  * dlopened by our constructor instead of being inserted here. */
-static const char kInsertKey[] = "DYLD_INSERT_LIBRARIES=";
-#define INSERT_KEY_LEN (sizeof(kInsertKey) - 1)
+static const char kInsertKey[]   = "DYLD_INSERT_LIBRARIES=";
+static const char kRootKey[]     = L8_JBROOT_ENV_ROOT "=";
+static const char kSafeModeKey[] = "_SafeMode=";
+static const char kMSSafeKey[]   = "_MSSafeMode=";
+#define INSERT_KEY_LEN   (sizeof(kInsertKey) - 1)
+#define ROOT_KEY_LEN     (sizeof(kRootKey) - 1)
+#define SAFEMODE_KEY_LEN (sizeof(kSafeModeKey) - 1)
+#define MSSAFE_KEY_LEN   (sizeof(kMSSafeKey) - 1)
 
-/* Ownership is explicit: only the array, insert value and token values are
- * ours. Other environment entries remain borrowed from the caller. */
-struct child_env { char **values; char *insert; char *tokens[GRANT_COUNT]; };
+/* Ownership is explicit: only the array, insert value, root value and token values
+ * are ours. Other environment entries remain borrowed from the caller. */
+struct child_env { char **values; char *insert; char *root; char *tokens[GRANT_COUNT]; };
 
 /* Index of the grant whose key prefixes this entry, or -1. */
 static int grant_key(const char *entry) {
@@ -302,17 +421,46 @@ static int grant_key(const char *entry) {
     return -1;
 }
 
-static int own_library(const char *path) {
-    return !strcmp(path, kSelf) || !strcmp(path, kLoader) ||
-        !strcmp(path, kIcons) || !strcmp(path, "/usr/lib/lhook");
+static int own_library(const char *path, const char *jbroot) {
+    if (!strcmp(path, kSelf) || !strcmp(path, kIcons) ||
+        !strcmp(path, "/usr/lib/lhook") || !strcmp(path, "/usr/lib/systemhook.dylib")) {
+        return 1;
+    }
+#ifdef LHOOK_PAYLOAD_C
+    if (!strcmp(path, LHOOK_PAYLOAD_C)) return 1;
+#endif
+    if (jbroot && jbroot[0] != '\0') {
+        char loader[L8_JBROOT_SCRATCH_MAX];
+        if (loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
+            !strcmp(path, loader)) {
+            return 1;
+        }
+    }
+    static const char k_loader_suffix[] = "/usr/lib/TweakLoader.dylib";
+    size_t plen = strlen(path);
+    size_t slen = sizeof(k_loader_suffix) - 1;
+    if (plen > slen && strcmp(path + plen - slen, k_loader_suffix) == 0) {
+        size_t prefix_len = plen - slen;
+        if (prefix_len < L8_JBROOT_SCRATCH_MAX) {
+            char prefix[L8_JBROOT_SCRATCH_MAX];
+            memcpy(prefix, path, prefix_len);
+            prefix[prefix_len] = '\0';
+            if (l8_jbroot_is_valid_path(prefix, NULL)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
-/* True if the caller's environment already carries one of our keys, so a
- * not-injecting spawn still has something to strip. Used only to decide
- * whether the allocating rebuild path is needed at all. */
+/* True if the caller's environment already carries one of our keys or safe-mode
+ * indicators, so a not-injecting spawn still runs the stripping rebuild path. */
 static int env_has_our_keys(char *const envp[]) {
     for (int i = 0; envp && envp[i]; i++) {
         if (!strncmp(envp[i], kInsertKey, INSERT_KEY_LEN)) return 1;
+        if (!strncmp(envp[i], kRootKey, ROOT_KEY_LEN)) return 1;
+        if (!strncmp(envp[i], kSafeModeKey, SAFEMODE_KEY_LEN)) return 1;
+        if (!strncmp(envp[i], kMSSafeKey, MSSAFE_KEY_LEN)) return 1;
         if (grant_key(envp[i]) >= 0) return 1;
     }
     return 0;
@@ -320,11 +468,17 @@ static int env_has_our_keys(char *const envp[]) {
 
 static void free_child_env(struct child_env *env) {
     free(env->insert);
+    free(env->root);
     for (size_t g = 0; g < GRANT_COUNT; g++) free(env->tokens[g]);
     free(env->values);
 }
 
-static int make_child_env(char *const input[], int inject, struct child_env *out) {
+static int make_child_env(char *const input[], int inject, const char *jbroot,
+                          struct child_env *out) {
+    if (inject && (!jbroot || jbroot[0] == '\0')) {
+        return EINVAL;
+    }
+
     size_t count = 0;
     const char *existing = NULL, *inherited[GRANT_COUNT] = {0};
     while (input && input[count]) {
@@ -334,11 +488,12 @@ static int make_child_env(char *const input[], int inject, struct child_env *out
         int g = grant_key(v);
         if (g >= 0 && !inherited[g]) inherited[g] = v + strlen(kGrants[g].key);
     }
+
     size_t capacity = strlen(kSelf) + strlen(kIcons)
-        + (existing ? strlen(existing) : 0) + 3;
+        + (existing ? strlen(existing) : 0) + 4;
     char *libraries = calloc(1, capacity);
     char *copy = existing ? strdup(existing) : NULL;
-    out->values = calloc(count + 2 + GRANT_COUNT, sizeof(char *));
+    out->values = calloc(count + 3 + GRANT_COUNT, sizeof(char *));
     if (!libraries || (existing && !copy) || !out->values) {
         free(libraries); free(copy); return ENOMEM;
     }
@@ -353,7 +508,7 @@ static int make_child_env(char *const input[], int inject, struct child_env *out
     char *cursor = NULL;
     for (char *part = copy ? strtok_r(copy, ":", &cursor) : NULL;
          part; part = strtok_r(NULL, ":", &cursor)) {
-        if (own_library(part)) continue;
+        if (own_library(part, jbroot)) continue;
         if (*libraries) strcat(libraries, ":");
         strcat(libraries, part);
     }
@@ -362,16 +517,33 @@ static int make_child_env(char *const input[], int inject, struct child_env *out
         out->insert = NULL; free(libraries); return ENOMEM;
     }
     free(libraries);
+
+    if (inject) {
+        if (asprintf(&out->root, "%s%s", kRootKey, jbroot) < 0) {
+            out->root = NULL; return ENOMEM;
+        }
+    }
+
     /* Only where there is a loader to dlopen. The icon payload needs none of
      * this, and the strip below drops any inherited tokens rather than passing
      * on a grant this spawn would not have minted. */
-    if (inject && file_exists(kLoader)) {
+    char loader[L8_JBROOT_SCRATCH_MAX];
+    if (inject && loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
+        file_exists(loader)) {
         /* A sandboxed descendant may be unable to issue a new extension. The
-         * inherited bearer remains valid for this boot and this directory. */
+         * inherited bearer (or the token captured before constructor scrub)
+         * remains valid for this boot and this directory. */
         issue_file_fn issue = (issue_file_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
+        pthread_mutex_lock(&g_jbroot_mutex);
+        const char *saved_tokens[GRANT_COUNT];
         for (size_t g = 0; g < GRANT_COUNT; g++) {
-            char *fresh = issue ? issue(kGrants[g].cls, kGrantRoot, 0) : NULL;
-            const char *token = fresh ? fresh : inherited[g];
+            saved_tokens[g] = g_saved_tokens[g];
+        }
+        pthread_mutex_unlock(&g_jbroot_mutex);
+
+        for (size_t g = 0; g < GRANT_COUNT; g++) {
+            char *fresh = issue ? issue(kGrants[g].cls, jbroot, 0) : NULL;
+            const char *token = fresh ? fresh : (inherited[g] ? inherited[g] : saved_tokens[g]);
             if (token && *token &&
                 asprintf(&out->tokens[g], "%s%s", kGrants[g].key, token) < 0) {
                 out->tokens[g] = NULL; free(fresh); return ENOMEM;
@@ -379,13 +551,22 @@ static int make_child_env(char *const input[], int inject, struct child_env *out
             free(fresh);
         }
     }
+
     size_t used = 0;
     for (size_t i = 0; i < count; i++) {
-        if (!strncmp(input[i], kInsertKey, INSERT_KEY_LEN) || grant_key(input[i]) >= 0)
+        if (!strncmp(input[i], kInsertKey, INSERT_KEY_LEN) ||
+            !strncmp(input[i], kRootKey, ROOT_KEY_LEN) ||
+            grant_key(input[i]) >= 0) {
             continue;
+        }
+        if (!inject && (!strncmp(input[i], kSafeModeKey, SAFEMODE_KEY_LEN) ||
+                        !strncmp(input[i], kMSSafeKey, MSSAFE_KEY_LEN))) {
+            continue;
+        }
         out->values[used++] = input[i];
     }
     if (out->insert) out->values[used++] = out->insert;
+    if (out->root) out->values[used++] = out->root;
     for (size_t g = 0; g < GRANT_COUNT; g++)
         if (out->tokens[g]) out->values[used++] = out->tokens[g];
     return 0;
@@ -398,9 +579,18 @@ static int spawn_common(int (*real)(pid_t *, const char *,
                         const posix_spawn_file_actions_t *actions,
                         const posix_spawnattr_t *attr,
                         char *const argv[], char *const envp[]) {
-    int inject = lhook_session_enabled() && !denied(path) && any_payload_exists();
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int have_root = (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0);
+    char enable_path[L8_JBROOT_SCRATCH_MAX];
+    int session_on = have_root &&
+                     l8_jbroot_join(enable_path, sizeof(enable_path),
+                                    jbroot, ".lhook_enabled") == 0 &&
+                     lhook_session_enabled_at(enable_path);
+    int inject = session_on &&
+                 !denied_at(path, jbroot) &&
+                 any_payload_exists(jbroot);
 
-    /* Early-boot fast path. During launchd's own startup /var/jb is not mounted,
+    /* Early-boot fast path. During launchd's own startup Data is not mounted,
      * so inject is false and there is nothing of ours to strip. Do not allocate
      * and do not rebuild the environment: just spawn. This path runs on every
      * spawn out of PID 1 before the system is up, where any failure is an
@@ -409,14 +599,14 @@ static int spawn_common(int (*real)(pid_t *, const char *,
         return real(pid, path, actions, attr, argv, envp);
 
     struct child_env child = {0};
-    if (make_child_env(envp, inject, &child) != 0) {
+    if (make_child_env(envp, inject, have_root ? jbroot : NULL, &child) != 0) {
         /* Allocation failed. Spawn with the caller's unmodified environment
          * rather than failing the spawn: a failed spawn in PID 1 is far worse
          * than a missed injection. */
         free_child_env(&child);
         return real(pid, path, actions, attr, argv, envp);
     }
-    if (inject) trace("[lhook] injecting %s\n", path ? path : "(null)");
+    if (inject) trace(jbroot, "[lhook] injecting %s\n", path ? path : "(null)");
     int rc = real(pid, path, actions, attr, argv, child.values);
     free_child_env(&child);
     return rc;
@@ -439,8 +629,69 @@ static int my_posix_spawnp(pid_t *pid, const char *path,
 DYLD_INTERPOSE(my_posix_spawn,  posix_spawn)
 DYLD_INTERPOSE(my_posix_spawnp, posix_spawnp)
 
-/* This entry point is also used by the standalone sandbox regression test.
- * A failure leaves the host running without tweaks; it never aborts launch. */
+/* Save bearer tokens into process-local memory before scrub_child_env() removes
+ * them from environ, so sandboxed parents like xpcproxy can still propagate grants
+ * to allowed descendants without exposing tokens in environ. */
+static void save_child_tokens(void) {
+    pthread_mutex_lock(&g_jbroot_mutex);
+    for (size_t g = 0; g < GRANT_COUNT; g++) {
+        char name[64];
+        size_t length = strlen(kGrants[g].key) - 1;
+        if (length >= sizeof name) continue;
+        memcpy(name, kGrants[g].key, length);
+        name[length] = '\0';
+        const char *token = getenv(name);
+        if (token && *token && !g_saved_tokens[g]) {
+            g_saved_tokens[g] = strdup(token);
+        }
+    }
+    pthread_mutex_unlock(&g_jbroot_mutex);
+}
+
+static void scrub_child_env(const char *jbroot) {
+    for (size_t g = 0; g < GRANT_COUNT; g++) {
+        char name[64];
+        size_t length = strlen(kGrants[g].key) - 1;
+        if (length >= sizeof name) continue;
+        memcpy(name, kGrants[g].key, length);
+        name[length] = '\0';
+        unsetenv(name);
+    }
+    unsetenv(L8_JBROOT_ENV_ROOT);
+
+    const char *existing = getenv("DYLD_INSERT_LIBRARIES");
+    if (!existing) return;
+    size_t cap = strlen(existing) + 1;
+    char *copy = strdup(existing);
+    char *clean = calloc(1, cap);
+    if (!copy || !clean) {
+        free(copy);
+        free(clean);
+        return;
+    }
+
+    int removed_any = 0;
+    char *cursor = NULL;
+    for (char *part = strtok_r(copy, ":", &cursor); part; part = strtok_r(NULL, ":", &cursor)) {
+        if (own_library(part, jbroot)) {
+            removed_any = 1;
+            continue;
+        }
+        if (*clean) strcat(clean, ":");
+        strcat(clean, part);
+    }
+
+    if (removed_any) {
+        if (*clean) {
+            setenv("DYLD_INSERT_LIBRARIES", clean, 1);
+        } else {
+            unsetenv("DYLD_INSERT_LIBRARIES");
+        }
+    }
+    free(copy);
+    free(clean);
+}
+
 /* Consume one of the minted extensions. 0 if it was consumed or was never
  * offered, -1 if it was offered and refused. */
 static int consume_grant(size_t g) {
@@ -449,7 +700,12 @@ static int consume_grant(size_t g) {
     if (length >= sizeof name) return 0;
     memcpy(name, kGrants[g].key, length);
     name[length] = '\0';
-    const char *token = getenv(name);
+
+    pthread_mutex_lock(&g_jbroot_mutex);
+    const char *saved = g_saved_tokens[g];
+    pthread_mutex_unlock(&g_jbroot_mutex);
+
+    const char *token = (saved && *saved) ? saved : getenv(name);
     if (!token || !*token) return 0;
     consume_fn consume = (consume_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_consume");
     if (consume && consume(token) >= 0) return 0;
@@ -458,52 +714,56 @@ static int consume_grant(size_t g) {
     return -1;
 }
 
+/* This entry point is also used by the standalone sandbox regression test.
+ * A failure leaves the host running without tweaks; it never aborts launch. */
 int liter8_load_tweaks(void) {
     if (getpid() == 1) return 0;
-    /* Read first: the checks below are themselves reads of /var/jb. Deciding
+
+    save_child_tokens();
+
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int have_root = (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0);
+
+    /* Remove Liter8's internal propagation variables and System insert paths from
+     * environ before TweakLoader/tweaks or main() observe the child environment. */
+    scrub_child_env(have_root ? jbroot : NULL);
+
+    /* Read first: the checks below are themselves reads of <jbroot>. Deciding
      * before consuming it cost injection in every profile that denies the
-     * rootless tree until the extension lands; measured on 24B5099f,
+     * jailbreak tree until the extension lands; measured on 24B5099f,
      * iconservicesagent logged "deny(1) file-read-data /var/jb/.lhook_enabled"
      * and loaded nothing. The executable grant stays withheld until there is
      * something to dlopen, which was the point of gating at all. */
     if (consume_grant(0) != 0) return -1;
-    if (!lhook_session_enabled() || !strcmp(getprogname(), "xpcproxy") || denied(getprogname())) return 0;
-    if (!file_exists(kLoader)) return 0;
+    if (!have_root) return 0;
+
+    char enable_path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(enable_path, sizeof(enable_path), jbroot, ".lhook_enabled") != 0 ||
+        !lhook_session_enabled_at(enable_path)) {
+        return 0;
+    }
+
+    const char *prog = getprogname();
+    if (!prog || !strcmp(prog, "xpcproxy")) return 0;
+
+    char exec_path[L8_JBROOT_SCRATCH_MAX];
+    uint32_t exec_sz = (uint32_t)sizeof(exec_path);
+    const char *target = (_NSGetExecutablePath(exec_path, &exec_sz) == 0) ? exec_path : prog;
+    if (denied_at(target, jbroot) || denied_at(prog, jbroot)) return 0;
+
+    char loader[L8_JBROOT_SCRATCH_MAX];
+    if (loader_path_for_root(jbroot, loader, sizeof(loader)) != 0 || !file_exists(loader)) {
+        return 0;
+    }
+
     /* Only matters to profiles that check file-map-executable, so a refusal is
      * logged and the load continues. */
     (void)consume_grant(1);
-    /* Loading the loader here, from the constructor, rather than inserting it.
-     *
-     * The fork this port comes from records the opposite, at its own lhook.c:97:
-     * "Loading ElleKit by hand from a constructor is what killed SpringBoard
-     * during testing; inserted directly it returns 0 and the host survives,
-     * which is measured, not assumed." That is a real measurement, but on
-     * t8020 / iPadOS 26.7.1, and it is about an insert this path cannot perform:
-     * a Data-volume library has no sandbox extension at DYLD_INSERT_LIBRARIES
-     * time, which is the whole reason the grants above are consumed first (see
-     * the spawn interposition comment).
-     *
-     * Measured here instead, on n104 / 24B5099f, 2026-10-12, with injection
-     * armed and `launchctl kickstart -k user/501/com.apple.SpringBoard`:
-     *
-     *   enabled  -> SpringBoard respawned as pid 4521, logged "ElleKit loaded
-     *               pid=4521 executable=SpringBoard" from this dlopen, then held
-     *               the same pid across repeated checks. Reproduced once more as
-     *               pid 4635. No SpringBoard crash report was written.
-     *   disabled -> respawned as pid 4605, zero ElleKit loads device-wide, also
-     *               stable. That half is what shows the enabled result is not
-     *               just injection having stayed off.
-     *
-     * So this ordering survives on this platform. If that ever stops being
-     * true, the fix is not to move the load into the insert list: it is to make
-     * the extension available before dyld runs, or to defer the dlopen off the
-     * constructor. The insert list is also third-party-owned, and rewriting it
-     * is what the spawn path deliberately avoids. */
-    if (!dlopen(kLoader, RTLD_NOW | RTLD_GLOBAL)) {
+    if (!dlopen(loader, RTLD_NOW | RTLD_GLOBAL)) {
         os_log_error(OS_LOG_DEFAULT, "Liter8: ElleKit load failed pid=%d %{public}s", getpid(), dlerror());
         return -2;
     }
-    os_log_error(OS_LOG_DEFAULT, "Liter8: ElleKit loaded pid=%d executable=%{public}s", getpid(), getprogname());
+    os_log_error(OS_LOG_DEFAULT, "Liter8: ElleKit loaded pid=%d executable=%{public}s", getpid(), prog);
     return 1;
 }
 
@@ -513,7 +773,14 @@ static void lhook_init(void) {
     (void)liter8_load_tweaks();
     char message[64];
     int length = build_message(message, (int)sizeof(message));
-    if (file_exists(kDebugFile)) write_console(message, length);
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0) {
+        char debug_path[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_join(debug_path, sizeof(debug_path), jbroot, ".lhook_debug") == 0 &&
+            file_exists(debug_path)) {
+            write_console(message, length);
+        }
+    }
     if (try_write_marker(message, length) || getpid() != 1) return;
     pthread_t thread;
     pthread_attr_t attr;
