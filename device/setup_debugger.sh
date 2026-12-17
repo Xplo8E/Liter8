@@ -58,7 +58,25 @@ case "$JB_MODE" in
 esac
 
 sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
-put()    { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "cat > $2" < "$1" }
+put() {
+    if [[ "$JB_MODE" == "roothide" ]]; then
+        [[ -n "${JBROOT:-}" ]] || die "RootHide jbroot is not resolved"
+        [[ "$2" != *"'"* ]] || die "unsafe remote path: $2"
+        case "$2" in
+            "$JBROOT"/*|*/.jbroot-*/*)
+                # /bin/sh redirection (> $2) and /bin/cat lack AppBundles storage
+                # entitlements and fail with EPERM inside JBROOT; Procursus tee
+                # writes inside AppBundles directly.
+                sh_dev "$RPATH; rm -f '$2' && '${JBROOT}/usr/bin/tee' '$2' >/dev/null" < "$1"
+                ;;
+            *)
+                "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "cat > $2" < "$1"
+                ;;
+        esac
+    else
+        "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "cat > $2" < "$1"
+    fi
+}
 
 validate_roothide_probe() {
     python3 -c '
@@ -403,8 +421,9 @@ if [[ "$JB_MODE" == "roothide" ]]; then
             || die "re-signed debugserver failed entitlements or ad-hoc signature check"
 
         RESIGNED_SHA=$(shasum -a 256 "$STOCK_BIN" | awk '{print $1}')
-        put "$STOCK_BIN" "$DS_PATH.liter8-new"
-        sh_dev "$RPATH; chmod 755 '$DS_PATH.liter8-new' && mv -f '$DS_PATH.liter8-new' '$DS_PATH'" \
+        put "$STOCK_BIN" "$DS_PATH.liter8-new" \
+            || die "could not stage $DS_PATH.liter8-new on device"
+        sh_dev "$RPATH; chown 0:0 '$DS_PATH.liter8-new' && chmod 755 '$DS_PATH.liter8-new' && mv -f '$DS_PATH.liter8-new' '$DS_PATH'" \
             || die "could not replace $DS_PATH on device"
         sh_dev "$RPATH; cat '$DS_PATH'" > "$READBACK" 2>/dev/null || true
         GOT=$(shasum -a 256 "$READBACK" | awk '{print $1}')
@@ -416,8 +435,9 @@ if [[ "$JB_MODE" == "roothide" ]]; then
             sh_dev "$RPATH; '${JBROOT}/usr/libexec/liter8/roothide-fixlinks'" \
                 || die "roothide-fixlinks failed"
         elif sh_dev "$RPATH; [ -f '$DS_BIN' ]" >/dev/null 2>&1; then
-            put "$STOCK_BIN" "$DS_BIN.liter8-new"
-            sh_dev "$RPATH; chmod 755 '$DS_BIN.liter8-new' && mv -f '$DS_BIN.liter8-new' '$DS_BIN'" \
+            put "$STOCK_BIN" "$DS_BIN.liter8-new" \
+                || die "could not stage $DS_BIN.liter8-new on device"
+            sh_dev "$RPATH; chown 0:0 '$DS_BIN.liter8-new' && chmod 755 '$DS_BIN.liter8-new' && mv -f '$DS_BIN.liter8-new' '$DS_BIN'" \
                 || die "could not replace $DS_BIN on device"
             sh_dev "$RPATH; cat '$DS_BIN'" > "$READBACK" 2>/dev/null || true
             GOT_BIN=$(shasum -a 256 "$READBACK" | awk '{print $1}')

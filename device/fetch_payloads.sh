@@ -282,7 +282,77 @@ if wants sileo; then
         [ -d "$APP" ] || die "Applications/Sileo.app not found in $SILEO_DEB"
         otool -L "$APP/Sileo" | grep -q '@loader_path/\.jbroot/usr/lib/libroothide\.dylib' \
             || die "Sileo binary does not link @loader_path/.jbroot/usr/lib/libroothide.dylib"
-        ok "extracted RootHide Sileo, libroothide linkage confirmed"
+        # Upstream Sileo-roothide links @rpath/liblzma.5.dylib (installed under
+        # <jbroot>/usr/local/lib/) while carrying legacy /var/jb LC_RPATHs
+        # (/var/jb/usr/local/lib and /var/jb/usr/lib). Rewrite before signing so
+        # stock dyld resolves liblzma.5.dylib via @loader_path/.jbroot/usr/local/lib
+        # and zero /var/jb LC_RPATH entries remain.
+        python3 - "$APP/Sileo" <<'PY' || die "Sileo LC_RPATH patch/verification failed"
+import re, subprocess, sys
+
+binary = sys.argv[1]
+want_local = "@loader_path/.jbroot/usr/local/lib"
+want_lib = "@loader_path/.jbroot/usr/lib"
+old_local = "/var/jb/usr/local/lib"
+old_lib = "/var/jb/usr/lib"
+
+
+def read_rpaths(path: str) -> list[list[str]]:
+    out = subprocess.check_output(["otool", "-arch", "all", "-l", path], text=True)
+    slices: list[list[str]] = []
+    current: list[str] | None = None
+    in_rpath = False
+    for line in out.splitlines():
+        stripped = line.strip()
+        if stripped == "Load command 0":
+            if in_rpath:
+                raise SystemExit("malformed LC_RPATH block before new Mach-O slice")
+            current = []
+            slices.append(current)
+            in_rpath = False
+            continue
+        if stripped.startswith("Load command ") or stripped == "Section":
+            if in_rpath:
+                raise SystemExit("malformed LC_RPATH block without path")
+            in_rpath = False
+            continue
+        if stripped == "cmd LC_RPATH":
+            if current is None:
+                raise SystemExit("unexpected LC_RPATH before Load command 0")
+            in_rpath = True
+            continue
+        if in_rpath:
+            m = re.match(r"^\s*path\s+(.*?)\s+\(offset\s+\d+\)\s*$", line)
+            if m:
+                current.append(m.group(1))
+                in_rpath = False
+    if in_rpath:
+        raise SystemExit("truncated LC_RPATH block at end of otool output")
+    if not slices:
+        raise SystemExit(f"no Mach-O slices found in {path}")
+    return slices
+
+
+before = read_rpaths(binary)
+if any(old_local in rpaths for rpaths in before):
+    if all(want_local in rpaths for rpaths in before):
+        subprocess.check_call(["install_name_tool", "-delete_rpath", old_local, binary])
+    else:
+        subprocess.check_call(["install_name_tool", "-rpath", old_local, want_local, binary])
+if any(old_lib in rpaths for rpaths in before):
+    subprocess.check_call(["install_name_tool", "-delete_rpath", old_lib, binary])
+
+after = read_rpaths(binary)
+for idx, rpaths in enumerate(after):
+    if want_local not in rpaths:
+        raise SystemExit(f"slice {idx} missing LC_RPATH {want_local}: {rpaths}")
+    if want_lib not in rpaths:
+        raise SystemExit(f"slice {idx} missing LC_RPATH {want_lib}: {rpaths}")
+    leftover = [p for p in rpaths if "/var/jb" in p]
+    if leftover:
+        raise SystemExit(f"slice {idx} still contains /var/jb LC_RPATH(s): {leftover}")
+PY
+        ok "extracted RootHide Sileo, libroothide linkage and LC_RPATH confirmed"
     else
         ( cd "$WORK/sileo" && ar x "$deb" && xz -dc data.tar.xz | tar xf - )
         APP="$WORK/sileo/var/jb/Applications/Sileo.app"
