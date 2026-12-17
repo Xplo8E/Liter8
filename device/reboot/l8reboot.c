@@ -89,24 +89,7 @@ static int resolve_enable_path(char *out_buf, size_t out_size, int *out_has_jbro
 }
 
 static int session_enabled_at(const char *enable_path) {
-    if (strcmp(enable_path, LHOOK_ENABLE_PATH) == 0) {
-        return lhook_session_enabled();
-    }
-    char current[64] = {0}, stored[64] = {0};
-    if (!lhook_boot_id(current)) {
-        return 0;
-    }
-    int fd = open(enable_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-    if (fd < 0) {
-        return 0;
-    }
-    ssize_t n = read(fd, stored, sizeof(stored));
-    close(fd);
-    if (n != 36 && !(n == 37 && stored[36] == '\n')) {
-        return 0;
-    }
-    stored[36] = '\0';
-    return !strcmp(current, stored);
+    return lhook_session_enabled_at(enable_path);
 }
 
 static int cmd_status(void) {

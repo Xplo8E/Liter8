@@ -59,7 +59,7 @@ fi
 SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 [ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
 
-JB_MODE="${LITER8_JB_MODE:-rootless}"
+JB_MODE="${LITER8_JB_MODE-rootless}"
 case "$JB_MODE" in
     rootless) INSTALL_NAME="/var/jb/usr/lib/TweakInject/l8localauth.dylib" ;;
     roothide) INSTALL_NAME="@rpath/l8localauth.dylib" ;;

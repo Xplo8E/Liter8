@@ -49,7 +49,14 @@ ROOTHIDE_MODE=0
 
 case "${0##*/}" in
     tweaksign|tweaksign.sh)
-        SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd -L)
+        SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd -L) || {
+            echo "liter8 tweaksign: cannot resolve script directory for '$0'" >&2
+            exit 1
+        }
+        [ -n "$SCRIPT_DIR" ] || {
+            echo "liter8 tweaksign: empty script directory for '$0'" >&2
+            exit 1
+        }
         case "$SCRIPT_DIR" in
             */usr/libexec/liter8)
                 CANDIDATE=${SCRIPT_DIR%/usr/libexec/liter8}

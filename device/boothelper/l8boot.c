@@ -385,63 +385,43 @@ static pid_t wait_for_settled_springboard(void) {
 }
 
 static int session_enabled_at(const char *enable_path) {
-    if (strcmp(enable_path, LHOOK_ENABLE_PATH) == 0) {
-        return lhook_session_enabled();
-    }
-    char current[64] = {0}, stored[64] = {0};
-    if (!lhook_boot_id(current)) return 0;
-    int fd = open(enable_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-    if (fd < 0) return 0;
-    ssize_t n = read(fd, stored, sizeof(stored));
-    close(fd);
-    if (n != 36 && !(n == 37 && stored[36] == '\n')) return 0;
-    stored[36] = '\0';
-    return !strcmp(current, stored);
+    return lhook_session_enabled_at(enable_path);
 }
 
 /* Publish the session flag the same way lhookctl enable does. */
 static int publish_session_flag_at(const char *enable_path) {
-    char boot[64] = {0};
-    if (!lhook_boot_id(boot)) return 0;
-    char temporary[L8_JBROOT_SCRATCH_MAX + 16];
-    if (snprintf(temporary, sizeof temporary, "%s.XXXXXX", enable_path) >= (int)sizeof temporary) return 0;
-    int fd = mkstemp(temporary);
-    if (fd < 0) return 0;
-    int ok = fchmod(fd, 0644) == 0 && write(fd, boot, 36) == 36 && fsync(fd) == 0;
-    if (close(fd) != 0) ok = 0;
-    if (ok && rename(temporary, enable_path) == 0) return 1;
-    unlink(temporary);
-    return 0;
+    return lhook_session_write_at(enable_path) == 0;
 }
 
-static void auto_enable(void) {
+static int auto_enable(void) {
     pid_t sb = wait_for_settled_springboard();
     if (!sb) {
         printf("l8boot: SpringBoard did not settle within %d s; nothing enabled\n", SB_WAIT_LIMIT_SECONDS);
-        return;
+        return 0;
     }
     struct l8boot_paths paths;
     int err = 0;
     if (!resolve_paths(&paths, &err)) {
         if (err == ENOENT) {
             printf("l8boot: no jailbreak root found; nothing enabled\n");
+            return 0;
         }
-        return;
+        return 1;
     }
     // /tmp may have been cleaned after the boot job ran; the check is cheap.
     sync_path_links(&paths);
-    if (!auto_enable_requested(&paths)) return;
+    if (!auto_enable_requested(&paths)) return 0;
     if (session_enabled_at(paths.enable_path)) {
         printf("l8boot: injection was already enabled for this boot\n");
-        return;
+        return 0;
     }
     if (!publish_session_flag_at(paths.enable_path) || !session_enabled_at(paths.enable_path)) {
         printf("l8boot: could not enable injection for this boot\n");
-        return;
+        return 0;
     }
     printf("l8boot: injection enabled for this boot\n");
     restart_opted_in_daemons(&paths);
-    if (!L8BOOT_RESPRING) return;
+    if (!L8BOOT_RESPRING) return 0;
     // SpringBoard started before injection was on, so its tweaks need a fresh
     // process; launchd starts it again.
     if (kill(sb, SIGKILL) == 0) {
@@ -449,6 +429,7 @@ static void auto_enable(void) {
     } else {
         printf("l8boot: could not restart SpringBoard: %s\n", strerror(errno));
     }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -460,8 +441,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (wait_only) {
-        auto_enable();
-        return 0;
+        return auto_enable();
     }
     struct l8boot_paths paths;
     int err = 0;

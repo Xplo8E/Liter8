@@ -576,7 +576,7 @@ struct Firmware: ParsableCommand {
 
     struct Bootstrap: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Extract the rootless Procursus bootstrap."
+            abstract: "Extract the Procursus bootstrap."
         )
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
