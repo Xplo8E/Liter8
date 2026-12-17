@@ -26,13 +26,19 @@ TweakInject dylibs ad-hoc after every install anyway, so repo tweaks work as-is.
 Your own Theos builds can do the same with `<TweakName>_CODESIGN_FLAGS = -S -Cadhoc`.
 
 Three of the shipped tweaks are gated by root-owned marker files under
-`/private/var/jb` (`fw finalize` arms `.liter8-persona` and `.liter8-lsrebuild`
-automatically; `.liter8-localauth` remains opt-in):
+`/private/var/jb` in rootless mode, or under `<jbroot>/`
+(`/private/var/containers/Bundle/Application/.jbroot-<16HEX>`) in RootHide mode
+(`fw finalize` arms `.liter8-persona` and `.liter8-lsrebuild` automatically;
+`.liter8-localauth` remains opt-in):
 
 ```sh
 # domestic software passcode (and SEP-less ACM -3 -> -5 translation when unset)
+# Rootless:
 ssh -p 2222 root@localhost \
   'touch /private/var/jb/.liter8-localauth && chmod 644 /private/var/jb/.liter8-localauth'
+# RootHide (then re-run `fw finalize --jb-mode roothide` or restart coreauthd/Preferences/SpringBoard):
+tools/sshdev \
+  'set -- /private/var/containers/Bundle/Application/.jbroot-*; [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] && touch "$1/.liter8-localauth" && chown 0:0 "$1/.liter8-localauth" && chmod 644 "$1/.liter8-localauth" && killall -9 coreauthd Preferences SpringBoard'
 
 # app installs, App Store downloads, and SpringBoard Remove App (armed by fw finalize)
 ssh -p 2222 root@localhost \
@@ -48,12 +54,17 @@ ssh -p 2222 root@localhost \
   Change Passcode, Turn Passcode Off, and Lock Screen passcode unlock backed by
   a PBKDF2-HMAC-SHA256 verifier at
   `/private/var/jb/var/mobile/Library/Preferences/com.liter8.passcode.db`
-  (`0600`, with legacy fallback from
+  (or `<jbroot>/var/mobile/Library/Preferences/com.liter8.passcode.db` in RootHide mode,
+  `0600`, with `l8acm.master` stored alongside at
+  `/private/var/jb/var/mobile/Library/l8acm.master` or
+  `<jbroot>/var/mobile/Library/l8acm.master` and legacy fallback from
   `/var/mobile/Library/Preferences/com.liter8.passcode.db`), while
   translating SEP-less ACM `-3` to `-5` when no domestic passcode is set. This
   is a userspace software lock (not hardware SEP / APFS Data Protection).
   Emergency unlock over SSH never requires the passcode or a reboot: run
-  `rm /private/var/jb/.liter8-localauth` and swipe up.
+  `rm /private/var/jb/.liter8-localauth` (or
+  `rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-localauth`
+  in RootHide mode) and swipe up.
 - `.liter8-persona` arms `l8persona.dylib` (scoped to `installd`,
   `installcoordinationd`, and `appstored`, which links
   `InstalledContentLibrary.framework` and resolves personas in-process): lets

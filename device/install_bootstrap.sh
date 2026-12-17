@@ -384,9 +384,13 @@ setup_roothide_dual_container() {
             printf '5' > '$sec_dir/.thebootstrapped' && \
             /usr/sbin/chown 0:0 '$sec_dir/.thebootstrapped' && \
             /bin/chmod 0644 '$sec_dir/.thebootstrapped' && \
+            if [ -L '$sec_dir/var/mobile' ] || [ -L '$sec_dir/var/mobile/Library' ] || [ -L '$sec_dir/var/mobile/Library/Preferences' ] || [ -L '$sec_dir/var/mobile/Library/RootHide' ]; then exit 1; fi; \
+            if [ ! -e '$sec_dir/var/mobile' ]; then \
+                /bin/mkdir -p '$sec_dir/var/mobile' && /usr/sbin/chown 501:501 '$sec_dir/var/mobile' && /bin/chmod 0755 '$sec_dir/var/mobile' || exit 1; \
+            elif [ ! -d '$sec_dir/var/mobile' ]; then exit 1; fi; \
             /bin/mkdir -p '$sec_dir/var/mobile/Library/Preferences' '$sec_dir/var/mobile/Library/RootHide' && \
-            /usr/sbin/chown 501:501 '$sec_dir/var/mobile/Library/Preferences' '$sec_dir/var/mobile/Library/RootHide' && \
-            /bin/chmod 0755 '$sec_dir/var/mobile/Library/Preferences' '$sec_dir/var/mobile/Library/RootHide'" \
+            /usr/sbin/chown 501:501 '$sec_dir/var/mobile/Library' '$sec_dir/var/mobile/Library/Preferences' '$sec_dir/var/mobile/Library/RootHide' && \
+            /bin/chmod 0755 '$sec_dir/var/mobile/Library' '$sec_dir/var/mobile/Library/Preferences' '$sec_dir/var/mobile/Library/RootHide'" \
         || return 1
     stage_dual_container_links "$jb_dir" "$sec_dir" "$jb_name"
 }

@@ -311,9 +311,10 @@ static BOOL l8_acm_write_atomic_locked(const char *path,
     BOOL ok = YES;
     if (fchmod(fd, 0600) != 0) ok = NO;
 #ifndef LITER8_LOCALAUTH_TEST
-    /* If root (e.g. coreauthd) creates l8acm.master before mobile
-     * (Preferences), hand ownership to mobile (uid 501) matching the
-     * parent directory so Preferences is never locked out with EACCES. */
+    /* coreauthd runs as mobile (uid 501) on 22H390 (and Preferences also runs
+     * as mobile); if a root-euid process ever creates l8acm.master before
+     * mobile, hand ownership to mobile (uid 501) matching the parent directory
+     * so Preferences and coreauthd are never locked out with EACCES. */
     if (ok && geteuid() == 0 && has_dir) {
         struct stat dir_st;
         if (stat(dir, &dir_st) == 0 && dir_st.st_uid == 501) {

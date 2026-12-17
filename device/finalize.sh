@@ -370,12 +370,32 @@ if [[ "$JB_MODE" == roothide ]]; then
             || die "installed hook failed verification: $script_dev"
     }
 
+    rh_check_sileo_rpath() {
+        local bin_path="$1" rpaths
+        rpaths=$(otool -l "$bin_path" 2>/dev/null | awk '
+            $1 == "cmd" && $2 == "LC_RPATH" { in_rpath = 1; next }
+            in_rpath && $1 == "path" {
+                sub(/^[[:space:]]*path[[:space:]]+/, "")
+                sub(/[[:space:]]*\(offset [0-9]+\)[[:space:]]*$/, "")
+                print
+                in_rpath = 0
+                next
+            }
+            in_rpath && $1 == "cmd" { in_rpath = 0 }
+        ') || return 1
+        print -r -- "$rpaths" | grep -qx '@loader_path/.jbroot/usr/local/lib' || return 1
+        ! print -r -- "$rpaths" | grep -q '/var/jb' || return 1
+        return 0
+    }
+
     rh_overlay_sileo() {
         local sileo_src="payload-roothide/Sileo.app" sileo_tar ents bin_check
         [[ -d "$sileo_src" && ! -L "$sileo_src" ]] \
             || die "$sileo_src is missing; run ./fetch_payloads.sh --jb-mode roothide"
         [[ -f "$sileo_src/Sileo" && -f "$sileo_src/giveMeRoot" ]] \
             || die "$sileo_src is incomplete (missing Sileo or giveMeRoot)"
+        rh_check_sileo_rpath "$sileo_src/Sileo" \
+            || die "$sileo_src/Sileo lacks @loader_path/.jbroot/usr/local/lib or retains /var/jb LC_RPATH; re-run ./fetch_payloads.sh --jb-mode roothide"
         for bin_check in "$sileo_src/Sileo" "$sileo_src/giveMeRoot"; do
             codesign -v "$bin_check" >/dev/null 2>&1 \
                 || die "$bin_check has an invalid signature"
@@ -505,6 +525,10 @@ PY
             fi
         fi
         if ! codesign -v "$gmr_rb" >/dev/null 2>&1; then
+            rm -rf "$rb_dir"
+            return 1
+        fi
+        if ! rh_check_sileo_rpath "$sileo_rb"; then
             rm -rf "$rb_dir"
             return 1
         fi
@@ -963,6 +987,85 @@ PY
                     || die "could not arm $CFPREFS_MARKER"
                 ok "armed $CFPREFS_MARKER (cfprefsd preference redirection)"
             fi
+        fi
+    fi
+    # Unconditionally (including on A12 T8020) ensure mobile Library and
+    # Preferences inside <jbroot>/var are owned by mobile (501:501) mode 0755 so
+    # mobile processes (Preferences and coreauthd on 22H390) can persist
+    # l8acm.master and com.liter8.passcode.db.
+    rh_mobile_lib_probe() {
+        sh_dev "$RPATH
+            for d in '$JBROOT/var/mobile/Library' '$JBROOT/var/mobile/Library/Preferences'; do
+                if [ -L \"\$d\" ]; then
+                    echo \"FAULT:\$d(symlink)\"
+                elif [ ! -e \"\$d\" ]; then
+                    echo \"ABSENT:\$d\"
+                elif [ ! -d \"\$d\" ]; then
+                    echo \"FAULT:\$d(not-dir)\"
+                else
+                    set -- \$(ls -ldn \"\$d\" 2>/dev/null) || { echo \"FAULT:\$d(stat-err)\"; continue; }
+                    m=\${1%[.+@]}
+                    if [ \"\$m\" = 'drwxr-xr-x' ] && [ \"\$3\" = 501 ] && [ \"\$4\" = 501 ]; then
+                        echo \"OK:\$d\"
+                    else
+                        echo \"BAD:\$d(\$m uid=\${3:-?}:\${4:-?})\"
+                    fi
+                fi
+            done
+            echo MOBILE_LIB_DONE" < /dev/null 2>/dev/null | tr -d '\r'
+    }
+
+    mobile_lib_state=$(rh_mobile_lib_probe) || true
+    if ! print -r -- "$mobile_lib_state" | grep -qx 'MOBILE_LIB_DONE'; then
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: could not verify mobile Library directories under $JBROOT"
+            FINALIZE_INCOMPLETE=1
+        else
+            die "could not verify mobile Library directories under $JBROOT"
+        fi
+    else
+        mobile_lib_faults=(${(f)"$(print -r -- "$mobile_lib_state" | sed -n 's/^FAULT://p')"})
+        mobile_lib_faults=(${mobile_lib_faults:#})
+        mobile_lib_pending=(${(f)"$(print -r -- "$mobile_lib_state" | sed -n -e 's/^ABSENT://p' -e 's/^BAD://p')"})
+        mobile_lib_pending=(${mobile_lib_pending:#})
+        if (( ${#mobile_lib_faults} )); then
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: unsafe mobile Library path(s): ${mobile_lib_faults[*]}"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "unsafe mobile Library path(s): ${mobile_lib_faults[*]}"
+            fi
+        elif (( ${#mobile_lib_pending} )); then
+            if (( CHECK_ONLY )); then
+                skip "PENDING: mobile Library directories require 501:501 0755: ${mobile_lib_pending[*]}"
+                FINALIZE_INCOMPLETE=1
+            else
+                sh_dev "$RPATH
+                    if [ -L '$JBROOT/var/mobile' ]; then echo 'symlink mobile' >&2; exit 1; fi
+                    if [ ! -e '$JBROOT/var/mobile' ]; then
+                        mkdir -p '$JBROOT/var/mobile' && chown 501:501 '$JBROOT/var/mobile' && chmod 0755 '$JBROOT/var/mobile' || exit 1
+                    elif [ ! -d '$JBROOT/var/mobile' ]; then
+                        exit 1
+                    fi
+                    for d in '$JBROOT/var/mobile/Library' '$JBROOT/var/mobile/Library/Preferences'; do
+                        if [ -L \"\$d\" ] || { [ -e \"\$d\" ] && [ ! -d \"\$d\" ]; }; then
+                            echo \"unsafe path: \$d\" >&2
+                            exit 1
+                        fi
+                    done
+                    mkdir -p '$JBROOT/var/mobile/Library/Preferences' &&
+                    chown 501:501 '$JBROOT/var/mobile/Library' '$JBROOT/var/mobile/Library/Preferences' &&
+                    chmod 0755 '$JBROOT/var/mobile/Library' '$JBROOT/var/mobile/Library/Preferences'" < /dev/null \
+                    || die "could not repair 501:501 0755 ownership on $JBROOT/var/mobile/Library and Preferences"
+                mobile_lib_verify=$(rh_mobile_lib_probe) || true
+                if ! print -r -- "$mobile_lib_verify" | grep -qx 'MOBILE_LIB_DONE' \
+                    || print -r -- "$mobile_lib_verify" | grep -qE '^(FAULT|ABSENT|BAD):'; then
+                    die "mobile Library ownership verification failed after repair"
+                fi
+                ok "verified and repaired 501:501 0755 ownership on $JBROOT/var/mobile/Library and Preferences"
+            fi
+        else
+            ok "$JBROOT/var/mobile/Library and Preferences are 501:501 0755"
         fi
     fi
 else
@@ -1719,7 +1822,134 @@ else
 fi
 
 say "one-time System application registration"
+RH_ORPHAN_APPS_CLEANED=0
 if [[ "$JB_MODE" == roothide ]]; then
+    rh_parse_rootless_uicache_orphans() {
+        python3 -c '
+import re, sys
+
+seen = set()
+line_re = re.compile(r"^[^\s/:]+\s*:\s*((?:/private)?/var/jb/Applications/.+)$")
+for raw in sys.stdin.read().splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    m = line_re.match(line)
+    if not m:
+        continue
+    path = m.group(1).strip()
+    if any(ord(c) < 32 or ord(c) == 127 for c in path):
+        raise SystemExit(f"invalid control character in uicache -l path: {path!r}")
+    prefix = "/private/var/jb/Applications/" if path.startswith("/private/var/jb/Applications/") else "/var/jb/Applications/"
+    rel = path[len(prefix):]
+    parts = rel.split("/")
+    if not rel or path.endswith("/") or any(p in ("", ".", "..") for p in parts) or not parts[-1].endswith(".app"):
+        raise SystemExit(f"unexpected rootless uicache -l bundle path: {path!r}")
+    if path not in seen:
+        seen.add(path)
+        print(path)
+'
+    }
+
+    # Reconcile orphaned rootless LaunchServices registrations independently of
+    # $REGISTRATION_MARKER and before any container-app uicache -a guard.
+    if ! rh_var_jb_clean=$(sh_dev '
+        if [ ! -e /var/jb ] && [ ! -L /var/jb ] && [ ! -e /private/var/jb ] && [ ! -L /private/var/jb ]; then
+            echo CLEAN
+        else
+            echo PRESENT
+        fi' < /dev/null 2>/dev/null); then
+        rh_var_jb_clean=""
+    fi
+    rh_var_jb_clean=${rh_var_jb_clean//$'\r'/}
+    if [[ "$rh_var_jb_clean" != "CLEAN" ]]; then
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: /var/jb or /private/var/jb exists on real rootfs; refusing orphan rootless app check"
+            FINALIZE_INCOMPLETE=1
+        else
+            die "/var/jb or /private/var/jb exists on real rootfs; refusing orphan rootless app cleanup"
+        fi
+    else
+        rh_uicache_ok=1
+        if rh_uicache_list=$(sh_dev "$RPATH; '$JBROOT/usr/bin/uicache' -l" < /dev/null 2>/dev/null); then
+            rh_uicache_list=${rh_uicache_list//$'\r'/}
+        else
+            rh_uicache_ok=0
+        fi
+        if (( ! rh_uicache_ok )); then
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: could not query LaunchServices apps via uicache -l"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "could not query LaunchServices apps via uicache -l"
+            fi
+        else
+            rh_orphan_parse_ok=1
+            if ! rh_orphan_candidates_raw=$(print -r -- "$rh_uicache_list" | rh_parse_rootless_uicache_orphans 2>/dev/null); then
+                rh_orphan_parse_ok=0
+                if (( CHECK_ONLY )); then
+                    skip "INCOMPLETE: could not parse uicache -l output for orphaned rootless apps"
+                    FINALIZE_INCOMPLETE=1
+                else
+                    die "failed to parse uicache -l output for orphaned rootless apps"
+                fi
+            fi
+            if (( rh_orphan_parse_ok )); then
+                rh_orphan_candidates=(${(f)rh_orphan_candidates_raw})
+                rh_orphan_candidates=(${rh_orphan_candidates:#})
+                rh_orphan_apps=()
+                rh_orphan_disk_conflict=0
+                for reg_path in "${rh_orphan_candidates[@]}"; do
+                    reg_disk_state=$(sh_dev "$RPATH; if [ ! -e ${(q)reg_path} ] && [ ! -L ${(q)reg_path} ]; then echo ABSENT; else echo PRESENT; fi" < /dev/null 2>/dev/null | tr -d '\r') || reg_disk_state="ERR"
+                    if [[ "$reg_disk_state" == "ABSENT" ]]; then
+                        rh_orphan_apps+=("$reg_path")
+                    elif [[ "$reg_disk_state" == "PRESENT" ]]; then
+                        rh_orphan_disk_conflict=1
+                        if (( CHECK_ONLY )); then
+                            skip "INCOMPLETE: rootless LaunchServices entry $reg_path exists on disk in roothide mode"
+                            FINALIZE_INCOMPLETE=1
+                        else
+                            die "rootless LaunchServices entry $reg_path unexpectedly exists on disk; refusing uicache -u"
+                        fi
+                    else
+                        rh_orphan_disk_conflict=1
+                        if (( CHECK_ONLY )); then
+                            skip "INCOMPLETE: could not verify disk absence of $reg_path"
+                            FINALIZE_INCOMPLETE=1
+                        else
+                            die "could not verify disk absence of $reg_path"
+                        fi
+                    fi
+                done
+                if (( ! rh_orphan_disk_conflict )); then
+                    if (( ${#rh_orphan_apps} == 0 )); then
+                        ok "no orphaned rootless LaunchServices apps registered"
+                    elif (( CHECK_ONLY )); then
+                        skip "PENDING: orphaned rootless LaunchServices app(s): ${rh_orphan_apps[*]}"
+                        FINALIZE_INCOMPLETE=1
+                    else
+                        for reg_path in "${rh_orphan_apps[@]}"; do
+                            rootfs_reg_path="/rootfs$reg_path"
+                            sh_dev "$RPATH; '$JBROOT/usr/bin/uicache' -u ${(q)rootfs_reg_path}" < /dev/null \
+                                || die "failed to unregister orphaned rootless app $reg_path via uicache -u"
+                        done
+                        rh_post_uicache_list=$(sh_dev "$RPATH; '$JBROOT/usr/bin/uicache' -l" < /dev/null 2>/dev/null) \
+                            || die "could not re-verify LaunchServices apps via uicache -l after orphan cleanup"
+                        rh_post_uicache_list=${rh_post_uicache_list//$'\r'/}
+                        rh_remaining_raw=$(print -r -- "$rh_post_uicache_list" | rh_parse_rootless_uicache_orphans) \
+                            || die "failed to parse uicache -l output during orphan cleanup verification"
+                        rh_remaining=(${(f)rh_remaining_raw})
+                        rh_remaining=(${rh_remaining:#})
+                        (( ${#rh_remaining} == 0 )) \
+                            || die "orphaned rootless LaunchServices app(s) still registered after uicache -u: ${rh_remaining[*]}"
+                        RH_ORPHAN_APPS_CLEANED=1
+                        ok "unregistered orphaned rootless LaunchServices app(s): ${rh_orphan_apps[*]}"
+                    fi
+                fi
+            fi
+        fi
+    fi
+
     if sh_dev "$RPATH; [ -f '$REGISTRATION_MARKER' ]" >/dev/null 2>&1; then
         skip "System apps already registered"
     elif (( CHECK_ONLY )); then
@@ -2019,11 +2249,17 @@ sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 SpringBoard && { '$JBROOT/usr/bin/k
 ok "SpringBoard and iconservicesagent restart requested"
 
 say "install, files, and persona daemon restart"
+trusted_marker_on_device() {
+    local marker_path="$1"
+    sh_dev "$RPATH; m=${(q)marker_path}; [ ! -L \"\$m\" ] && [ -f \"\$m\" ] && { set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}; case \"\$mode\" in ?????w*|????????w*) exit 1 ;; esac; [ \"\$3\" = 0 ]; }" < /dev/null >/dev/null 2>&1
+}
+LSD_RESTARTED=0
 if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^enabled'" < /dev/null >/dev/null 2>&1; then
     sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 installd installcoordinationd appstored 2>/dev/null || true" < /dev/null
     ok "restarted installd, installcoordinationd, and appstored under lhook"
     if [[ "$JB_MODE" == roothide ]] && sh_dev "$RPATH; [ -f '$JBROOT/.liter8-roothide-hooks' ]" < /dev/null >/dev/null 2>&1; then
         sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 lsd 2>/dev/null || true" < /dev/null
+        LSD_RESTARTED=1
         ok "restarted lsd under lhook (l8roothidehooks armed)"
     fi
     if [[ "$JB_MODE" == roothide ]] && sh_dev "$RPATH; [ -f '$JBROOT/.liter8-cfprefsd-hook' ]" < /dev/null >/dev/null 2>&1; then
@@ -2032,15 +2268,25 @@ if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^ena
     fi
     if [[ "$JB_MODE" == roothide ]]; then
         FILES_MARKER="$JBROOT/.liter8-files"
+        LOCALAUTH_MARKER="$JBROOT/.liter8-localauth"
     else
         FILES_MARKER="/private/var/jb/.liter8-files"
+        LOCALAUTH_MARKER="/private/var/jb/.liter8-localauth"
     fi
-    if sh_dev "$RPATH; m='$FILES_MARKER'; [ ! -L \"\$m\" ] && [ -f \"\$m\" ] && { set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}; case \"\$mode\" in ?????w*|????????w*) exit 1 ;; esac; [ \"\$3\" = 0 ]; }" < /dev/null >/dev/null 2>&1; then
+    if trusted_marker_on_device "$FILES_MARKER"; then
         sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 fileproviderd 2>/dev/null || true" < /dev/null
         ok "restarted fileproviderd under lhook"
     fi
+    if trusted_marker_on_device "$LOCALAUTH_MARKER"; then
+        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 coreauthd 2>/dev/null || true" < /dev/null
+        ok "restarted coreauthd under lhook (l8localauth armed)"
+    fi
 else
     skip "injection is disabled for this boot; installd, installcoordinationd, appstored, and fileproviderd were not restarted"
+fi
+if [[ "$JB_MODE" == roothide ]] && (( ${RH_ORPHAN_APPS_CLEANED:-0} )) && (( ! LSD_RESTARTED )); then
+    sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 lsd 2>/dev/null || true" < /dev/null
+    ok "restarted lsd after orphaned rootless LaunchServices app cleanup"
 fi
 
 if (( WITH_SEP )); then
