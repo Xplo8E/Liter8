@@ -42,7 +42,18 @@ is_jbroot_name() {
     [ "$xor" -eq "$((0x$b0))" ]
 }
 
-if [ -z "$JBROOT" ] || [ -L "$JBROOT" ] || [ ! -d "$JBROOT" ]; then
+is_real_jbroot_dir() {
+    d=$1
+    [ -n "$d" ] && [ -d "$d" ] || return 1
+    if [ -L "$d" ]; then
+        # Under Procursus-roothide (e.g. dpkg hooks), roothideinit.dylib
+        # virtualizes lstat(<jbroot>) as a symlink to "/".
+        [ "$(readlink "$d" 2>/dev/null)" = "/" ] && [ -f "$d/.thebootstrapped" ] || return 1
+    fi
+    return 0
+}
+
+if ! is_real_jbroot_dir "$JBROOT"; then
     echo "roothide-fixlinks: invalid jbroot directory: $JBROOT" >&2
     exit 1
 fi
@@ -148,7 +159,7 @@ is_macho_or_dylib() {
 }
 
 # Pass 1: Validate symlinks against traversal/rootless leaks and normalize internal absolute links.
-find "$JBROOT" -type l | {
+find -H "$JBROOT" -type l | {
     err=0
     while IFS= read -r link; do
         target=$(readlink "$link")
@@ -272,7 +283,7 @@ for d in bin sbin usr/bin usr/sbin usr/lib usr/lib/ellekit usr/lib/TweakInject u
     fi
 done
 
-find "$JBROOT" \
+find -H "$JBROOT" \
     \( -path "$JBROOT/var" -o -path "$JBROOT/usr/share" -o -path "$JBROOT/usr/include" \) -prune \
     -o -type f \
     ! -name '*.plist' ! -name '*.strings' ! -name '*.png' ! -name '*.txt' \

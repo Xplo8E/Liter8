@@ -381,7 +381,7 @@ if [[ "$JB_MODE" == roothide ]]; then
                     || die "$bin_check unexpectedly contains get-task-allow; re-run fetch_payloads.sh --jb-mode roothide"
             fi
         done
-        sileo_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-sileo.XXXXXX.tar.gz")
+        sileo_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-sileo.XXXXXX.tar")
         python3 - "$sileo_tar" "payload-roothide" "Sileo.app" <<'PY' || { rm -f "$sileo_tar"; die "failed to archive sanitized Sileo.app"; }
 import os, stat, sys, tarfile
 
@@ -423,7 +423,7 @@ def add_tree(tf, host_path, arcname):
         with open(host_path, "rb") as f:
             tf.addfile(info, f)
 
-with tarfile.open(out_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+with tarfile.open(out_tar, "w:", format=tarfile.GNU_FORMAT) as tf:
     add_tree(tf, src_root, bundle)
     jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
     jb_link.type = tarfile.SYMTYPE
@@ -445,7 +445,7 @@ PY
             rm -rf '$JBROOT/Applications/.sileo-stage' &&
             mkdir -p '$JBROOT/Applications/.sileo-stage'" < /dev/null \
             || { rm -f "$sileo_tar"; die "could not prepare $JBROOT/Applications staging dir"; }
-        sh_dev "$RPATH; umask 022; cd '$JBROOT/Applications/.sileo-stage' && tar xzf - --numeric-owner" < "$sileo_tar" \
+        sh_dev "$RPATH; umask 022; cd '$JBROOT/Applications/.sileo-stage' && tar xf - --numeric-owner" < "$sileo_tar" \
             || { rm -f "$sileo_tar"; die "failed to extract sanitized Sileo.app into $JBROOT/Applications"; }
         rm -f "$sileo_tar"
         sh_dev "$RPATH
@@ -783,7 +783,7 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             ! print -r -- "$ents" | grep -q 'get-task-allow' \
                 || die "$src_dir/$bin_name unexpectedly contains get-task-allow"
         fi
-        app_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-app.XXXXXX.tar.gz")
+        app_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-app.XXXXXX.tar")
         python3 - "$app_tar" "payload-roothide" "$app_name" <<'PY' || { rm -f "$app_tar"; die "failed to archive sanitized $app_name"; }
 import os, stat, sys, tarfile
 
@@ -820,7 +820,7 @@ def add_tree(tf, host_path, arcname):
         with open(host_path, "rb") as f:
             tf.addfile(info, f)
 
-with tarfile.open(out_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+with tarfile.open(out_tar, "w:", format=tarfile.GNU_FORMAT) as tf:
     add_tree(tf, src_root, bundle)
     jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
     jb_link.type = tarfile.SYMTYPE
@@ -838,7 +838,7 @@ PY
             rm -rf '$JBROOT/Applications/.app-stage' &&
             mkdir -p '$JBROOT/Applications/.app-stage'" < /dev/null \
             || { rm -f "$app_tar"; die "could not stage $app_name"; }
-        sh_dev "$RPATH; umask 022; cd '$JBROOT/Applications/.app-stage' && tar xzf - --numeric-owner" < "$app_tar" \
+        sh_dev "$RPATH; umask 022; cd '$JBROOT/Applications/.app-stage' && tar xf - --numeric-owner" < "$app_tar" \
             || { rm -f "$app_tar"; die "failed to extract sanitized $app_name"; }
         rm -f "$app_tar"
         sh_dev "$RPATH

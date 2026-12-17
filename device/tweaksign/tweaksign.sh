@@ -44,6 +44,17 @@ is_jbroot_name() {
     [ "$xor" -eq "$((0x$b0))" ]
 }
 
+is_real_jbroot_dir() {
+    d=$1
+    [ -n "$d" ] && [ -d "$d" ] || return 1
+    if [ -L "$d" ]; then
+        # Under Procursus-roothide (e.g. dpkg hooks), roothideinit.dylib
+        # virtualizes lstat(<jbroot>) as a symlink to "/".
+        [ "$(readlink "$d" 2>/dev/null)" = "/" ] && [ -f "$d/.thebootstrapped" ] || return 1
+    fi
+    return 0
+}
+
 JBROOT=/var/jb
 ROOTHIDE_MODE=0
 
@@ -63,7 +74,7 @@ case "${0##*/}" in
                 if [ "$CANDIDATE" = "/var/jb" ] || [ "$CANDIDATE" = "/private/var/jb" ]; then
                     JBROOT=$CANDIDATE
                     ROOTHIDE_MODE=0
-                elif [ -n "$CANDIDATE" ] && [ -d "$CANDIDATE" ] && [ ! -L "$CANDIDATE" ] \
+                elif is_real_jbroot_dir "$CANDIDATE" \
                     && is_jbroot_name "${CANDIDATE##*/}"; then
                     JBROOT=$CANDIDATE
                     ROOTHIDE_MODE=1
