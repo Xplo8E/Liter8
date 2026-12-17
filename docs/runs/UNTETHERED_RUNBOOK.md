@@ -23,18 +23,21 @@ exported):
 
 1. **Provision & finalize verification:**
 
-   - In **SSHRD** with the rootfs mounted via `fw prepare-rootfs` (or
-     `--rootfs <dir>`), verify System `/usr/local/bin/l8reboot` and its pinned
-     SHA-256 `/private/var/root/.liter8/l8reboot.sha256` (if upgrading an older
-     provisioned device that lacks `l8reboot`, run `fw provision` first,
-     `fw unmount-rootfs`, and boot normally via `fw boot`):
+   - *(If checking or upgrading from **SSHRD** first)* Mount the host rootfs
+     via `fw prepare-rootfs` (or pass `--rootfs <dir>`, in which case omit
+     `fw unmount-rootfs`), verify System `/usr/local/bin/l8reboot` and its
+     pinned SHA-256 `/private/var/root/.liter8/l8reboot.sha256` (if upgrading
+     an older provisioned device that lacks `l8reboot`, run `fw provision`
+     before `--check`), unmount, and boot normally into iOS via `fw boot`:
 
      ```sh
+     .build/release/liter8 fw prepare-rootfs
      .build/release/liter8 fw provision --check
      .build/release/liter8 fw unmount-rootfs
+     # Then enter pwn DFU and run: .build/release/liter8 fw boot
      ```
 
-   - Once booted normally into iOS (over USB/`iproxy` SSH; refuses SSHRD),
+   - *(Once booted normally into iOS)* Over USB/`iproxy` SSH (refuses SSHRD),
      verify `/var/jb/usr/bin/l8reboot` and the finalized bootstrap (or run
      `fw finalize` first if `/var/jb/usr/bin/l8reboot` is not yet installed):
 
@@ -112,9 +115,10 @@ test.
    `/usr/local/bin/l8reboot`. Observe whether it returns an error (`reboot3
    failed (rc=..., errno=...)`, e.g. `EPERM`) or tears down userspace and drops
    the SSH connection. If rejected with `EPERM`, rebuild once without
-   `platform-application` in `device/reboot/l8reboot.entitlements`, re-provision
-   from SSHRD, and retest to isolate whether `platform-application` caused the
-   rejection.
+   `platform-application` in `device/reboot/l8reboot.entitlements` (and
+   temporarily drop the `platform-application` check in
+   `device/reboot/build.sh`), re-provision from SSHRD, and retest to isolate
+   whether `platform-application` caused the rejection.
 
 2. **`com.jbboot` launchd-cache job re-running after PID 1 re-exec.**
    It is unverified whether `launchd` reloads `/System/Library/xpc/launchd.plist`
@@ -185,14 +189,22 @@ test.
 
 8. **Sealed System launchd cache verification (`e1a88838...` / per-build `launchdCacheSHA256` hash guard) remaining undisturbed.**
    It is unverified whether a userspace reboot alters or invalidates anything
-   under `/System/Library/xpc/launchd.plist` (`.orig` / `.sig`) checked by
-   `fw provision --check`'s `LAUNCHD_CACHE_SHA` guard (per build in
-   `IPSWManifest.swift`, such as `e1a88838…` on `22H390` or the target `n104ap`
-   profile's pinned `launchdCacheSHA256`).
+   under `/System/Library/xpc/launchd.plist`, its pristine `.orig` backup, or
+   `launchd.plist.sig`. Note that `fw provision --check` checks the live patched
+   `/mnt1/System/Library/xpc/launchd.plist` (`launchd cache`, daemon count
+   `LAUNCHD_CACHE_DAEMONS + 3`, and injected jobs) while `.orig` vs
+   `LAUNCHD_CACHE_SHA` (per build in `Sources/Liter8Core/Firmware/IPSWManifest.swift`,
+   such as `e1a88838…` on `22H390` or the target `n104ap` profile's pinned
+   `launchdCacheSHA256`) and `.sig` are only checked by `sshrd_provision.sh`'s
+   mutating `cache` step.
    *Smallest test:* After a userspace reboot, boot SSHRD via `fw boot-rd`, run
    `fw prepare-rootfs`, and run `liter8 fw provision --check` (then
-   `fw unmount-rootfs`) to confirm `launchd service cache` still matches the
-   exact daemon count and pristine `LAUNCHD_CACHE_SHA`.
+   `fw unmount-rootfs`) to confirm `launchd cache` still reports the exact
+   daemon count and injected jobs. In the same read-only SSHRD session, read
+   back `/mnt1/System/Library/xpc/launchd.plist.orig` and
+   `/mnt1/System/Library/xpc/launchd.plist.sig` and verify with `shasum -a 256`
+   on the host that `.orig` still matches the target profile's
+   `launchdCacheSHA256` in `IPSWManifest.swift` and `.sig` is intact.
 
 9. **Stock-boot behavior after a full cold reboot with Liter8 provisioning on disk.**
    Whether a device carrying Liter8's System/Preboot/Data modifications
