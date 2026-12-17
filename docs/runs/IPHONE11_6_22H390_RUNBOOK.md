@@ -173,8 +173,9 @@ has exercised. Each carries the smallest test that would discriminate.
    handoff issue, not a boot failure; a dark panel without SSH is a boot
    failure.
 6. **The `boot-jit` plan carries no code-signing relaxation on this build.**
-   It is `boot-public` plus exactly one record,
-   `kernel.exception-port.behavior-enforcement` (132 vs 131);
+   It is `boot-public` (131 records) plus `kernel-mount-suid` (3 records),
+   `kernel.exception-port.behavior-enforcement` (1 record) and the two
+   PPL-restricted-entitlement records, for 137 records;
    `kernel.amfi.launch-constraints.landing` and
    `kernel.ppl.loaded-trust-cache-result` also reach this plan, through
    `kernel/restore`, which `boot-public` already composes. No 11417 variant

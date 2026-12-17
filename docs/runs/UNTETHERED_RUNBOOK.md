@@ -164,11 +164,11 @@ the numbered order.
 
 ### Refused / not applicable on this build
 
-- `fw get-boot --tfp0` → refused: `tfp0 is not supported for firmware profile iphone11,6-d331pap-22H390` (`FirmwareWorkflowRunner`). `boot-tfp0` also refuses with `signature variant unregistered`.
+- `fw get-boot --tfp0` is now accepted on `22H390` `d331pap`/`d331ap`: both profiles opt in and the kernel profile registers `ios18_7_12-22H390-tfp0-v1`. Runtime is hardware-unverified; `boot-sep-tfp0` composes the tfp0 records with the SEP plan.
 - `--demote-ap` → documented as non-booting research. Leave unset; `FirmwareCommands` writes `"0"` into the child environment so an inherited `LITER8_DEMOTE_AP=1` cannot enable it.
 - `--serial` → moves the kernel console to UART and blanks the on-screen verbose log. Both `n104ap` reference runs used it; the on-screen path is unverified here.
 - `fw userspace-reboot` → refuses SSHRD (`md0 on /`), refuses un-finalized devices lacking `/var/jb/usr/bin/l8reboot`, and refuses `NOT_JAILBROKEN` (stock) kernels.
-- `kernel-boot-jit` → live resolution on `22H390` emits 134 records: `boot-public` (131 records, including `kernel.amfi.launch-constraints.landing` and `kernel.ppl.loaded-trust-cache-result`), `KernelPPLRestrictedEntitlementsResolver` (`kernel.ppl.restricted-entitlements` and `kernel.ppl.task-for-pid-hardened` — 2 records for T8020 PPL without TXM), and `kernel.exception-port.behavior-enforcement` (1 record). Note that `fixtures/22H390/d331pap/kernel-boot-jit-d331pap-22H390.json` still pins the pre-`a536a58` 132-record set (before `KernelPPLRestrictedEntitlementsResolver` was added).
+- `kernel-boot-jit` → live resolution on `22H390` emits 137 records: `boot-public` (131 records, including `kernel.amfi.launch-constraints.landing` and `kernel.ppl.loaded-trust-cache-result`), `kernel-mount-suid` (3 records), `KernelPPLRestrictedEntitlementsResolver` (`kernel.ppl.restricted-entitlements` and `kernel.ppl.task-for-pid-hardened`, 2 records for T8020 PPL without TXM), and `kernel.exception-port.behavior-enforcement` (1 record). `fixtures/22H390/d331pap/kernel-boot-jit-d331pap-22H390.json` pins the current 137-record set.
 
 ## What still needs the Mac + RP2350
 

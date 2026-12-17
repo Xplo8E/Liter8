@@ -553,6 +553,34 @@ final class Release22H390FixtureTests: XCTestCase {
         }
     }
 
+    /// The composed 22H390 plan has no per-plan fixture, so this oracle pins
+    /// its exact record count and proves the whole set passes the guarded
+    /// applier's overlap and preimage preflight on the real kernelcache.
+    func test22H390BootSEPTFP0ComposesAndAppliesAllRecords() async throws {
+        let kernelURL = binary("kernelcache.release.iphone11.bin", build: "22H390")
+        guard FileManager.default.fileExists(atPath: kernelURL.path) else {
+            throw XCTSkip("local 22H390 kernelcache fixture is absent")
+        }
+        let identity = KernelFixtureIdentity(
+            build: "22H390", board: "d331", binaryPath: kernelURL.path
+        )
+        let snapshot = try await KernelFixtureStore.shared.snapshot(for: identity)
+        let records = try KernelBootWithSEPTFP0Resolver().resolve(in: snapshot.image)
+        XCTAssertEqual(records.count, 202)
+        XCTAssertEqual(
+            records.suffix(5).map(\.id), [
+                "kernel.tfp0.task-conversion",
+                "kernel.tfp0.pid-zero",
+                "kernel.tfp0.kernel-map",
+                "kernel.tfp0.dyld-info-cave",
+                "kernel.tfp0.dyld-info-slide-scoped",
+            ]
+        )
+        let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
+        XCTAssertEqual(applied.dispositions.count, 202)
+        XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
+    }
+
     /// The DeviceTree plans have no `FixtureManifest` record model, so their
     /// oracle is the whole artifact.
     ///

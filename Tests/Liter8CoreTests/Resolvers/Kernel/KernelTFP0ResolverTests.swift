@@ -158,7 +158,45 @@ final class KernelTFP0ResolverTests: XCTestCase {
         }
     }
 
+    func testRejectsConditionalBranchIntoOrNonZeroCaveReservation() throws {
+        let branched = fixture(.xnu11417, fingerprint22H390) { $0.branchIntoCave = true }
+        assertThrows(try KernelTFP0Resolver().resolve(in: branched.makeImage())) {
+            guard case let .invalidFixture(message) = $0 else { return false }
+            return message.contains("targets the proposed tfp0 cave")
+        }
+
+        let reservation = fixture(.xnu11417, fingerprint22H390) {
+            $0.nonZeroReservation = true
+        }
+        assertThrows(try KernelTFP0Resolver().resolve(in: reservation.makeImage())) {
+            if case .noCandidate = $0 { return true } else { return false }
+        }
+    }
+
     // MARK: - Already-applied & fail-closed gating
+
+    func testOptInMetadataSkipsProfilesWithoutTFP0Variant() throws {
+        XCTAssertEqual(
+            KernelOptInResolvers.optInKey(forResolver: KernelTFP0Resolver.variantKey),
+            KernelTFP0Resolver.variantKey
+        )
+        let withoutVariant = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.id == "ios27-beta2-24A5370h-d421ap" }
+        )
+        XCTAssertTrue(
+            KernelOptInResolvers.isUnused(
+                resolver: KernelTFP0Resolver.variantKey, by: withoutVariant
+            )
+        )
+        let withVariant = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.id == "ios18_7_12-22H390-d331" }
+        )
+        XCTAssertFalse(
+            KernelOptInResolvers.isUnused(
+                resolver: KernelTFP0Resolver.variantKey, by: withVariant
+            )
+        )
+    }
 
     func testAcceptsAlreadyAppliedStateAndReappliesAsNoOp() throws {
         let image = fixture(.xnu11417, fingerprint22H390).makeImage()

@@ -416,6 +416,11 @@ private extension KernelTFP0Resolver {
         let live = try (0..<4).map { try image.readUInt32(at: site + UInt64($0 * 4)) }
         let taskRegister = (stock[0] >> 5) & 0x1F
         let outputRegister = (stock[3] >> 5) & 0x1F
+        // The shim hardcodes X8 as its kernel_task/slide scratch register and
+        // expects the task and output registers to be distinct roles.
+        let loadRegister = stock[0] & 0x1F
+        let slideLoadRegister = stock[2] & 0x1F
+        let storeRegister = stock[3] & 0x1F
         let clean = live == stock
         // Decode in virtual-address space, the same space the branch was
         // encoded in, then map back to compare file offsets.
@@ -426,7 +431,14 @@ private extension KernelTFP0Resolver {
         guard clean || applied,
               taskRegister != 31,
               outputRegister != 31,
-              (stock[2] >> 5) & 0x1F == taskRegister
+              taskRegister != 8,
+              outputRegister != 8,
+              taskRegister != outputRegister,
+              (stock[1] >> 5) & 0x1F == outputRegister,
+              (stock[2] >> 5) & 0x1F == taskRegister,
+              loadRegister == 8,
+              slideLoadRegister == 8,
+              storeRegister == 8
         else {
             throw PatchfinderError.invalidPatch(
                 id: Self.caveRecordID,
@@ -540,6 +552,7 @@ private extension KernelTFP0Resolver {
             stock[0], stock[1], stock[2], stock[3],           // stock path, replayed verbatim
             stockReturn,                                      // B back past the fourth word
         ]
+        precondition(shim.count == Self.shimWords)
         return (shim, branchToCave)
     }
 
@@ -681,18 +694,29 @@ private extension KernelTFP0Resolver {
         for range in layout.executableFileRanges {
             var offset = (range.lowerBound + 3) & ~UInt64(3)
             while offset + 4 <= range.upperBound {
-                if offset == patchedSite { offset += 4; continue }
+                // Skip the patched site itself (its branch is the one we are
+                // about to install) and the cave's own words (an applied shim
+                // contains internal relative branches that are not external
+                // references to the padding).
+                if offset == patchedSite || caveRange.contains(offset) {
+                    offset += 4
+                    continue
+                }
                 let instruction = try image.readUInt32(at: offset)
-                if let sourceAddress = layout.virtualAddress(forFileOffset: offset),
-                   let targetAddress = ARM64.directBranchTarget(
-                    instruction: instruction, at: sourceAddress
-                   ),
-                   let target = layout.fileOffset(forVirtualAddress: targetAddress),
-                   caveRange.contains(target)
-                {
-                    throw PatchfinderError.invalidFixture(
-                        "direct branch at \(offset.hex) targets the proposed tfp0 cave"
+                if let sourceAddress = layout.virtualAddress(forFileOffset: offset) {
+                    let targetAddress = ARM64.directBranchTarget(
+                        instruction: instruction, at: sourceAddress
+                    ) ?? ARM64.anyConditionalTarget(
+                        instruction: instruction, at: sourceAddress
                     )
+                    if let targetAddress,
+                       let target = layout.fileOffset(forVirtualAddress: targetAddress),
+                       caveRange.contains(target)
+                    {
+                        throw PatchfinderError.invalidFixture(
+                            "branch at \(offset.hex) targets the proposed tfp0 cave"
+                        )
+                    }
                 }
                 offset += 4
             }

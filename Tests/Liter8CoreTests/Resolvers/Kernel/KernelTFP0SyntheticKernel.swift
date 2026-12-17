@@ -40,6 +40,8 @@ struct KernelTFP0SyntheticKernel {
     var duplicateFormatString = false
     var alteredTaskConversionPreimage = false
     var corruptCave = false
+    var branchIntoCave = false
+    var nonZeroReservation = false
 
     var dyldSite: UInt64 { Self.dyldSequence + 12 }
 
@@ -297,6 +299,18 @@ struct KernelTFP0SyntheticKernel {
         let paddingStart = Self.predecessorTail + 20
         for index in 0..<zeroWords {
             store(UInt32(0), into: &data, at: paddingStart + UInt64(index * 4))
+        }
+        if nonZeroReservation {
+            store(UInt32(0x1111_1111), into: &data, at: paddingStart)
+        }
+        if branchIntoCave {
+            let branchOffset = Self.execFileBase + 0x3F00
+            let target = Self.virtualAddress(caveOffset)
+            let source = Self.virtualAddress(branchOffset)
+            let branch = ARM64.encodeCompareBranch(
+                like: 0xB400_0000, at: source, target: target
+            )!
+            store(branch, into: &data, at: branchOffset)
         }
     }
 
