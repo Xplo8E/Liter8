@@ -16,7 +16,7 @@
  *   2. Enable marker: <jbroot>/.liter8-icloud (resolved via
  *      l8_jbroot_from_dso(), fallback /private/var/jb/.liter8-icloud) or
  *      /usr/lib/.liter8-icloud must exist as a regular file via lstat, owned
- *      by uid 0 or geteuid(), with no group/other write bits ((st_mode & (S_IWGRP | S_IWOTH)) == 0).
+ *      by uid 0 (or geteuid() in host tests), with no group/other write bits ((st_mode & (S_IWGRP | S_IWOTH)) == 0).
  *      Checked on every gated call so deleting the marker restores 100%
  *      stock behavior immediately without restart.
  *   3. Narrow rewrite predicate: only allocates a temporary mutable copy when
@@ -127,9 +127,15 @@ static bool l8icloud_marker_ok(const char *path)
     if (!S_ISREG(st.st_mode)) {
         return false;
     }
+#ifdef LITER8_ICLOUD_TEST
     if (st.st_uid != 0 && st.st_uid != geteuid()) {
         return false;
     }
+#else
+    if (st.st_uid != 0) {
+        return false;
+    }
+#endif
     return (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
 
@@ -277,16 +283,69 @@ static void l8_acd_set_item(id self, SEL _cmd, id item, id serviceName,
     }
 }
 
-static BOOL l8icloud_install_acd_swizzle(void)
+static bool l8icloud_is_obj_type(const char *t)
 {
-    Class cls = objc_getClass("ACDKeychainManager");
+    return t != NULL && t[0] == '@' && t[1] != '?';
+}
+
+static bool l8icloud_is_bool_type(const char *t)
+{
+    return t != NULL && (t[0] == 'B' || t[0] == 'c') && t[1] == '\0';
+}
+
+static bool l8icloud_acd_method_matches(Method m)
+{
+    if (m == NULL || method_getNumberOfArguments(m) != 11) {
+        return false;
+    }
+    char ret[16] = {0};
+    method_getReturnType(m, ret, sizeof(ret));
+    if (ret[0] != 'v' || ret[1] != '\0') {
+        return false;
+    }
+    char arg[32] = {0};
+    method_getArgumentType(m, 0, arg, sizeof(arg));
+    if (!l8icloud_is_obj_type(arg)) {
+        return false;
+    }
+    memset(arg, 0, sizeof(arg));
+    method_getArgumentType(m, 1, arg, sizeof(arg));
+    if (arg[0] != ':' || arg[1] != '\0') {
+        return false;
+    }
+    static const unsigned kObjArgs[] = {2, 3, 4, 5, 6, 9};
+    for (size_t i = 0; i < sizeof(kObjArgs) / sizeof(kObjArgs[0]); i++) {
+        memset(arg, 0, sizeof(arg));
+        method_getArgumentType(m, kObjArgs[i], arg, sizeof(arg));
+        if (!l8icloud_is_obj_type(arg)) {
+            return false;
+        }
+    }
+    static const unsigned kBoolArgs[] = {7, 8};
+    for (size_t i = 0; i < sizeof(kBoolArgs) / sizeof(kBoolArgs[0]); i++) {
+        memset(arg, 0, sizeof(arg));
+        method_getArgumentType(m, kBoolArgs[i], arg, sizeof(arg));
+        if (!l8icloud_is_bool_type(arg)) {
+            return false;
+        }
+    }
+    memset(arg, 0, sizeof(arg));
+    method_getArgumentType(m, 10, arg, sizeof(arg));
+    return arg[0] == '^' && arg[1] == '@' && arg[2] != '?';
+}
+
+static BOOL l8icloud_install_acd_swizzle_for_class(Class cls)
+{
     if (cls == Nil) {
         return NO;
     }
     SEL sel = sel_registerName(
         "_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:");
     Method m = class_getClassMethod(cls, sel);
-    if (m == NULL || method_getNumberOfArguments(m) != 11) {
+    if (!l8icloud_acd_method_matches(m)) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "l8icloud: +[ACDKeychainManager _setItem:...] missing or unexpected signature (pid %d)",
+                     getpid());
         return NO;
     }
     IMP cur = method_getImplementation(m);
@@ -299,6 +358,12 @@ static BOOL l8icloud_install_acd_swizzle(void)
            "l8icloud: swizzled +[ACDKeychainManager _setItem:...] (pid %d)",
            getpid());
     return YES;
+}
+
+static BOOL l8icloud_install_acd_swizzle(void)
+{
+    return l8icloud_install_acd_swizzle_for_class(
+        objc_getClass("ACDKeychainManager"));
 }
 
 #ifndef LITER8_ICLOUD_TEST

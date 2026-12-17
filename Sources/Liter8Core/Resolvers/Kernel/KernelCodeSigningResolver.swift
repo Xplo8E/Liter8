@@ -50,6 +50,8 @@ public enum KernelOptInResolvers {
         switch name {
         case KernelPPLTrustCacheResolver.name:
             return KernelPPLTrustCacheResolver.name
+        case KernelMountSuidResolver.name:
+            return KernelMountSuidResolver.name
         case KernelPPLAllowInvalidResolver.name, KernelVMFaultCSBypassResolver.name,
              KernelVMMapProtectResolver.name:
             return KernelCodeSigningResolver.variantKey

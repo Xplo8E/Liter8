@@ -1,0 +1,32 @@
+{
+  "expectedOutputSHA256" : "2ac6541b2e3f950ff3e6fa5b655c91a9204cc6f2576c5d208b328427289a2ef7",
+  "expectedPatches" : [
+    {
+      "id" : "kernel.mount-common.cmdflags-nosuid",
+      "offset" : 16934888,
+      "originalBytes" : "c99e8052",
+      "replacementBytes" : "c99f8052"
+    },
+    {
+      "id" : "kernel.mount-common.force-nosuid",
+      "offset" : 16934904,
+      "originalBytes" : "09011d32",
+      "replacementBytes" : "e903082a"
+    },
+    {
+      "id" : "kernel.mount-common.multilabel-nosuid",
+      "offset" : 16934928,
+      "originalBytes" : "09018052",
+      "replacementBytes" : "09008052"
+    }
+  ],
+  "expectedSize" : 58114048,
+  "resolver" : "kernel-mount-suid",
+  "sha256" : "181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782",
+  "target" : {
+    "board" : "d331pap",
+    "build" : "22H390",
+    "component" : "kernelcache.release.iphone11",
+    "device" : "iPhone XS Max"
+  }
+}

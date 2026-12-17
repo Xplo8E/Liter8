@@ -54,6 +54,7 @@ let resolverGroups: [String: [String: String]] = [
         "vm-map-protect": KernelVMMapProtectResolver.name,
         "valeria": KernelValeriaResolver.name,
         "exception-port": KernelExceptionPortResolver.name,
+        "mount-suid": KernelMountSuidResolver.name,
         "boot": KernelBootResolver.name,
         "boot-jit": KernelBootJITResolver.name,
         "boot-tfp0": KernelBootTFP0Resolver.name,
@@ -262,6 +263,9 @@ func resolveRecords(
     case KernelExceptionPortResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelExceptionPortResolver().resolve(in: image)
+    case KernelMountSuidResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelMountSuidResolver().resolve(in: image)
     case KernelBootResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelBootResolver().resolve(in: image)

@@ -42,16 +42,30 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <spawn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef L8BOOT_TMP
 #define L8BOOT_TMP "/private/var/tmp"
+#endif
+#ifndef L8BOOT_VAR_MOUNT
+#define L8BOOT_VAR_MOUNT "/private/var"
+#endif
+#ifndef L8BOOT_MOUNT_BIN
+#define L8BOOT_MOUNT_BIN "/sbin/mount"
+#endif
+#ifndef L8BOOT_STATFS
+#define L8BOOT_STATFS statfs
 #endif
 #ifndef L8BOOT_SB_NAME
 #define L8BOOT_SB_NAME "SpringBoard"
@@ -68,7 +82,7 @@
     defined(L8BOOT_AUTO_MARKER) && L8BOOT_HAS_ENABLE_PATH && \
     defined(L8BOOT_SEP_CTKD_MARKER) && defined(L8BOOT_REAL_ACT_MARKER) && \
     defined(L8BOOT_ICLOUD_MARKER) && defined(L8BOOT_LOCALAUTH_MARKER) && \
-    defined(L8BOOT_PERSONA_MARKER)
+    defined(L8BOOT_PERSONA_MARKER) && defined(L8BOOT_FILES_MARKER)
 #define L8BOOT_STATIC_PATHS 1
 #else
 #define L8BOOT_STATIC_PATHS 0
@@ -94,6 +108,7 @@ struct l8boot_paths {
     char persona_marker[L8_JBROOT_SCRATCH_MAX];
     char roothide_hooks_marker[L8_JBROOT_SCRATCH_MAX];
     char cfprefsd_hook_marker[L8_JBROOT_SCRATCH_MAX];
+    char files_marker[L8_JBROOT_SCRATCH_MAX];
 };
 
 static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
@@ -110,7 +125,8 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
         l8_jbroot_copy_out(paths->real_act_marker, sizeof(paths->real_act_marker), L8BOOT_REAL_ACT_MARKER, strlen(L8BOOT_REAL_ACT_MARKER)) != 0 ||
         l8_jbroot_copy_out(paths->icloud_marker, sizeof(paths->icloud_marker), L8BOOT_ICLOUD_MARKER, strlen(L8BOOT_ICLOUD_MARKER)) != 0 ||
         l8_jbroot_copy_out(paths->localauth_marker, sizeof(paths->localauth_marker), L8BOOT_LOCALAUTH_MARKER, strlen(L8BOOT_LOCALAUTH_MARKER)) != 0 ||
-        l8_jbroot_copy_out(paths->persona_marker, sizeof(paths->persona_marker), L8BOOT_PERSONA_MARKER, strlen(L8BOOT_PERSONA_MARKER)) != 0) {
+        l8_jbroot_copy_out(paths->persona_marker, sizeof(paths->persona_marker), L8BOOT_PERSONA_MARKER, strlen(L8BOOT_PERSONA_MARKER)) != 0 ||
+        l8_jbroot_copy_out(paths->files_marker, sizeof(paths->files_marker), L8BOOT_FILES_MARKER, strlen(L8BOOT_FILES_MARKER)) != 0) {
         if (out_err) *out_err = errno;
         return 0;
     }
@@ -201,12 +217,125 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
         ok = ok && (l8_jbroot_join(paths->cfprefsd_hook_marker, sizeof(paths->cfprefsd_hook_marker), paths->jbroot, ".liter8-cfprefsd-hook") == 0);
     }
 #endif
+#ifdef L8BOOT_FILES_MARKER
+    ok = ok && (l8_jbroot_copy_out(paths->files_marker, sizeof(paths->files_marker), L8BOOT_FILES_MARKER, strlen(L8BOOT_FILES_MARKER)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->files_marker, sizeof(paths->files_marker), paths->jbroot, ".liter8-files") == 0);
+#endif
     if (!ok) {
         if (out_err) *out_err = errno;
         printf("l8boot: could not construct paths under %s: %s\n", paths->jbroot, strerror(errno));
     }
     return ok;
 #endif
+}
+
+#ifndef L8BOOT_RUN_MOUNT
+extern char **environ;
+
+static int run_mount_cmd(char *const argv[]) {
+    pid_t pid = 0;
+    char *const empty_env[] = { NULL };
+    char *const *spawn_env = (environ != NULL) ? environ : empty_env;
+    int err = posix_spawn(&pid, L8BOOT_MOUNT_BIN, NULL, NULL, argv, spawn_env);
+    if (err != 0) {
+        printf("l8boot: posix_spawn(%s) failed: %s\n", L8BOOT_MOUNT_BIN, strerror(err));
+        return -1;
+    }
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0) {
+        printf("l8boot: waitpid(%s, pid %d) failed: %s\n",
+               L8BOOT_MOUNT_BIN, (int)pid, strerror(errno));
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        printf("l8boot: %s (pid %d) terminated by signal %d\n",
+               L8BOOT_MOUNT_BIN, (int)pid, WTERMSIG(status));
+        return -1;
+    }
+    printf("l8boot: %s (pid %d) ended with unexpected status 0x%x\n",
+           L8BOOT_MOUNT_BIN, (int)pid, status);
+    return -1;
+}
+#define L8BOOT_RUN_MOUNT run_mount_cmd
+#endif
+
+/* Ensure /private/var is mounted without MNT_NOSUID so bootstrap setuid tools
+ * (sudo, su, etc.) work while explicitly preserving existing mount flags such
+ * as nodev/noatime/nobrowse/protect that /sbin/mount otherwise strips.
+ * Returns 0 if MNT_NOSUID is clear, non-zero otherwise (callers treat failures
+ * non-fatally during normal boot so Dropbear and SpringBoard remain reachable).
+ */
+static int ensure_var_suid(void) {
+    struct statfs sfs;
+    if (L8BOOT_STATFS(L8BOOT_VAR_MOUNT, &sfs) != 0) {
+        printf("l8boot: statfs(%s) failed: %s\n", L8BOOT_VAR_MOUNT, strerror(errno));
+        return -1;
+    }
+    unsigned long old_flags = (unsigned long)sfs.f_flags;
+    if (!(old_flags & MNT_NOSUID)) {
+        return 0;
+    }
+
+    char opts[128];
+    int n = snprintf(opts, sizeof(opts), "suid%s%s%s%s%s%s",
+                     (old_flags & MNT_NODEV) ? ",nodev" : "",
+                     (old_flags & MNT_NOATIME) ? ",noatime" : "",
+                     (old_flags & MNT_DONTBROWSE) ? ",nobrowse" : "",
+                     (old_flags & MNT_CPROTECT) ? ",protect" : "",
+                     (old_flags & MNT_NOEXEC) ? ",noexec" : "",
+                     (old_flags & MNT_RDONLY) ? ",ro" : "");
+    if (n < 0 || (size_t)n >= sizeof(opts)) {
+        printf("l8boot: failed to build mount options for %s\n", L8BOOT_VAR_MOUNT);
+        return -1;
+    }
+
+    char var_mount[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_copy_out(var_mount, sizeof(var_mount),
+                           L8BOOT_VAR_MOUNT, strlen(L8BOOT_VAR_MOUNT)) != 0) {
+        printf("l8boot: var mount path too long: %s\n", L8BOOT_VAR_MOUNT);
+        return -1;
+    }
+
+    char arg0[] = "mount";
+    char arg1[] = "-u";
+    char arg2[] = "-o";
+    char *const argv[] = { arg0, arg1, arg2, opts, var_mount, NULL };
+    int rc = L8BOOT_RUN_MOUNT(argv);
+
+    struct statfs after;
+    if (L8BOOT_STATFS(L8BOOT_VAR_MOUNT, &after) != 0) {
+        printf("l8boot: remount %s (-o %s) old_flags=0x%lx exit=%d; post-remount statfs failed: %s\n",
+               L8BOOT_VAR_MOUNT, opts, old_flags, rc, strerror(errno));
+        return -1;
+    }
+
+    unsigned long new_flags = (unsigned long)after.f_flags;
+    printf("l8boot: remount %s (-o %s) old_flags=0x%lx exit=%d new_flags=0x%lx\n",
+           L8BOOT_VAR_MOUNT, opts, old_flags, rc, new_flags);
+
+    if ((old_flags & MNT_NODEV) && !(new_flags & MNT_NODEV)) {
+        printf("l8boot: WARNING: MNT_NODEV was lost on %s (old_flags=0x%lx new_flags=0x%lx)\n",
+               L8BOOT_VAR_MOUNT, old_flags, new_flags);
+    }
+    if (new_flags & MNT_NOSUID) {
+        printf("l8boot: WARNING: MNT_NOSUID remained set on %s (exit=%d new_flags=0x%lx)\n",
+               L8BOOT_VAR_MOUNT, rc, new_flags);
+        return -1;
+    }
+    if (rc != 0) {
+        printf("l8boot: WARNING: %s exited %d while remounting %s\n",
+               L8BOOT_MOUNT_BIN, rc, L8BOOT_VAR_MOUNT);
+        return -1;
+    }
+    return 0;
 }
 
 /* Move whatever occupies path out of the way, keeping it for inspection. */
@@ -382,6 +511,7 @@ static void restart_opted_in_daemons(const struct l8boot_paths *paths) {
         { paths->persona_marker,        "appstored" },
         { paths->roothide_hooks_marker, "lsd" },
         { paths->cfprefsd_hook_marker,  "cfprefsd" },
+        { paths->files_marker,          "fileproviderd" },
     };
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
         if (!targets[i].marker || targets[i].marker[0] == '\0' || !trusted_marker(targets[i].marker)) continue;
@@ -464,6 +594,13 @@ static int auto_enable(void) {
     }
     printf("l8boot: injection enabled for this boot\n");
     restart_opted_in_daemons(&paths);
+    // iconservicesagent may have launched during the pre-enable settle window;
+    // restart it alongside SpringBoard so systemhook.dylib loads.
+#if L8BOOT_RESPRING
+    restart_daemon_by_name("iconservicesagent");
+#else
+    printf("l8boot: session enabled, would restart iconservicesagent\n");
+#endif
     if (!L8BOOT_RESPRING) return 0;
     // SpringBoard started before injection was on, so its tweaks need a fresh
     // process; launchd starts it again.
@@ -475,15 +612,20 @@ static int auto_enable(void) {
     return 0;
 }
 
-int main(int argc, char **argv) {
+static int l8boot_main(int argc, char **argv) {
     // "links" is the host test's entry point: no fork, no waiting.
     int links_only = argc == 2 && strcmp(argv[1], "links") == 0;
     int wait_only = argc == 2 && strcmp(argv[1], "auto") == 0;
-    if (argc > 2 || (argc == 2 && !links_only && !wait_only)) {
-        fputs("usage: l8boot [links|auto]\n", stderr);
+    int suid_only = argc == 2 && strcmp(argv[1], "suid") == 0;
+    if (argc > 2 || (argc == 2 && !links_only && !wait_only && !suid_only)) {
+        fputs("usage: l8boot [links|auto|suid]\n", stderr);
         return 2;
     }
+    if (suid_only) {
+        return ensure_var_suid() == 0 ? 0 : 1;
+    }
     if (wait_only) {
+        (void)ensure_var_suid();
         return auto_enable();
     }
     struct l8boot_paths paths;
@@ -500,6 +642,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    (void)ensure_var_suid();
     fflush(stdout);
     pid_t child = fork();
     if (child < 0) {
@@ -511,3 +654,9 @@ int main(int argc, char **argv) {
     auto_enable();
     return 0;
 }
+
+#ifndef L8BOOT_NO_MAIN
+int main(int argc, char **argv) {
+    return l8boot_main(argc, argv);
+}
+#endif

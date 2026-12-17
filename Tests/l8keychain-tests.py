@@ -32,6 +32,7 @@ HARNESS = r"""
 /* The probes stand in for the real AppleKeyStore client. A shim that
  * passes a call through lands here; a shim that claims the call does not. */
 int probe_calls = 0;
+int stub_unwrap_rc = 0xe00002f0;
 
 int aks_wrap_key(const void *source, int source_len, int keyclass,
                  int keybag, void *out_buf, int *dest_len, int *actual_class)
@@ -48,7 +49,7 @@ int aks_unwrap_key(const void *source, int source_len, int keyclass,
     (void)source; (void)source_len; (void)keyclass; (void)keybag;
     (void)out_buf; (void)dest_len;
     probe_calls++;
-    return 0xe00002f0;
+    return stub_unwrap_rc;
 }
 
 /* The shim's interpose tuples are not wanted here: its functions are called
@@ -173,6 +174,128 @@ int main(void) {
     check("unserved class 13 passes through",
           probe_calls == 1 && (unsigned)rc == 0xe00002f0u);
 
+    /* Negative regression checks: recoverable master-key faults must never
+     * compute MACs over zeroed gMaster or return kAKSStatusDrop on valid
+     * L8KC or RFC-3394 blobs. */
+    unsigned char rfc_blob[40];
+    int rfc_len = (int)sizeof(rfc_blob);
+    probe_calls = 0;
+    rc = l8_aks_wrap_key(secret, 32, 6, 0, rfc_blob, &rfc_len, &actual_class);
+    check("rfc3394 wrap class 6 (32->40) succeeds",
+          rc == 0 && rfc_len == 40 && probe_calls == 0);
+
+    uint8_t saved_master[32];
+    FILE *mf = fopen(L8KEYCHAIN_MASTER_PATH, "rb");
+    check("read minted master for fault recovery test",
+          mf != NULL && fread(saved_master, 1, sizeof(saved_master), mf) == 32);
+    if (mf) fclose(mf);
+
+    /* 1. Wrong-mode (0644) master file: L8KC and RFC-3394 refuse drop. */
+    chmod(L8KEYCHAIN_MASTER_PATH, 0644);
+    gHaveMaster = false;
+    secure_zero(gMaster, sizeof(gMaster));
+    uint8_t mk_buf[32];
+    memset(mk_buf, 0xAA, sizeof(mk_buf));
+    check("mac_key returns false on wrong-mode master and zeros out",
+          !mac_key(mk_buf) && mk_buf[0] == 0 && mk_buf[31] == 0);
+
+    probe_calls = 0;
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(out2, out2_len, 6, 0, back, &back_len);
+    check("wrong-mode master L8KC unwrap refuses without kAKSStatusDrop",
+          probe_calls == 0 &&
+          (unsigned)rc == (unsigned)kAKSStatusNotPermitted &&
+          (unsigned)rc != (unsigned)kAKSStatusDrop);
+
+    probe_calls = 0;
+    stub_unwrap_rc = (int)kAKSStatusNotPermitted;
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(rfc_blob, rfc_len, 6, 0, back, &back_len);
+    stub_unwrap_rc = 0xe00002f0;
+    check("wrong-mode master RFC-3394 does not translate to kAKSStatusDrop",
+          probe_calls == 1 &&
+          (unsigned)rc == (unsigned)kAKSStatusNotPermitted &&
+          (unsigned)rc != (unsigned)kAKSStatusDrop);
+
+    /* 2. Truncated (<32-byte) master file: L8KC and RFC-3394 refuse drop. */
+    chmod(L8KEYCHAIN_MASTER_PATH, 0600);
+    mf = fopen(L8KEYCHAIN_MASTER_PATH, "wb");
+    check("write truncated 16-byte master",
+          mf != NULL && fwrite(saved_master, 1, 16, mf) == 16);
+    if (mf) fclose(mf);
+    chmod(L8KEYCHAIN_MASTER_PATH, 0600);
+    gHaveMaster = false;
+    secure_zero(gMaster, sizeof(gMaster));
+
+    probe_calls = 0;
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(out2, out2_len, 6, 0, back, &back_len);
+    check("truncated <32B master L8KC unwrap refuses without kAKSStatusDrop",
+          probe_calls == 0 &&
+          (unsigned)rc == (unsigned)kAKSStatusNotPermitted &&
+          (unsigned)rc != (unsigned)kAKSStatusDrop);
+
+    probe_calls = 0;
+    stub_unwrap_rc = (int)kAKSStatusNotPermitted;
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(rfc_blob, rfc_len, 6, 0, back, &back_len);
+    stub_unwrap_rc = 0xe00002f0;
+    check("truncated <32B master RFC-3394 does not translate to kAKSStatusDrop",
+          probe_calls == 1 &&
+          (unsigned)rc == (unsigned)kAKSStatusNotPermitted &&
+          (unsigned)rc != (unsigned)kAKSStatusDrop);
+
+    /* 3. Symlink master file: refused via O_NOFOLLOW without drop. */
+    char sym_target[512];
+    snprintf(sym_target, sizeof(sym_target), "%s.symtarget", L8KEYCHAIN_MASTER_PATH);
+    FILE *tf = fopen(sym_target, "wb");
+    if (tf) { fwrite(saved_master, 1, 32, tf); fclose(tf); }
+    chmod(sym_target, 0600);
+    remove(L8KEYCHAIN_MASTER_PATH);
+    check("create symlink master", symlink(sym_target, L8KEYCHAIN_MASTER_PATH) == 0);
+    gHaveMaster = false;
+    secure_zero(gMaster, sizeof(gMaster));
+
+    probe_calls = 0;
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(out2, out2_len, 6, 0, back, &back_len);
+    check("symlink master L8KC unwrap refuses without kAKSStatusDrop",
+          probe_calls == 0 &&
+          (unsigned)rc == (unsigned)kAKSStatusNotPermitted &&
+          (unsigned)rc != (unsigned)kAKSStatusDrop);
+    remove(L8KEYCHAIN_MASTER_PATH);
+    remove(sym_target);
+
+    /* 4. Recoverable master fault clears once valid 32B 0600 master restored. */
+    mf = fopen(L8KEYCHAIN_MASTER_PATH, "wb");
+    check("restore valid 32B master",
+          mf != NULL && fwrite(saved_master, 1, 32, mf) == 32);
+    if (mf) fclose(mf);
+    chmod(L8KEYCHAIN_MASTER_PATH, 0600);
+    gHaveMaster = false;
+    secure_zero(gMaster, sizeof(gMaster));
+
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(out2, out2_len, 6, 0, back, &back_len);
+    check("L8KC blob still unwraps after master fault recovery",
+          rc == 0 && back_len == 32 && memcmp(back, secret, 32) == 0);
+
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(rfc_blob, rfc_len, 6, 0, back, &back_len);
+    check("RFC-3394 blob still unwraps after master fault recovery",
+          rc == 0 && back_len == 32 && memcmp(back, secret, 32) == 0);
+
+    /* Stale non-L8KC blob with valid master still translates 0xe00002e2 -> drop. */
+    uint8_t stale_aks[40];
+    memset(stale_aks, 0x5A, sizeof(stale_aks));
+    probe_calls = 0;
+    stub_unwrap_rc = (int)kAKSStatusNotPermitted;
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(stale_aks, (int)sizeof(stale_aks), 6, 0, back, &back_len);
+    stub_unwrap_rc = 0xe00002f0;
+    check("valid master still translates stale 0xe00002e2 to drop",
+          probe_calls == 1 && (unsigned)rc == (unsigned)kAKSStatusDrop);
+
     remove(L8KEYCHAIN_MARKER_SYSTEM);
     remove(L8KEYCHAIN_MASTER_PATH);
 
@@ -222,6 +345,66 @@ def main() -> None:
         result = subprocess.run([str(binary)], capture_output=True, text=True)
         if result.returncode != 0:
             raise SystemExit(f"FAIL\n{result.stdout}{result.stderr}")
+
+        # Verify atomic master minting leaves no temporary files behind, and an
+        # uncreatable master path fails cleanly without leaving a partial file.
+        leftovers = [p.name for p in work.iterdir() if ".tmp." in p.name]
+        if leftovers:
+            raise SystemExit(f"FAIL: leftover temp files after minting: {leftovers}")
+
+        unwritable_dir = work / "ro-dir"
+        unwritable_dir.mkdir(mode=0o555)
+        ro_master = unwritable_dir / "master.key"
+        ro_marker = work / "ro-marker"
+        ro_marker.write_text("")
+        # Smoke-check atomic minting failure path: wrap falls through without creating partial master.
+        probe_c = work / "ro_probe.c"
+        probe_c.write_text(r"""
+#include <stdio.h>
+int aks_wrap_key(const void *s, int sl, int kc, int kb, void *o, int *dl, int *ac) {
+    (void)s; (void)sl; (void)kc; (void)kb; (void)o; (void)dl; (void)ac;
+    return 0xe00002f0;
+}
+int aks_unwrap_key(const void *s, int sl, int kc, int kb, void *o, int *dl) {
+    (void)s; (void)sl; (void)kc; (void)kb; (void)o; (void)dl;
+    return 0xe00002f0;
+}
+#define DYLD_INTERPOSE(_r, _a)
+#include "l8keychain.m"
+int main(void) {
+    const unsigned char secret[32] = {1};
+    unsigned char out[128];
+    int out_len = sizeof(out);
+    int actual_class = 0;
+    int rc = l8_aks_wrap_key(secret, 32, 6, 0, out, &out_len, &actual_class);
+    unsigned char fake_l8kc[88] = {'L', '8', 'K', 'C', 1, 6, 0, 0};
+    int back_len = sizeof(out);
+    int urc = l8_aks_unwrap_key(fake_l8kc, sizeof(fake_l8kc), 6, 0, out, &back_len);
+    return ((unsigned)rc == 0xe00002f0u &&
+            (unsigned)urc == (unsigned)kAKSStatusNotPermitted &&
+            !gHaveMaster) ? 0 : 1;
+}
+""")
+        probe_bin = work / "keybagdtest-ro-probe"
+        subprocess.run([
+            "xcrun", "clang",
+            "-Wall", "-Wextra", "-Werror",
+            f'-DL8KEYCHAIN_MARKER_SYSTEM="{ro_marker}"',
+            '-DL8KEYCHAIN_MARKER_DATA="/nonexistent"',
+            '-DL8KEYCHAIN_TARGET_PROGRAM="keybagdtest-ro-probe"',
+            "-DL8KEYCHAIN_MARKER_UID=geteuid()",
+            "-I", str(SRC),
+            f'-DL8KEYCHAIN_MASTER_PATH="{ro_master}"',
+            str(probe_c),
+            "-framework", "CoreFoundation",
+            "-o", str(probe_bin),
+        ], check=True)
+        ro_res = subprocess.run([str(probe_bin)], capture_output=True, text=True)
+        unwritable_dir.chmod(0o755)
+        if ro_res.returncode != 0:
+            raise SystemExit(f"FAIL: read-only master dir check failed\n{ro_res.stdout}{ro_res.stderr}")
+        if list(unwritable_dir.iterdir()):
+            raise SystemExit(f"FAIL: unwritable dir unexpectedly contains {list(unwritable_dir.iterdir())}")
 
 
 if __name__ == "__main__":

@@ -40,6 +40,27 @@ if command -v xcrun >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then
     L8_PASSCODE_STORE_PATH="$SANDBOX/com.liter8.passcode.db" \
     L8_ACM_MASTER_PATH="$SANDBOX/l8acm.master" \
         "$TEST_BIN"
+
+    SANDBOX_REAL="$(cd "$SANDBOX" && pwd -P)"
+    RL_JBROOT="$SANDBOX_REAL/var/jb"
+    RH_APPS="$SANDBOX_REAL/apps"
+    RH_JBROOT="$RH_APPS/.jbroot-A1B2C3D4E5F60710"
+    RL_DYLIB="$RL_JBROOT/usr/lib/TweakInject/l8localauth.dylib"
+    RH_DYLIB="$RH_JBROOT/usr/lib/TweakInject/l8localauth.dylib"
+    mkdir -p "$(dirname "$RL_DYLIB")" "$(dirname "$RH_DYLIB")"
+    ACM_TEST_BIN="$SANDBOX_REAL/l8acm-path-test"
+    xcrun clang -DLITER8_LOCALAUTH_TEST -DL8_ACM_TEST_DYLIB \
+        -DL8_JBROOT_VAR_JB_PATH="\"$RL_JBROOT\"" \
+        -DL8_JBROOT_APPS_DIR="\"$RH_APPS\"" \
+        -fno-objc-arc -Wall -Wextra -Werror -O2 -dynamiclib \
+        -framework Foundation \
+        l8_acm.m l8_acm_core.c test_l8_acm.m -o "$RL_DYLIB"
+    cp "$RL_DYLIB" "$RH_DYLIB"
+    xcrun clang -fno-objc-arc -Wall -Wextra -Werror -O2 \
+        -framework Foundation \
+        test_l8_acm.m -o "$ACM_TEST_BIN"
+    "$ACM_TEST_BIN" rootless "$RL_DYLIB" "$RL_JBROOT" "$SANDBOX_REAL"
+    "$ACM_TEST_BIN" roothide "$RH_DYLIB" "$RH_JBROOT" "$SANDBOX_REAL"
 fi
 
 if [ "$HOST_TEST_ONLY" -eq 1 ]; then
@@ -104,7 +125,7 @@ for arch in arm64 arm64e; do
 done
 
 strings -a l8localauth.dylib > "$SANDBOX/strings.txt"
-for forbidden in NSZombieEnabled L8_PASSCODE_STORE_PATH L8_LOCALAUTH_MARKER_PATH L8_ACM_MASTER_PATH; do
+for forbidden in NSZombieEnabled L8_PASSCODE_STORE_PATH L8_LOCALAUTH_MARKER_PATH L8_ACM_MASTER_PATH L8_ACM_LEGACY_PATH; do
     if grep -q "$forbidden" "$SANDBOX/strings.txt"; then
         echo "[!] production dylib contains forbidden test/debug string: $forbidden" >&2
         exit 1

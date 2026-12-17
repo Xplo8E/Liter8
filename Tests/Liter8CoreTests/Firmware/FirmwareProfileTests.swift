@@ -652,6 +652,7 @@ final class FirmwareProfileTests: XCTestCase {
                 KernelCredentialManagerResolver.name,
                 KernelPPLTrustCacheResolver.name,
                 KernelPPLRestrictedEntitlementsResolver.name,
+                KernelMountSuidResolver.name,
             ]
         )
         let acm = try XCTUnwrap(profile.variants(for: KernelCredentialManagerResolver.name))
@@ -670,6 +671,13 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(pplRestricted.signature, "t8020-pmap-cs-devmode-xnu11417-v1")
         XCTAssertEqual(pplRestricted.payload, "allow-restricted-entitlements-v1")
         XCTAssertEqual(pplRestricted.support, .supported)
+
+        let mountSuid = try XCTUnwrap(
+            profile.variants(for: KernelMountSuidResolver.name)
+        )
+        XCTAssertEqual(mountSuid.signature, KernelMountSuidResolver.supportedSignatureVariant)
+        XCTAssertEqual(mountSuid.payload, KernelMountSuidResolver.supportedPayloadVariant)
+        XCTAssertEqual(mountSuid.support, .supported)
 
         // Selected by the fingerprint alone, surrounded by unrelated bytes as
         // in a real kernelcache.

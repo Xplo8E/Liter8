@@ -83,17 +83,19 @@
 
 #include <CommonCrypto/CommonCrypto.h>
 #include <CommonCrypto/CommonSymmetricKeywrap.h>
-#include <mach/kern_return.h>
-#include <sys/stat.h>
-#include <sys/syslog.h>
+#include <errno.h>
 #include <fcntl.h>
-#include <unistd.h>
+#include <limits.h>
+#include <mach/kern_return.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/syslog.h>
+#include <unistd.h>
 
 /* Overridable so the host test can compile this source into a harness that
  * calls the replacements and stub replacees directly, without dyld. */
@@ -286,6 +288,14 @@ static void blob_mac(const uint8_t key[32], const uint8_t *a, size_t alen,
     memcpy(mac, second, 32);
 }
 
+/* Zero key material without relying on C11 Annex K memset_s visibility. */
+static void secure_zero(void *buf, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+    while (len-- > 0)
+        *p++ = 0;
+}
+
 /* The lock is held by the caller. */
 static bool load_master_locked(void)
 {
@@ -294,74 +304,186 @@ static bool load_master_locked(void)
     int fd = open(L8KEYCHAIN_MASTER_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0) {
         struct stat st;
-        ssize_t got = -1;
-        /* A master the shim did not mint — wrong size, shared, or writable
-         * by others — is treated as absent rather than trusted: failing to
-         * read the key material is recoverable, decrypting under an
-         * attacker-chosen one is not. */
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-            (st.st_uid == 0 || st.st_uid == geteuid()) &&
-            (st.st_mode & (S_IRWXG | S_IRWXO)) == 0 &&
-            st.st_size == (off_t)sizeof(gMaster)) {
-            got = read(fd, gMaster, sizeof(gMaster));
+        uint8_t candidate[32];
+        bool valid_stat = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                          (st.st_uid == 0 || st.st_uid == geteuid()) &&
+                          (st.st_mode & (S_IRWXG | S_IRWXO)) == 0 &&
+                          st.st_size == (off_t)sizeof(gMaster);
+        size_t got = 0;
+        bool read_ok = false;
+        if (valid_stat) {
+            while (got < sizeof(candidate)) {
+                ssize_t n = read(fd, candidate + got, sizeof(candidate) - got);
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    break;
+                }
+                if (n == 0)
+                    break;
+                got += (size_t)n;
+            }
+            if (got == sizeof(candidate)) {
+                uint8_t extra = 0;
+                ssize_t tail;
+                do {
+                    tail = read(fd, &extra, 1);
+                } while (tail < 0 && errno == EINTR);
+                read_ok = (tail == 0);
+            }
         }
         close(fd);
-        if (got == (ssize_t)sizeof(gMaster)) {
+        if (read_ok) {
+            memcpy(gMaster, candidate, sizeof(gMaster));
+            secure_zero(candidate, sizeof(candidate));
             gHaveMaster = true;
             return true;
         }
+        secure_zero(candidate, sizeof(candidate));
+        secure_zero(gMaster, sizeof(gMaster));
         syslog(LOG_ERR, "l8keychain: existing master key is not trustworthy");
         return false;
     }
+    if (errno != ENOENT) {
+        syslog(LOG_ERR, "l8keychain: cannot open master key (%d)", errno);
+        return false;
+    }
 
+    uint8_t candidate[32];
     int ur = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (ur < 0)
         return false;
-    ssize_t got = read(ur, gMaster, sizeof(gMaster));
+    size_t ugot = 0;
+    while (ugot < sizeof(candidate)) {
+        ssize_t n = read(ur, candidate + ugot, sizeof(candidate) - ugot);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        ugot += (size_t)n;
+    }
     close(ur);
-    if (got != (ssize_t)sizeof(gMaster))
+    if (ugot != sizeof(candidate)) {
+        secure_zero(candidate, sizeof(candidate));
         return false;
-    fd = open(L8KEYCHAIN_MASTER_PATH,
-              O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-              S_IRUSR | S_IWUSR);
-    if (fd < 0)
+    }
+
+    char tmp[PATH_MAX];
+    int tfd = -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%u",
+                          L8KEYCHAIN_MASTER_PATH, (int)getpid(), arc4random());
+        if (tn < 0 || (size_t)tn >= sizeof(tmp)) {
+            secure_zero(candidate, sizeof(candidate));
+            return false;
+        }
+        tfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                   S_IRUSR | S_IWUSR);
+        if (tfd >= 0)
+            break;
+        if (errno != EEXIST) {
+            secure_zero(candidate, sizeof(candidate));
+            return false;
+        }
+    }
+    if (tfd < 0) {
+        secure_zero(candidate, sizeof(candidate));
         return false;
-    ssize_t put = write(fd, gMaster, sizeof(gMaster));
-    if (put == (ssize_t)sizeof(gMaster))
-        put = fsync(fd) == 0 ? (ssize_t)sizeof(gMaster) : -1;
-    close(fd);
-    if (put != (ssize_t)sizeof(gMaster))
+    }
+
+    bool ok = (fchmod(tfd, S_IRUSR | S_IWUSR) == 0);
+    size_t put = 0;
+    while (ok && put < sizeof(candidate)) {
+        ssize_t n = write(tfd, candidate + put, sizeof(candidate) - put);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            ok = false;
+            break;
+        }
+        if (n == 0) {
+            ok = false;
+            break;
+        }
+        put += (size_t)n;
+    }
+    if (ok && fsync(tfd) != 0)
+        ok = false;
+    if (close(tfd) != 0)
+        ok = false;
+
+    struct stat existing_st;
+    if (ok && lstat(L8KEYCHAIN_MASTER_PATH, &existing_st) == 0)
+        ok = false;
+
+    if (!ok || rename(tmp, L8KEYCHAIN_MASTER_PATH) != 0) {
+        unlink(tmp);
+        secure_zero(candidate, sizeof(candidate));
+        secure_zero(gMaster, sizeof(gMaster));
         return false;
+    }
+
+    memcpy(gMaster, candidate, sizeof(gMaster));
+    secure_zero(candidate, sizeof(candidate));
     gHaveMaster = true;
     syslog(LOG_NOTICE, "l8keychain: minted a new software master key");
     return true;
 }
 
-static bool class_key(int keyclass, uint8_t out[32])
+static bool master_available(void)
 {
     pthread_mutex_lock(&gMasterLock);
     bool ok = load_master_locked();
     pthread_mutex_unlock(&gMasterLock);
-    if (!ok)
-        return false;
-    char label[48];
-    int n = snprintf(label, sizeof(label), "l8kc-class-%d", keyclass);
-    if (n <= 0 || (size_t)n >= sizeof(label))
-        return false;
-    /* The mac key is a distinct derivation so ciphertext and header never
-     * share a key. */
-    CCHmac(kCCHmacAlgSHA256, gMaster, sizeof(gMaster), label, (size_t)n, out);
-    return true;
+    return ok;
 }
 
-static void mac_key(uint8_t out[32])
+static bool class_key(int keyclass, uint8_t out[32])
 {
     uint8_t master[32];
     pthread_mutex_lock(&gMasterLock);
-    (void)load_master_locked();
-    memcpy(master, gMaster, sizeof(master));
+    bool ok = load_master_locked();
+    if (ok)
+        memcpy(master, gMaster, sizeof(master));
     pthread_mutex_unlock(&gMasterLock);
+    if (!ok) {
+        secure_zero(master, sizeof(master));
+        secure_zero(out, 32);
+        return false;
+    }
+    char label[48];
+    int n = snprintf(label, sizeof(label), "l8kc-class-%d", keyclass);
+    if (n <= 0 || (size_t)n >= sizeof(label)) {
+        secure_zero(master, sizeof(master));
+        secure_zero(out, 32);
+        return false;
+    }
+    /* The mac key is a distinct derivation so ciphertext and header never
+     * share a key. */
+    CCHmac(kCCHmacAlgSHA256, master, sizeof(master), label, (size_t)n, out);
+    secure_zero(master, sizeof(master));
+    return true;
+}
+
+static bool mac_key(uint8_t out[32])
+{
+    uint8_t master[32];
+    pthread_mutex_lock(&gMasterLock);
+    bool ok = load_master_locked();
+    if (ok)
+        memcpy(master, gMaster, sizeof(master));
+    pthread_mutex_unlock(&gMasterLock);
+    if (!ok) {
+        secure_zero(master, sizeof(master));
+        secure_zero(out, 32);
+        return false;
+    }
     CCHmac(kCCHmacAlgSHA256, master, sizeof(master), "l8kc-mac", 8, out);
+    secure_zero(master, sizeof(master));
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -409,14 +531,6 @@ extern kern_return_t aks_unwrap_key(const void *source, int source_len,
  * software path never re-enters AKS, so there is no re-entrancy guard here:
  * unlike l8wifi, nothing inside the software path reaches the replaced
  * entry points. */
-
-/* Zero key material without relying on C11 Annex K memset_s visibility. */
-static void secure_zero(void *buf, size_t len)
-{
-    volatile uint8_t *p = (volatile uint8_t *)buf;
-    while (len-- > 0)
-        *p++ = 0;
-}
 
 /* RFC 3394 AES-256 Key Wrap fallback for callers whose destination buffer
  * fits the 8-byte RFC 3394 overhead but not the 56-byte L8KC envelope. */
@@ -559,7 +673,14 @@ static kern_return_t l8_aks_wrap_key(const void *source, int source_len,
                             dest_len, actual_class);
     }
     uint8_t mk[32];
-    mac_key(mk);
+    if (!mac_key(mk)) {
+        secure_zero(key, sizeof(key));
+        secure_zero(blob, blob_len);
+        free(blob);
+        syslog(LOG_ERR, "l8keychain: master key unavailable for wrap mac");
+        return aks_wrap_key(source, source_len, keyclass, keybag, out_buf,
+                            dest_len, actual_class);
+    }
     size_t ct_off = kBlobHeader + kBlobNonce;
     blob_mac(mk, blob, ct_off, blob + ct_off, blob_len - ct_off - kBlobMac,
              blob + blob_len - kBlobMac);
@@ -591,8 +712,20 @@ static kern_return_t l8_aks_unwrap_key(const void *source, int source_len,
     const uint8_t *ct;
     size_t ct_len;
     const uint8_t *mac;
-    if (!blob_parse(source, (size_t)source_len, keyclass, &nonce, &ct,
-                    &ct_len, &mac)) {
+    bool is_l8kc = blob_parse(source, (size_t)source_len, keyclass, &nonce,
+                              &ct, &ct_len, &mac);
+
+    if (!master_available()) {
+        syslog(LOG_ERR,
+               "l8keychain: master key unavailable for unwrap class %d; refusing drop",
+               keyclass);
+        if (is_l8kc)
+            return (kern_return_t)kAKSStatusNotPermitted;
+        return aks_unwrap_key(source, source_len, keyclass, keybag, out_buf,
+                              dest_len);
+    }
+
+    if (!is_l8kc) {
         if (rfc3394_unwrap(keyclass, source, source_len, out_buf, dest_len)) {
             syslog(LOG_NOTICE,
                    "l8keychain: unwrapped (rfc3394) class %d, %d -> %d bytes",
@@ -617,7 +750,11 @@ static kern_return_t l8_aks_unwrap_key(const void *source, int source_len,
     }
 
     uint8_t mk[32];
-    mac_key(mk);
+    if (!mac_key(mk)) {
+        syslog(LOG_ERR, "l8keychain: mac key unavailable for class %d",
+               keyclass);
+        return (kern_return_t)kAKSStatusNotPermitted;
+    }
     uint8_t want[32];
     blob_mac(mk, source, kBlobHeader + kBlobNonce, ct, ct_len, want);
     secure_zero(mk, sizeof(mk));
@@ -638,7 +775,7 @@ static kern_return_t l8_aks_unwrap_key(const void *source, int source_len,
 
     uint8_t key[32];
     if (!class_key(keyclass, key))
-        return kAKSStatusDrop;
+        return (kern_return_t)kAKSStatusNotPermitted;
     bool ok = soft_crypt(false, key, nonce, ct, ct_len, out_buf);
     secure_zero(key, sizeof(key));
     if (!ok)

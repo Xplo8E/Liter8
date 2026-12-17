@@ -150,6 +150,14 @@ public enum KernelResolverProfileRegistry {
                     signature: "t8020-pmap-cs-devmode-xnu11417-v1",
                     payload: "allow-restricted-entitlements-v1"
                 ),
+                // Embedded XNU mount_common() forces MNT_NOSUID (0x8) and drops
+                // it from the caller cmdflags mask, so root's `mount -u -o suid`
+                // leaves /private/var mounted nosuid. Opt into restoring suid
+                // remounts on the verified 22H390 build.
+                KernelMountSuidResolver.name: ResolverVariantProfile(
+                    signature: KernelMountSuidResolver.supportedSignatureVariant,
+                    payload: KernelMountSuidResolver.supportedPayloadVariant
+                ),
                 // Twenty-five methods, not twenty-six: `updateAnalytics` was
                 // added to AppleSEPCredentialManager after 18.7.12 and is
                 // recorded absent, which the resolver re-proves against the

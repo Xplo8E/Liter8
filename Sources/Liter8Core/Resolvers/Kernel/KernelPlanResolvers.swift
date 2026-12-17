@@ -85,6 +85,7 @@ public struct KernelBootJITResolver: Sendable {
         try KernelBootCompatibilityResolver().resolve(in: image)
             + KernelCodeSigningResolver.requiredRecords(in: image)
             + KernelPPLRestrictedEntitlementsResolver.requiredRecords(in: image)
+            + KernelMountSuidResolver.requiredRecords(in: image)
             + KernelExceptionPortResolver().resolve(in: image)
     }
 }
@@ -126,6 +127,7 @@ public struct KernelBootWithSEPResolver: Sendable {
         )
             + KernelCodeSigningResolver.requiredRecords(in: image)
             + KernelPPLRestrictedEntitlementsResolver.requiredRecords(in: image)
+            + KernelMountSuidResolver.requiredRecords(in: image)
             + KernelExceptionPortResolver().resolve(in: image)
     }
 }

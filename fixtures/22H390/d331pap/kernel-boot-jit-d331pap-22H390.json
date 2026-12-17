@@ -1,5 +1,5 @@
 {
-  "expectedOutputSHA256" : "4044e2dce11e0618c1dd7b4af6c28ae45bea86ee3f164027d26645dba140ce40",
+  "expectedOutputSHA256" : "db6f8b4b56a91e9dbd5221eacb5f5bef71215942f63f26f23e11c80b28968180",
   "expectedPatches" : [
     {
       "id" : "kernel.identity.0",
@@ -786,6 +786,36 @@
       "offset" : 14964852,
       "originalBytes" : "00000000",
       "replacementBytes" : "ff0f5fd6"
+    },
+    {
+      "id" : "kernel.ppl.restricted-entitlements",
+      "offset" : 23284836,
+      "originalBytes" : "e8010036",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.ppl.task-for-pid-hardened",
+      "offset" : 15311620,
+      "originalBytes" : "68020034",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.mount-common.cmdflags-nosuid",
+      "offset" : 16934888,
+      "originalBytes" : "c99e8052",
+      "replacementBytes" : "c99f8052"
+    },
+    {
+      "id" : "kernel.mount-common.force-nosuid",
+      "offset" : 16934904,
+      "originalBytes" : "09011d32",
+      "replacementBytes" : "e903082a"
+    },
+    {
+      "id" : "kernel.mount-common.multilabel-nosuid",
+      "offset" : 16934928,
+      "originalBytes" : "09018052",
+      "replacementBytes" : "09008052"
     },
     {
       "id" : "kernel.exception-port.behavior-enforcement",

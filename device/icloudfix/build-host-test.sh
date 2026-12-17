@@ -185,6 +185,24 @@ static id g_acd_last_accessibility = nil;
 }
 @end
 
+static void dummy_acd_imp(void) {}
+
+static bool test_bad_acd_encoding(const char *className, const char *types)
+{
+    Class cls = objc_allocateClassPair([NSObject class], className, 0);
+    if (cls == Nil) return false;
+    SEL sel = sel_registerName(
+        "_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:");
+    Class meta = object_getClass((id)cls);
+    BOOL added = class_addMethod(meta, sel, (IMP)dummy_acd_imp, types);
+    objc_registerClassPair(cls);
+    if (!added) return false;
+    Method m = class_getClassMethod(cls, sel);
+    BOOL installed = l8icloud_install_acd_swizzle_for_class(cls);
+    return !installed && m != NULL &&
+           method_getImplementation(m) == (IMP)dummy_acd_imp;
+}
+
 int main(void)
 {
     l8icloud_test_SecItemAdd = stub_SecItemAdd;
@@ -573,6 +591,49 @@ int main(void)
               g_acd_last_accessibility == akpu_obj);
     }
 
+    /* 10. Negative ObjC type-encoding checks for ACDKeychainManager swizzle. */
+    check("rejects non-void return type (B)",
+          test_bad_acd_encoding("BadRetBoolACD", "B@:@@@@@BB@^@"));
+    check("rejects non-void return type (@)",
+          test_bad_acd_encoding("BadRetObjACD", "@@:@@@@@BB@^@"));
+    check("rejects bad arg 2 object type (q)",
+          test_bad_acd_encoding("BadArg2ACD", "v@:q@@@@BB@^@"));
+    check("rejects bad arg 3 object type (@?)",
+          test_bad_acd_encoding("BadArg3BlockACD", "v@:@?@@@BB@^@"));
+    check("rejects bad arg 4 object type (q)",
+          test_bad_acd_encoding("BadArg4ACD", "v@:@@q@@BB@^@"));
+    check("rejects bad arg 5 object type (q)",
+          test_bad_acd_encoding("BadArg5ACD", "v@:@@@q@BB@^@"));
+    check("rejects bad arg 6 object type (q)",
+          test_bad_acd_encoding("BadArg6ACD", "v@:@@@@qBB@^@"));
+    check("rejects bad arg 7 BOOL type (@)",
+          test_bad_acd_encoding("BadArg7ObjACD", "v@:@@@@@@B@^@"));
+    check("rejects bad arg 8 BOOL type (q)",
+          test_bad_acd_encoding("BadArg8IntACD", "v@:@@@@@Bq@^@"));
+    check("rejects bad arg 9 object type (q)",
+          test_bad_acd_encoding("BadArg9ACD", "v@:@@@@@BBq^@"));
+    check("rejects bad arg 10 error out-param (^v)",
+          test_bad_acd_encoding("BadArg10VoidPtrACD", "v@:@@@@@BB@^v"));
+    check("rejects bad arg 10 error out-param (@)",
+          test_bad_acd_encoding("BadArg10ObjACD", "v@:@@@@@BB@@"));
+    check("rejects wrong arity (10 args)",
+          test_bad_acd_encoding("BadArity10ACD", "v@:@@@@@BB@"));
+    check("rejects wrong arity (12 args)",
+          test_bad_acd_encoding("BadArity12ACD", "v@:@@@@@BB@^@@"));
+
+    /* Verify 'c' BOOL encoding is also accepted. */
+    {
+        Class cls = objc_allocateClassPair([NSObject class], "GoodCharBoolACD", 0);
+        SEL sel = sel_registerName(
+            "_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:");
+        class_addMethod(object_getClass((id)cls), sel, (IMP)dummy_acd_imp,
+                        "v@:@@@@@cc@^@");
+        objc_registerClassPair(cls);
+        Method m = class_getClassMethod(cls, sel);
+        check("accepts valid 'c' BOOL encoding",
+              l8icloud_acd_method_matches(m));
+    }
+
     clear_markers();
     CFRelease(plain_dict);
     CFRelease(ac_and_aku_dict);
@@ -604,3 +665,85 @@ xcrun clang -arch "$(uname -m)" \
     "$TEST_SRC" -o "$TEST_BIN"
 
 "$TEST_BIN"
+
+BAD_ACD_SRC="$SANDBOX/bad_acd_test.m"
+BAD_ACD_BIN="$SANDBOX/l8icloud-bad-acd-test"
+cat > "$BAD_ACD_SRC" <<'EOF'
+#import <Foundation/Foundation.h>
+#include "l8icloud.m"
+
+static int g_bad_calls = 0;
+
+@interface ACDKeychainManager : NSObject
++ (BOOL)_setItem:(id)item
+  forServiceName:(id)serviceName
+        username:(id)username
+     accessGroup:(id)accessGroup
+   accessibility:(id)accessibility
+        syncable:(BOOL)syncable
+ requiresTouchID:(BOOL)requiresTouchID
+         options:(id)options
+           error:(id *)error;
+@end
+
+@implementation ACDKeychainManager
++ (BOOL)_setItem:(id)item
+  forServiceName:(id)serviceName
+        username:(id)username
+     accessGroup:(id)accessGroup
+   accessibility:(id)accessibility
+        syncable:(BOOL)syncable
+ requiresTouchID:(BOOL)requiresTouchID
+         options:(id)options
+           error:(id *)error
+{
+    (void)item; (void)serviceName; (void)username; (void)accessGroup;
+    (void)accessibility; (void)syncable; (void)requiresTouchID;
+    (void)options; (void)error;
+    g_bad_calls++;
+    return YES;
+}
+@end
+
+static OSStatus bad_stub_add(CFDictionaryRef a, CFTypeRef *r) { (void)a; (void)r; return errSecSuccess; }
+static OSStatus bad_stub_upd(CFDictionaryRef q, CFDictionaryRef a) { (void)q; (void)a; return errSecSuccess; }
+
+int main(void)
+{
+    l8icloud_test_SecItemAdd = bad_stub_add;
+    l8icloud_test_SecItemUpdate = bad_stub_upd;
+    (void)l8_SecItemAdd(NULL, NULL);
+    (void)l8_SecItemUpdate(NULL, NULL);
+    if (l8icloud_install_acd_swizzle()) {
+        fprintf(stderr, "FAIL: mismatched ACDKeychainManager return type was swizzled\n");
+        return 1;
+    }
+    if (g_orig_acd_set_item != NULL) {
+        fprintf(stderr, "FAIL: g_orig_acd_set_item unexpectedly populated\n");
+        return 1;
+    }
+    id err = nil;
+    BOOL ok = [ACDKeychainManager _setItem:@"tok" forServiceName:@"gs" username:@"u"
+                               accessGroup:@"g" accessibility:nil syncable:YES
+                           requiresTouchID:YES options:nil error:&err];
+    if (!ok || g_bad_calls != 1) {
+        fprintf(stderr, "FAIL: unswizzled method did not run intact\n");
+        return 1;
+    }
+    printf("PASS: l8icloud_install_acd_swizzle rejects mismatched ACDKeychainManager\n");
+    return 0;
+}
+EOF
+
+xcrun clang -arch "$(uname -m)" \
+    -Wall -Wextra -Werror \
+    -I"$BASE" \
+    -DLITER8_ICLOUD_TEST \
+    -DL8ICLOUD_MARKER_VARJB="\"$VARJB_MARKER\"" \
+    -DL8ICLOUD_MARKER_USRLIB="\"$USRLIB_MARKER\"" \
+    -framework CoreFoundation \
+    -framework Foundation \
+    -framework Security \
+    "$BAD_ACD_SRC" -o "$BAD_ACD_BIN"
+
+"$BAD_ACD_BIN"
