@@ -1629,6 +1629,8 @@ $PAYLOAD_DIR/tweaks/TweakInject/l8ctkd.dylib:$JBROOT/usr/lib/TweakInject/l8ctkd.
 $PAYLOAD_DIR/tweaks/TweakInject/l8ctkd.plist:$JBROOT/usr/lib/TweakInject/l8ctkd.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8act.dylib:$JBROOT/usr/lib/TweakInject/l8act.dylib:0755:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8act.plist:$JBROOT/usr/lib/TweakInject/l8act.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.dylib:$JBROOT/usr/lib/TweakInject/l8rebootui.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.plist:$JBROOT/usr/lib/TweakInject/l8rebootui.plist:0644:-
 $PAYLOAD_DIR/tweaks/l8sepbag:$JBROOT/usr/bin/l8sepbag:0755:-
 "
     if [ -f "$PAYLOAD_DIR/tweaks/LICENSE" ]; then
@@ -1657,6 +1659,8 @@ payload/tweaks/TweakInject/l8ctkd.dylib:/mnt2/jb/usr/lib/TweakInject/l8ctkd.dyli
 payload/tweaks/TweakInject/l8ctkd.plist:/mnt2/jb/usr/lib/TweakInject/l8ctkd.plist:0644:-
 payload/tweaks/TweakInject/l8act.dylib:/mnt2/jb/usr/lib/TweakInject/l8act.dylib:0755:-
 payload/tweaks/TweakInject/l8act.plist:/mnt2/jb/usr/lib/TweakInject/l8act.plist:0644:-
+payload/tweaks/TweakInject/l8rebootui.dylib:/mnt2/jb/usr/lib/TweakInject/l8rebootui.dylib:0755:-
+payload/tweaks/TweakInject/l8rebootui.plist:/mnt2/jb/usr/lib/TweakInject/l8rebootui.plist:0644:-
 payload/tweaks/l8sepbag:/mnt2/jb/usr/bin/l8sepbag:0755:-
 "
     . ./ellekit.pin

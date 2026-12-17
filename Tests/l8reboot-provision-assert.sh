@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Source-level structural assertions for Task 2 l8reboot provisioning and finalize
-# integration (device/fetch_payloads.sh, device/sshrd_provision.sh,
-# device/finalize.sh, .gitignore).
+# Source-level structural assertions for l8reboot and l8rebootui provisioning,
+# payload build, Makefile integration, and finalize wiring
+# (device/fetch_payloads.sh, device/sshrd_provision.sh, device/finalize.sh,
+# Makefile, .gitignore).
 #
 # EVIDENCE SCOPE: Source-level structural evidence ONLY (shell syntax checks
 # and static contract assertions). This script does NOT execute provisioning on
@@ -23,6 +24,8 @@ PROVISION="$ROOT/device/sshrd_provision.sh"
 FINALIZE="$ROOT/device/finalize.sh"
 BUILD_SH="$ROOT/device/reboot/build.sh"
 WRAPPER="$ROOT/device/reboot/l8reboot-wrapper.sh"
+REBOOTUI_BUILD_SH="$ROOT/device/rebootui/build.sh"
+MAKEFILE="$ROOT/Makefile"
 
 pass=0
 fail=0
@@ -78,9 +81,11 @@ fi
 assert_syntax zsh "$FINALIZE" "zsh -n device/finalize.sh"
 assert_syntax sh  "$BUILD_SH" "sh -n device/reboot/build.sh"
 assert_syntax sh  "$WRAPPER"  "sh -n device/reboot/l8reboot-wrapper.sh"
+assert_syntax sh  "$REBOOTUI_BUILD_SH" "sh -n device/rebootui/build.sh"
 
 printf '\n%s\n' "== .gitignore =="
 assert_file_contains "$GITIGNORE" "device/reboot/l8reboot" ".gitignore ignores built device/reboot/l8reboot"
+assert_file_contains "$GITIGNORE" "device/rebootui/l8rebootui.dylib" ".gitignore ignores built device/rebootui/l8rebootui.dylib"
 
 printf '\n%s\n' "== device/fetch_payloads.sh =="
 FETCH_HELPERS=$(extract_section "$FETCH" "if wants helpers; then" "# -------------------------------------------------------------- debugserver")
@@ -89,6 +94,24 @@ assert_text_contains "$FETCH_HELPERS" "[ -f reboot/l8reboot ]" "fetch_payloads.s
 assert_text_contains "$FETCH_HELPERS" "flags=0x2(adhoc)" "fetch_payloads.sh verifies reboot/l8reboot is ad-hoc signed"
 assert_text_contains "$FETCH_HELPERS" "codesign -v reboot/l8reboot" "fetch_payloads.sh verifies reboot/l8reboot with codesign -v"
 assert_file_contains "$FETCH" "reboot/l8reboot" "fetch_payloads.sh summary lists reboot/l8reboot"
+FETCH_TWEAKS=$(extract_section "$FETCH" 'if [ "$EK_FETCHED" = 1 ]; then' "# ------------------------------------------------------------------ pairing")
+assert_text_contains "$FETCH_TWEAKS" "cd rebootui && ./build.sh" "fetch_payloads.sh builds rebootui/l8rebootui inside EK_FETCHED tweaks block"
+assert_text_contains "$FETCH_TWEAKS" "rebootui/l8rebootui" "fetch_payloads.sh stages rebootui/l8rebootui inside tweaks loop"
+assert_text_contains "$FETCH_TWEAKS" 'cp "$tweak.dylib" "$STAGE/TweakInject/$name.dylib"' "fetch_payloads.sh stages tweak dylibs into TweakInject"
+assert_text_contains "$FETCH_TWEAKS" 'cp "$tweak.plist" "$STAGE/TweakInject/$name.plist"' "fetch_payloads.sh stages tweak plists into TweakInject"
+assert_text_contains "$FETCH_TWEAKS" 'plutil -lint "$STAGE/TweakInject/$name.plist"' "fetch_payloads.sh lints staged TweakInject plists"
+assert_text_contains "$FETCH_TWEAKS" 'otool -D "$STAGE/TweakInject/$name.dylib"' "fetch_payloads.sh checks install_name on staged TweakInject dylibs"
+assert_text_contains "$FETCH_TWEAKS" 'grep -qx "/var/jb/usr/lib/TweakInject/$name.dylib"' "fetch_payloads.sh requires /var/jb/usr/lib/TweakInject install_name"
+assert_file_contains "$FETCH" '$OUT/tweaks/TweakInject/l8rebootui.dylib' "fetch_payloads.sh summary lists l8rebootui.dylib"
+
+printf '\n%s\n' "== device/sshrd_provision.sh (TWEAK_SET / l8rebootui) =="
+PROV_TWEAK_SET=$(extract_section "$PROVISION" 'TWEAK_SET="' '# Split one table entry')
+assert_text_contains "$PROV_TWEAK_SET" "payload/tweaks/TweakInject/l8rebootui.dylib:/mnt2/jb/usr/lib/TweakInject/l8rebootui.dylib:0755:-" "TWEAK_SET includes l8rebootui.dylib with mode 0755"
+assert_text_contains "$PROV_TWEAK_SET" "payload/tweaks/TweakInject/l8rebootui.plist:/mnt2/jb/usr/lib/TweakInject/l8rebootui.plist:0644:-" "TWEAK_SET includes l8rebootui.plist with mode 0644"
+PROV_TWEAKS=$(extract_section "$PROVISION" "# ------------------------------------------------------------------ tweaks" "# ------------------------------------------------------------------- cache")
+assert_text_contains "$PROV_TWEAKS" "payload/tweaks/TweakInject/l8rebootui.dylib" "tweaks preflight verifies l8rebootui.dylib signature/slices"
+assert_text_contains "$PROV_TWEAKS" 'for entry in $TWEAK_SET; do' "tweaks install iterates TWEAK_SET"
+assert_text_contains "$PROV_TWEAKS" 'shasum -a 256 payload/.work/tweak.readback' "tweaks install verifies readback hash"
 
 printf '\n%s\n' "== device/sshrd_provision.sh (jbtools install + pin) =="
 PROV_JBTOOLS=$(extract_section "$PROVISION" "# ----------------------------------------------------------------- jbtools" "# ----------------------------------------------------------------- logging")
@@ -117,6 +140,9 @@ assert_text_contains "$PROV_VERIFY" "-rw-------" "verify requires 0600 mode on l
 assert_text_contains "$PROV_VERIFY" "payload/.work/verify.l8reboot.sha256" "verify reads back l8reboot.sha256"
 assert_text_contains "$PROV_VERIFY" 'note "l8reboot System"' "verify reports l8reboot System via note()"
 assert_text_contains "$PROV_VERIFY" 'note "l8reboot pin"' "verify reports l8reboot pin via note()"
+assert_text_contains "$PROV_VERIFY" 'for entry in $TWEAK_SET; do' "verify / --check iterates TWEAK_SET"
+assert_text_contains "$PROV_VERIFY" 'tweak_entry_fault "$entry"' "verify / --check validates TWEAK_SET entries via tweak_entry_fault"
+assert_text_contains "$PROV_VERIFY" 'note "tweak loader set" "$tweak_state"' "verify / --check reports TWEAK_SET state via note()"
 
 printf '\n%s\n' "== device/finalize.sh =="
 FINALIZE_WRAPPER=$(extract_section "$FINALIZE" 'say "userspace reboot wrapper"' "# Injection is on by default:")
@@ -129,6 +155,13 @@ assert_text_contains "$FINALIZE_WRAPPER" "mv -f" "finalize.sh installs wrapper a
 assert_text_contains "$FINALIZE_WRAPPER" "-rwxr-xr-x" "finalize.sh verifies mode 0755 on readback/--check"
 assert_text_contains "$FINALIZE_WRAPPER" 'FINALIZE_INCOMPLETE=1' "finalize.sh fails closed in --check on mismatch/absence"
 assert_text_contains "$FINALIZE_WRAPPER" 'l8reboot_wrapper_installed' "finalize.sh verifies readback after install"
+
+printf '\n%s\n' "== Makefile =="
+MAKEFILE_INTEGRATION=$(extract_section "$MAKEFILE" "integration:" "check:")
+assert_text_contains "$MAKEFILE_INTEGRATION" "python3 Tests/l8reboot-tests.py" "Makefile integration runs l8reboot-tests.py"
+assert_text_contains "$MAKEFILE_INTEGRATION" "python3 Tests/pfwatch-reboot-watch-tests.py" "Makefile integration runs pfwatch-reboot-watch-tests.py"
+assert_text_contains "$MAKEFILE_INTEGRATION" "python3 Tests/l8rebootui-tests.py" "Makefile integration runs l8rebootui-tests.py"
+assert_text_contains "$MAKEFILE_INTEGRATION" "bash Tests/l8reboot-provision-assert.sh" "Makefile integration runs l8reboot-provision-assert.sh"
 
 printf '\n%s\n' "NOTE: These checks verify script syntax and source-level wiring only; hardware reboot3 behavior remains unverified."
 printf '%s\n' "$pass passed, $fail failed"
