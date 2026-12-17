@@ -2,9 +2,9 @@
 
 # Liter8
 
-Tethered iOS 27 jailbreak for iPhone 11.
+Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 
-![iOS](https://img.shields.io/badge/iOS-27.0%20to%2027.3%20beta%201-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/device-iPhone%2011%20%28n104ap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
+![iOS](https://img.shields.io/badge/iOS-18.7.12%20%7C%2027.0%20to%2027.3%20beta%201-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/devices-iPhone%2011%20%28n104ap%29%20%7C%20iPhone%20XS%20Max%20%28d331pap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/images/hero-dark.png">
@@ -16,49 +16,52 @@ Tethered iOS 27 jailbreak for iPhone 11.
 > [!IMPORTANT]
 > **Tethered.** The phone only boots from pwn DFU with `fw boot`, so the Mac has to be there every single time. No Mac, no boot.
 >
-> **iPhone 11 only** (`iPhone12,1`, `n104ap`). I don't own another A13 device, so that's all I'm willing to claim.
+> **Hardware-tested devices:** iPhone 11 (`iPhone12,1`, `n104ap`, A13 on iOS 27) and iPhone XS Max (`iPhone11,6`, `d331pap`, A12 on iOS `18.7.12` / `22H390`, requiring `--experimental --board d331pap`). Other listed boards (`d331ap`, `d421ap`, `d431ap`) are experimental and unconfirmed on hardware.
 
 ## Status
 
 ### Works
 
 - **Boot**: normal boot to the home screen, root SSH, apt and Sileo, TrollStore, apps launch
+- **Live hardware SEP (`--with-sep`)**: keeps hardware SEPOS active with native `SecKey*` operations and real hardware SIK attestation via stock `ctkd` + `l8ctkd.dylib` and a persistent SEPOS keybag (`/private/var/jb/etc/l8sepbag.kb`). Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`); other boards and builds are unverified
+- **Real Apple activation, APNs push, and iCloud (`--with-sep`)**: genuine `albert.apple.com` activation (`activation_record.plist`, FairPlay `IC-Info.sisv`, `AAAbsintheSigner`), live `apsd` push connection, Settings iCloud sign-in, Octagon circle join (`CliqueStatusIn`), PCS, and iCloud Keychain sync. Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`)
 - **App Store**: Apple ID sign-in and app installs
 - **Tweaks**: ElleKit injection, ObjC and C function hooks. See [using the tweak loader](docs/USING_TWEAKS.md)
-- **Keychain**
-- **tfp0**: kernel read/write for `libkrw0-tfp0`, with `fw get-boot --tfp0`
+- **Keychain**: software class-key provider (`l8keychain.dylib`, including iOS 18 extended classes and RFC 3394 compact wrap)
+- **tfp0**: kernel read/write for `libkrw0-tfp0`, with `fw get-boot --tfp0` (iPhone 11; mutually exclusive with `--with-sep`)
 - **Cellular**: no flags needed. SIM ready, carrier bundle matched, registered on the network
 - **Calls and SMS**: over IMS, carried by WiFi Calling, so they need WiFi connected *and* WiFi Calling on
 - **Developer tools**: USB lockdown pairing, same-boot RemoteXPC reconnect, QuickTime capture, and CoreDevice process listing and screenshots once the DeveloperDiskImage jobs are up
 
 ### Doesn't work yet
 
-- **SEP**, and passcode with it
+- **Device passcode**: setting a hardware passcode ("Turn Passcode On") still fails (`ACM verification failed: -3`) because `/private/var` is unencrypted without content protection, including on `--with-sep` boots
+- **Live SEP & Apple services on A13 / iOS 27**: `--with-sep` is only hardware-validated on iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`). Default SEP-less iOS 27 boots remain without SEP, APNs push, or iCloud (the App Store is the exception, see above)
 - **Cellular data**, and VoLTE with it. The bearer comes up with a real carrier address and the modem acknowledges every instruction, but nothing ever comes back. Narrowed to inside the baseband, with everything above it ruled out: [the blocker, and what was eliminated](docs/CELLULAR_DATA_BLOCKER.md)
-- **Apple services**, iCloud included (the App Store is the exception, see above). Push has no token, because minting one needs a real activation record, which needs a SEP-attested key. Measured, not assumed
 - **MobileBackup2**. Both clients reach the service and negotiate, then the backup fails because the boot has no normal persona state
 
-PRs welcome on any of these, especially SEP.
+PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27, device passcode, and cellular data.
 
 ## Supported firmware
 
-| Firmware        | Build      | iPhone 11 | 11 Pro       | 11 Pro Max   |
-| --------------- | ---------- | --------- | ------------ | ------------ |
-| iOS 27.0 beta 4 | `24A5390f` | run       | -            | -            |
-| iOS 27.0 RC     | `24A435`   | run       | -            | -            |
-| iOS 27.0        | `24A437`   | -         | experimental | experimental |
-| iOS 27.0.1      | `24A446`   | run       | experimental | experimental |
-| iOS 27.2 beta 1 | `24B5084k` | run       | -            | -            |
-| iOS 27.2 beta 2 | `24B5089g` | run       | -            | -            |
-| iOS 27.2 beta 3 | `24B5099f` | run       | -            | -            |
-| iOS 27.2 beta 4 | `24B5110a` | run       | -            | -            |
-| iOS 27.2        | `24B119`   | run       | experimental | experimental |
-| iOS 27.2.1      | `24B156`   | run       | experimental | experimental |
-| iOS 27.3 beta 1 | `24C5037i` | run       | experimental | experimental |
+| Firmware        | Build      | iPhone 11 (`n104ap`) | 11 Pro (`d421ap`) | 11 Pro Max (`d431ap`) | XS Max (`d331pap`) | XS Max (`d331ap`) |
+| --------------- | ---------- | -------------------- | ----------------- | --------------------- | ------------------ | ----------------- |
+| iOS 18.7.12     | `22H390`   | -                    | -                 | -                     | run (`--experimental`)\* | experimental |
+| iOS 27.0 beta 4 | `24A5390f` | run                  | -                 | -                     | -                  | -                 |
+| iOS 27.0 RC     | `24A435`   | run                  | -                 | -                     | -                  | -                 |
+| iOS 27.0        | `24A437`   | -                    | experimental      | experimental          | -                  | -                 |
+| iOS 27.0.1      | `24A446`   | run                  | experimental      | experimental          | -                  | -                 |
+| iOS 27.2 beta 1 | `24B5084k` | run                  | -                 | -                     | -                  | -                 |
+| iOS 27.2 beta 2 | `24B5089g` | run                  | -                 | -                     | -                  | -                 |
+| iOS 27.2 beta 3 | `24B5099f` | run                  | -                 | -                     | -                  | -                 |
+| iOS 27.2 beta 4 | `24B5110a` | run                  | -                 | -                     | -                  | -                 |
+| iOS 27.2        | `24B119`   | run                  | experimental      | experimental          | -                  | -                 |
+| iOS 27.2.1      | `24B156`   | run                  | experimental      | experimental          | -                  | -                 |
+| iOS 27.3 beta 1 | `24C5037i` | run                  | experimental      | experimental          | -                  | -                 |
 
-**run**: I did an erase restore, booted it normally, then rebooted and it came back up.
+**run**: erase-restored, booted normally, and rebooted back up on real hardware. \*iPhone XS Max (`iPhone11,6` / `d331pap`) on iOS `18.7.12` (`22H390`) is hardware-tested including `--with-sep` live SEPOS, real Apple activation, and iCloud sign-in/Keychain sync; its profile is currently tagged `.experimental` in `DeviceWorkflowRegistry` and shares a multi-board IPSW, so pass `--experimental --board d331pap`.
 
-**experimental**: resolves, and you can use it with `--experimental`, but nobody has confirmed it on that phone. The 11 Pro and Pro Max have profiles and no device to test on. If you own one and try it, tell me what happens and I'll change the tag.
+**experimental**: resolves, and you can use it with `--experimental` (and `--board` for multi-board IPSWs), but nobody has confirmed it on that phone/board yet. If you own one and try it, report back and the tag can be updated.
 
 > [!WARNING]
 > `fw restore-cfw` pulls a fresh APTicket from Apple during the restore, so once Apple stops signing a build you can't install it anymore. A row stays in the table because I tested it, not because you can still use it today. Check signing first.
@@ -167,7 +170,7 @@ Wait until you can SSH into the booted OS, then:
 The second `--check` is just so you can see it went through.
 
 <details>
-<summary><b>Build options</b>: <code>--serial</code>, <code>--tfp0</code>, and what TXM ships with</summary>
+<summary><b>Build options</b>: <code>--serial</code>, <code>--tfp0</code>, <code>--with-sep</code>, and what TXM ships with</summary>
 
 <br>
 
@@ -184,9 +187,9 @@ The second `--check` is just so you can see it went through.
 .build/release/liter8 fw finalize --with-sep
 ```
 
-Hardware-validated on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`); other boards and builds remain unverified, and setting a hardware device passcode remains unsupported on unencrypted `/private/var`.
+On iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`), also pass `--experimental --board d331pap` to each `fw` command. Hardware-validated on `iPhone11,6` / `d331pap` (`22H390`); other boards and builds remain unverified, and setting a hardware device passcode remains unsupported on unencrypted `/private/var`.
 
-**TXM**: `fw get-boot` always builds TXM with its code-signing policy flags on (any signature, unrestricted local signing, relaxed profile trust, CS enforcement disabled, unrestricted task_for_pid) plus the patches C function hooks need. CoreTrust stays enforced. The boot manifest records it as `txmPlan: boot-permissive`.
+**TXM**: on A13 / iOS 27 builds that carry TXM, `fw get-boot` always builds TXM with its code-signing policy flags on (any signature, unrestricted local signing, relaxed profile trust, CS enforcement disabled, unrestricted task_for_pid) plus the patches C function hooks need. CoreTrust stays enforced. The boot manifest records it as `txmPlan: boot-permissive`. (A12 / iOS 18 uses PPL rather than TXM, handled by the T8020 PPL patches in the kernel plan.)
 
 </details>
 
@@ -254,7 +257,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 
 Start with [CONTRIBUTING.md](docs/CONTRIBUTING.md). If you're porting a firmware, read [ADDING_FIRMWARE_SUPPORT.md](docs/ADDING_FIRMWARE_SUPPORT.md) too.
 
-PRs are welcome on anything under [Doesn't work yet](#doesnt-work-yet), especially SEP. The 11 Pro and Pro Max are open too: if you own one and want to take the port on, I'll help where I can. Or if you'd rather help on the hardware side, there's a [coffee link](https://buymeacoffee.com/xplo8e) and that's what it'd go towards. Either route is fine, and so is neither.
+PRs are welcome on anything under [Doesn't work yet](#doesnt-work-yet), especially validating `--with-sep` on A13 / iOS 27, device passcode, and cellular data. The 11 Pro, 11 Pro Max, and `d331ap` XS Max are open too: if you own one and want to test or take the port on, help is welcome. Or if you'd rather help on the hardware side, there's a [coffee link](https://buymeacoffee.com/xplo8e) and that's what it'd go towards. Either route is fine, and so is neither.
 
 ## Credits
 
