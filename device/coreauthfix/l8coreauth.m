@@ -25,20 +25,21 @@ enum { kRatchetStateBytes = 0x14b };
 typedef id (*RatchetStateParserIMP)(id, SEL, NSData *);
 
 static RatchetStateParserIMP gOriginalRatchetStateFromState;
+static RatchetStateParserIMP gOriginalWatchdogPackFromState;
 
-static id l8_ratchetStateFromState(id self, SEL command, NSData *state)
+static NSData *l8_padRatchetState(NSData *state)
 {
     if (state != nil && ![state isKindOfClass:[NSData class]]) {
-        return gOriginalRatchetStateFromState(self, command, state);
+        return state;
     }
     NSUInteger length = state.length;
     if (length >= kRatchetStateBytes) {
-        return gOriginalRatchetStateFromState(self, command, state);
+        return state;
     }
 
     NSMutableData *padded = [NSMutableData dataWithLength:kRatchetStateBytes];
     if (padded == nil) {
-        return gOriginalRatchetStateFromState(self, command, state);
+        return state;
     }
     if (length != 0) {
         memcpy(padded.mutableBytes, state.bytes, length);
@@ -46,7 +47,17 @@ static id l8_ratchetStateFromState(id self, SEL command, NSData *state)
     syslog(LOG_NOTICE,
            "l8coreauth: padded short SEP ratchet state (%lu -> %u bytes)",
            (unsigned long)length, kRatchetStateBytes);
-    return gOriginalRatchetStateFromState(self, command, padded);
+    return padded;
+}
+
+static id l8_ratchetStateFromState(id self, SEL command, NSData *state)
+{
+    return gOriginalRatchetStateFromState(self, command, l8_padRatchetState(state));
+}
+
+static id l8_watchdogPackFromState(id self, SEL command, NSData *state)
+{
+    return gOriginalWatchdogPackFromState(self, command, l8_padRatchetState(state));
 }
 
 __attribute__((constructor))
@@ -71,6 +82,14 @@ static void install_ratchet_state_guard(void)
     if (gOriginalRatchetStateFromState == NULL) {
         syslog(LOG_ERR, "l8coreauth: could not install ratchet parser guard");
         return;
+    }
+
+    SEL wdSel = sel_registerName("watchdogPackFromState:");
+    Method wdMethod = class_getInstanceMethod(parser, wdSel);
+    if (wdMethod != NULL) {
+        gOriginalWatchdogPackFromState =
+            (RatchetStateParserIMP)method_setImplementation(
+                wdMethod, (IMP)l8_watchdogPackFromState);
     }
     syslog(LOG_NOTICE, "l8coreauth: installed SEP ratchet-state length guard");
 }

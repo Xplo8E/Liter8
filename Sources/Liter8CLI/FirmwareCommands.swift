@@ -142,6 +142,7 @@ func runPreparedFirmwareAction(
     prepared: FirmwarePreparedOptions,
     ticket: URL? = nil,
     sshrdPayload: String? = nil,
+    withSEP: Bool = false,
     environment: [String: String] = [:]
 ) throws {
     try FirmwareWorkflowRunner.runPreparedAction(
@@ -155,6 +156,7 @@ func runPreparedFirmwareAction(
         },
         includeExperimental: common.experimental,
         board: common.board,
+        withSEP: withSEP,
         workflowEnvironment: environment
     )
 }
@@ -377,11 +379,30 @@ struct Firmware: ParsableCommand {
         )
         var tfp0 = false
 
+        @Flag(
+            name: .customLong("with-sep"),
+            help: """
+            Keep hardware SEPOS active in normal boot using the handle-0 AKS \
+            passthrough kernel plan (boot-sep) and normal-sep DeviceTree \
+            (omitting boot-ios-diagnostics). Off by default; cannot be \
+            combined with --tfp0.
+            """
+        )
+        var withSEP = false
+
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var serial: SerialConsoleOption
         @OptionGroup var demotion: APDemotionOption
         @OptionGroup var freshTicket: FreshTicketOption
+
+        func validate() throws {
+            if withSEP && tfp0 {
+                throw ValidationError(
+                    "fw get-boot --with-sep cannot be combined with --tfp0"
+                )
+            }
+        }
 
         func run() throws {
             let resolved: URL?
@@ -402,6 +423,7 @@ struct Firmware: ParsableCommand {
             try runPreparedFirmwareAction(
                 "get-boot", common: common, prepared: prepared,
                 ticket: resolved,
+                withSEP: withSEP,
                 environment: serial.environment
                     .merging(demotion.environment) { _, new in new }
                     .merging(freshTicket.environment) { _, new in new }

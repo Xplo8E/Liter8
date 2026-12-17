@@ -52,6 +52,12 @@ device/localauthfix/l8localauth.dylib
 device/personafix/l8persona.dylib
 # Built by device/trustdfix/build.sh, reproduced from source each run.
 device/trustdfix/l8trustd.dylib
+# Built by device/{icloudfix,cdpfix,sepctkd,realactfix}/build.sh, reproduced from source each run.
+device/icloudfix/l8icloud.dylib
+device/cdpfix/l8cdp.dylib
+device/sepctkd/l8ctkd.dylib
+device/sepctkd/l8sepbag
+device/realactfix/l8act.dylib
 # Host-built/downloaded device payloads; always reproduced by fetch_payloads.sh.
 device/payload/
 .run-ios272b4/

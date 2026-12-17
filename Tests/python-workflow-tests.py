@@ -35,6 +35,7 @@ import measure_guards  # noqa: E402
 from boot_artifacts import (  # noqa: E402
     PASSTHROUGH_IMG4,
     build_normal_boot,
+    devicetree_plan,
     has_txm,
     normal_boot_plans,
     publish_directory,
@@ -2488,6 +2489,25 @@ class ContextTests(unittest.TestCase):
             ("boot-tfp0", "boot-permissive"),
         )
 
+    def test_normal_boot_plans_with_explicit_sep(self):
+        self.assertEqual(
+            normal_boot_plans(patch_txm=True, with_sep=True),
+            ("boot-sep", "boot-permissive"),
+        )
+        self.assertEqual(
+            normal_boot_plans(patch_txm=False, with_sep=True),
+            ("boot-sep", None),
+        )
+        with self.assertRaisesRegex(WorkflowError, "cannot combine --tfp0 and --with-sep"):
+            normal_boot_plans(patch_txm=True, tfp0=True, with_sep=True)
+
+    def test_devicetree_plan_selection(self):
+        self.assertEqual(devicetree_plan("normal"), "normal")
+        self.assertEqual(devicetree_plan("normal", with_sep=True), "normal-sep")
+        self.assertEqual(devicetree_plan("restore"), "restore")
+        with self.assertRaisesRegex(WorkflowError, "restore boot does not support --with-sep"):
+            devicetree_plan("restore", with_sep=True)
+
     def test_boot_sequence_uses_only_firmware_in_the_identity(self):
         # The j171aap 23H30 erase identity has no SPTM/TXM, PMP or WCH, and its
         # profile says so. The absence alone is not enough any more.
@@ -3372,6 +3392,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(document["schema"], 2)
         self.assertEqual(document["kernelPlan"], "boot-jit")
         self.assertNotIn("txmPlan", document)
+        self.assertNotIn("withSep", document)
         self.assertEqual(
             document["unsigned"],
             {
@@ -3385,6 +3406,32 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn("RestoreTrustCache", document["signedFromSource"])
         for absent in J171AAP_OPTIONAL:
             self.assertNotIn(absent, document["signedFromSource"])
+        self.assertEqual(validate_boot_set(context, "normal", fresh_ticket=True), root)
+
+    def test_normal_build_with_sep_selects_sep_plans_and_validates(self):
+        context, _ = self._build_normal_fixture_context(with_txm=True)
+        applied: list[tuple[str, str]] = []
+        context.apply = lambda component, plan, *args, **kwargs: applied.append((component, plan))
+
+        with (
+            patch("boot_artifacts.Context.load", return_value=context),
+            patch("boot_artifacts.create_img4") as mock_create,
+            patch.dict(
+                os.environ,
+                {"LITER8_FRESH_TICKET": "1", "LITER8_WITH_SEP": "1"},
+                clear=True,
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            build_normal_boot()
+
+        mock_create.assert_not_called()
+        self.assertIn(("devicetree", "normal-sep"), applied)
+        self.assertIn(("kernel", "boot-sep"), applied)
+        root = self.work / "Ramdisk"
+        document = json.loads((root / "liter8-boot.json").read_text())
+        self.assertEqual(document["kernelPlan"], "boot-sep")
+        self.assertIs(document["withSep"], True)
         self.assertEqual(validate_boot_set(context, "normal", fresh_ticket=True), root)
 
     def test_write_boot_manifest_rejects_inconsistent_fresh_ticket_arguments(self):

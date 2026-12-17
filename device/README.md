@@ -152,3 +152,35 @@ remained supervised by launchd, detected the later personalized-image mount,
 registered `dtdeviceinfod` and `dtappserviced`, and allowed
 `devicectl device info processes` to complete without an SSH bootstrap or host
 service restart. The normal Xcode/debugserver/LLDB lifecycle remains untested.
+
+### Opt-in live-SEP and iCloud tweaks (`--with-sep`)
+
+The `tweaks` payload set also builds and stages four marker-gated `TweakInject`
+shims (all disarmed by default on provision via `set_aside_tweak_markers`):
+
+- `l8ctkd.dylib` + `l8sepbag` (`sepctkd/`, gated by `/private/var/jb/.liter8-sep-ctkd`,
+  scoped to stock `ctkd`): loads and unlocks a persistent SEPOS keybag at
+  `/private/var/jb/etc/l8sepbag.kb` (created/verified by `l8sepbag`) so stock `ctkd`
+  serves native hardware SEPOS `SecKey*` operations and real SIK attestation when
+  keybag slot `0` is unloaded on `--with-sep` boots.
+- `l8act.dylib` (`realactfix/`, gated by `/private/var/jb/.liter8-real-activate`,
+  scoped to `mobileactivationd`): overrides `-[DeviceType should_hactivate]` to `NO`
+  so `mobileactivationd` can complete genuine `albert.apple.com` activation over
+  live hardware SEP, producing a real `activation_record.plist`, FairPlay
+  `IC-Info.sisv`, and APNs `DeviceCertificate`.
+- `l8icloud.dylib` (`icloudfix/`, gated by `/var/jb/.liter8-icloud` or
+  `/usr/lib/.liter8-icloud`, scoped to `akd` and `accountsd`): downgrades
+  passcode-bound (`akpu` / `kSecAttrAccessControl` / `requiresTouchID`) GrandSlam
+  token writes to `cku` via both `DYLD_INTERPOSE` and `+[ACDKeychainManager _setItem:...]`.
+- `l8cdp.dylib` (`cdpfix/`, gated by the same `.liter8-icloud` marker, scoped to
+  `Preferences`, `Setup`, `akd`, and `accountsd`): sets `CDPContext._ignoreLockAssertErrors`
+  (including during `encodeWithCoder:` so copied contexts carry the flag over XPC
+  into Protobox-confined `cdpd`) and `AASignInFlowController.ignoreLockAssertErrors`
+  so `SignInValidateCDP` proceeds without keybag slot `0` lock assertions.
+
+Exact-device validation on `iPhone11,6` (`d331pap`, iOS `18.7.12` / `22H390`) booted
+with `--with-sep` verified live SEPOS SIK attestation, real Apple activation
+(`IC-Info.sisv` + `AAAbsintheSigner` + live `apsd`), full Settings iCloud sign-in,
+Octagon circle join (`CliqueStatusIn = 0`), PCS (`status: on`), and iCloud Keychain
+sync. Other boards/builds remain unverified for this path, and setting a hardware
+device passcode remains unsupported on unencrypted `/private/var`.

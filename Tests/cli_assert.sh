@@ -116,6 +116,7 @@ expect_help "fw actions --help works"                "OVERVIEW" fw actions --hel
 expect_help "fw make-cfw --help names --serial"      "--serial" fw make-cfw --help
 expect_help "fw get-boot --help names --demote-ap"  "--demote-ap" fw get-boot --help
 expect_help "fw get-boot --help names --tfp0"       "--tfp0" fw get-boot --help
+expect_help "fw get-boot --help names --with-sep"   "--with-sep" fw get-boot --help
 expect_help "fw get-boot --help names --fresh-ticket" "--fresh-ticket" fw get-boot --help
 expect_help "fw restore-cfw --help names the option" "--idevicerestore" fw restore-cfw --help
 
@@ -152,6 +153,12 @@ expect_fail "fw get-boot rejects --fresh-ticket with --ticket" fw get-boot --fre
 expect_contains "fw get-boot --fresh-ticket --ticket explains why" "cannot be combined with --ticket" fw get-boot --fresh-ticket --ticket /tmp/t
 expect_fail "fw boot rejects --serial without --fresh-ticket" fw boot --serial
 expect_contains "fw boot --serial without --fresh-ticket explains why" "only valid with --fresh-ticket" fw boot --serial
+expect_fail "fw get-boot rejects --with-sep with --tfp0" fw get-boot --with-sep --tfp0
+expect_contains "fw get-boot --with-sep --tfp0 explains why" "cannot be combined with --tfp0" fw get-boot --with-sep --tfp0
+expect_fail "fw boot rejects --with-sep"           fw boot --with-sep
+expect_fail "fw make-cfw rejects --with-sep"       fw make-cfw --with-sep
+expect_fail "fw get-rd rejects --with-sep"         fw get-rd --with-sep
+expect_ok "fw get-boot accepts --with-sep"         fw get-boot --with-sep --help
 expect_ok "fw boot accepts --fresh-ticket --serial" fw boot --fresh-ticket --serial --help
 expect_ok "fw get-boot accepts --fresh-ticket"      fw get-boot --fresh-ticket --help
 
@@ -215,6 +222,9 @@ print -r -- ""; print -r -- "== the CommCenter data-activation plan is wired up 
 # The plan has to be listed, or provisioning fails late with "unknown plan"
 # after an SSHRD trip has already been spent.
 expect_contains "userland lists commcenter" "commcenter" resolve userland nope /dev/null
+expect_contains "kernel lists boot-sep" "boot-sep" resolve kernel nope /dev/null
+expect_contains "devicetree lists normal-sep" "normal-sep" resolve devicetree nope /dev/null
+expect_contains "apply devicetree lists normal-sep" "normal-sep" apply devicetree nope /dev/null /tmp/liter8-assert-dt.bin
 expect_fail "commcenter rejects a non-Mach-O" resolve userland commcenter /etc/hosts
 
 print -r -- ""; print -r -- "== errors name the valid values =="

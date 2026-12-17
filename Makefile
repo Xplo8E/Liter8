@@ -71,6 +71,14 @@ integration: build test-host-files
 	# redirected paths and checks which keychain item it claims, which it
 	# leaves alone, and that it stays inert without its marker.
 	python3 Tests/l8wifi-tests.py
+	# Software keychain class-key provider (L8KC + RFC 3394 compact wrap) and
+	# opt-in SEP/iCloud TweakInject shims host self-tests.
+	python3 Tests/l8keychain-tests.py
+	bash device/icloudfix/build-host-test.sh
+	bash device/cdpfix/build-host-test.sh
+	bash device/sepctkd/build-host-test.sh
+	bash device/realactfix/build-host-test.sh
+	python3 Tests/boot_artifacts_sep_tests.py
 	# The per-boot helper: SSH PATH links in a world-writable /tmp and the
 	# lhook auto-enable opt-in, compiled for the host with redirected paths.
 	python3 Tests/l8boot-tests.py

@@ -39,6 +39,7 @@ enum FirmwareScriptRunner {
         contextFile: URL? = nil,
         ticket: URL? = nil,
         sshrdPayload: URL? = nil,
+        withSEP: Bool = false,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         guard let scriptName = scripts[action] else {
@@ -124,6 +125,10 @@ enum FirmwareScriptRunner {
         for (name, value) in workflowEnvironment {
             environment[name] = value
         }
+        // Always write LITER8_WITH_SEP ("1" or "0") after merging workflowEnvironment
+        // so an inherited LITER8_WITH_SEP=1 can never silently switch normal boot
+        // artifacts to --with-sep.
+        environment["LITER8_WITH_SEP"] = withSEP ? "1" : "0"
         process.environment = environment
 
         // Inherit the terminal handles. Python progress and the records printed

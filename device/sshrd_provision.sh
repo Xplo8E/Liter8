@@ -1297,6 +1297,15 @@ payload/tweaks/TweakInject/l8localauth.dylib:/mnt2/jb/usr/lib/TweakInject/l8loca
 payload/tweaks/TweakInject/l8localauth.plist:/mnt2/jb/usr/lib/TweakInject/l8localauth.plist:0644:-
 payload/tweaks/TweakInject/l8persona.dylib:/mnt2/jb/usr/lib/TweakInject/l8persona.dylib:0755:-
 payload/tweaks/TweakInject/l8persona.plist:/mnt2/jb/usr/lib/TweakInject/l8persona.plist:0644:-
+payload/tweaks/TweakInject/l8icloud.dylib:/mnt2/jb/usr/lib/TweakInject/l8icloud.dylib:0755:-
+payload/tweaks/TweakInject/l8icloud.plist:/mnt2/jb/usr/lib/TweakInject/l8icloud.plist:0644:-
+payload/tweaks/TweakInject/l8cdp.dylib:/mnt2/jb/usr/lib/TweakInject/l8cdp.dylib:0755:-
+payload/tweaks/TweakInject/l8cdp.plist:/mnt2/jb/usr/lib/TweakInject/l8cdp.plist:0644:-
+payload/tweaks/TweakInject/l8ctkd.dylib:/mnt2/jb/usr/lib/TweakInject/l8ctkd.dylib:0755:-
+payload/tweaks/TweakInject/l8ctkd.plist:/mnt2/jb/usr/lib/TweakInject/l8ctkd.plist:0644:-
+payload/tweaks/TweakInject/l8act.dylib:/mnt2/jb/usr/lib/TweakInject/l8act.dylib:0755:-
+payload/tweaks/TweakInject/l8act.plist:/mnt2/jb/usr/lib/TweakInject/l8act.plist:0644:-
+payload/tweaks/l8sepbag:/mnt2/jb/usr/bin/l8sepbag:0755:-
 "
 
 # Split one table entry into tweak_src/tweak_dst/tweak_mode/tweak_pkg. Written
@@ -1427,7 +1436,7 @@ tweak_stage() {
 # Absent is not a fault here; the per-entry content checks report that.
 tweak_dir_faults() {
     td_out=$(sh_dev '
-for d in /mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit; do
+for d in /mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit /mnt2/jb/usr/bin; do
     if [ -L "$d" ]; then echo "symlink $d"; continue; fi
     [ -e "$d" ] || continue
     if [ ! -d "$d" ]; then echo "not a directory $d"; continue; fi
@@ -1458,7 +1467,7 @@ echo CHECKED_OK') || { echo "could not read the tweak destinations"; return; }
 # installed while leaving a tweak live for the next boot.
 set_aside_tweak_markers() {
     must_dev '
-for m in .liter8-localauth .liter8-persona; do
+for m in .liter8-localauth .liter8-persona .liter8-icloud .liter8-sep-ctkd .liter8-real-activate; do
     if [ -e "/mnt2/jb/$m" ]; then
         mv -f "/mnt2/jb/$m" "/mnt2/jb/$m.pre-provision"
     fi
@@ -1489,7 +1498,12 @@ elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
 
     for binary in payload/tweaks/libinjector.dylib payload/tweaks/MobileSafety.dylib \
                   payload/tweaks/TweakInject/l8localauth.dylib \
-                  payload/tweaks/TweakInject/l8persona.dylib; do
+                  payload/tweaks/TweakInject/l8persona.dylib \
+                  payload/tweaks/TweakInject/l8icloud.dylib \
+                  payload/tweaks/TweakInject/l8cdp.dylib \
+                  payload/tweaks/TweakInject/l8ctkd.dylib \
+                  payload/tweaks/TweakInject/l8act.dylib \
+                  payload/tweaks/l8sepbag; do
         codesign -v "$binary" || die "$binary code-slot verification failed"
         # ElleKit ships its dylibs at flags=0x0, which needs a trust cache this
         # device does not have. fetch_payloads.sh re-signs them; assert it ran.
@@ -1515,7 +1529,7 @@ elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
     # before mkdir -p, which is happy with an existing symlink; the fault check
     # is after it, because mkdir keeps an existing directory's permissions.
     must_dev '
-for d in /mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit; do
+for d in /mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit /mnt2/jb/usr/bin; do
     if [ -L "$d" ]; then echo "SYMLINK $d"; exit 1; fi
     mkdir -p "$d" || exit 1
 done
@@ -2583,6 +2597,9 @@ fi
 # aside and why finding one here is a genuine anomaly.
 note "l8localauth first boot" "$(tweak_marker /mnt2/jb/.liter8-localauth)"
 note "l8persona first boot" "$(tweak_marker /mnt2/jb/.liter8-persona)"
+note "l8icloud/l8cdp first boot" "$(tweak_marker /mnt2/jb/.liter8-icloud)"
+note "l8ctkd first boot" "$(tweak_marker /mnt2/jb/.liter8-sep-ctkd)"
+note "l8act first boot" "$(tweak_marker /mnt2/jb/.liter8-real-activate)"
 
 # The cache is the one file that can be the right SIZE and still be wrong, and
 # it is what provides SSH on a normal boot. Pull it back and check its contents.

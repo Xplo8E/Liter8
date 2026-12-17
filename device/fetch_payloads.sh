@@ -504,19 +504,27 @@ if [ "$EK_FETCHED" = 1 ]; then
     # made them ElleKit tweaks never gave them a build or deployment path.
     ( cd localauthfix && ./build.sh ) || die "l8localauth build failed"
     ( cd personafix && ./build.sh ) || die "l8persona build failed"
-    for tweak in localauthfix/l8localauth personafix/l8persona; do
+    ( cd icloudfix && ./build.sh ) || die "l8icloud build failed"
+    ( cd cdpfix && ./build.sh ) || die "l8cdp build failed"
+    ( cd sepctkd && ./build.sh ) || die "l8ctkd build failed"
+    ( cd realactfix && ./build.sh ) || die "l8act build failed"
+    for tweak in localauthfix/l8localauth personafix/l8persona \
+                 icloudfix/l8icloud cdpfix/l8cdp \
+                 sepctkd/l8ctkd realactfix/l8act; do
         name=$(basename "$tweak")
         cp "$tweak.dylib" "$STAGE/TweakInject/$name.dylib"
         cp "$tweak.plist" "$STAGE/TweakInject/$name.plist"
         plutil -lint "$STAGE/TweakInject/$name.plist" >/dev/null \
             || die "$name.plist does not lint"
-        # Both are ElleKit tweaks loaded by filter, so the install name has to
+        # All are ElleKit tweaks loaded by filter, so the install name has to
         # be the TweakInject path and not wherever the build ran.
         otool -D "$STAGE/TweakInject/$name.dylib" \
             | grep -qx "/var/jb/usr/lib/TweakInject/$name.dylib" \
             || die "$name.dylib install name is not its TweakInject path"
         ok "$name.dylib and its filter plist staged"
     done
+    cp sepctkd/l8sepbag "$STAGE/l8sepbag"
+    ok "l8sepbag helper staged"
 
     # Everything above passed, so the previous set can be replaced. It is moved
     # aside rather than deleted: `rm -rf` then `mv` still had a window where a
@@ -826,6 +834,11 @@ for p in "$OUT/Sileo.app/Sileo" "$OUT/Sileo.app/giveMeRoot" \
          "$OUT/tweaks/libinjector.dylib" "$OUT/tweaks/ellekit.deb" \
          "$OUT/tweaks/TweakInject/l8localauth.dylib" \
          "$OUT/tweaks/TweakInject/l8persona.dylib" \
+         "$OUT/tweaks/TweakInject/l8icloud.dylib" \
+         "$OUT/tweaks/TweakInject/l8cdp.dylib" \
+         "$OUT/tweaks/TweakInject/l8ctkd.dylib" \
+         "$OUT/tweaks/TweakInject/l8act.dylib" \
+         "$OUT/tweaks/l8sepbag" \
          photodiag/photodiag spawnprobe/personaalloc appreg/appreg \
          photoforce/pfruntimeprobe photoforce/pfwatch ddiwatch/ddiwatch boothelper/l8boot \
          "$OUT/debugserver"; do

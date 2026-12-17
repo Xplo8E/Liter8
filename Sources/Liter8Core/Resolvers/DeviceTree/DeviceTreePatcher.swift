@@ -1,12 +1,16 @@
 import Foundation
 
-/// The two DeviceTree plans used by the beta-4 boot flows.
+/// The DeviceTree plans used by the boot flows.
 ///
 /// The SSH ramdisk only needs content protection removed. Normal boot also
 /// carries the three state properties used by the AKS/diagnostic workarounds.
+/// `normalWithSEP` keeps hardware SEPOS active by removing content protection,
+/// retaining `/defaults/no-effaceable-storage=1` and `/chosen/ephemeral-storage=1`,
+/// and omitting `/product/boot-ios-diagnostics=1`.
 public enum DeviceTreePatchPlan: String, CaseIterable, Sendable {
     case restore = "devicetree-restore"
     case normal = "devicetree-normal"
+    case normalWithSEP = "devicetree-normal-sep"
 }
 
 public enum DeviceTreeChangeDisposition: String, Sendable {
@@ -157,13 +161,16 @@ public enum DeviceTreePatcher {
 
     private static func operations(for plan: DeviceTreePatchPlan) -> [Operation] {
         var operations: [Operation] = [
-            // Without SEP, the research build cannot provide an encrypted data
-            // volume. Removing this property matches the existing Python/QEMU
-            // path and prevents the boot flow from demanding one.
+            // Without SEP (and when normal-booting with unencrypted /private/var),
+            // remove content-protect so the boot flow does not demand an
+            // encrypted data volume.
             .remove(nodePath: "/defaults", property: "content-protect"),
         ]
 
-        if plan == .normal {
+        switch plan {
+        case .restore:
+            return operations
+        case .normal:
             operations += [
                 // Tell AppleKeyStore that effaceable storage is unavailable.
                 .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
@@ -176,22 +183,31 @@ public enum DeviceTreePatcher {
                 // normal plan prevents a stale SSHRD DeviceTree being reused.
                 .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
             ]
+        case .normalWithSEP:
+            // Keep `/defaults/no-effaceable-storage=1` and `/chosen/ephemeral-storage=1`
+            // (required for unencrypted `/private/var` boot without hitting `sks timeout
+            // strike` in `AppleSEPKeyStore`), while omitting `/product/boot-ios-diagnostics=1`
+            // (which blocks DCBAASigner BAA signing).
+            operations += [
+                .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
+                .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
+            ]
+        }
 
-            if APDemotion.isRequested {
-                // iBoot never publishes this one, so the template value is what
-                // the kernel sees. The other two terms of
-                // AMFDRIsNonDefaultDemotionState are handled elsewhere:
-                // certificate-security-mode already reads 1, and
-                // effective-production-status-ap is suppressed in iBoot because
-                // iBoot would otherwise overwrite whatever is set here.
-                operations.append(
-                    .set(
-                        nodePath: "/chosen",
-                        property: "effective-security-mode-sep",
-                        value: littleEndianOne
-                    )
+        if APDemotion.isRequested {
+            // iBoot never publishes this one, so the template value is what
+            // the kernel sees. The other two terms of
+            // AMFDRIsNonDefaultDemotionState are handled elsewhere:
+            // certificate-security-mode already reads 1, and
+            // effective-production-status-ap is suppressed in iBoot because
+            // iBoot would otherwise overwrite whatever is set here.
+            operations.append(
+                .set(
+                    nodePath: "/chosen",
+                    property: "effective-security-mode-sep",
+                    value: littleEndianOne
                 )
-            }
+            )
         }
         return operations
     }

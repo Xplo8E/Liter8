@@ -155,12 +155,22 @@ int main(void) {
     check("foreign keybag passes through",
           probe_calls == 1 && (unsigned)rc == 0xe00002f0u);
 
-    /* An unserved class passes through (8 dk is a device-key class the
-     * shim deliberately does not serve). */
+    /* Class 8 (kKeyClassDK, used by rapportd / iCloud) is served. */
     probe_calls = 0;
     out_len = (int)sizeof(out);
     rc = l8_aks_wrap_key(secret, 32, 8, 0, out, &out_len, &actual_class);
-    check("unserved class 8 passes through",
+    check("served class 8 wraps cleanly",
+          rc == 0 && probe_calls == 0 && actual_class == 8);
+    back_len = (int)sizeof(back);
+    rc = l8_aks_unwrap_key(out, out_len, 8, 0, back, &back_len);
+    check("served class 8 unwraps cleanly",
+          rc == 0 && back_len == 32 && memcmp(back, secret, 32) == 0);
+
+    /* An unserved class passes through. */
+    probe_calls = 0;
+    out_len = (int)sizeof(out);
+    rc = l8_aks_wrap_key(secret, 32, 13, 0, out, &out_len, &actual_class);
+    check("unserved class 13 passes through",
           probe_calls == 1 && (unsigned)rc == 0xe00002f0u);
 
     remove(L8KEYCHAIN_MARKER_SYSTEM);

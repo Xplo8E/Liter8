@@ -100,6 +100,36 @@ public struct KernelBootTFP0Resolver: Sendable {
     }
 }
 
+/// Opt-in normal-boot kernel plan that keeps hardware `AppleKeyStore` / SEPOS
+/// `sks` active.
+///
+/// Matches `KernelBootJITResolver` except that `KernelAKSResolver` is replaced
+/// with `KernelAKSSelector7PassthroughResolver` so `AKSUserClient::start` and
+/// every non-handle-0 `externalMethod` call talk directly to live hardware
+/// SEPOS (`sep-endpoint,sks`), while handle-0 `aks_get_lock_state` (7) and
+/// `aks_get[_extended]_device_state` (17, 35) report an unlocked no-PIN
+/// disabled state under `ephemeral-storage=1` so SpringBoard boots directly to
+/// the unlocked Home Screen.
+public struct KernelBootWithSEPResolver: Sendable {
+    public static let name = "kernel-boot-sep"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootPlanComposer.compose(
+            restore: KernelRestoreResolver().resolve(in: image),
+            bootPolicy: KernelBootPolicyResolver().resolve(in: image),
+            sep: KernelAKSSelector7PassthroughResolver().resolve(in: image)
+                + KernelSEPSilenceResolver().resolve(in: image),
+            credentialManager: KernelCredentialManagerResolver().resolve(in: image),
+            sandbox: KernelSandboxCompatibilityResolver().resolve(in: image),
+            valeria: KernelValeriaResolver.compositeRecords(in: image)
+        )
+            + KernelCodeSigningResolver.requiredRecords(in: image)
+            + KernelPPLRestrictedEntitlementsResolver.requiredRecords(in: image)
+            + KernelExceptionPortResolver().resolve(in: image)
+    }
+}
+
 /// Diagnostic kernel plan: retain the anti-hang AKS changes, but deliberately
 /// omit SEP panic silencing, CredentialManager suppression, USB restore-mode
 /// forcing, persona changes, and Sandbox relaxation. If SEP still fails, this

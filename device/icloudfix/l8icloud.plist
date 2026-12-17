@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  ElleKit/Substrate filter. Only akd and accountsd persist GrandSlam
+	  tokens into Keychain during Apple ID / iCloud sign-in, so this tweak
+	  is scoped exclusively to those two processes and stays dormant unless
+	  /var/jb/.liter8-icloud or /usr/lib/.liter8-icloud is present.
+	-->
+	<key>Filter</key>
+	<dict>
+		<key>Executables</key>
+		<array>
+			<string>akd</string>
+			<string>accountsd</string>
+		</array>
+	</dict>
+</dict>
+</plist>

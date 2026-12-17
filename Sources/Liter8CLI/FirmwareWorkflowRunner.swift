@@ -194,6 +194,7 @@ enum FirmwareWorkflowRunner {
         sshrdPayload: URL?,
         includeExperimental: Bool,
         board: String?,
+        withSEP: Bool = false,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         // Scan the work directory once, then narrow. Keeping the unnarrowed
@@ -250,6 +251,11 @@ enum FirmwareWorkflowRunner {
         print("  iOS/build: \(profile.productVersion) (\(profile.build))")
         print("  device/board: \(profile.productType) / \(profile.deviceClass)")
         fflush(stdout)
+        if withSEP && workflowEnvironment["LITER8_TFP0"] == "1" {
+            throw PatchfinderError.invalidFixture(
+                "fw get-boot --with-sep cannot be combined with --tfp0"
+            )
+        }
         if workflowEnvironment["LITER8_TFP0"] == "1",
            !profile.bootPlan.supportsTFP0KernelTaskPort {
             throw PatchfinderError.invalidFixture(
@@ -298,6 +304,7 @@ enum FirmwareWorkflowRunner {
             contextFile: contextFile,
             ticket: ticket,
             sshrdPayload: sshrdPayload,
+            withSEP: withSEP,
             workflowEnvironment: selectedEnvironment
         )
     }

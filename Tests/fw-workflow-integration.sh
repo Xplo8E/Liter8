@@ -105,6 +105,7 @@ expected = Path.cwd() / "iPhone12,1_27.0_24A5390f_Restore"
 assert Path(os.environ["IPSW_SRC"]).resolve() == expected.resolve()
 assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resolve().parent.parent
 assert os.environ.get("LITER8_FRESH_TICKET") == "0"
+assert os.environ.get("LITER8_WITH_SEP") == "0"
 assert "LITER8_AP_TICKET" not in os.environ
 context = Path(os.environ["LITER8_CONTEXT"])
 assert context.resolve() == (Path.cwd() / "context.json").resolve()
@@ -145,6 +146,7 @@ handoff = {
     "ap_ticket": os.environ.get("LITER8_AP_TICKET"),
     "fresh_ticket": os.environ.get("LITER8_FRESH_TICKET"),
     "serial": os.environ.get("LITER8_SERIAL"),
+    "with_sep": os.environ.get("LITER8_WITH_SEP"),
     "boot_arguments_normal": document["bootArguments"]["normal"],
 }
 (Path.cwd() / "stub-handoff.json").write_text(json.dumps(handoff))
@@ -212,8 +214,8 @@ fi
 test ! -e "$BAD_WORK_DIR/escaped"
 
 # The validated work tree must beat a stale legacy IPSW_SRC value, and
-# unrelated actions scrub inherited LITER8_FRESH_TICKET / LITER8_AP_TICKET.
-IPSW_SRC=/deliberately/wrong-tree LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+# unrelated actions scrub inherited LITER8_FRESH_TICKET / LITER8_AP_TICKET / LITER8_WITH_SEP.
+IPSW_SRC=/deliberately/wrong-tree LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
     WORK_DIR="$WORK_DIR" \
     "$PATCHER" fw verify-cfw --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 
@@ -236,12 +238,22 @@ if mode == "get-boot-default":
     expected_ticket = Path(sys.argv[4]).resolve()
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "0"
+    assert handoff["with_sep"] == "0"
+    assert handoff["has_ap_ticket"] is True
+    assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
+    assert handoff["serial"] == "0"
+elif mode == "get-boot-with-sep":
+    expected_ticket = Path(sys.argv[4]).resolve()
+    assert handoff["action"] == "get-boot"
+    assert handoff["fresh_ticket"] == "0"
+    assert handoff["with_sep"] == "1"
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
 elif mode == "get-boot-fresh":
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "1"
+    assert handoff["with_sep"] == "0"
     assert handoff["has_ap_ticket"] is False
     assert isinstance(context["bootArguments"]["normal"], str)
     assert context["bootArguments"]["normal"]
@@ -249,11 +261,13 @@ elif mode == "get-boot-fresh":
 elif mode == "boot-default":
     assert handoff["action"] == "boot"
     assert handoff["fresh_ticket"] == "0"
+    assert handoff["with_sep"] == "0"
     assert handoff["has_ap_ticket"] is False
     assert handoff["serial"] == "0"
 elif mode == "boot-fresh-serial":
     assert handoff["action"] == "boot"
     assert handoff["fresh_ticket"] == "1"
+    assert handoff["with_sep"] == "0"
     assert handoff["serial"] == "1"
     assert handoff["has_ap_ticket"] is False
     assert "serial=3" in context["bootArguments"]["normal"]
@@ -261,6 +275,7 @@ elif mode == "boot-fresh-serial":
 elif mode == "boot-fresh-no-serial":
     assert handoff["action"] == "boot"
     assert handoff["fresh_ticket"] == "1"
+    assert handoff["with_sep"] == "0"
     assert handoff["serial"] == "0"
     assert handoff["has_ap_ticket"] is False
     assert "serial=3" not in context["bootArguments"]["normal"]
@@ -270,9 +285,9 @@ else:
 PY
 }
 
-# 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1 and passes --ticket.
+# 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1 and LITER8_WITH_SEP=1 and passes --ticket.
 rm -f "$WORK_DIR/stub-handoff.json"
-LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 \
+LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 \
     "$PATCHER" fw get-boot --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff get-boot-default "$REAL_TICKET"
@@ -342,5 +357,83 @@ if LITER8_AP_TICKET=/tmp/foo \
 fi
 grep -q 'needs an APTicket' "$TEST_ROOT/get-boot-missing-ticket.log"
 test ! -e "$WORK_DIR/stub-handoff.json"
+
+# 9. fw get-boot --with-sep passes LITER8_WITH_SEP=1.
+rm -f "$WORK_DIR/stub-handoff.json"
+"$PATCHER" fw get-boot --with-sep --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff get-boot-with-sep "$REAL_TICKET"
+
+# 10. fw get-boot --with-sep --tfp0 fails closed before launching Python.
+rm -f "$WORK_DIR/stub-handoff.json"
+if "$PATCHER" fw get-boot --with-sep --tfp0 --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/get-boot-sep-tfp0-mutex.log" 2>&1; then
+    echo "fw get-boot --with-sep --tfp0 unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'cannot be combined with --tfp0' "$TEST_ROOT/get-boot-sep-tfp0-mutex.log"
+test ! -e "$WORK_DIR/stub-handoff.json"
+
+# 11. CLI `resolve`/`apply` wiring for `devicetree normal-sep` and `kernel boot-sep`.
+/usr/bin/python3 - "$TEST_ROOT/dt.im4p" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+def tlv(tag: int, value: bytes) -> bytes:
+    n = len(value)
+    if n < 128:
+        hdr = bytes([tag, n])
+    else:
+        raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        hdr = bytes([tag, 0x80 | len(raw)]) + raw
+    return hdr + value
+
+def prop(name: str, val: bytes) -> bytes:
+    nb = name.encode("utf-8").ljust(32, b"\x00")
+    pad = b"\x00" * (((len(val) + 3) & ~3) - len(val))
+    return nb + struct.pack("<I", len(val)) + val + pad
+
+def node(name: str, props: list[tuple[str, bytes]], children: list[bytes]) -> bytes:
+    all_props = [("name", name.encode("utf-8") + b"\x00")] + props
+    return (
+        struct.pack("<II", len(all_props), len(children))
+        + b"".join(prop(k, v) for k, v in all_props)
+        + b"".join(children)
+    )
+
+dt = node("device-tree", [], [
+    node("defaults", [("content-protect", struct.pack("<I", 1))], []),
+    node("product", [], []),
+    node("chosen", [], []),
+])
+im4p = tlv(0x30, b"".join([tlv(0x16, b"IM4P"), tlv(0x16, b"dtre"), tlv(0x16, b"test"), tlv(0x04, dt)]))
+Path(sys.argv[1]).write_bytes(im4p)
+PY
+
+"$PATCHER" resolve devicetree normal-sep "$TEST_ROOT/dt.im4p" > "$TEST_ROOT/dt-resolve.log"
+grep -qF 'devicetree del-prop: /defaults/content-protect [removed]' "$TEST_ROOT/dt-resolve.log"
+grep -qF 'devicetree set-prop: /defaults/no-effaceable-storage [added]' "$TEST_ROOT/dt-resolve.log"
+grep -qF 'devicetree set-prop: /chosen/ephemeral-storage [added]' "$TEST_ROOT/dt-resolve.log"
+if grep -qF 'boot-ios-diagnostics' "$TEST_ROOT/dt-resolve.log"; then
+    echo "normal-sep unexpectedly included boot-ios-diagnostics" >&2
+    exit 1
+fi
+"$PATCHER" apply devicetree normal-sep "$TEST_ROOT/dt.im4p" "$TEST_ROOT/dt-patched.im4p" > "$TEST_ROOT/dt-apply.log"
+test -f "$TEST_ROOT/dt-patched.im4p"
+"$PATCHER" resolve devicetree normal-sep "$TEST_ROOT/dt-patched.im4p" > "$TEST_ROOT/dt-reapply.log"
+grep -qF 'devicetree del-prop: /defaults/content-protect [already-applied]' "$TEST_ROOT/dt-reapply.log"
+grep -qF 'devicetree set-prop: /defaults/no-effaceable-storage [already-applied]' "$TEST_ROOT/dt-reapply.log"
+grep -qF 'devicetree set-prop: /chosen/ephemeral-storage [already-applied]' "$TEST_ROOT/dt-reapply.log"
+
+if "$PATCHER" resolve kernel boot-sep /dev/null > "$TEST_ROOT/kernel-boot-sep.log" 2>&1; then
+    echo "resolve kernel boot-sep /dev/null unexpectedly succeeded" >&2
+    exit 1
+fi
+if grep -qE 'unknown plan|unknown resolver' "$TEST_ROOT/kernel-boot-sep.log"; then
+    echo "kernel boot-sep was not dispatched to KernelBootWithSEPResolver" >&2
+    exit 1
+fi
 
 echo "fw workflow integration: passed"

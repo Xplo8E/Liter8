@@ -57,6 +57,7 @@ let resolverGroups: [String: [String: String]] = [
         "boot": KernelBootResolver.name,
         "boot-jit": KernelBootJITResolver.name,
         "boot-tfp0": KernelBootTFP0Resolver.name,
+        "boot-sep": KernelBootWithSEPResolver.name,
         // Keep the public CLI spelling stable while the Swift type describes
         // the plan's real cross-build compatibility contract.
         "boot-public": KernelBootCompatibilityResolver.name,
@@ -81,6 +82,7 @@ let resolverGroups: [String: [String: String]] = [
     "devicetree": [
         "restore": DeviceTreePatchPlan.restore.rawValue,
         "normal": DeviceTreePatchPlan.normal.rawValue,
+        "normal-sep": DeviceTreePatchPlan.normalWithSEP.rawValue,
     ],
 ]
 
@@ -271,6 +273,9 @@ func resolveRecords(
     case KernelBootTFP0Resolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelBootTFP0Resolver().resolve(in: image)
+    case KernelBootWithSEPResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelBootWithSEPResolver().resolve(in: image)
     case KernelDiagnosticResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelDiagnosticResolver().resolve(in: image)
