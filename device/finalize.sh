@@ -573,7 +573,15 @@ PY
                 if [[ "$allow_host_resign" == "1" && -n "$LDID_HOST" ]]; then
                     signed_rb="$rb.resigned"
                     cp "$rb" "$signed_rb"
-                    "$LDID_HOST" -S "$signed_rb" || { rm -rf "$rb_dir"; return 1; }
+                    ident=$("$LDID_HOST" -h "$rb" 2>/dev/null | sed -n 's/^Identifier=//p' | head -n 1)
+                    [[ -n "$ident" ]] || ident="${rel:t}"
+                    ent_rb="$rb.ent"
+                    "$LDID_HOST" -e "$rb" > "$ent_rb" 2>/dev/null || rm -f "$ent_rb"
+                    if [[ -s "$ent_rb" ]]; then
+                        "$LDID_HOST" -S"$ent_rb" -Cadhoc -I"$ident" "$signed_rb" || { rm -rf "$rb_dir"; return 1; }
+                    else
+                        "$LDID_HOST" -S -Cadhoc -I"$ident" "$signed_rb" || { rm -rf "$rb_dir"; return 1; }
+                    fi
                     codesign -v "$signed_rb" >/dev/null 2>&1 && codesign -dv "$signed_rb" 2>&1 | grep -q 'flags=0x2(adhoc)' \
                         || { rm -rf "$rb_dir"; return 1; }
                     sh_dev "$RPATH; rm -f '$JBROOT/$rel.new' && cat > '$JBROOT/$rel.new' && chown 0:0 '$JBROOT/$rel.new' && chmod $want_mode '$JBROOT/$rel.new' && mv -f '$JBROOT/$rel.new' '$JBROOT/$rel'" < "$signed_rb" \
@@ -603,7 +611,7 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
     TS_SCRIPT="$JBROOT/usr/libexec/liter8/tweaksign"
     TS_CFG="$JBROOT/etc/dpkg/dpkg.cfg.d/liter8-tweaksign"
     TS_SCRIPT_SHA=$(shasum -a 256 tweaksign/tweaksign.sh | awk '{print $1}')
-    TS_CFG_TEXT=$(sed "s|/var/jb|$JBROOT|g" tweaksign/liter8-tweaksign.cfg)
+    TS_CFG_TEXT="$(sed "s|/var/jb|$JBROOT|g" tweaksign/liter8-tweaksign.cfg)"$'\n'
     TS_CFG_SHA=$(printf '%s' "$TS_CFG_TEXT" | shasum -a 256 | awk '{print $1}')
 
     if (( CHECK_ONLY )); then
@@ -645,10 +653,11 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             ok "tweaksign dpkg hook installed"
             TS_LDID=$(sh_dev "$RPATH; command -v ldid >/dev/null && echo HAVE_LDID || echo NO_LDID" < /dev/null 2>/dev/null) || true
             if [[ "$TS_LDID" == *HAVE_LDID* ]]; then
-                if ! TS_LIST=$(sh_dev "$RPATH; '$TS_SCRIPT' --list" < /dev/null | tr -d '\r'); then
+                if ! TS_LIST=$(sh_dev "$RPATH; '$TS_SCRIPT' --list" < /dev/null); then
                     skip "INCOMPLETE: tweaksign --list check failed"
                     FINALIZE_INCOMPLETE=1
                 else
+                    TS_LIST=${TS_LIST//$'\r'/}
                     TS_PENDING=(${(f)TS_LIST})
                     TS_PENDING=(${TS_PENDING:#})
                     if (( ${#TS_PENDING} == 0 )); then
@@ -736,16 +745,19 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
 
         # Run both hooks immediately so ellekit relative symlinks, .jbroot links, and
         # flags=0x2 signatures are normalized even if dpkg postinst/unpack bypassed hooks.
-        sh_dev "$RPATH; '$RF_SCRIPT'" < /dev/null | sed 's/^/        /' \
+        rf_out=$(sh_dev "$RPATH; '$RF_SCRIPT'" < /dev/null) \
             || die "roothide-fixlinks execution failed"
-        sh_dev "$RPATH; '$TS_SCRIPT'" < /dev/null | sed 's/^/        /' \
+        [[ -n "$rf_out" ]] && print -r -- "$rf_out" | sed 's/^/        /'
+        ts_out=$(sh_dev "$RPATH; '$TS_SCRIPT'" < /dev/null) \
             || die "tweaksign execution failed"
+        [[ -n "$ts_out" ]] && print -r -- "$ts_out" | sed 's/^/        /'
         rh_verify_links_and_dylibs 1 \
             || die "ellekit verification failed (flags=0x2 or relative symlinks / .jbroot links)"
         TS_LDID=$(sh_dev "$RPATH; command -v ldid >/dev/null && echo HAVE_LDID || echo NO_LDID" < /dev/null 2>/dev/null) || true
         if [[ "$TS_LDID" == *HAVE_LDID* ]]; then
-            TS_LIST=$(sh_dev "$RPATH; '$TS_SCRIPT' --list" < /dev/null | tr -d '\r') \
+            TS_LIST=$(sh_dev "$RPATH; '$TS_SCRIPT' --list" < /dev/null) \
                 || die "could not verify tweaksign --list on device"
+            TS_LIST=${TS_LIST//$'\r'/}
             TS_PENDING=(${(f)TS_LIST})
             TS_PENDING=(${TS_PENDING:#})
             (( ${#TS_PENDING} == 0 )) \
@@ -1511,17 +1523,25 @@ else
 fi
 
 if [[ "$JB_MODE" == roothide ]]; then
-    leak_paths=$(sh_dev "$RPATH
+    leak_probe=$(sh_dev "$RPATH
         for p in /var/jb /private/var/jb /Applications/Sileo.app /tmp/bin /tmp/usr/bin; do
             if [ -e \"\$p\" ] || [ -L \"\$p\" ]; then
-                echo \"\$p\"
+                echo \"LEAK:\$p\"
             fi
-        done" < /dev/null 2>/dev/null | tr -d '\r') || true
-    if [[ -n "${leak_paths// /}" ]]; then
-        skip "INCOMPLETE: forbidden non-RootHide path(s) present: ${leak_paths//$'\n'/ }"
+        done
+        echo LEAK_CHECK_OK" < /dev/null 2>/dev/null) || true
+    leak_probe=${leak_probe//$'\r'/}
+    if ! print -r -- "$leak_probe" | grep -q '^LEAK_CHECK_OK$'; then
+        skip "INCOMPLETE: could not verify absence of forbidden non-RootHide paths"
         FINALIZE_INCOMPLETE=1
     else
-        ok "no static /var/jb, /Applications/Sileo.app, or /tmp/{bin,usr/bin} paths present"
+        leak_paths=$(print -r -- "$leak_probe" | sed -n 's/^LEAK://p')
+        if [[ -n "${leak_paths// /}" ]]; then
+            skip "INCOMPLETE: forbidden non-RootHide path(s) present: ${leak_paths//$'\n'/ }"
+            FINALIZE_INCOMPLETE=1
+        else
+            ok "no static /var/jb, /Applications/Sileo.app, or /tmp/{bin,usr/bin} paths present"
+        fi
     fi
 fi
 
