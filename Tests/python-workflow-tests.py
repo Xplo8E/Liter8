@@ -5933,7 +5933,54 @@ target=""
 for a in "$@"; do
     case "$a" in
         -v) echo "Link Identity Editor"; exit 1 ;;
-        -e) exit 0 ;;
+        -e)
+            last=""
+            for x in "$@"; do last="$x"; done
+            base=$(basename "$last")
+            case "$base" in
+                *.dylib|*.dylib.*) ;;
+                *l8reboot*)
+                    cat <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.private.xpc.launchd.userspace-reboot</key><true/>
+<key>platform-application</key><true/>
+<key>com.apple.private.security.no-container</key><true/>
+<key>com.apple.private.security.storage.AppBundles</key><true/>
+<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+</dict></plist>
+PLIST
+                    ;;
+                *l8boot*|*l8roothide*|*lhookctl*|*l8sepbag*)
+                    cat <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>platform-application</key><true/>
+<key>com.apple.private.security.no-container</key><true/>
+<key>com.apple.private.security.storage.AppBundles</key><true/>
+<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+</dict></plist>
+PLIST
+                    ;;
+                tweak.readback|tweak.staged|verify.tweak|*.readback|*.staged)
+                    if grep -qa 'sepbag' "$last" 2>/dev/null; then
+                        cat <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>platform-application</key><true/>
+<key>com.apple.private.security.no-container</key><true/>
+<key>com.apple.private.security.storage.AppBundles</key><true/>
+<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+</dict></plist>
+PLIST
+                    fi
+                    ;;
+            esac
+            exit 0
+            ;;
         -I*) ident="${a#-I}" ;;
         -S*) ents="${a#-S}" ;;
         -C*) ;;

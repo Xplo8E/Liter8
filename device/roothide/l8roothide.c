@@ -162,6 +162,9 @@ static int is_protected_entry(const char *rel_dir, const char *name) {
     if (strcmp(rel_dir, "mobile") == 0) {
         if (strcmp(name, "jbboot.log") == 0 || strncmp(name, ".liter8-", 8u) == 0) return 1;
     }
+    if (strcmp(rel_dir, "mobile/Library/Preferences") == 0) {
+        if (strncmp(name, "com.liter8.", 11u) == 0) return 1;
+    }
     if (strcmp(rel_dir, "tmp") == 0) {
         if (strncmp(name, "sbext.", 6u) == 0 || strcmp(name, "lhook.log") == 0) return 1;
     }
@@ -233,6 +236,7 @@ static const char *const kVC_MobileSnapshots[] = {
     "com.roothide.manager", "com.opa334.Dopamine.roothide", "com.opa334.Dopamine",
     "com.tigisoftware.Filza", "com.xina.jailbreak", "org.coolstar.SileoStore",
     "ru.domo.cocoatop64", "ws.hbang.Terminal", "xyz.willy.Zebra", "com.apple.Terminal",
+    "com.opa334.TrollStoreLite", "wiki.qaq.iGhostVT",
     NULL,
 };
 static const char *const kVC_MobileCaches[] = {
@@ -240,13 +244,20 @@ static const char *const kVC_MobileCaches[] = {
     "com.opa334.Dopamine", "com.tigisoftware.Filza", "org.coolstar.SileoStore",
     "ws.hbang.Terminal", "xyz.willy.Zebra", "Cephei", "com.apple.Terminal",
     "GDFileManagerCache.sqlite", "GDFileManagerCache.sqlite-shm", "GDFileManagerCache.sqlite-wal",
+    "com.opa334.TrollStoreLite", "wiki.qaq.iGhostVT",
     NULL,
 };
 static const char *const kVC_MobileSavedState[] = {
     "com.opa334.Dopamine.savedState", "com.tigisoftware.Filza.savedState",
     "org.coolstar.SileoStore.savedState", "ws.hbang.Terminal.savedState",
     "xyz.willy.Zebra.savedState", "ru.domo.cocoatop64.savedState",
-    "com.apple.Terminal.savedState", NULL,
+    "com.apple.Terminal.savedState",
+    "com.opa334.TrollStoreLite.savedState", "wiki.qaq.iGhostVT.savedState",
+    NULL,
+};
+static const char *const kVC_MobilePrefs[] = {
+    "com.opa334.TrollStoreLite.plist", "wiki.qaq.iGhostVT.plist",
+    NULL,
 };
 static const char *const kVC_MobileWebKit[] = { "xyz.willy.Zebra", NULL };
 static const char *const kVC_MobileCookies[] = { "com.johncoates.Flex.binarycookies", NULL };
@@ -269,6 +280,7 @@ static const struct varclean_rule kVarCleanRules[] = {
     { "mobile/Library/SplashBoard/Snapshots",    kVC_MobileSnapshots },
     { "mobile/Library/Caches",                   kVC_MobileCaches },
     { "mobile/Library/Saved Application State",  kVC_MobileSavedState },
+    { "mobile/Library/Preferences",              kVC_MobilePrefs },
     { "mobile/Library/WebKit",                   kVC_MobileWebKit },
     { "mobile/Library/Cookies",                  kVC_MobileCookies },
     { "mobile/Library/HTTPStorages",             kVC_MobileHTTP },

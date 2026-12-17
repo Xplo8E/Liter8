@@ -498,9 +498,51 @@ for arg in "$@"; do
         -e)
             last=""
             for a in "$@"; do last="$a"; done
-            case "$last" in
+            base=$(basename "$last")
+            case "$base" in
+                *.dylib|*.dylib.*)
+                    ;;
                 *Setup*)
                     echo '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>'
+                    ;;
+                *l8reboot*)
+                    cat <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.private.xpc.launchd.userspace-reboot</key><true/>
+<key>platform-application</key><true/>
+<key>com.apple.private.security.no-container</key><true/>
+<key>com.apple.private.security.storage.AppBundles</key><true/>
+<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+</dict></plist>
+PLIST
+                    ;;
+                *l8boot*|*l8roothide*|*lhookctl*|*l8sepbag*)
+                    cat <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>platform-application</key><true/>
+<key>com.apple.private.security.no-container</key><true/>
+<key>com.apple.private.security.storage.AppBundles</key><true/>
+<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+</dict></plist>
+PLIST
+                    ;;
+                tweak.readback|tweak.staged|verify.tweak|*.readback|*.staged)
+                    if grep -qa 'sepbag' "$last" 2>/dev/null; then
+                        cat <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>platform-application</key><true/>
+<key>com.apple.private.security.no-container</key><true/>
+<key>com.apple.private.security.storage.AppBundles</key><true/>
+<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+</dict></plist>
+PLIST
+                    fi
                     ;;
             esac
             exit 0
@@ -2172,6 +2214,34 @@ class RootHideFinalizeGuardTests(unittest.TestCase):
 
         # Fake host tools
         write_executable(
+            self.fake_bin / "otool",
+            r"""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+target = Path(args[-1]) if args else None
+data = target.read_bytes() if target and target.is_file() else b""
+if b"VARJB_RPATH_ONLY" in data:
+    rpaths = ["/var/jb/usr/local/lib", "/var/jb/usr/lib"]
+elif b"VARJB_WITH_RO_RPATH" in data:
+    rpaths = ["@loader_path/.jbroot/usr/local/lib", "/var/jb/usr/lib"]
+elif b"NO_RO_LOCAL_RPATH" in data:
+    rpaths = ["@loader_path/.jbroot/usr/lib"]
+elif b"sanitized-8ent-sileo" in data or b"@loader_path/.jbroot/usr/local/lib" in data:
+    rpaths = ["@loader_path/.jbroot/usr/local/lib", "@loader_path/.jbroot/usr/lib"]
+else:
+    rpaths = ["/usr/lib/swift"]
+
+print(f"{target}:")
+for idx, rp in enumerate(rpaths):
+    print(f"Load command {idx}")
+    print("          cmd LC_RPATH")
+    print("      cmdsize 48")
+    print(f"         path {rp} (offset 12)")
+""",
+        )
+        write_executable(
             self.tools_dir / "ldid_macosx_arm64",
             r"""#!/bin/sh
 for a in "$@"; do
@@ -2233,7 +2303,7 @@ if remote_cmd.strip() == "/sbin/mount":
     sys.exit(0)
 
 # Rewrite device root paths to fake sandbox dev_root
-cmd = remote_cmd
+cmd = remote_cmd.replace("/rootfs/var/mobile/jbboot.log", "/var/mobile/jbboot.log")
 for prefix in (
     "/private/var",
     "/var",
@@ -2248,9 +2318,6 @@ for prefix in (
     )
 cmd = cmd.replace("/bin/ps aux", f"{fake_dev_bin}/ps aux")
 cmd = cmd.replace("/sbin/mount", f"{fake_dev_bin}/mount")
-cmd = cmd.replace("chown root:wheel", "true")
-cmd = cmd.replace("chown 0:0", "true")
-cmd = cmd.replace("chown 501:501", "true")
 
 env = os.environ.copy()
 env["PATH"] = f"{fake_dev_bin}:{env.get('PATH', '')}"
@@ -2260,15 +2327,66 @@ sys.exit(proc.returncode)
 """,
         )
 
+        self.chown_map_path = self.root / "chown_map.json"
+        self.chown_map_path.write_text("{}", encoding="utf-8")
+        self.uicache_db_path = self.root / "uicache_db.json"
+        self.uicache_db_path.write_text("[]", encoding="utf-8")
+
         self.fake_dev_bin = self.root / "fake_dev_bin"
         self.fake_dev_bin.mkdir(parents=True)
         write_executable(
             self.fake_dev_bin / "ls",
-            FAKE_LS_SCRIPT,
+            r"""#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+proc = subprocess.run(["/bin/ls", *args], capture_output=True, text=True)
+if proc.stderr:
+    sys.stderr.write(proc.stderr)
+if proc.returncode != 0:
+    sys.exit(proc.returncode)
+
+has_numeric = any(a.startswith("-") and "n" in a[1:] for a in args)
+if not has_numeric:
+    sys.stdout.write(proc.stdout)
+    sys.exit(0)
+
+chown_map_file = os.environ.get("FAKE_FIN_CHOWN_MAP")
+chown_map = json.loads(Path(chown_map_file).read_text(encoding="utf-8")) if chown_map_file and Path(chown_map_file).is_file() else {}
+targets = [a for a in args if not a.startswith("-")]
+
+out_lines = []
+for idx_line, line in enumerate(proc.stdout.splitlines(keepends=True)):
+    parts = line.split(None, 8)
+    if len(parts) >= 9 and parts[2].isdigit() and parts[3].isdigit():
+        raw_name = parts[8].rstrip("\n")
+        if " -> " in raw_name and parts[0].startswith("l"):
+            raw_name = raw_name.split(" -> ", 1)[0]
+        lookup_src = raw_name if os.path.exists(raw_name) or os.path.islink(raw_name) else (targets[idx_line] if len(targets) > idx_line else raw_name)
+        key = os.path.abspath(lookup_src) if os.path.islink(lookup_src) else os.path.realpath(lookup_src)
+        uid, gid = chown_map.get(key, ["0", "0"])
+        line = f"{parts[0]} {parts[1]} {uid} {gid} {parts[4]} {parts[5]} {parts[6]} {parts[7]} {parts[8]}"
+    out_lines.append(line)
+sys.stdout.write("".join(out_lines))
+""",
         )
         write_executable(
             self.fake_dev_bin / "ps",
             "#!/bin/sh\necho 'root 42 0.0 0.1 /usr/local/bin/pfwatch'\n",
+        )
+        write_executable(
+            self.fake_dev_bin / "uname",
+            r"""#!/bin/sh
+if [ "$1" = "-v" ] && [ -n "${FAKE_UNAME_V:-}" ]; then
+    printf '%s\n' "$FAKE_UNAME_V"
+    exit 0
+fi
+exec /usr/bin/uname "$@"
+""",
         )
         write_executable(
             self.fake_dev_bin / "sha256sum",
@@ -2281,7 +2399,33 @@ for p in sys.argv[1:]:
         )
         write_executable(
             self.fake_dev_bin / "chown",
-            "#!/bin/sh\nexit 0\n",
+            r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = [a for a in sys.argv[1:] if not a.startswith("-")]
+if len(args) < 2:
+    sys.exit(0)
+owner = args[0]
+if ":" in owner:
+    u_raw, g_raw = owner.split(":", 1)
+else:
+    u_raw, g_raw = owner, "0"
+uid = "0" if u_raw in ("root", "0", "") else ("501" if u_raw == "mobile" else u_raw)
+gid = "0" if g_raw in ("wheel", "0", "") else ("501" if g_raw == "mobile" else g_raw)
+
+map_file = Path(os.environ["FAKE_FIN_CHOWN_MAP"])
+data = json.loads(map_file.read_text(encoding="utf-8")) if map_file.is_file() else {}
+for target in args[1:]:
+    if not (os.path.exists(target) or os.path.islink(target)):
+        sys.stderr.write(f"chown: {target}: No such file or directory\n")
+        sys.exit(1)
+    key = os.path.abspath(target) if os.path.islink(target) else os.path.realpath(target)
+    data[key] = [uid, gid]
+map_file.write_text(json.dumps(data), encoding="utf-8")
+""",
         )
 
     def _populate_roothide_finalize_env(self) -> Path:
@@ -2337,7 +2481,17 @@ rm -f "{jbroot}/prep_bootstrap.sh"
 
         write_executable(
             jbroot / "usr/bin/lhookctl",
-            f'#!/bin/sh\nprintf \'{{"kind":"lhookctl","args":"%s"}}\\n\' "$*" >> "{self.log_path}"\nexit 0\n',
+            f"""#!/bin/sh
+printf '{{"kind":"lhookctl","args":"%s"}}\\n' "$*" >> "{self.log_path}"
+if [ "$1" = "status" ]; then
+    if [ "${{FAKE_LHOOK_DISABLED:-0}}" = "1" ]; then
+        echo "disabled for this boot"
+    else
+        echo "enabled for this boot"
+    fi
+fi
+exit 0
+""",
         )
         write_executable(
             jbroot / "usr/bin/killall",
@@ -2345,7 +2499,37 @@ rm -f "{jbroot}/prep_bootstrap.sh"
         )
         write_executable(
             jbroot / "usr/bin/uicache",
-            f'#!/bin/sh\nprintf \'{{"kind":"uicache","args":"%s"}}\\n\' "$*" >> "{self.log_path}"\nexit 0\n',
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+db_path = Path({str(self.uicache_db_path)!r})
+log_path = Path({str(self.log_path)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as lf:
+    lf.write(json.dumps({{"kind": "uicache", "args": " ".join(args)}}) + "\\n")
+
+if args == ["-l"]:
+    entries = json.loads(db_path.read_text(encoding="utf-8")) if db_path.is_file() else []
+    for line in entries:
+        print(line)
+    sys.exit(0)
+
+if len(args) == 2 and args[0] == "-u":
+    target = args[1]
+    if target.startswith("/rootfs/"):
+        match_path = target[len("/rootfs"):]
+        entries = json.loads(db_path.read_text(encoding="utf-8")) if db_path.is_file() else []
+        kept = []
+        for line in entries:
+            if ":" in line and line.split(":", 1)[1].strip() == match_path:
+                continue
+            kept.append(line)
+        db_path.write_text(json.dumps(kept), encoding="utf-8")
+    sys.exit(0)
+
+sys.exit(0)
+""",
         )
         write_executable(
             jbroot / "usr/bin/l8sepbag",
@@ -2494,6 +2678,7 @@ sys.exit(0)
             "FAKE_FIN_DEV": str(self.dev_root),
             "FAKE_FIN_LOG": str(self.log_path),
             "FAKE_FIN_BIN": str(self.fake_dev_bin),
+            "FAKE_FIN_CHOWN_MAP": str(self.chown_map_path),
         }
         (self.root / "tmp").mkdir(exist_ok=True)
         if use_deb_sha_shim:
@@ -2640,6 +2825,500 @@ sys.exit(res.returncode)
             use_deb_sha_shim=True,
         )
         self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+    def _set_chown_owner(self, path: Path, uid: str, gid: str) -> None:
+        data = json.loads(self.chown_map_path.read_text(encoding="utf-8"))
+        key = os.path.abspath(path) if path.is_symlink() else os.path.realpath(path)
+        data[key] = [uid, gid]
+        self.chown_map_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_finalize_roothide_sileo_rpath_check_catches_stale_and_reoverlays(self):
+        jbroot = self._populate_roothide_finalize_env()
+
+        # First complete a baseline finalization so org.coolstar.sileo is installed,
+        # held, and registered, then simulate a stale unpatched on-device Sileo.
+        init = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+
+        # Case 1: On-device Sileo has /var/jb LC_RPATH and lacks @loader_path/.jbroot/usr/local/lib.
+        # Remove host payload-roothide/Sileo.app temporarily during --check so cmp -s is bypassed
+        # and otool -l is solely responsible for catching the stale binary.
+        dev_sileo = jbroot / "Applications/Sileo.app/Sileo"
+        host_sileo_dir = self.device_dir / "payload-roothide/Sileo.app"
+        host_sileo_bak = self.root / "Sileo.app.host_bak"
+        dev_sileo.write_bytes(b"VARJB_RPATH_ONLY")
+        shutil.move(str(host_sileo_dir), str(host_sileo_bak))
+        try:
+            chk_stale = self._run_finalize(
+                ["--check"],
+                extra_env={"LITER8_JB_MODE": "roothide"},
+                use_deb_sha_shim=True,
+            )
+            self.assertNotEqual(chk_stale.returncode, 0, chk_stale.stdout)
+            self.assertIn("INCOMPLETE: Sileo.app", chk_stale.stdout)
+        finally:
+            shutil.move(str(host_sileo_bak), str(host_sileo_dir))
+
+        # Case 2: On-device Sileo has @loader_path/.jbroot/usr/local/lib AND leftover /var/jb rpath.
+        dev_sileo.write_bytes(b"VARJB_WITH_RO_RPATH")
+        shutil.move(str(host_sileo_dir), str(host_sileo_bak))
+        try:
+            chk_mixed = self._run_finalize(
+                ["--check"],
+                extra_env={"LITER8_JB_MODE": "roothide"},
+                use_deb_sha_shim=True,
+            )
+            self.assertNotEqual(chk_mixed.returncode, 0, chk_mixed.stdout)
+            self.assertIn("INCOMPLETE: Sileo.app", chk_mixed.stdout)
+        finally:
+            shutil.move(str(host_sileo_bak), str(host_sileo_dir))
+
+        # Case 3: Host payload-roothide/Sileo.app/Sileo itself is stale -> apply refuses to overlay.
+        saved_host_bytes = (host_sileo_dir / "Sileo").read_bytes()
+        (host_sileo_dir / "Sileo").write_bytes(b"NO_RO_LOCAL_RPATH")
+        bad_apply = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertNotEqual(bad_apply.returncode, 0, bad_apply.stdout)
+        self.assertIn("LC_RPATH", bad_apply.stdout)
+        (host_sileo_dir / "Sileo").write_bytes(saved_host_bytes)
+
+        # Case 4: Apply with valid host Sileo replaces stale on-device Sileo and passes --check.
+        repaired = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+        self.assertEqual(dev_sileo.read_bytes(), b"sanitized-8ent-sileo")
+        chk_ok = self._run_finalize(
+            ["--check"],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
+
+    def test_finalize_roothide_orphan_rootless_apps_cleanup_and_guards(self):
+        jbroot = self._populate_roothide_finalize_env()
+        init = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+        self.assertTrue((jbroot / ".liter8-system-apps-registered").is_file())
+
+        # Create a real App Store container app alongside $REGISTRATION_MARKER to verify
+        # orphan cleanup runs independently of $REGISTRATION_MARKER and before uicache -a.
+        app_store = (
+            self.dev_root
+            / "private/var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/StoreApp.app"
+        )
+        app_store.mkdir(parents=True, exist_ok=True)
+
+        stock_line = "com.apple.mobilesafari : /Applications/MobileSafari.app"
+        store_line = "com.example.storeapp : /var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/StoreApp.app"
+        sileo_line = f"org.coolstar.SileoStore : /private/var/containers/Bundle/Application/{VALID_JBROOT_NAME}/Applications/Sileo.app"
+        orphan1 = "com.opa334.TrollStoreLite : /private/var/jb/Applications/TrollStoreLite.app"
+        orphan2 = "wiki.qaq.iGhostVT : /var/jb/Applications/iGhostVT.app"
+        self.uicache_db_path.write_text(
+            json.dumps([stock_line, store_line, sileo_line, orphan1, orphan2]),
+            encoding="utf-8",
+        )
+
+        # 1. --check flags orphaned rootless apps without mutating LaunchServices.
+        self.log_path.write_text("", encoding="utf-8")
+        chk_pending = self._run_finalize(
+            ["--check"],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertNotEqual(chk_pending.returncode, 0, chk_pending.stdout)
+        self.assertIn(
+            "PENDING: orphaned rootless LaunchServices app(s): /private/var/jb/Applications/TrollStoreLite.app /var/jb/Applications/iGhostVT.app",
+            chk_pending.stdout,
+        )
+        chk_events = [json.loads(line) for line in self.log_path.read_text().splitlines() if line.strip()]
+        chk_uc = [e["args"] for e in chk_events if e["kind"] == "uicache"]
+        self.assertFalse(any(a.startswith("-u ") or a == "-f" for a in chk_uc), chk_uc)
+
+        # 2. Apply unregisters exact paths with /rootfs prefix, never runs -f or touches
+        # stock / App Store / <jbroot>/Applications apps, and restarts SpringBoard/iconservicesagent/lsd.
+        self.log_path.write_text("", encoding="utf-8")
+        apply_res = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        apply_events = [json.loads(line) for line in self.log_path.read_text().splitlines() if line.strip()]
+        apply_uc = [e["args"] for e in apply_events if e["kind"] == "uicache"]
+        self.assertIn("-u /rootfs/private/var/jb/Applications/TrollStoreLite.app", apply_uc)
+        self.assertIn("-u /rootfs/var/jb/Applications/iGhostVT.app", apply_uc)
+        self.assertFalse(any(a == "-f" or "-f " in a for a in apply_uc), apply_uc)
+        self.assertEqual(
+            [a for a in apply_uc if a.startswith("-u ")],
+            [
+                "-u /rootfs/private/var/jb/Applications/TrollStoreLite.app",
+                "-u /rootfs/var/jb/Applications/iGhostVT.app",
+            ],
+        )
+        remaining_db = json.loads(self.uicache_db_path.read_text(encoding="utf-8"))
+        self.assertEqual(remaining_db, [stock_line, store_line, sileo_line])
+
+        apply_kills = [e["args"] for e in apply_events if e["kind"] == "killall"]
+        self.assertIn("-9 SpringBoard", apply_kills)
+        self.assertIn("-9 iconservicesagent", apply_kills)
+        self.assertIn("-9 lsd", apply_kills)
+
+        # Subsequent --check passes cleanly.
+        chk_clean = self._run_finalize(
+            ["--check"],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(chk_clean.returncode, 0, chk_clean.stdout + chk_clean.stderr)
+        self.assertIn("no orphaned rootless LaunchServices apps registered", chk_clean.stdout)
+
+        # 3. Even if .liter8-roothide-hooks is absent and lhookctl is disabled, orphan cleanup still restarts lsd.
+        (jbroot / ".liter8-roothide-hooks").unlink(missing_ok=True)
+        self.uicache_db_path.write_text(json.dumps([stock_line, orphan1]), encoding="utf-8")
+        self.log_path.write_text("", encoding="utf-8")
+        apply_no_hooks = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide", "FAKE_LHOOK_DISABLED": "1"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(apply_no_hooks.returncode, 0, apply_no_hooks.stdout + apply_no_hooks.stderr)
+        no_hooks_kills = [
+            json.loads(line)["args"]
+            for line in self.log_path.read_text().splitlines()
+            if line.strip() and json.loads(line)["kind"] == "killall"
+        ]
+        self.assertIn("-9 lsd", no_hooks_kills)
+
+        # 4. Negative guard: traversal path in uicache -l fails closed without running uicache -u.
+        self.uicache_db_path.write_text(
+            json.dumps(["com.evil : /private/var/jb/Applications/../../Applications/Safari.app"]),
+            encoding="utf-8",
+        )
+        self.log_path.write_text("", encoding="utf-8")
+        bad_trav = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertNotEqual(bad_trav.returncode, 0, bad_trav.stdout)
+        trav_uc = [
+            json.loads(line)["args"]
+            for line in self.log_path.read_text().splitlines()
+            if line.strip() and json.loads(line)["kind"] == "uicache"
+        ]
+        self.assertFalse(any(a.startswith("-u ") for a in trav_uc), trav_uc)
+
+        # 5. Negative guard: if uicache -u fails to remove an entry, post-cleanup uicache -l check dies.
+        orig_uicache = (jbroot / "usr/bin/uicache").read_text(encoding="utf-8")
+        write_executable(
+            jbroot / "usr/bin/uicache",
+            orig_uicache.replace('if target.startswith("/rootfs/"):', 'if False:'),
+        )
+        self.uicache_db_path.write_text(json.dumps([orphan1]), encoding="utf-8")
+        stuck = self._run_finalize(
+            [],
+            extra_env={"LITER8_JB_MODE": "roothide"},
+            use_deb_sha_shim=True,
+        )
+        self.assertNotEqual(stuck.returncode, 0, stuck.stdout)
+        self.assertIn("still registered after uicache -u", stuck.stdout)
+
+    def test_finalize_roothide_mobile_library_ownership_repaired_on_t8020_and_localauth_restarts_coreauthd(self):
+        jbroot = self._populate_roothide_finalize_env()
+        # Stage l8cfprefshook so finalize enters the T8020 skip branch at line ~939.
+        (jbroot / "usr/lib/TweakInject/l8cfprefshook.dylib").write_bytes(b"cfprefshook")
+        (jbroot / "usr/lib/TweakInject/l8cfprefshook.plist").write_text("<plist/>", encoding="utf-8")
+        # Seed exact 22H390 Bug 3 state: <jbroot>/var/mobile/Library is 0:501 (root:mobile),
+        # and <jbroot>/var/mobile/Library/Preferences is absent (T8020 skips l8cfprefshook).
+        mob_lib = jbroot / "var/mobile/Library"
+        mob_lib.mkdir(parents=True, exist_ok=True)
+        self._set_chown_owner(mob_lib, "0", "501")
+
+        t8020_env = {
+            "LITER8_JB_MODE": "roothide",
+            "FAKE_UNAME_V": "Darwin Kernel Version 24.6.0: root:xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020",
+        }
+
+        # 1. --check detects non-501:501 var/mobile/Library and missing Preferences.
+        chk_bad = self._run_finalize(["--check"], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertNotEqual(chk_bad.returncode, 0, chk_bad.stdout)
+        self.assertIn("PENDING: mobile Library directories require 501:501 0755", chk_bad.stdout)
+
+        # 2. Apply on T8020 skips l8cfprefshook yet still repairs both dirs to 501:501 0755.
+        # .liter8-localauth is NOT armed yet -> coreauthd must NOT be restarted.
+        self.log_path.write_text("", encoding="utf-8")
+        res_apply = self._run_finalize([], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertEqual(res_apply.returncode, 0, res_apply.stdout + res_apply.stderr)
+        self.assertIn("A12 T8020 PPL lacks kernel-codesign-invalid", res_apply.stdout)
+        self.assertFalse((jbroot / ".liter8-cfprefsd-hook").exists())
+        self.assertTrue((mob_lib / "Preferences").is_dir())
+        self.assertEqual(mob_lib.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((mob_lib / "Preferences").stat().st_mode & 0o777, 0o755)
+        chown_data = json.loads(self.chown_map_path.read_text(encoding="utf-8"))
+        self.assertEqual(chown_data.get(os.path.realpath(mob_lib)), ["501", "501"])
+        self.assertEqual(chown_data.get(os.path.realpath(mob_lib / "Preferences")), ["501", "501"])
+
+        kills_no_la = [
+            json.loads(line)["args"]
+            for line in self.log_path.read_text().splitlines()
+            if line.strip() and json.loads(line)["kind"] == "killall"
+        ]
+        self.assertNotIn("-9 coreauthd", kills_no_la)
+
+        # Subsequent --check on T8020 passes cleanly.
+        chk_ok = self._run_finalize(["--check"], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
+
+        # 3. Trusted .liter8-localauth restarts coreauthd; untrusted/disabled does NOT.
+        la_marker = jbroot / ".liter8-localauth"
+        la_marker.write_bytes(b"")
+        la_marker.chmod(0o644)
+        self._set_chown_owner(la_marker, "0", "0")
+
+        self.log_path.write_text("", encoding="utf-8")
+        res_la = self._run_finalize([], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertEqual(res_la.returncode, 0, res_la.stdout + res_la.stderr)
+        kills_la = [
+            json.loads(line)["args"]
+            for line in self.log_path.read_text().splitlines()
+            if line.strip() and json.loads(line)["kind"] == "killall"
+        ]
+        self.assertIn("-9 coreauthd", kills_la)
+
+        # Group-writable marker -> must NOT restart coreauthd.
+        la_marker.chmod(0o664)
+        self.log_path.write_text("", encoding="utf-8")
+        res_la_bad_mode = self._run_finalize([], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertEqual(res_la_bad_mode.returncode, 0, res_la_bad_mode.stdout + res_la_bad_mode.stderr)
+        kills_la_bad_mode = [
+            json.loads(line)["args"]
+            for line in self.log_path.read_text().splitlines()
+            if line.strip() and json.loads(line)["kind"] == "killall"
+        ]
+        self.assertNotIn("-9 coreauthd", kills_la_bad_mode)
+
+        # Symlink marker -> must NOT restart coreauthd.
+        la_marker.unlink()
+        (jbroot / ".liter8-localauth-target").write_bytes(b"")
+        la_marker.symlink_to(jbroot / ".liter8-localauth-target")
+        self.log_path.write_text("", encoding="utf-8")
+        res_la_sym = self._run_finalize([], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertEqual(res_la_sym.returncode, 0, res_la_sym.stdout + res_la_sym.stderr)
+        kills_la_sym = [
+            json.loads(line)["args"]
+            for line in self.log_path.read_text().splitlines()
+            if line.strip() and json.loads(line)["kind"] == "killall"
+        ]
+        self.assertNotIn("-9 coreauthd", kills_la_sym)
+
+        # Non-root marker or disabled lhookctl -> must NOT restart coreauthd.
+        la_marker.unlink()
+        la_marker.write_bytes(b"")
+        la_marker.chmod(0o644)
+        self._set_chown_owner(la_marker, "501", "501")
+        self.log_path.write_text("", encoding="utf-8")
+        res_la_uid = self._run_finalize([], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertEqual(res_la_uid.returncode, 0, res_la_uid.stdout + res_la_uid.stderr)
+        kills_la_uid = [
+            json.loads(line)["args"]
+            for line in self.log_path.read_text().splitlines()
+            if line.strip() and json.loads(line)["kind"] == "killall"
+        ]
+        self.assertNotIn("-9 coreauthd", kills_la_uid)
+
+        self._set_chown_owner(la_marker, "0", "0")
+        self.log_path.write_text("", encoding="utf-8")
+        res_la_off = self._run_finalize(
+            [],
+            extra_env={**t8020_env, "FAKE_LHOOK_DISABLED": "1"},
+            use_deb_sha_shim=True,
+        )
+        self.assertEqual(res_la_off.returncode, 0, res_la_off.stdout + res_la_off.stderr)
+        kills_la_off = [
+            json.loads(line)["args"]
+            for line in self.log_path.read_text().splitlines()
+            if line.strip() and json.loads(line)["kind"] == "killall"
+        ]
+        self.assertNotIn("-9 coreauthd", kills_la_off)
+
+        # 4. Symlinked var/mobile/Library fails closed in both --check and apply.
+        shutil.rmtree(mob_lib)
+        (jbroot / "var/mobile/Elsewhere").mkdir(parents=True, exist_ok=True)
+        mob_lib.symlink_to(jbroot / "var/mobile/Elsewhere")
+        chk_sym_lib = self._run_finalize(["--check"], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertNotEqual(chk_sym_lib.returncode, 0, chk_sym_lib.stdout)
+        self.assertIn("unsafe mobile Library path", chk_sym_lib.stdout)
+        apply_sym_lib = self._run_finalize([], extra_env=t8020_env, use_deb_sha_shim=True)
+        self.assertNotEqual(apply_sym_lib.returncode, 0, apply_sym_lib.stdout)
+        self.assertIn("unsafe mobile Library path", apply_sym_lib.stdout)
+
+    def test_install_bootstrap_roothide_chowns_var_mobile_library(self):
+        bs_work = self.root / "bs_work"
+        bs_bin = self.root / "bs_bin"
+        mnt2 = self.root / "bs_mnt2"
+        chown_log = self.root / "bs_chown.log"
+        bs_work.mkdir(parents=True)
+        bs_bin.mkdir(parents=True)
+        chown_log.write_text("", encoding="utf-8")
+
+        rh_jb = mnt2 / "containers/Bundle/Application" / VALID_JBROOT_NAME
+        rh_sec = mnt2 / "mobile/Containers/Shared/AppGroup" / VALID_JBROOT_NAME
+        for d in (
+            rh_jb / "usr/bin",
+            rh_jb / "usr/sbin",
+            rh_jb / "etc/apt/apt.conf.d",
+            rh_jb / "var/cache/apt/archives/partial",
+            rh_jb / "var/lib/apt/sileolists/partial",
+            rh_jb / "var/mobile/Library",
+            rh_jb / "bin",
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        (rh_jb / "var/mobile/Library").chmod(0o700)
+        (rh_jb / ".jbroot").symlink_to(".")
+        (rh_jb / ".installed_usbl8r").write_bytes(b"")
+        (rh_jb / ".procursus_strapped").write_bytes(b"")
+        (rh_jb / ".thebootstrapped").write_text("5\n", encoding="utf-8")
+        (rh_jb / "prep_bootstrap.sh").write_bytes(b"#!/bin/sh\n")
+        (rh_jb / "bin/sh").symlink_to("/bin/sh")
+        write_executable(rh_jb / "usr/bin/apt", "#!/bin/sh\nexit 0\n")
+        write_executable(rh_jb / "usr/bin/dpkg", "#!/bin/sh\nexit 0\n")
+        write_executable(rh_jb / "usr/bin/launchctl", "#!/bin/sh\nexit 0\n")
+        for rel in (
+            "usr/bin/sudo",
+            "usr/bin/su",
+            "usr/bin/passwd",
+            "usr/bin/login",
+            "usr/bin/chpass",
+            "usr/bin/newgrp",
+            "usr/bin/quota",
+            "usr/sbin/shshd",
+        ):
+            suid_p = rh_jb / rel
+            suid_p.write_bytes(b"suid")
+            suid_p.chmod(0o4755)
+
+        shutil.copy2(DEVICE_SRC / "install_bootstrap.sh", bs_work / "install_bootstrap.sh")
+        (bs_work / "install_bootstrap.sh").chmod(0o755)
+        shutil.copy2(DEVICE_SRC / "askpass-sshpass", bs_work / "askpass-sshpass")
+        (bs_work / "askpass-sshpass").chmod(0o755)
+        (bs_work / "roothide_fixlinks.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+
+        write_executable(bs_bin / "zstd", "#!/bin/sh\nexit 0\n")
+        write_executable(bs_bin / "mount", "#!/bin/sh\necho 'md0 on / (hfs)'\necho '/dev/disk1s2 on /mnt2 (apfs)'\n")
+        write_executable(bs_bin / "mount_apfs", "#!/bin/sh\nexit 0\n")
+        write_executable(bs_bin / "sync", "#!/bin/sh\nexit 0\n")
+        write_executable(
+            bs_bin / "chown",
+            f'#!/bin/sh\nowner="$1"; shift\nprintf \'%s %s\\n\' "$owner" "$*" >> "{chown_log}"\nexit 0\n',
+        )
+        write_executable(
+            bs_bin / "ls",
+            r"""#!/usr/bin/env python3
+import subprocess, sys
+p = subprocess.run(["/bin/ls", *sys.argv[1:]], capture_output=True, text=True)
+if p.returncode != 0: sys.exit(p.returncode)
+if any(a.startswith("-") and "n" in a[1:] for a in sys.argv[1:]):
+    out = []
+    for line in p.stdout.splitlines(keepends=True):
+        parts = line.split(None, 4)
+        if len(parts) >= 5 and parts[2].isdigit():
+            uid = "501" if ("/archives" in line or "/sileolists" in line) else "0"
+            line = f"{parts[0]} {parts[1]} {uid} {uid} {parts[4]}"
+        out.append(line)
+    sys.stdout.write("".join(out))
+else:
+    sys.stdout.write(p.stdout)
+""",
+        )
+        write_executable(
+            bs_bin / "ssh",
+            """#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o|-p) shift 2 ;;
+        *) break ;;
+    esac
+done
+shift
+cmd="$*"
+translated=$(printf '%s' "$cmd" | /usr/bin/sed \\
+    -e "s# on /mnt# on __KEEP_MNT__#g" \\
+    -e "s#/mnt2/#__MNT2__/#g" \\
+    -e "s#/mnt2#__MNT2__#g" \\
+    -e "s#__KEEP_MNT__#/mnt#g" \\
+    -e "s#/sbin/mount_apfs#__BIN__/mount_apfs#g" \\
+    -e "s#/sbin/mount#__BIN__/mount#g" \\
+    -e "s#/usr/sbin/chown#__BIN__/chown#g")
+PATH="__BIN__:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+exec /bin/sh -c "$translated"
+""".replace("__MNT2__", str(mnt2)).replace("__BIN__", str(bs_bin)),
+        )
+
+        (self.root / "tmp").mkdir(exist_ok=True)
+        bs_env = {
+            "PATH": f"{bs_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root / "tmp"),
+            "LITER8_JB_MODE": "roothide",
+        }
+        res = subprocess.run(
+            ["/bin/zsh", str(bs_work / "install_bootstrap.sh")],
+            capture_output=True,
+            text=True,
+            env=bs_env,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        sec_lib = rh_sec / "var/mobile/Library"
+        sec_prefs = sec_lib / "Preferences"
+        sec_rh = sec_lib / "RootHide"
+        self.assertTrue(sec_lib.is_dir() and not sec_lib.is_symlink())
+        self.assertTrue(sec_prefs.is_dir() and not sec_prefs.is_symlink())
+        self.assertTrue(sec_rh.is_dir() and not sec_rh.is_symlink())
+        self.assertEqual(sec_lib.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(sec_prefs.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(sec_rh.stat().st_mode & 0o777, 0o755)
+
+        chown_lines = chown_log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(
+            any(
+                line.startswith("501:501 ")
+                and f"{sec_lib} " in line
+                and str(sec_prefs) in line
+                and str(sec_rh) in line
+                for line in chown_lines
+            ),
+            chown_lines,
+        )
+
+        # Negative guard: symlinked var/mobile/Library fails closed.
+        shutil.rmtree(sec_lib)
+        (rh_sec / "var/mobile/Elsewhere").mkdir(parents=True, exist_ok=True)
+        sec_lib.symlink_to(rh_sec / "var/mobile/Elsewhere")
+        res_sym = subprocess.run(
+            ["/bin/zsh", str(bs_work / "install_bootstrap.sh")],
+            capture_output=True,
+            text=True,
+            env=bs_env,
+            check=False,
+        )
+        self.assertNotEqual(res_sym.returncode, 0, res_sym.stdout)
 
 
 if __name__ == "__main__":

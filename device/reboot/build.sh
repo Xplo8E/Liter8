@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build l8reboot for the System volume (/usr/local/bin), signed ad-hoc with
-# the private userspace-reboot entitlement and platform-application.
+# the private userspace-reboot, platform-application, no-container, AppBundles,
+# and AppDataContainers entitlements.
 set -eu
 
 cd "$(dirname "$0")"
@@ -13,6 +14,9 @@ LDID=../../tools/ldid_macosx_arm64
 # unpacked one (for example Theos's) to build without Xcode.
 SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 [ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
+[ -f l8reboot.entitlements ] || { echo "[!] l8reboot.entitlements missing" >&2; exit 1; }
+plutil -lint l8reboot.entitlements >/dev/null \
+    || { echo "[!] l8reboot.entitlements failed plutil lint" >&2; exit 1; }
 
 xcrun clang -isysroot "$SDK" \
     -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -O2 -Wall -Wextra -Werror \
@@ -30,26 +34,33 @@ printf '%s\n' "$cs_info" | grep -q '^Identifier=com\.liter8\.l8reboot$' \
     || { echo "[!] l8reboot missing expected identifier" >&2; exit 1; }
 codesign -v l8reboot
 
-ents=$("$LDID" -e l8reboot)
-ents_compact=$(printf '%s' "$ents" | tr -d ' \t\r\n')
-printf '%s' "$ents_compact" | grep -q '<key>com\.apple\.private\.xpc\.launchd\.userspace-reboot</key><true/>' \
-    || { echo "[!] l8reboot missing userspace-reboot entitlement" >&2; exit 1; }
-printf '%s' "$ents_compact" | grep -q '<key>platform-application</key><true/>' \
-    || { echo "[!] l8reboot missing platform-application entitlement" >&2; exit 1; }
-if printf '%s\n' "$ents" | grep -q 'get-task-allow'; then
-    echo "[!] l8reboot unexpectedly carries get-task-allow" >&2
-    exit 1
-fi
-if printf '%s\n' "$ents" | grep -q 'task_for_pid-allow'; then
-    echo "[!] l8reboot unexpectedly carries task_for_pid-allow" >&2
-    exit 1
-fi
-
 for arch in arm64 arm64e; do
     if otool -arch "$arch" -l l8reboot | grep -q '__interpose'; then
         echo "[!] l8reboot ($arch) unexpectedly contains __interpose" >&2
         exit 1
     fi
+    slice_tmp=$(mktemp "${TMPDIR:-/tmp}/l8reboot-${arch}.XXXXXX")
+    trap 'rm -f "$slice_tmp"' EXIT
+    lipo -thin "$arch" l8reboot -output "$slice_tmp"
+    slice_ents=$("$LDID" -e "$slice_tmp")
+    slice_compact=$(printf '%s' "$slice_ents" | tr -d ' \t\r\n')
+    for key in \
+        com.apple.private.xpc.launchd.userspace-reboot \
+        platform-application \
+        com.apple.private.security.no-container \
+        com.apple.private.security.storage.AppBundles \
+        com.apple.private.security.storage.AppDataContainers; do
+        printf '%s' "$slice_compact" | grep -qF "<key>${key}</key><true/>" \
+            || { echo "[!] l8reboot ($arch) missing ${key} entitlement" >&2; exit 1; }
+    done
+    for forbidden in get-task-allow task_for_pid-allow com.apple.private.security.no-sandbox; do
+        if printf '%s\n' "$slice_ents" | grep -qF "$forbidden"; then
+            echo "[!] l8reboot ($arch) unexpectedly carries $forbidden" >&2
+            exit 1
+        fi
+    done
+    rm -f "$slice_tmp"
+    trap - EXIT
 done
 
 echo "[+] l8reboot: $archs"

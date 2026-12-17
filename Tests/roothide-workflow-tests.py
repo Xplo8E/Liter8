@@ -14,7 +14,9 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -967,6 +969,857 @@ class DeviceRootHideCommandTests(unittest.TestCase):
 
         with self.assertRaisesRegex(WorkflowError, r"whitespace or control"):
             device_roothide._validate_token("bad entry", "blacklist entry")
+
+
+def _resolve_ios_sdk() -> str | None:
+    env_sdk = os.environ.get("LITER8_IOS_SDK", "").strip()
+    if env_sdk:
+        return env_sdk if Path(env_sdk).is_dir() else None
+    res = subprocess.run(
+        ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    sdk = res.stdout.strip()
+    return sdk if sdk and Path(sdk).is_dir() else None
+
+
+def _resolve_real_ldid() -> Path:
+    bundled = REPO_ROOT / "tools/ldid_macosx_arm64"
+    if bundled.exists():
+        try:
+            probe = subprocess.run([str(bundled), "-v"], capture_output=True, text=True)
+            if "Link Identity Editor" in (probe.stdout + probe.stderr):
+                return bundled
+        except OSError:
+            pass
+    which_ldid = shutil.which("ldid")
+    if which_ldid:
+        return Path(which_ldid)
+    raise RuntimeError("No working ldid binary found")
+
+
+EXPECTED_CONTAINER_ENTITLEMENTS = {
+    "platform-application": True,
+    "com.apple.private.security.no-container": True,
+    "com.apple.private.security.storage.AppBundles": True,
+    "com.apple.private.security.storage.AppDataContainers": True,
+}
+EXPECTED_REBOOT_ENTITLEMENTS = {
+    **EXPECTED_CONTAINER_ENTITLEMENTS,
+    "com.apple.private.xpc.launchd.userspace-reboot": True,
+}
+
+
+class L8RoothideHelperAndEntitlementTests(unittest.TestCase):
+    """Host unit tests for l8roothide varclean and System helper entitlements."""
+
+    def test_varclean_catches_trollstorelite_and_ighostvt_residuals_and_check_is_readonly(self) -> None:
+        if os.uname().sysname != "Darwin" or shutil.which("xcrun") is None:
+            self.skipTest("macOS xcrun required to compile host l8roothide test binary")
+
+        with tempfile.TemporaryDirectory(prefix="l8-rh-varclean-") as tmp:
+            root = Path(tmp).resolve()
+            var_root = root / "var"
+            apps_dir = var_root / "containers/Bundle/Application"
+            ag_dir = var_root / "mobile/Containers/Shared/AppGroup"
+            tmp_dir = var_root / "tmp"
+            var_jb = var_root / "jb"
+
+            jb_prim = apps_dir / VALID_JBROOT_NAME
+            jb_sec = ag_dir / VALID_JBROOT_NAME
+            jb_prim.mkdir(parents=True)
+            (jb_sec / "var").mkdir(parents=True)
+            tmp_dir.mkdir(parents=True)
+
+            # Residuals targeted by Bug 2 secondary
+            residual_dirs = [
+                var_root / "mobile/Library/Caches/com.opa334.TrollStoreLite",
+                var_root / "mobile/Library/Caches/wiki.qaq.iGhostVT",
+                var_root / "mobile/Library/Saved Application State/com.opa334.TrollStoreLite.savedState",
+                var_root / "mobile/Library/Saved Application State/wiki.qaq.iGhostVT.savedState",
+                var_root / "mobile/Library/SplashBoard/Snapshots/com.opa334.TrollStoreLite",
+                var_root / "mobile/Library/SplashBoard/Snapshots/wiki.qaq.iGhostVT",
+            ]
+            for d in residual_dirs:
+                d.mkdir(parents=True)
+                (d / "marker.dat").write_text("residual", encoding="utf-8")
+
+            prefs_dir = var_root / "mobile/Library/Preferences"
+            prefs_dir.mkdir(parents=True)
+            residual_files = [
+                prefs_dir / "com.opa334.TrollStoreLite.plist",
+                prefs_dir / "wiki.qaq.iGhostVT.plist",
+            ]
+            for f in residual_files:
+                f.write_bytes(b"plist-residual")
+
+            # Protected Apple & Liter8 paths that must NEVER be touched
+            (var_root / "dropbear").mkdir(parents=True)
+            protected_files = [
+                var_root / "dropbear/host_key",
+                var_root / "mobile/jbboot.log",
+                tmp_dir / "sbext.token",
+                prefs_dir / "com.apple.Preferences.plist",
+                prefs_dir / "com.liter8.passcode.db",
+            ]
+            for pf in protected_files:
+                pf.write_text("KEEP", encoding="utf-8")
+            protected_dirs = [
+                var_root / "mobile/Library/Caches/com.apple.Safari",
+                var_root / "mobile/Library/Saved Application State/com.apple.mobilesafari.savedState",
+                var_root / "mobile/Library/SplashBoard/Snapshots/com.apple.Preferences",
+            ]
+            for pd in protected_dirs:
+                pd.mkdir(parents=True)
+                (pd / "keep.dat").write_text("KEEP", encoding="utf-8")
+
+            bin_path = root / "l8roothide"
+            subprocess.run(
+                [
+                    "xcrun",
+                    "clang",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O2",
+                    "-DL8_JBROOT_SKIP_UID_CHECK",
+                    "-DL8_RH_SKIP_SUBPROCESSES",
+                    f'-DL8_RH_VAR_ROOT="{var_root}"',
+                    f'-DL8_RH_TMP_DIR="{tmp_dir}"',
+                    f'-DL8_JBROOT_APPS_DIR="{apps_dir}"',
+                    f'-DL8_JBROOT_APPGROUP_DIR="{ag_dir}"',
+                    f'-DL8_JBROOT_VAR_JB_PATH="{var_jb}"',
+                    f'-DL8_RH_IOS_APPS_PREFIX="{apps_dir}"',
+                    f'-DL8_RH_IOS_APPGROUP_PREFIX="{ag_dir}"',
+                    "-I",
+                    str(REPO_ROOT / "device/common"),
+                    "-I",
+                    str(REPO_ROOT / "device/launchdhook"),
+                    str(REPO_ROOT / "device/roothide/l8roothide.c"),
+                    "-o",
+                    str(bin_path),
+                ],
+                check=True,
+            )
+
+            # 1. --check is strictly read-only and reports all 8 orphaned residuals
+            chk = subprocess.run([str(bin_path), "varclean", "--check"], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            self.assertIn("varclean check: 8 trace(s) found", chk.stdout)
+            for p in [*residual_dirs, *residual_files]:
+                self.assertIn(f"TRACE: {p}", chk.stdout)
+                self.assertTrue(p.exists(), f"--check mutated {p}")
+            for p in [*protected_files, *protected_dirs]:
+                self.assertNotIn(str(p), chk.stdout)
+
+            # 2. varclean removes all 8 residuals and preserves protected paths + .jbroot-*
+            run = subprocess.run([str(bin_path), "varclean"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("8 found, 8 cleaned, 0 failed", run.stdout)
+            for p in [*residual_dirs, *residual_files]:
+                self.assertFalse(p.exists(), f"residual left behind: {p}")
+            self.assertTrue(jb_prim.is_dir())
+            self.assertTrue(jb_sec.is_dir())
+            for pf in protected_files:
+                self.assertEqual(pf.read_text(encoding="utf-8"), "KEEP")
+            for pd in protected_dirs:
+                self.assertEqual((pd / "keep.dat").read_text(encoding="utf-8"), "KEEP")
+
+            # 3. Second varclean is an idempotent no-op
+            again = subprocess.run([str(bin_path), "varclean"], capture_output=True, text=True)
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertIn("0 found, 0 cleaned, 0 failed", again.stdout)
+
+            # 4. Mixed-mode conflict refuses varclean without removing residual
+            var_jb.mkdir()
+            (prefs_dir / "com.opa334.TrollStoreLite.plist").write_bytes(b"keep")
+            mixed = subprocess.run([str(bin_path), "varclean"], capture_output=True, text=True)
+            self.assertNotEqual(mixed.returncode, 0)
+            self.assertIn("cannot discover jailbreak root", mixed.stderr)
+            self.assertTrue((prefs_dir / "com.opa334.TrollStoreLite.plist").exists())
+
+            # 5. Pure rootless mode refuses varclean without removing residual
+            shutil.rmtree(jb_prim)
+            refused = subprocess.run([str(bin_path), "varclean"], capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("refusing to run in rootless mode", refused.stderr)
+            self.assertTrue((prefs_dir / "com.opa334.TrollStoreLite.plist").exists())
+
+    def test_system_helper_build_scripts_produce_expected_slices_and_entitlements(self) -> None:
+        sdk = _resolve_ios_sdk()
+        if sdk is None:
+            self.skipTest("iPhoneOS SDK unavailable")
+        ldid = _resolve_real_ldid()
+
+        with tempfile.TemporaryDirectory(prefix="l8-helpers-sdk-") as tmp:
+            stage = Path(tmp).resolve()
+            shutil.copytree(REPO_ROOT / "device/common", stage / "device/common")
+            shutil.copytree(REPO_ROOT / "device/launchdhook", stage / "device/launchdhook")
+            shutil.copytree(REPO_ROOT / "device/boothelper", stage / "device/boothelper")
+            shutil.copytree(REPO_ROOT / "device/reboot", stage / "device/reboot")
+            shutil.copytree(REPO_ROOT / "device/roothide", stage / "device/roothide")
+            (stage / "tools").mkdir()
+            shutil.copy2(ldid, stage / "tools/ldid_macosx_arm64")
+
+            specs = [
+                ("boothelper", "l8boot", "com.liter8.l8boot", EXPECTED_CONTAINER_ENTITLEMENTS),
+                ("reboot", "l8reboot", "com.liter8.l8reboot", EXPECTED_REBOOT_ENTITLEMENTS),
+                ("roothide", "l8roothide", "com.liter8.l8roothide", EXPECTED_CONTAINER_ENTITLEMENTS),
+            ]
+            for subdir, bin_name, ident, expected_ents in specs:
+                with self.subTest(helper=bin_name):
+                    out_bin = stage / "device" / subdir / bin_name
+                    if out_bin.exists():
+                        out_bin.unlink()
+                    res = subprocess.run(
+                        [str(stage / "device" / subdir / "build.sh")],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertTrue(out_bin.is_file())
+
+                    archs = subprocess.check_output(["lipo", "-archs", str(out_bin)], text=True).split()
+                    self.assertEqual(sorted(archs), ["arm64", "arm64e"])
+
+                    cs_dv = subprocess.run(["codesign", "-dv", str(out_bin)], capture_output=True, text=True)
+                    cs_text = cs_dv.stdout + cs_dv.stderr
+                    self.assertEqual(cs_dv.returncode, 0, cs_text)
+                    self.assertIn("flags=0x2(adhoc)", cs_text)
+                    self.assertIn(f"Identifier={ident}", cs_text)
+                    self.assertEqual(subprocess.run(["codesign", "-v", str(out_bin)]).returncode, 0)
+
+                    cs_ent = subprocess.check_output(
+                        ["codesign", "-d", "--entitlements", "-", "--xml", str(out_bin)],
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self.assertEqual(plistlib.loads(cs_ent), expected_ents)
+
+                    for arch in ("arm64", "arm64e"):
+                        slice_path = stage / f"{bin_name}.{arch}"
+                        subprocess.run(
+                            ["lipo", "-thin", arch, str(out_bin), "-output", str(slice_path)],
+                            check=True,
+                        )
+                        raw = subprocess.check_output([str(ldid), "-e", str(slice_path)])
+                        self.assertEqual(plistlib.loads(raw), expected_ents)
+
+
+class ProvisionHelperEntitlementTests(unittest.TestCase):
+    """Exercise sshrd_provision.sh entitlement checks with real ldid/codesign/lipo."""
+
+    _tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    _base_bins: dict[str, Path] = {}
+    _ldid: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        sdk = _resolve_ios_sdk()
+        if sdk is None:
+            raise unittest.SkipTest("iPhoneOS SDK unavailable")
+        cls._ldid = _resolve_real_ldid()
+        cls._tmp_dir = tempfile.TemporaryDirectory(prefix="l8-prov-ent-")
+        root = Path(cls._tmp_dir.name).resolve()
+
+        exec_src = root / "stub_exec.c"
+        exec_src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        exec_base = root / "exec_base"
+        subprocess.run(
+            [
+                "xcrun",
+                "clang",
+                "-isysroot",
+                sdk,
+                "-arch",
+                "arm64",
+                "-arch",
+                "arm64e",
+                "-miphoneos-version-min=15.0",
+                "-O2",
+                str(exec_src),
+                "-o",
+                str(exec_base),
+            ],
+            check=True,
+        )
+
+        dylib_src = root / "stub_dylib.c"
+        dylib_src.write_text(
+            "#include <unistd.h>\n"
+            "static pid_t my_getpid(void) { return getpid(); }\n"
+            "__attribute__((used, section(\"__DATA,__interpose\")))\n"
+            "static struct { const void *n; const void *o; } _i[] = { { (void *)my_getpid, (void *)getpid } };\n",
+            encoding="utf-8",
+        )
+        dylib_base = root / "dylib_base.dylib"
+        subprocess.run(
+            [
+                "xcrun",
+                "clang",
+                "-isysroot",
+                sdk,
+                "-arch",
+                "arm64",
+                "-arch",
+                "arm64e",
+                "-miphoneos-version-min=15.0",
+                "-dynamiclib",
+                "-O2",
+                str(dylib_src),
+                "-o",
+                str(dylib_base),
+            ],
+            check=True,
+        )
+        cls._base_bins = {"exec": exec_base, "dylib": dylib_base}
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._tmp_dir is not None:
+            cls._tmp_dir.cleanup()
+
+    def _sign_copy(
+        self,
+        kind: str,
+        dst: Path,
+        ident: str,
+        entitlements: dict[str, bool] | None,
+    ) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self._base_bins[kind], dst)
+        cmd = [str(self._ldid), f"-I{ident}", "-Cadhoc"]
+        if entitlements is not None:
+            ent_file = dst.with_suffix(dst.suffix + ".ent.tmp")
+            ent_file.write_bytes(plistlib.dumps(entitlements, fmt=plistlib.FMT_XML))
+            cmd.append(f"-S{ent_file}")
+        else:
+            cmd.append("-S")
+            ent_file = None
+        cmd.append(str(dst))
+        try:
+            subprocess.run(cmd, check=True)
+        finally:
+            if ent_file is not None and ent_file.exists():
+                ent_file.unlink()
+        dst.chmod(0o755)
+
+    def _make_workspace(self, tmp_root: Path, *, jb_mode: str = "roothide") -> dict[str, object]:
+        device_dir = tmp_root / "device"
+        tools_dir = tmp_root / "tools"
+        fake_bin = tmp_root / "fake_bin"
+        mnt1 = tmp_root / "vols/disk1s1"
+        mnt2 = tmp_root / "vols/disk1s2"
+        mnt6 = tmp_root / "vols/disk1s6"
+        rootfs = tmp_root / "rootfs"
+        for d in (device_dir, tools_dir, fake_bin, mnt1, mnt2, mnt6, rootfs):
+            d.mkdir(parents=True)
+
+        repo_dev = REPO_ROOT / "device"
+        for name in (
+            "sshrd_provision.sh",
+            "askpass-sshpass",
+            "apfs_role.py",
+            "patch_launchd_cache.py",
+            "add_jbboot.py",
+            "add_ddi_services.py",
+            "patch_watchdogd_job.py",
+            "ellekit.pin",
+            "ellekit-roothide.pin",
+        ):
+            dst = device_dir / name
+            shutil.copy2(repo_dev / name, dst)
+            if os.access(repo_dev / name, os.X_OK):
+                dst.chmod(0o755)
+        (device_dir / "launchdhook").mkdir()
+        (device_dir / "launchdhook/lhook.deny").write_text("launchd\n", encoding="utf-8")
+        (device_dir / "launchdhook/verify_diff.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        (device_dir / "launchdhook/verify_diff.py").chmod(0o755)
+        (device_dir / "patch_setup.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        (device_dir / "patch_setup.py").chmod(0o755)
+        (device_dir / "userland_fixups.py").write_text(
+            "#!/usr/bin/env python3\nimport shutil, sys\n"
+            "if len(sys.argv) >= 6 and sys.argv[1] == 'binary':\n"
+            "    shutil.copyfile(sys.argv[3], sys.argv[4])\n"
+            "    open(sys.argv[5], 'w').write('[]\\n')\nsys.exit(0)\n",
+            encoding="utf-8",
+        )
+        (device_dir / "userland_fixups.py").chmod(0o755)
+
+        shutil.copy2(self._ldid, tools_dir / "ldid_macosx_arm64")
+        for tool_name, content in (
+            ("gtar", "#!/bin/sh\necho 'tar (GNU tar) 1.35'\n"),
+            ("timeout", '#!/bin/sh\nshift; exec "$@"\n'),
+            ("sync", "#!/bin/sh\nexit 0\n"),
+            ("chown", "#!/bin/sh\nexit 0\n"),
+            ("mount_apfs", "#!/bin/sh\nexit 0\n"),
+            ("iproxy", "#!/bin/sh\nexit 1\n"),
+            (
+                "mount",
+                "#!/bin/sh\n"
+                "echo 'md0 on / (hfs, local, read-only)'\n"
+                "echo '/dev/disk1s1 on /mnt1 (apfs, local)'\n"
+                "echo '/dev/disk1s2 on /mnt2 (apfs, local)'\n"
+                "echo '/dev/disk1s6 on /mnt6 (apfs, local, read-only)'\n",
+            ),
+            (
+                "ioreg",
+                "#!/bin/sh\ncat <<'EOF'\n"
+                '+-o System@1 <class AppleAPFSVolume, id 0x1>\n  "Role" = ("System")\n  "BSD Name" = "disk1s1"\n'
+                '+-o Data@2 <class AppleAPFSVolume, id 0x2>\n  "Role" = ("Data")\n  "BSD Name" = "disk1s2"\n'
+                '+-o Preboot@6 <class AppleAPFSVolume, id 0x6>\n  "Role" = ("Preboot")\n  "BSD Name" = "disk1s6"\n'
+                "EOF\n",
+            ),
+            (
+                "ls",
+                "#!/usr/bin/env python3\nimport subprocess, sys\n"
+                "p = subprocess.run(['/bin/ls', *sys.argv[1:]], capture_output=True, text=True)\n"
+                "if p.stderr: sys.stderr.write(p.stderr)\n"
+                "if p.returncode != 0: sys.exit(p.returncode)\n"
+                "if any(a.startswith('-') and 'n' in a[1:] for a in sys.argv[1:]):\n"
+                "    out = []\n"
+                "    for line in p.stdout.splitlines(keepends=True):\n"
+                "        parts = line.split(None, 4)\n"
+                "        if len(parts) >= 5 and parts[2].isdigit():\n"
+                "            idx = line.find(parts[2], len(parts[0]) + len(parts[1]))\n"
+                "            line = line[:idx] + '0' + line[idx + len(parts[2]):]\n"
+                "        out.append(line)\n"
+                "    sys.stdout.write(''.join(out))\n"
+                "else:\n"
+                "    sys.stdout.write(p.stdout)\n",
+            ),
+        ):
+            p = fake_bin / tool_name
+            p.write_text(content, encoding="utf-8")
+            p.chmod(0o755)
+        shutil.copy2(fake_bin / "gtar", tools_dir / "gtar")
+
+        ssh_script = fake_bin / "ssh"
+        ssh_script.write_text(
+            "#!/bin/sh\n"
+            "while [ $# -gt 0 ]; do case \"$1\" in -o|-p) shift 2 ;; *) break ;; esac; done\n"
+            "shift\n"
+            "cmd=\"$*\"\n"
+            "translated=$(printf '%s' \"$cmd\" | /usr/bin/sed \\\n"
+            "  -e 's# on /mnt# on __KEEP_MNT__#g' \\\n"
+            "  -e 's#/mnt1#__MNT1__#g' \\\n"
+            "  -e 's#/mnt2#__MNT2__#g' \\\n"
+            "  -e 's#/mnt6#__MNT6__#g' \\\n"
+            "  -e 's#__KEEP_MNT__#/mnt#g' \\\n"
+            "  -e 's#/sbin/mount_apfs#__BIN__/mount_apfs#g' \\\n"
+            "  -e 's#/sbin/mount#__BIN__/mount#g' \\\n"
+            "  -e 's#/usr/sbin/ioreg#__BIN__/ioreg#g' \\\n"
+            "  -e 's#/usr/sbin/chown#__BIN__/chown#g')\n"
+            "PATH=\"__BIN__:/usr/bin:/bin:/usr/sbin:/sbin\"\n"
+            "export PATH\n"
+            "exec /bin/sh -c \"$translated\"\n"
+            .replace("__MNT1__", str(mnt1))
+            .replace("__MNT2__", str(mnt2))
+            .replace("__MNT6__", str(mnt6))
+            .replace("__BIN__", str(fake_bin)),
+            encoding="utf-8",
+        )
+        ssh_script.chmod(0o755)
+
+        sys.path.insert(0, str(repo_dev))
+        from add_ddi_services import CACHE_KEY as DDI_KEY, DDI_SERVICES_JOB  # noqa: E402
+        from add_jbboot import CACHE_KEY as JB_KEY, JBBOOT_JOB  # noqa: E402
+        from patch_launchd_cache import CACHE_KEY as DB_KEY, DROPBEAR_JOB  # noqa: E402
+
+        cache_doc = {
+            "LaunchDaemons": {
+                "/System/Library/LaunchDaemons/com.apple.watchdogd.plist": {
+                    "Label": "com.apple.watchdogd",
+                    "ProgramArguments": ["/usr/libexec/watchdogd"],
+                    "MachServices": {"com.apple.watchdogd.optin.registration": True},
+                },
+                DB_KEY: dict(DROPBEAR_JOB),
+                JB_KEY: dict(JBBOOT_JOB),
+                DDI_KEY: dict(DDI_SERVICES_JOB),
+            }
+        }
+        (mnt1 / "System/Library/xpc").mkdir(parents=True)
+        (mnt1 / "System/Library/xpc/launchd.plist").write_bytes(plistlib.dumps(cache_doc, fmt=plistlib.FMT_BINARY))
+        (mnt1 / "System/Library/xpc/launchd.plist.sig").write_bytes(b"sig")
+
+        (mnt6 / "sep-firmware.img4").write_bytes(b"sep")
+        for app in ("Camera", "MobileSafari", "Calculator", "Maps", "Photos"):
+            (mnt1 / f"Applications/{app}.app").mkdir(parents=True)
+        setup_dir = mnt1 / "Applications/Setup.app"
+        setup_dir.mkdir(parents=True)
+        self._sign_copy("exec", setup_dir / "Setup", "com.apple.purplebuddy", None)
+        shutil.copy2(setup_dir / "Setup", setup_dir / "Setup.orig")
+
+        (mnt1 / "bin").mkdir()
+        (mnt1 / "bin/sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (mnt1 / "bin/sh").chmod(0o755)
+        for dp in (
+            mnt1 / "System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd",
+            mnt1 / "usr/libexec/mobileactivationd",
+            mnt1 / "System/Library/Frameworks/CryptoTokenKit.framework/ctkd",
+            mnt1 / "usr/libexec/lockdownd",
+            mnt1 / "usr/libexec/remotepairingdeviced",
+            mnt1 / "usr/sbin/wifid",
+            mnt1 / "System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+        ):
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            dp.write_bytes(b"daemon")
+            dp.with_name(dp.name + ".orig").write_bytes(b"daemon")
+
+        payload_dir = device_dir / ("payload-roothide" if jb_mode == "roothide" else "payload")
+        payload_dir.mkdir(parents=True)
+        (mnt1 / "usr/lib").mkdir(parents=True, exist_ok=True)
+        for dylib in (
+            "l8pair.dylib",
+            "l8remotepairing.dylib",
+            "l8coreauth.dylib",
+            "l8fdr.dylib",
+            "l8wifi.dylib",
+            "l8keychain.dylib",
+            "l8trustd.dylib",
+        ):
+            self._sign_copy("dylib", payload_dir / dylib, f"com.liter8.{dylib}", None)
+            shutil.copy2(payload_dir / dylib, mnt1 / "usr/lib" / dylib)
+
+        for marker in (
+            mnt1 / "usr/lib/.liter8-fdr-sik-bypass",
+            mnt1 / "usr/lib/.liter8-remotepairing-fallback",
+            mnt1 / "usr/lib/.liter8-wifi-credentials",
+            mnt1 / "usr/lib/.liter8-keychain",
+            mnt1 / "usr/lib/.liter8-trustd",
+            mnt2 / "root/Library/Lockdown/.liter8-pairing-fallback",
+        ):
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_bytes(b"")
+            marker.chmod(0o644)
+        (mnt2 / "root/Library/Lockdown/liter8_pairing_key.der").write_bytes(b"der")
+
+        (mnt1 / "usr/libexec").mkdir(parents=True, exist_ok=True)
+        (mnt1 / "usr/libexec/securityd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8keychain.dylib\x00"
+        )
+        (mnt1 / "usr/libexec/trustd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8trustd.dylib\x00"
+        )
+        (mnt1 / "private/etc").mkdir(parents=True, exist_ok=True)
+        (mnt1 / "private/etc/passwd").write_text("_securityd:*:0:0::/var/empty:/usr/bin/false\n", encoding="utf-8")
+        (mnt2 / "Keychains").mkdir(parents=True, exist_ok=True)
+        (mnt2 / "Keychains/l8keychain.master").write_bytes(b"k" * 32)
+        (mnt2 / "Keychains/l8keychain.master").chmod(0o600)
+        (mnt2 / "db/com.apple.xpc.launchd").mkdir(parents=True, exist_ok=True)
+        (mnt2 / "db/com.apple.xpc.launchd/disabled.plist").write_bytes(b"disabled")
+        (device_dir / "t8030_apticket.der").write_bytes(b"ticket")
+        (mnt1 / "private/etc/resolv.conf").write_text("nameserver 1.1.1.1\n", encoding="utf-8")
+
+        if jb_mode == "roothide":
+            jbroot = mnt2 / "containers/Bundle/Application" / VALID_JBROOT_NAME
+            jbroot.mkdir(parents=True)
+            (jbroot / ".jbroot").symlink_to(".")
+            (jbroot / "bin").mkdir()
+            (jbroot / "bin/.jbroot").symlink_to("../.jbroot")
+            (jbroot / "usr/bin").mkdir(parents=True)
+            (jbroot / "usr/bin/.jbroot").symlink_to("../../.jbroot")
+            (jbroot / "etc").mkdir()
+            (jbroot / "etc/lhook.deny").write_text("launchd\n", encoding="utf-8")
+            (jbroot / ".installed_usbl8r").write_bytes(b"")
+            (jbroot / "usr/bin/uicache").write_bytes(b"uicache")
+            (jbroot / "usr/bin/uicache").chmod(0o755)
+            sileo_app = jbroot / "Applications/Sileo.app"
+            sileo_app.mkdir(parents=True)
+            (sileo_app / "giveMeRoot").write_bytes(b"gmr")
+            (sileo_app / "giveMeRoot").chmod(0o4755)
+            (sileo_app / ".jbroot").symlink_to("../../.jbroot")
+
+            # RootHide ElleKit / TweakInject layout
+            (jbroot / "usr/lib/ellekit").mkdir(parents=True)
+            (jbroot / "usr/lib/TweakInject").mkdir(parents=True)
+            (jbroot / "usr/share/doc/ellekit").mkdir(parents=True)
+            (jbroot / "Library/Frameworks/CydiaSubstrate.framework").mkdir(parents=True)
+            (jbroot / "usr/lib/.jbroot").symlink_to("../../.jbroot")
+            (jbroot / "usr/lib/ellekit/.jbroot").symlink_to("../../../.jbroot")
+            (jbroot / "usr/lib/TweakInject/.jbroot").symlink_to("../../../.jbroot")
+            (jbroot / "usr/lib/TweakLoader.dylib").symlink_to("ellekit/libinjector.dylib")
+            (jbroot / "usr/lib/TweakInject.dylib").symlink_to("ellekit/libinjector.dylib")
+            (jbroot / "usr/lib/libsubstrate.dylib").symlink_to("libellekit.dylib")
+            (jbroot / "usr/lib/libhooker.dylib").symlink_to("libellekit.dylib")
+            (jbroot / "usr/lib/libblackjack.dylib").symlink_to("libellekit.dylib")
+            (jbroot / "Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate").symlink_to("../../../usr/lib/libellekit.dylib")
+        else:
+            jbroot = mnt2 / "jb"
+            (jbroot / "usr/bin").mkdir(parents=True)
+            (jbroot / "etc").mkdir(parents=True)
+            (jbroot / "etc/lhook.deny").write_text("launchd\n", encoding="utf-8")
+            (jbroot / ".installed_usbl8r").write_bytes(b"")
+            (mnt1 / "Applications/Sileo.app").mkdir(parents=True)
+            (mnt1 / "Applications/Sileo.app/giveMeRoot").write_bytes(b"gmr")
+            (mnt1 / "Applications/Sileo.app/giveMeRoot").chmod(0o4755)
+            (payload_dir / "uicache").write_bytes(b"uicache27")
+            (jbroot / "usr/bin/uicache").write_bytes(b"uicache27")
+
+        # Populate host & device tweaks (including l8sepbag with container entitlements)
+        host_tw = payload_dir / "tweaks"
+        (host_tw / "TweakInject").mkdir(parents=True)
+        for fname, dev_rel, mode in (
+            ("libinjector.dylib", "usr/lib/ellekit/libinjector.dylib", 0o755),
+            ("MobileSafety.dylib", "usr/lib/ellekit/MobileSafety.dylib", 0o755),
+        ):
+            self._sign_copy("dylib", host_tw / fname, f"com.liter8.{fname}", None)
+            dst = jbroot / dev_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(host_tw / fname, dst)
+            dst.chmod(mode)
+        if jb_mode == "roothide":
+            for fname, dev_rel in (
+                ("libellekit.dylib", "usr/lib/libellekit.dylib"),
+                ("libroot.dylib", "usr/lib/libroot.dylib"),
+            ):
+                self._sign_copy("dylib", host_tw / fname, f"com.liter8.{fname}", None)
+                shutil.copy2(host_tw / fname, jbroot / dev_rel)
+            tweak_names = (
+                "l8localauth", "l8persona", "l8files", "l8lsrebuild", "l8icloud",
+                "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks", "l8cfprefshook",
+            )
+        else:
+            shutil.copy2(host_tw / "libinjector.dylib", jbroot / "usr/lib/TweakLoader.dylib")
+            tweak_names = (
+                "l8localauth", "l8persona", "l8files", "l8lsrebuild", "l8icloud",
+                "l8cdp", "l8ctkd", "l8act", "l8rebootui",
+            )
+        (host_tw / "LICENSE").write_text("BSD-3-Clause\n", encoding="utf-8")
+        (host_tw / "LICENSE").chmod(0o644)
+        (jbroot / "usr/share/doc/ellekit").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(host_tw / "LICENSE", jbroot / "usr/share/doc/ellekit/LICENSE")
+        (jbroot / "usr/share/doc/ellekit/LICENSE").chmod(0o644)
+
+        self._sign_copy("exec", host_tw / "l8sepbag", "com.liter8.l8sepbag", EXPECTED_CONTAINER_ENTITLEMENTS)
+        shutil.copy2(host_tw / "l8sepbag", jbroot / "usr/bin/l8sepbag")
+
+        (jbroot / "usr/lib/TweakInject").mkdir(parents=True, exist_ok=True)
+        for tname in tweak_names:
+            self._sign_copy("dylib", host_tw / f"TweakInject/{tname}.dylib", f"com.liter8.{tname}", None)
+            shutil.copy2(host_tw / f"TweakInject/{tname}.dylib", jbroot / f"usr/lib/TweakInject/{tname}.dylib")
+            pl = host_tw / f"TweakInject/{tname}.plist"
+            pl.write_bytes(plistlib.dumps({"Filter": {"Bundles": ["com.apple.springboard"]}}))
+            pl.chmod(0o644)
+            shutil.copy2(pl, jbroot / f"usr/lib/TweakInject/{tname}.plist")
+            (jbroot / f"usr/lib/TweakInject/{tname}.plist").chmod(0o644)
+
+        (mnt1 / "usr/local/bin").mkdir(parents=True, exist_ok=True)
+        jbboot_hp = device_dir / "boot/jbboot.sh"
+        jbboot_hp.parent.mkdir(parents=True, exist_ok=True)
+        jbboot_hp.write_text("#!/bin/sh\n", encoding="utf-8")
+        jbboot_hp.chmod(0o755)
+        shutil.copy2(jbboot_hp, mnt1 / "usr/local/bin/jbboot.sh")
+        for rel, dev_p, ident in (
+            ("spawnprobe/personaalloc", mnt1 / "usr/local/bin/personaalloc", "com.liter8.personaalloc"),
+            ("photoforce/pfwatch", mnt1 / "usr/local/bin/pfwatch", "com.liter8.pfwatch"),
+            ("photoforce/pfruntimeprobe", jbroot / "usr/bin/pfruntimeprobe", "com.liter8.pfruntimeprobe"),
+        ):
+            self._sign_copy("exec", device_dir / rel, ident, None)
+            shutil.copy2(device_dir / rel, dev_p)
+        if jb_mode == "roothide":
+            (jbroot / "bin").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(jbboot_hp, jbroot / "bin/jbboot.sh")
+
+        self._sign_copy("exec", device_dir / "ddiwatch/ddiwatch", "com.liter8.ddiwatch", None)
+        shutil.copy2(device_dir / "ddiwatch/ddiwatch", mnt1 / "usr/local/bin/ddiwatch")
+
+        self._sign_copy("exec", device_dir / "boothelper/l8boot", "com.liter8.l8boot", EXPECTED_CONTAINER_ENTITLEMENTS)
+        shutil.copy2(device_dir / "boothelper/l8boot", mnt1 / "usr/local/bin/l8boot")
+
+        self._sign_copy("exec", device_dir / "reboot/l8reboot", "com.liter8.l8reboot", EXPECTED_REBOOT_ENTITLEMENTS)
+        shutil.copy2(device_dir / "reboot/l8reboot", mnt1 / "usr/local/bin/l8reboot")
+        (mnt2 / "root/.liter8").mkdir(parents=True, exist_ok=True)
+        (mnt2 / "root/.liter8").chmod(0o700)
+        pin = mnt2 / "root/.liter8/l8reboot.sha256"
+        pin.write_text(hashlib.sha256((device_dir / "reboot/l8reboot").read_bytes()).hexdigest() + "\n", encoding="utf-8")
+        pin.chmod(0o600)
+
+        if jb_mode == "roothide":
+            self._sign_copy("exec", device_dir / "roothide/l8roothide", "com.liter8.l8roothide", EXPECTED_CONTAINER_ENTITLEMENTS)
+            shutil.copy2(device_dir / "roothide/l8roothide", mnt1 / "usr/local/bin/l8roothide")
+
+        launchd_orig = b"synthetic-stock-launchd"
+        (payload_dir / "launchd.orig").write_bytes(launchd_orig)
+        self._sign_copy("exec", payload_dir / "launchd.hooked", "com.apple.xpc.launchd", None)
+        (mnt1 / "sbin").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(payload_dir / "launchd.hooked", mnt1 / "sbin/launchd")
+        (mnt1 / "sbin/launchd").chmod(0o755)
+        (mnt1 / "sbin/launchd.bak").write_bytes(launchd_orig)
+        (mnt1 / "sbin/launchd.bak").chmod(0o755)
+
+        self._sign_copy("dylib", payload_dir / "lhook.dylib", "com.liter8.lhook", None)
+        shutil.copy2(payload_dir / "lhook.dylib", mnt1 / "usr/lib/lhook")
+        self._sign_copy("dylib", payload_dir / "systemhook.dylib", "com.liter8.systemhook", None)
+        shutil.copy2(payload_dir / "systemhook.dylib", mnt1 / "usr/lib/systemhook.dylib")
+        self._sign_copy("exec", payload_dir / "sbextissue", "com.liter8.sbextissue", None)
+        shutil.copy2(payload_dir / "sbextissue", mnt1 / "usr/local/bin/sbextissue")
+        self._sign_copy("exec", payload_dir / "lhookctl", "com.liter8.lhookctl", EXPECTED_CONTAINER_ENTITLEMENTS)
+        shutil.copy2(payload_dir / "lhookctl", jbroot / "usr/bin/lhookctl")
+
+        env = {
+            "PATH": f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(tmp_root),
+            "TMPDIR": str(tmp_root / "tmp"),
+            "IPSW_ROOT": str(rootfs),
+            "LITER8_SELF": "/usr/bin/true",
+            "LITER8_LAUNCHD_SHA": hashlib.sha256(launchd_orig).hexdigest(),
+            "LITER8_LAUNCHD_CACHE_SHA": "0" * 64,
+            "LITER8_LAUNCHD_CACHE_DAEMONS": "1",
+            "LITER8_SETUP_METHODS": "5",
+            "LITER8_JB_MODE": jb_mode,
+        }
+        (tmp_root / "tmp").mkdir(exist_ok=True)
+        return {
+            "device_dir": device_dir,
+            "mnt1": mnt1,
+            "mnt2": mnt2,
+            "jbroot": jbroot,
+            "payload_dir": payload_dir,
+            "env": env,
+        }
+
+    def test_sshrd_provision_check_verifies_real_helper_entitlements_and_rejects_missing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="l8-prov-rh-") as tmp:
+            ws = self._make_workspace(Path(tmp).resolve(), jb_mode="roothide")
+            prov = ws["device_dir"] / "sshrd_provision.sh"  # type: ignore[operator]
+            env = ws["env"]  # type: ignore[assignment]
+            mnt1 = ws["mnt1"]  # type: ignore[assignment]
+            jbroot = ws["jbroot"]  # type: ignore[assignment]
+            device_dir = ws["device_dir"]  # type: ignore[assignment]
+            payload_dir = ws["payload_dir"]  # type: ignore[assignment]
+
+            # 1. Valid entitled helpers pass --check
+            ok_res = subprocess.run([str(prov), "--check"], env=env, capture_output=True, text=True)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+            self.assertRegex(ok_res.stdout, r"l8boot System\s+OK")
+            self.assertRegex(ok_res.stdout, r"l8roothide System\s+OK")
+            self.assertRegex(ok_res.stdout, r"l8reboot System\s+OK")
+            self.assertRegex(ok_res.stdout, r"lhookctl\s+OK")
+
+            # 2. Missing AppDataContainers on any of l8boot/l8roothide/l8reboot/lhookctl fails --check
+            partial_container = {
+                "platform-application": True,
+                "com.apple.private.security.no-container": True,
+                "com.apple.private.security.storage.AppBundles": True,
+            }
+            partial_reboot = {
+                **partial_container,
+                "com.apple.private.xpc.launchd.userspace-reboot": True,
+            }
+            cases = [
+                (
+                    "l8boot_missing_AppDataContainers",
+                    device_dir / "boothelper/l8boot",
+                    mnt1 / "usr/local/bin/l8boot",
+                    "com.liter8.l8boot",
+                    partial_container,
+                    EXPECTED_CONTAINER_ENTITLEMENTS,
+                    "l8boot System",
+                ),
+                (
+                    "l8roothide_missing_AppDataContainers",
+                    device_dir / "roothide/l8roothide",
+                    mnt1 / "usr/local/bin/l8roothide",
+                    "com.liter8.l8roothide",
+                    partial_container,
+                    EXPECTED_CONTAINER_ENTITLEMENTS,
+                    "l8roothide System",
+                ),
+                (
+                    "l8reboot_missing_AppDataContainers",
+                    device_dir / "reboot/l8reboot",
+                    mnt1 / "usr/local/bin/l8reboot",
+                    "com.liter8.l8reboot",
+                    partial_reboot,
+                    EXPECTED_REBOOT_ENTITLEMENTS,
+                    "l8reboot System",
+                ),
+                (
+                    "lhookctl_missing_AppDataContainers",
+                    payload_dir / "lhookctl",
+                    jbroot / "usr/bin/lhookctl",
+                    "com.liter8.lhookctl",
+                    partial_container,
+                    EXPECTED_CONTAINER_ENTITLEMENTS,
+                    "lhookctl",
+                ),
+            ]
+            for label, host_bin, dev_bin, ident, bad_ents, good_ents, note_label in cases:
+                with self.subTest(case=label):
+                    self._sign_copy("exec", host_bin, ident, bad_ents)
+                    shutil.copy2(host_bin, dev_bin)
+                    if dev_bin == mnt1 / "usr/local/bin/l8reboot":
+                        pin = ws["mnt2"] / "root/.liter8/l8reboot.sha256"  # type: ignore[operator]
+                        pin.write_text(hashlib.sha256(host_bin.read_bytes()).hexdigest() + "\n", encoding="utf-8")
+                    bad_res = subprocess.run([str(prov), "--check"], env=env, capture_output=True, text=True)
+                    self.assertNotEqual(bad_res.returncode, 0, bad_res.stdout)
+                    self.assertRegex(bad_res.stdout, rf"{re.escape(note_label)}\s+MISMATCH")
+
+                    self._sign_copy("exec", host_bin, ident, good_ents)
+                    shutil.copy2(host_bin, dev_bin)
+                    if dev_bin == mnt1 / "usr/local/bin/l8reboot":
+                        pin = ws["mnt2"] / "root/.liter8/l8reboot.sha256"  # type: ignore[operator]
+                        pin.write_text(hashlib.sha256(host_bin.read_bytes()).hexdigest() + "\n", encoding="utf-8")
+
+            # 3. Missing /mnt1/usr/local/bin/l8roothide in roothide mode fails --check
+            (mnt1 / "usr/local/bin/l8roothide").unlink()
+            abs_res = subprocess.run([str(prov), "--check"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(abs_res.returncode, 0, abs_res.stdout)
+            self.assertRegex(abs_res.stdout, r"l8roothide System\s+ABSENT")
+
+            # 4. Injection preflight fails if lhookctl lacks AppDataContainers or dylib carries entitlement
+            self._sign_copy("exec", payload_dir / "lhookctl", "com.liter8.lhookctl", partial_container)
+            bad_inj = subprocess.run([str(prov), "injection"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad_inj.returncode, 0)
+            self.assertIn("missing com.apple.private.security.storage.AppDataContainers entitlement", bad_inj.stdout)
+            self._sign_copy("exec", payload_dir / "lhookctl", "com.liter8.lhookctl", EXPECTED_CONTAINER_ENTITLEMENTS)
+
+            self._sign_copy("dylib", payload_dir / "lhook.dylib", "com.liter8.lhook", {"platform-application": True})
+            bad_inj_dylib = subprocess.run([str(prov), "injection"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad_inj_dylib.returncode, 0)
+            self.assertIn("unexpectedly carries entitlements", bad_inj_dylib.stdout)
+            self._sign_copy("dylib", payload_dir / "lhook.dylib", "com.liter8.lhook", None)
+
+            # 5. Tweaks preflight and --check fail closed if l8sepbag lacks AppBundles/AppDataContainers
+            self._sign_copy("exec", payload_dir / "tweaks/l8sepbag", "com.liter8.l8sepbag", partial_container)
+            bad_tw = subprocess.run([str(prov), "tweaks"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad_tw.returncode, 0)
+            self.assertIn("missing com.apple.private.security.storage.AppDataContainers entitlement", bad_tw.stdout)
+
+            shutil.copy2(payload_dir / "tweaks/l8sepbag", jbroot / "usr/bin/l8sepbag")
+            bad_tw_chk = subprocess.run([str(prov), "--check"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad_tw_chk.returncode, 0)
+            self.assertRegex(bad_tw_chk.stdout, r"tweak loader set\s+MISMATCH .*l8sepbag")
+            self._sign_copy("exec", payload_dir / "tweaks/l8sepbag", "com.liter8.l8sepbag", EXPECTED_CONTAINER_ENTITLEMENTS)
+            shutil.copy2(payload_dir / "tweaks/l8sepbag", jbroot / "usr/bin/l8sepbag")
+
+            # 6. jbtools preflight fails closed if l8boot, l8roothide, or l8reboot lacks required entitlements
+            for helper_rel, ident, bad_ents, missing_key in (
+                ("boothelper/l8boot", "com.liter8.l8boot", partial_container, "AppDataContainers"),
+                ("roothide/l8roothide", "com.liter8.l8roothide", partial_container, "AppDataContainers"),
+                ("reboot/l8reboot", "com.liter8.l8reboot", EXPECTED_CONTAINER_ENTITLEMENTS, "userspace-reboot"),
+            ):
+                with self.subTest(jbtools_helper=helper_rel):
+                    self._sign_copy("exec", device_dir / helper_rel, ident, bad_ents)
+                    bad_jb = subprocess.run([str(prov), "jbtools"], env=env, capture_output=True, text=True)
+                    self.assertNotEqual(bad_jb.returncode, 0)
+                    self.assertIn(missing_key, bad_jb.stdout)
+                    good_ents = EXPECTED_REBOOT_ENTITLEMENTS if "l8reboot" in helper_rel else EXPECTED_CONTAINER_ENTITLEMENTS
+                    self._sign_copy("exec", device_dir / helper_rel, ident, good_ents)
+
+    def test_sshrd_provision_rootless_check_does_not_false_fail_without_l8roothide(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="l8-prov-rl-") as tmp:
+            ws = self._make_workspace(Path(tmp).resolve(), jb_mode="rootless")
+            prov = ws["device_dir"] / "sshrd_provision.sh"  # type: ignore[operator]
+            env = ws["env"]  # type: ignore[assignment]
+            self.assertFalse((ws["device_dir"] / "roothide/l8roothide").exists())  # type: ignore[operator]
+            res = subprocess.run([str(prov), "--check"], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("l8roothide System", res.stdout)
 
 
 if __name__ == "__main__":

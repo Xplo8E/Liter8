@@ -415,6 +415,77 @@ stop_owned_iproxy() {
     wait "$IPROXY_PID" 2>/dev/null || true
 }
 
+# Check a binary's entitlements against one of the reviewed profiles:
+#   none      - zero entitlements permitted
+#   container - platform-application, no-container, AppBundles, AppDataContainers
+#   reboot    - container entitlements + userspace-reboot
+# Returns 0 on match; on mismatch writes a concise reason to stdout and returns 1.
+binary_entitlements_fault() {
+    _bef_bin=$1
+    _bef_profile=$2
+    _bef_ents=$("$LDID" -e "$_bef_bin" 2>/dev/null) || {
+        echo "could not read entitlements"
+        return 1
+    }
+    if [ "$_bef_profile" = none ]; then
+        [ -z "$_bef_ents" ] && return 0
+        echo "unexpectedly carries entitlements"
+        return 1
+    fi
+    _bef_compact=$(printf '%s' "$_bef_ents" | tr -d ' \t\r\n')
+    case "$_bef_profile" in
+        container)
+            _bef_req="com.apple.private.security.storage.AppBundles com.apple.private.security.storage.AppDataContainers com.apple.private.security.no-container platform-application"
+            ;;
+        reboot)
+            _bef_req="com.apple.private.xpc.launchd.userspace-reboot com.apple.private.security.storage.AppBundles com.apple.private.security.storage.AppDataContainers com.apple.private.security.no-container platform-application"
+            ;;
+        *)
+            echo "unknown entitlement profile $_bef_profile"
+            return 1
+            ;;
+    esac
+    for _bef_key in $_bef_req; do
+        if ! printf '%s' "$_bef_compact" | grep -qF "<key>${_bef_key}</key><true/>"; then
+            echo "missing ${_bef_key} entitlement"
+            return 1
+        fi
+    done
+    for _bef_bad in get-task-allow task_for_pid-allow com.apple.private.security.no-sandbox; do
+        if printf '%s\n' "$_bef_ents" | grep -qF "$_bef_bad"; then
+            echo "unexpectedly carries $_bef_bad"
+            return 1
+        fi
+    done
+    return 0
+}
+
+verify_binary_signing() {
+    _vbs_bin=$1
+    _vbs_profile=$2
+    codesign -v "$_vbs_bin" || die "$_vbs_bin signature verification failed"
+    codesign -dv "$_vbs_bin" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+        || die "$_vbs_bin is not ad-hoc signed"
+    if ! _vbs_err=$(binary_entitlements_fault "$_vbs_bin" "$_vbs_profile"); then
+        die "$_vbs_bin $_vbs_err"
+    fi
+    _vbs_archs=$(lipo -archs "$_vbs_bin")
+    case " $_vbs_archs " in *" arm64 "*)  ;; *) die "$_vbs_bin is missing arm64"  ;; esac
+    case " $_vbs_archs " in *" arm64e "*) ;; *) die "$_vbs_bin is missing arm64e" ;; esac
+}
+
+verify_readback_signing() {
+    _vrs_bin=$1
+    _vrs_profile=$2
+    _vrs_label=${3:-$_vrs_bin}
+    codesign -v "$_vrs_bin" || die "$_vrs_label signature verification failed"
+    codesign -dv "$_vrs_bin" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+        || die "$_vrs_label is not ad-hoc signed"
+    if ! _vrs_err=$(binary_entitlements_fault "$_vrs_bin" "$_vrs_profile"); then
+        die "$_vrs_label $_vrs_err"
+    fi
+}
+
 # ---------------------------------------------------------------- preflight
 say "preflight"
 # -x passes for an arm64 binary on an Intel Mac, so the native helpers below are
@@ -1460,20 +1531,11 @@ if wants injection && [ "$CHECK_ONLY" = 0 ]; then
     fi
     for binary in "$PAYLOAD_DIR/lhook.dylib" "$PAYLOAD_DIR/systemhook.dylib" \
                   "$PAYLOAD_DIR/sbextissue" "$PAYLOAD_DIR/lhookctl"; do
-        codesign -v "$binary" || die "$binary signature verification failed"
-        case "$binary" in
-            */l8sepbag|*/lhookctl)
-                "$LDID" -e "$binary" | grep -q 'com.apple.private.security.storage.AppBundles' \
-                    || die "$binary missing AppBundles entitlement"
-                ;;
-            *)
-                [ -z "$("$LDID" -e "$binary")" ] \
-                    || die "$binary unexpectedly carries entitlements"
-                ;;
+        case "${binary##*/}" in
+            l8sepbag|lhookctl) _inj_ent=container ;;
+            *)                 _inj_ent=none ;;
         esac
-        archs=$(lipo -archs "$binary")
-        case " $archs " in *" arm64 "*)  ;; *) die "$binary is missing arm64"  ;; esac
-        case " $archs " in *" arm64e "*) ;; *) die "$binary is missing arm64e" ;; esac
+        verify_binary_signing "$binary" "$_inj_ent"
     done
     otool -l "$PAYLOAD_DIR/lhook.dylib" | grep -q __interpose \
         || die "lhook has no __interpose section"
@@ -1582,6 +1644,7 @@ echo DONE_OK
     sh_dev "cat '$INJ_JBROOT/usr/bin/lhookctl'" > payload/.work/lhookctl.readback
     [ "$(shasum -a 256 payload/.work/lhookctl.readback | awk '{print $1}')" = "$lhookctl_sha" ] \
         || die "lhookctl readback hash mismatch"
+    verify_readback_signing payload/.work/lhookctl.readback container "lhookctl readback"
     [ "$(shasum -a 256 payload/.work/launchd.readback | awk '{print $1}')" = "$hooked_sha" ] \
         || die "launchd readback hash mismatch"
     [ "$(shasum -a 256 payload/.work/launchd.bak.readback | awk '{print $1}')" = "$stock_sha" ] \
@@ -1823,27 +1886,16 @@ elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
             *.dylib|*/l8sepbag) ;;
             *) continue ;;
         esac
-        codesign -v "$binary" || die "$binary code-slot verification failed"
-        codesign -dv "$binary" 2>&1 | grep -q 'flags=0x2(adhoc)' \
-            || die "$binary is not ad-hoc signed"
-        case "$binary" in
-            */l8sepbag|*/lhookctl)
-                "$LDID" -e "$binary" | grep -q 'com.apple.private.security.storage.AppBundles' \
-                    || die "$binary missing AppBundles entitlement"
-                ;;
-            *)
-                [ -z "$("$LDID" -e "$binary")" ] \
-                    || die "$binary unexpectedly carries entitlements"
-                ;;
+        case "${binary##*/}" in
+            l8sepbag|lhookctl) _tw_ent=container ;;
+            *)                 _tw_ent=none ;;
         esac
-        archs=$(lipo -archs "$binary")
-        case " $archs " in *" arm64 "*)  ;; *) die "$binary is missing arm64"  ;; esac
-        case " $archs " in *" arm64e "*) ;; *) die "$binary is missing arm64e" ;; esac
+        verify_binary_signing "$binary" "$_tw_ent"
     done
     for filter in "$PAYLOAD_DIR"/tweaks/TweakInject/*.plist; do
         plutil -lint "$filter" >/dev/null || die "$filter does not lint"
     done
-    ok "host payload verified: ad-hoc, both slices, no entitlements, filters lint"
+    ok "host payload verified: ad-hoc, both slices, expected entitlements, filters lint"
 
     mkdir -p payload/.work
     if [ "$JB_MODE" = roothide ]; then
@@ -1901,6 +1953,11 @@ echo DONE_OK
         sh_dev "cat '$dst'" > payload/.work/tweak.readback
         [ "$(shasum -a 256 payload/.work/tweak.readback | awk '{print $1}')" = "$want" ] \
             || die "$dst readback hash mismatch"
+        case "${src##*/}" in
+            l8sepbag)
+                verify_readback_signing payload/.work/tweak.readback container "$dst readback"
+                ;;
+        esac
         ok "$_disp ($mode)"
     done
 
@@ -2043,9 +2100,12 @@ deploy_jbtool_verified() {
     J_DEVICE=$2
     J_LABEL=$3
     J_SIGN=${4:-1}
+    J_ENT_PROFILE=${5:-}
     J_TAG=$(printf '%s' "$J_DEVICE" | tr '/' '_')
     J_STAGED=$J_DEVICE.usbl8r-new
-    if [ "$J_SIGN" = 1 ]; then
+    if [ -n "$J_ENT_PROFILE" ]; then
+        verify_binary_signing "$J_LOCAL" "$J_ENT_PROFILE"
+    elif [ "$J_SIGN" = 1 ]; then
         codesign -v "$J_LOCAL" || die "$J_LOCAL signature verification failed"
     fi
     J_WANT=$(shasum -a 256 "$J_LOCAL" | awk '{print $1}')
@@ -2055,7 +2115,9 @@ deploy_jbtool_verified() {
         || die "could not read back staged $J_LABEL"
     [ "$(shasum -a 256 "payload/.work/staged.$J_TAG" | awk '{print $1}')" = "$J_WANT" ] \
         || die "staged $J_LABEL hash mismatch; original is still active"
-    if [ "$J_SIGN" = 1 ]; then
+    if [ -n "$J_ENT_PROFILE" ]; then
+        verify_readback_signing "payload/.work/staged.$J_TAG" "$J_ENT_PROFILE" "staged $J_LABEL"
+    elif [ "$J_SIGN" = 1 ]; then
         codesign -v "payload/.work/staged.$J_TAG" \
             || die "staged $J_LABEL signature verification failed; original is still active"
     fi
@@ -2065,7 +2127,9 @@ deploy_jbtool_verified() {
         || die "could not read back $J_LABEL"
     [ "$(shasum -a 256 "payload/.work/readback.$J_TAG" | awk '{print $1}')" = "$J_WANT" ] \
         || die "$J_LABEL readback hash mismatch"
-    if [ "$J_SIGN" = 1 ]; then
+    if [ -n "$J_ENT_PROFILE" ]; then
+        verify_readback_signing "payload/.work/readback.$J_TAG" "$J_ENT_PROFILE" "$J_LABEL readback"
+    elif [ "$J_SIGN" = 1 ]; then
         codesign -v "payload/.work/readback.$J_TAG" \
             || die "$J_LABEL readback signature verification failed"
     fi
@@ -2120,28 +2184,39 @@ mv -f '$TOOLS_JBROOT/usr/bin/ddiwatch.usbl8r-new' '$TOOLS_JBROOT/usr/bin/ddiwatc
 
     # System copy only: jbboot.sh runs it from the com.jbboot job, and launchd
     # cannot exec anything under /var/jb or .jbroot-*.
+    [ -f boothelper/l8boot ] && [ ! -L boothelper/l8boot ] \
+        || die "boothelper/l8boot is missing or a symlink; run ./fetch_payloads.sh helpers"
+    verify_binary_signing boothelper/l8boot container
     l8boot_sha=$(shasum -a 256 boothelper/l8boot | awk '{print $1}')
+    must_dev '
+if [ -L /mnt1/usr/local/bin ]; then echo "symlink /mnt1/usr/local/bin"; exit 1; fi
+rm -f /mnt1/usr/local/bin/l8boot.usbl8r-new || exit 1
+echo DONE_OK
+' "could not prepare /mnt1/usr/local/bin for l8boot"
     put boothelper/l8boot /mnt1/usr/local/bin/l8boot.usbl8r-new
+    sh_dev '/bin/cat /mnt1/usr/local/bin/l8boot.usbl8r-new' > payload/.work/l8boot.staged \
+        || die "could not read back staged l8boot"
+    [ "$(shasum -a 256 payload/.work/l8boot.staged | awk '{print $1}')" = "$l8boot_sha" ] \
+        || die "staged l8boot readback hash mismatch; original left untouched"
+    verify_readback_signing payload/.work/l8boot.staged container "staged l8boot readback"
     sh_dev 'chmod 755 /mnt1/usr/local/bin/l8boot.usbl8r-new && mv -f /mnt1/usr/local/bin/l8boot.usbl8r-new /mnt1/usr/local/bin/l8boot' \
         || die "could not activate l8boot"
     sh_dev '/bin/cat /mnt1/usr/local/bin/l8boot' > payload/.work/l8boot.readback
     [ "$(shasum -a 256 payload/.work/l8boot.readback | awk '{print $1}')" = "$l8boot_sha" ] \
         || die "l8boot readback hash mismatch"
-    codesign -v payload/.work/l8boot.readback \
-        || die "l8boot readback signature verification failed"
+    verify_readback_signing payload/.work/l8boot.readback container "l8boot readback"
     ok "l8boot ($l8boot_sha)"
 
     if [ -f roothide/l8roothide ]; then
-        deploy_jbtool_verified roothide/l8roothide /mnt1/usr/local/bin/l8roothide "l8roothide (System)" 1
+        [ ! -L roothide/l8roothide ] \
+            || die "roothide/l8roothide must not be a symlink"
+        deploy_jbtool_verified roothide/l8roothide /mnt1/usr/local/bin/l8roothide "l8roothide (System)" 1 container
     fi
 
     # Userspace reboot helper on System volume and its root-only SHA-256 pin on Data.
     [ -f reboot/l8reboot ] && [ ! -L reboot/l8reboot ] \
         || die "reboot/l8reboot is missing or a symlink; run ./fetch_payloads.sh helpers"
-    codesign -dv reboot/l8reboot 2>&1 | grep -q 'flags=0x2(adhoc)' \
-        || die "reboot/l8reboot is not ad-hoc signed"
-    codesign -v reboot/l8reboot >/dev/null 2>&1 \
-        || die "reboot/l8reboot signature verification failed"
+    verify_binary_signing reboot/l8reboot reboot
     l8reboot_sha=$(shasum -a 256 reboot/l8reboot | awk '{print $1}')
     [ "${#l8reboot_sha}" = 64 ] && printf '%s\n' "$l8reboot_sha" | grep -qx '[0-9a-f]*' \
         || die "unexpected l8reboot sha256: ${l8reboot_sha:-empty}"
@@ -2159,6 +2234,7 @@ echo DONE_OK
         || die "staged l8reboot readback hash mismatch; original left untouched"
     codesign -v payload/.work/l8reboot.staged \
         || die "staged l8reboot readback signature verification failed; original left untouched"
+    verify_readback_signing payload/.work/l8reboot.staged reboot "staged l8reboot readback"
     must_dev "RAMDISK_CHOWN='$RAMDISK_CHOWN'; "'
 [ -x "$RAMDISK_CHOWN" ] || { echo "no $RAMDISK_CHOWN on this ramdisk"; exit 1; }
 if [ -L /mnt1/usr/local/bin/l8reboot.usbl8r-new ]; then echo "symlink staged l8reboot"; exit 1; fi
@@ -2174,6 +2250,7 @@ echo DONE_OK
         || die "l8reboot readback hash mismatch"
     codesign -v payload/.work/l8reboot.readback \
         || die "l8reboot readback signature verification failed"
+    verify_readback_signing payload/.work/l8reboot.readback reboot "l8reboot readback"
     ok "l8reboot ($l8reboot_sha)"
 
     printf '%s\n' "$l8reboot_sha" > payload/.work/l8reboot.sha256
@@ -2589,7 +2666,17 @@ tweak_entry_fault() {
 
     # The form provisioning writes. Its mode is ours to require.
     if [ "$tf_got" = "$(shasum -a 256 "$tweak_src" | awk '{print $1}')" ]; then
-        [ "$tf_mode" = "$(symbolic_mode "$tweak_mode")" ] || echo "mode $tf_mode"
+        [ "$tf_mode" = "$(symbolic_mode "$tweak_mode")" ] || { echo "mode $tf_mode"; return; }
+        case "${tweak_src##*/}" in
+            l8sepbag)
+                codesign -v payload/.work/verify.tweak >/dev/null 2>&1 \
+                    || { echo "invalid signature"; return; }
+                codesign -dv payload/.work/verify.tweak 2>&1 | grep -q 'flags=0x2(adhoc)' \
+                    || { echo "not ad-hoc signed"; return; }
+                _tef_err=$(binary_entitlements_fault payload/.work/verify.tweak container) \
+                    || { echo "$_tef_err"; return; }
+                ;;
+        esac
         return
     fi
 
@@ -2998,13 +3085,15 @@ else
     ddiwatch_state=MISSING
 fi
 note "ddiwatch System" "$ddiwatch_state"
-if [ -f boothelper/l8boot ]; then
+if [ -f boothelper/l8boot ] && [ ! -L boothelper/l8boot ]; then
     expected_l8boot=$(shasum -a 256 boothelper/l8boot | awk '{print $1}')
     sh_dev '/bin/cat /mnt1/usr/local/bin/l8boot' \
         > payload/.work/verify.l8boot 2>/dev/null || true
     if [ -s payload/.work/verify.l8boot ] && \
        [ "$(shasum -a 256 payload/.work/verify.l8boot | awk '{print $1}')" = "$expected_l8boot" ] && \
-       codesign -v payload/.work/verify.l8boot >/dev/null 2>&1; then
+       codesign -v payload/.work/verify.l8boot >/dev/null 2>&1 && \
+       codesign -dv payload/.work/verify.l8boot 2>&1 | grep -q 'flags=0x2(adhoc)' && \
+       binary_entitlements_fault payload/.work/verify.l8boot container >/dev/null 2>&1; then
         l8boot_state=OK
     else
         l8boot_state=MISMATCH
@@ -3013,6 +3102,42 @@ else
     l8boot_state=MISSING
 fi
 note "l8boot System" "$l8boot_state"
+if [ "$JB_MODE" = roothide ] || [ -f roothide/l8roothide ]; then
+    if [ -f roothide/l8roothide ] && [ ! -L roothide/l8roothide ]; then
+        expected_l8roothide=$(shasum -a 256 roothide/l8roothide | awk '{print $1}')
+        l8roothide_meta=$(sh_dev '
+P=/mnt1/usr/local/bin/l8roothide
+if [ -L "$P" ]; then echo UNSAFE_SYMLINK; exit 0; fi
+if [ ! -f "$P" ]; then echo ABSENT; exit 0; fi
+set -- $(ls -ln "$P")
+m=${1%[.+@]}
+[ "$m" = -rwxr-xr-x ] || { echo "MISMATCH_MODE_$m"; exit 0; }
+[ "$3" = 0 ] || { echo "UNSAFE_UID_$3"; exit 0; }
+echo OK' 2>/dev/null | tr -d '\r')
+        case "$l8roothide_meta" in
+            OK|ABSENT|UNSAFE_*|MISMATCH_*) ;;
+            *) l8roothide_meta="UNREADABLE${l8roothide_meta:+ ($l8roothide_meta)}" ;;
+        esac
+        if [ "$l8roothide_meta" != OK ]; then
+            l8roothide_state=$l8roothide_meta
+        else
+            sh_dev '/bin/cat /mnt1/usr/local/bin/l8roothide' \
+                > payload/.work/verify.l8roothide 2>/dev/null || true
+            if [ -s payload/.work/verify.l8roothide ] && \
+               [ "$(shasum -a 256 payload/.work/verify.l8roothide | awk '{print $1}')" = "$expected_l8roothide" ] && \
+               codesign -v payload/.work/verify.l8roothide >/dev/null 2>&1 && \
+               codesign -dv payload/.work/verify.l8roothide 2>&1 | grep -q 'flags=0x2(adhoc)' && \
+               binary_entitlements_fault payload/.work/verify.l8roothide container >/dev/null 2>&1; then
+                l8roothide_state=OK
+            else
+                l8roothide_state=MISMATCH
+            fi
+        fi
+    else
+        l8roothide_state=MISSING
+    fi
+    note "l8roothide System" "$l8roothide_state"
+fi
 if [ -f reboot/l8reboot ] && [ ! -L reboot/l8reboot ]; then
     expected_l8reboot=$(shasum -a 256 reboot/l8reboot | awk '{print $1}')
     l8reboot_meta=$(sh_dev '
@@ -3035,7 +3160,9 @@ echo OK' 2>/dev/null | tr -d '\r')
             > payload/.work/verify.l8reboot 2>/dev/null || true
         if [ -s payload/.work/verify.l8reboot ] && \
            [ "$(shasum -a 256 payload/.work/verify.l8reboot | awk '{print $1}')" = "$expected_l8reboot" ] && \
-           codesign -v payload/.work/verify.l8reboot >/dev/null 2>&1; then
+           codesign -v payload/.work/verify.l8reboot >/dev/null 2>&1 && \
+           codesign -dv payload/.work/verify.l8reboot 2>&1 | grep -q 'flags=0x2(adhoc)' && \
+           binary_entitlements_fault payload/.work/verify.l8reboot reboot >/dev/null 2>&1; then
             l8reboot_state=OK
         else
             l8reboot_state=MISMATCH
@@ -3221,7 +3348,10 @@ if [ -f "$PAYLOAD_DIR/lhookctl" ]; then
     sh_dev "cat '$V_JBROOT/usr/bin/lhookctl'" > payload/.work/verify.lhookctl 2>/dev/null || true
     [ -s payload/.work/verify.lhookctl ] && \
         [ "$(shasum -a 256 payload/.work/verify.lhookctl | awk '{print $1}')" = "$verify_lhookctl" ] && \
-        sh_dev "[ -x '$V_JBROOT/usr/bin/lhookctl' ]" \
+        sh_dev "[ -x '$V_JBROOT/usr/bin/lhookctl' ]" && \
+        codesign -v payload/.work/verify.lhookctl >/dev/null 2>&1 && \
+        codesign -dv payload/.work/verify.lhookctl 2>&1 | grep -q 'flags=0x2(adhoc)' && \
+        binary_entitlements_fault payload/.work/verify.lhookctl container >/dev/null 2>&1 \
         && lhookctl_state=OK || lhookctl_state=MISMATCH
 else
     lhookctl_state=MISSING

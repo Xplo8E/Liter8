@@ -499,6 +499,9 @@ class L8RebootIOSSDKBuildTests(unittest.TestCase):
                     {
                         "com.apple.private.xpc.launchd.userspace-reboot": True,
                         "platform-application": True,
+                        "com.apple.private.security.no-container": True,
+                        "com.apple.private.security.storage.AppBundles": True,
+                        "com.apple.private.security.storage.AppDataContainers": True,
                     },
                 )
 

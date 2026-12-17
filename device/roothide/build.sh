@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build universal arm64+arm64e l8roothide (System-volume RootHide status,
-# varclean, and rerandomize helper, ad-hoc flags=0x2, zero entitlements) and
+# varclean, and rerandomize helper, ad-hoc flags=0x2, signed with
+# platform-application, no-container, AppBundles, and AppDataContainers) and
 # run host unit tests.
 set -eu
 cd "$(dirname "$0")"
@@ -39,6 +40,19 @@ tmp_dir.mkdir(parents=True)
 (var_root / "mobile/jbboot.log").write_text("KEEP_LOG")
 (var_root / "mobile/Library/Caches/org.coolstar.SileoStore").mkdir(parents=True)
 (var_root / "mobile/Library/Caches/com.apple.Safari").mkdir(parents=True)
+(var_root / "mobile/Library/Caches/com.opa334.TrollStoreLite").mkdir(parents=True)
+(var_root / "mobile/Library/Caches/wiki.qaq.iGhostVT").mkdir(parents=True)
+(var_root / "mobile/Library/Saved Application State/com.opa334.TrollStoreLite.savedState").mkdir(parents=True)
+(var_root / "mobile/Library/Saved Application State/wiki.qaq.iGhostVT.savedState").mkdir(parents=True)
+(var_root / "mobile/Library/Saved Application State/com.apple.mobilesafari.savedState").mkdir(parents=True)
+(var_root / "mobile/Library/SplashBoard/Snapshots/com.opa334.TrollStoreLite").mkdir(parents=True)
+(var_root / "mobile/Library/SplashBoard/Snapshots/wiki.qaq.iGhostVT").mkdir(parents=True)
+(var_root / "mobile/Library/SplashBoard/Snapshots/com.apple.Preferences").mkdir(parents=True)
+(var_root / "mobile/Library/Preferences").mkdir(parents=True)
+(var_root / "mobile/Library/Preferences/com.opa334.TrollStoreLite.plist").write_text("TSL")
+(var_root / "mobile/Library/Preferences/wiki.qaq.iGhostVT.plist").write_text("IGV")
+(var_root / "mobile/Library/Preferences/com.apple.Preferences.plist").write_text("KEEP_PREFS")
+(var_root / "mobile/Library/Preferences/com.liter8.passcode.db").write_text("KEEP_PASSCODE")
 (var_root / "mobile/log.txt").write_text("TRACE")
 (tmp_dir / "sbext.token").write_text("KEEP_TOKEN")
 (tmp_dir / "cydia.log").write_text("TRACE")
@@ -86,25 +100,60 @@ assert "cfprefsd_hook: armed" in st2.stdout, st2.stdout
 
 # 2. varclean --check (read-only)
 vc_chk = subprocess.run([str(bin_path), "varclean", "--check"], check=True, capture_output=True, text=True)
-assert "org.coolstar.SileoStore" in vc_chk.stdout, vc_chk.stdout
-assert "cydia.log" in vc_chk.stdout, vc_chk.stdout
-assert "log.txt" in vc_chk.stdout, vc_chk.stdout
-assert "dropbear" not in vc_chk.stdout, vc_chk.stdout
-assert "jbboot.log" not in vc_chk.stdout, vc_chk.stdout
-assert "sbext.token" not in vc_chk.stdout, vc_chk.stdout
+for expected_trace in (
+    "org.coolstar.SileoStore",
+    "cydia.log",
+    "log.txt",
+    "Caches/com.opa334.TrollStoreLite",
+    "Caches/wiki.qaq.iGhostVT",
+    "Saved Application State/com.opa334.TrollStoreLite.savedState",
+    "Saved Application State/wiki.qaq.iGhostVT.savedState",
+    "SplashBoard/Snapshots/com.opa334.TrollStoreLite",
+    "SplashBoard/Snapshots/wiki.qaq.iGhostVT",
+    "Preferences/com.opa334.TrollStoreLite.plist",
+    "Preferences/wiki.qaq.iGhostVT.plist",
+):
+    assert expected_trace in vc_chk.stdout, vc_chk.stdout
+for protected_name in (
+    "dropbear",
+    "jbboot.log",
+    "sbext.token",
+    "com.apple.Safari",
+    "com.apple.mobilesafari",
+    "com.apple.Preferences",
+    "com.liter8.passcode.db",
+):
+    assert protected_name not in vc_chk.stdout, vc_chk.stdout
 assert (var_root / "mobile/log.txt").exists()
+assert (var_root / "mobile/Library/Preferences/com.opa334.TrollStoreLite.plist").exists()
+assert (var_root / "mobile/Library/Preferences/wiki.qaq.iGhostVT.plist").exists()
 
 # 3. varclean apply
 vc_run = subprocess.run([str(bin_path), "varclean"], check=True, capture_output=True, text=True)
-assert "3 cleaned, 0 failed" in vc_run.stdout, vc_run.stdout
+assert "11 cleaned, 0 failed" in vc_run.stdout, vc_run.stdout
 assert not (var_root / "mobile/log.txt").exists()
 assert not (tmp_dir / "cydia.log").exists()
 assert not (var_root / "mobile/Library/Caches/org.coolstar.SileoStore").exists()
+for removed_rel in (
+    "mobile/Library/Caches/com.opa334.TrollStoreLite",
+    "mobile/Library/Caches/wiki.qaq.iGhostVT",
+    "mobile/Library/Saved Application State/com.opa334.TrollStoreLite.savedState",
+    "mobile/Library/Saved Application State/wiki.qaq.iGhostVT.savedState",
+    "mobile/Library/SplashBoard/Snapshots/com.opa334.TrollStoreLite",
+    "mobile/Library/SplashBoard/Snapshots/wiki.qaq.iGhostVT",
+    "mobile/Library/Preferences/com.opa334.TrollStoreLite.plist",
+    "mobile/Library/Preferences/wiki.qaq.iGhostVT.plist",
+):
+    assert not (var_root / removed_rel).exists(), removed_rel
 # Protected Apple + Liter8 paths untouched
 assert (var_root / "dropbear/host_key").read_text() == "KEEP"
 assert (var_root / "mobile/jbboot.log").read_text() == "KEEP_LOG"
 assert (tmp_dir / "sbext.token").read_text() == "KEEP_TOKEN"
 assert (var_root / "mobile/Library/Caches/com.apple.Safari").is_dir()
+assert (var_root / "mobile/Library/Saved Application State/com.apple.mobilesafari.savedState").is_dir()
+assert (var_root / "mobile/Library/SplashBoard/Snapshots/com.apple.Preferences").is_dir()
+assert (var_root / "mobile/Library/Preferences/com.apple.Preferences.plist").read_text() == "KEEP_PREFS"
+assert (var_root / "mobile/Library/Preferences/com.liter8.passcode.db").read_text() == "KEEP_PASSCODE"
 
 # 4. rerandomize --check
 rr_chk = subprocess.run([str(bin_path), "rerandomize", "--check"], check=True, capture_output=True, text=True)
@@ -143,6 +192,9 @@ fi
 
 SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 [ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
+[ -f l8roothide.entitlements ] || { echo "[!] l8roothide.entitlements missing" >&2; exit 1; }
+plutil -lint l8roothide.entitlements >/dev/null \
+    || { echo "[!] l8roothide.entitlements failed plutil lint" >&2; exit 1; }
 
 for arch in arm64 arm64e; do
     xcrun clang -isysroot "$SDK" -arch "$arch" \
@@ -154,7 +206,7 @@ done
 lipo -create l8roothide_arm64 l8roothide_arm64e -output l8roothide
 rm -f l8roothide_arm64 l8roothide_arm64e
 
-"$LDID" -S -Icom.liter8.l8roothide -Cadhoc l8roothide
+"$LDID" -Sl8roothide.entitlements -Icom.liter8.l8roothide -Cadhoc l8roothide
 
 archs=$(lipo -archs l8roothide)
 case " $archs " in *" arm64 "*) ;; *) echo "[!] missing arm64 slice" >&2; exit 1 ;; esac
@@ -165,13 +217,34 @@ for arch in arm64 arm64e; do
         echo "[!] l8roothide ($arch) must remain pure C" >&2
         exit 1
     fi
+    if otool -arch "$arch" -l l8roothide | grep -q '__interpose'; then
+        echo "[!] l8roothide ($arch) unexpectedly contains __interpose" >&2
+        exit 1
+    fi
+    lipo -thin "$arch" l8roothide -output "$SANDBOX/l8roothide.$arch"
+    slice_ents=$("$LDID" -e "$SANDBOX/l8roothide.$arch")
+    slice_compact=$(printf '%s' "$slice_ents" | tr -d ' \t\r\n')
+    for key in \
+        platform-application \
+        com.apple.private.security.no-container \
+        com.apple.private.security.storage.AppBundles \
+        com.apple.private.security.storage.AppDataContainers; do
+        printf '%s' "$slice_compact" | grep -qF "<key>${key}</key><true/>" \
+            || { echo "[!] l8roothide ($arch) missing ${key} entitlement" >&2; exit 1; }
+    done
+    for forbidden in get-task-allow task_for_pid-allow com.apple.private.security.no-sandbox; do
+        if printf '%s\n' "$slice_ents" | grep -qF "$forbidden"; then
+            echo "[!] l8roothide ($arch) unexpectedly carries $forbidden" >&2
+            exit 1
+        fi
+    done
 done
 
-[ -z "$("$LDID" -e l8roothide)" ] \
-    || { echo "[!] l8roothide carries entitlements" >&2; exit 1; }
 codesign -dv l8roothide > "$SANDBOX/cs.txt" 2>&1
 grep -q 'flags=0x2(adhoc)' "$SANDBOX/cs.txt" \
     || { echo "[!] l8roothide is not ad-hoc signed" >&2; exit 1; }
+grep -q '^Identifier=com\.liter8\.l8roothide$' "$SANDBOX/cs.txt" \
+    || { echo "[!] l8roothide missing expected identifier" >&2; exit 1; }
 codesign -v l8roothide
 
 echo "[+] l8roothide ($archs)  $(wc -c < l8roothide | tr -d ' ') bytes"
