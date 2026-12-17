@@ -516,8 +516,8 @@ if (( CHECK_ONLY )); then
                 "$(sshdev "[ -L '$DEV_JB/.jbroot' ] && echo present || echo ABSENT" 2>/dev/null)"
         fi
         printf "  %-24s %s\n" "repo trust config" "$(trust_state)"
-        printf "  %-24s %s\n" "Sileo lists owner" \
-            "$(sshdev "ls -ldn '$DEV_JB/var/lib/apt/sileolists' 2>/dev/null" | awk '{print $3}' || print ABSENT)"
+        sileo_owner=$(sshdev "ls -ldn '$DEV_JB/var/lib/apt/sileolists' 2>/dev/null" | awk '{print $3}')
+        printf "  %-24s %s\n" "Sileo lists owner" "${sileo_owner:-ABSENT}"
     fi
     for p in "$DEV_TGZ" "$DEV_STAGE"; do
         sshdev "[ -e '$p' ]" 2>/dev/null && printf "  %-24s leftover from a previous run\n" "$p"

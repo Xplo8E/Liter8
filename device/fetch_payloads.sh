@@ -162,11 +162,20 @@ fi
 deb_decompressor() {
     case "$1" in
         *.xz)  echo "xz -dc" ;;
-        *.zst) command -v zstd >/dev/null 2>&1 || die "zstd required to unpack $1"; echo "zstd -dc" ;;
+        *.zst)
+            if ! command -v zstd >/dev/null 2>&1; then
+                printf '  [!] zstd required to unpack %s\n' "$1" >&2
+                return 1
+            fi
+            echo "zstd -dc"
+            ;;
         *.gz)  echo "gzip -dc" ;;
         *.bz2) echo "bzip2 -dc" ;;
         *.tar) echo "cat" ;;
-        *) die "unsupported deb member compression: $1" ;;
+        *)
+            printf '  [!] unsupported deb member compression: %s\n' "$1" >&2
+            return 1
+            ;;
     esac
 }
 
@@ -180,8 +189,8 @@ extract_deb_member() {
     edm_dest=$3
     shift 3
     edm_member=$(deb_member_name "$edm_deb" "$edm_prefix")
-    [ -n "$edm_member" ] || die "no ${edm_prefix}.tar* member found in $edm_deb"
-    edm_decomp=$(deb_decompressor "$edm_member")
+    [ -n "$edm_member" ] || { printf '  [!] no %s.tar* member found in %s\n' "$edm_prefix" "$edm_deb" >&2; return 1; }
+    edm_decomp=$(deb_decompressor "$edm_member") || return 1
     if [ "$#" -gt 0 ]; then
         ( cd "$edm_dest" && ar p "$edm_deb" "$edm_member" | $edm_decomp | tar xf - "$@" )
     else
@@ -191,8 +200,8 @@ extract_deb_member() {
 
 list_deb_data() {
     ldd_member=$(deb_member_name "$1" "data")
-    [ -n "$ldd_member" ] || die "no data.tar* member found in $1"
-    ldd_decomp=$(deb_decompressor "$ldd_member")
+    [ -n "$ldd_member" ] || { printf '  [!] no data.tar* member found in %s\n' "$1" >&2; return 1; }
+    ldd_decomp=$(deb_decompressor "$ldd_member") || return 1
     ar p "$1" "$ldd_member" | $ldd_decomp | tar tvf - 2>/dev/null
 }
 

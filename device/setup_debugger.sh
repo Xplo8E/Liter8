@@ -287,6 +287,14 @@ ok "device package lists updated"
 # and `libkrw0` wants a libkrw0-plugin. apt then refuses every install below with
 # "Unmet dependencies". Repair them here, where the network is known to work; it
 # is what `apt --fix-broken install` did by hand on the devices that hit this.
+# In roothide mode, require fw finalize --jb-mode roothide (roothide-fixlinks)
+# BEFORE any mutating apt-get commands so apt --fix-broken cannot run before
+# sileo-roothide.deb is registered/held and libkrw0-dummy is installed.
+if [[ "$JB_MODE" == "roothide" ]] && (( ! CHECK_ONLY )); then
+    sh_dev "$RPATH; [ -x '${JBROOT}/usr/libexec/liter8/roothide-fixlinks' ]" \
+        || die "${JBROOT}/usr/libexec/liter8/roothide-fixlinks missing; run fw finalize --jb-mode roothide first"
+fi
+
 # --no-remove: a repair is only allowed to install. If apt's plan would remove
 # a package (one of the user's, or a bootstrap one whose dependency vanished),
 # it aborts instead of -y silently accepting the removal.
