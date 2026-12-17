@@ -79,7 +79,7 @@ enum {
 static inline int pfwatch_open_safe_log_fd(void) {
     int fd = open(PFWATCH_LOG_PATH,
                   O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
-                  0644);
+                  S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
     if (fd < 0) return -1;
 
     struct stat st;

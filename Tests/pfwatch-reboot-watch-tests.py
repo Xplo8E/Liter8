@@ -180,6 +180,25 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(argv[1], "posterboard-log") == 0) {
+        /* main's own PosterBoard log opener (rotation + O_NOFOLLOW), not the
+         * strict reboot-log helper. Mirrors open_watch_log_fd() in pfwatch.m. */
+        struct stat st;
+        if (lstat(PFWATCH_LOG_PATH, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) { printf("LOG_FD=-1\n"); return 0; }
+        }
+        int fd = open(PFWATCH_LOG_PATH,
+                      O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
+                      S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+        printf("LOG_FD=%d\n", fd);
+        if (fd >= 0) {
+            const char line[] = "[pfwatch] posterboard-log-line\n";
+            pfwatch_write_all(fd, line, sizeof(line) - 1);
+            close(fd);
+        }
+        return 0;
+    }
+
     if (strcmp(argv[1], "strict-checks") == 0) {
         uint8_t expected[CC_SHA256_DIGEST_LENGTH];
         memset(expected, 0xaa, sizeof(expected));
@@ -760,6 +779,44 @@ class PfwatchRebootWatchTests(unittest.TestCase):
         self.assertEqual(res_hl.stdout.strip(), "LOG_FD=-1")
         self.assertEqual(other_log.read_text(), "ORIGINAL\n")
 
+    def test_13b_posterboard_log_independent_of_strict_reboot_log(self) -> None:
+        """Regression: adding the reboot duty must not change PosterBoard logging.
+        main's opener (rotation + O_NOFOLLOW) appends regardless of owner/link
+        count; only reboot log lines use the strict root/nlink==1 open."""
+        strict = self.harness_strict
+
+        # Hard-linked log: PosterBoard path appends, strict reboot path refuses.
+        self.setUp()
+        other_log = self.work / "extra_pb_other_log"
+        other_log.write_text("ORIGINAL\n")
+        os.link(other_log, self.log_path)
+        self.assertEqual(self.run_harness(strict, "safe-log").stdout.strip(), "LOG_FD=-1")
+        res_pb = self.run_harness(strict, "posterboard-log")
+        self.assertNotEqual(res_pb.stdout.strip(), "LOG_FD=-1")
+        self.assertEqual(other_log.read_text(), "ORIGINAL\n[pfwatch] posterboard-log-line\n")
+
+        # Never write through a symlink, on either path.
+        self.setUp()
+        sentinel = self.work / "pb_sentinel"
+        sentinel.write_text("ORIGINAL\n")
+        self.log_path.symlink_to(sentinel)
+        self.assertEqual(self.run_harness(strict, "posterboard-log").stdout.strip(), "LOG_FD=-1")
+        self.assertEqual(self.run_harness(strict, "safe-log").stdout.strip(), "LOG_FD=-1")
+        self.assertEqual(sentinel.read_text(), "ORIGINAL\n")
+
+        # The reboot path's own log lines still honour the strict open (nlink==1):
+        # with harness_uid (so pin/bin ownership matches the test user), check
+        # executes l8reboot while refusing to append to the hard-linked log.
+        self.setUp()
+        other_log = self.work / "extra_pb_other_log2"
+        other_log.write_text("ORIGINAL\n")
+        os.link(other_log, self.log_path)
+        self.install_valid_pin_and_bin()
+        self.create_request(mode=0o600)
+        self.assertEqual(self.parse_status(self.run_harness(self.harness_uid, "check").stdout), [1])
+        self.assertEqual(self.parse_evidence()["argv0"], "l8reboot")
+        self.assertEqual(other_log.read_text(), "ORIGINAL\n")
+
     def test_14_source_invariants(self) -> None:
         hdr_text = REBOOT_HDR.read_text()
         pfw_text = PFWATCH_M.read_text()
@@ -787,19 +844,28 @@ class PfwatchRebootWatchTests(unittest.TestCase):
         self.assertNotIn("@interface", hdr_text)
         self.assertNotIn("@implementation", hdr_text)
 
+        # Preserve PosterBoard adaptive backoff and rotation logging in pfwatch.m.
+        self.assertIn("failure_backoff_ms(", pfw_text)
+        self.assertIn("kWatchLogBackup", pfw_text)
+        self.assertIn("O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW", pfw_text)
         self.assertIn(
-            "usleep(repaired ? 100000 : (failures < 50 ? 10000 : 500000));",
+            "(void)pfwatch_reboot_poll_if_due(&reboot_state);\n        usleep(sleep_us);",
             pfw_text,
         )
         undef_pos = pfw_text.index("#undef main")
         inc_pos = pfw_text.index('#include "pfwatch_reboot.h"')
         self.assertLess(undef_pos, inc_pos)
 
-        self.assertIn("O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC", pfw_text)
         self.assertNotIn("fopen(", pfw_text)
-        self.assertNotIn("kWatchLog", pfw_text)
-        self.assertGreaterEqual(pfw_text.count("pfwatch_open_safe_log_fd()"), 3)
-        self.assertIn("pfwatch_reboot_poll_if_due(&reboot_state);", pfw_text)
+        # PosterBoard logging is pfwatch.m's own open_watch_log_fd(); the strict
+        # root/nlink==1 helper belongs to the reboot log lines only.
+        self.assertNotIn("pfwatch_open_safe_log_fd(", pfw_text)
+        self.assertIn("static int open_watch_log_fd(void)", pfw_text)
+        self.assertEqual(pfw_text.count("pfwatch_reboot_poll_if_due("), 1)
+        self.assertIn(
+            "O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC",
+            hdr_text,
+        )
 
     def test_15_ios_sdk_build_sh_and_entitlements(self) -> None:
         sdk = resolve_ios_sdk()

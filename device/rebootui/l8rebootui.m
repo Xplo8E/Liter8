@@ -593,6 +593,7 @@ static BOOL l8_is_watched_image(const struct mach_header *header) {
     return NO;
 }
 
+#ifndef LITER8_REBOOTUI_TEST
 static void l8_deferred_install(void *context) {
     (void)context;
     @autoreleasepool {
@@ -600,7 +601,6 @@ static void l8_deferred_install(void *context) {
     }
 }
 
-#ifndef LITER8_REBOOTUI_TEST
 static void l8_image_loaded(const struct mach_header *header) {
     if (atomic_load(&gL8HooksInstalled)) return;
     if (!l8_is_watched_image(header)) return;
@@ -627,14 +627,10 @@ static void l8_rebootui_init(void) {
             gL8InstallQueue = dispatch_queue_create("com.liter8.l8rebootui.install",
                                                     DISPATCH_QUEUE_SERIAL);
         }
+        l8_rebootui_install_if_ready();
 #ifndef LITER8_REBOOTUI_TEST
         objc_addLoadImageFunc(l8_image_loaded);
 #endif
-        if (gL8InstallQueue != NULL) {
-            dispatch_async_f(gL8InstallQueue, NULL, l8_deferred_install);
-        } else {
-            l8_rebootui_install_if_ready();
-        }
     }
 }
 
