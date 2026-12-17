@@ -233,6 +233,41 @@ class L8RebootUIHostTests(unittest.TestCase):
                 self.assertNotIn("_reboot3", imports)
                 self.assertNotIn("_kill", imports)
 
+            # RootHide mode builds with @rpath/l8rebootui.dylib install_name on both slices.
+            rh_env = os.environ.copy()
+            rh_env["LITER8_JB_MODE"] = "roothide"
+            rh_res = subprocess.run(
+                [str(stage_ui / "build.sh")],
+                capture_output=True,
+                text=True,
+                env=rh_env,
+            )
+            self.assertEqual(
+                rh_res.returncode,
+                0,
+                f"roothide build.sh failed:\nSTDOUT:\n{rh_res.stdout}\nSTDERR:\n{rh_res.stderr}",
+            )
+            for arch in ("arm64", "arm64e"):
+                install_lines = subprocess.check_output(
+                    ["otool", "-arch", arch, "-D", str(built)], text=True
+                ).splitlines()
+                self.assertEqual(
+                    install_lines[-1].strip(),
+                    "@rpath/l8rebootui.dylib",
+                )
+
+            # Invalid LITER8_JB_MODE fails closed.
+            bad_env = os.environ.copy()
+            bad_env["LITER8_JB_MODE"] = "invalid-mode"
+            bad_res = subprocess.run(
+                [str(stage_ui / "build.sh")],
+                capture_output=True,
+                text=True,
+                env=bad_env,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("invalid LITER8_JB_MODE", bad_res.stderr)
+
     def test_06_resolve_ldid_falls_back_on_oserror(self) -> None:
         with (
             patch.object(Path, "exists", return_value=True),

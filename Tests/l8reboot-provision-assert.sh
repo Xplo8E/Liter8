@@ -102,15 +102,18 @@ assert_text_contains "$FETCH_TWEAKS" 'cp "$tweak.plist" "$STAGE/TweakInject/$nam
 assert_text_contains "$FETCH_TWEAKS" 'plutil -lint "$STAGE/TweakInject/$name.plist"' "fetch_payloads.sh lints staged TweakInject plists"
 assert_text_contains "$FETCH_TWEAKS" 'otool -D "$STAGE/TweakInject/$name.dylib"' "fetch_payloads.sh checks install_name on staged TweakInject dylibs"
 assert_text_contains "$FETCH_TWEAKS" 'grep -qx "/var/jb/usr/lib/TweakInject/$name.dylib"' "fetch_payloads.sh requires /var/jb/usr/lib/TweakInject install_name"
+assert_text_contains "$FETCH_TWEAKS" 'grep -qx "@rpath/$name.dylib"' "fetch_payloads.sh requires @rpath install_name in roothide mode"
 assert_file_contains "$FETCH" '$OUT/tweaks/TweakInject/l8rebootui.dylib' "fetch_payloads.sh summary lists l8rebootui.dylib"
 
 printf '\n%s\n' "== device/sshrd_provision.sh (TWEAK_SET / l8rebootui) =="
 PROV_TWEAK_SET=$(extract_section "$PROVISION" 'TWEAK_SET="' '# Split one table entry')
-assert_text_contains "$PROV_TWEAK_SET" "payload/tweaks/TweakInject/l8rebootui.dylib:/mnt2/jb/usr/lib/TweakInject/l8rebootui.dylib:0755:-" "TWEAK_SET includes l8rebootui.dylib with mode 0755"
-assert_text_contains "$PROV_TWEAK_SET" "payload/tweaks/TweakInject/l8rebootui.plist:/mnt2/jb/usr/lib/TweakInject/l8rebootui.plist:0644:-" "TWEAK_SET includes l8rebootui.plist with mode 0644"
+assert_text_contains "$PROV_TWEAK_SET" "payload/tweaks/TweakInject/l8rebootui.dylib:/mnt2/jb/usr/lib/TweakInject/l8rebootui.dylib:0755:-" "rootless TWEAK_SET includes l8rebootui.dylib with mode 0755"
+assert_text_contains "$PROV_TWEAK_SET" "payload/tweaks/TweakInject/l8rebootui.plist:/mnt2/jb/usr/lib/TweakInject/l8rebootui.plist:0644:-" "rootless TWEAK_SET includes l8rebootui.plist with mode 0644"
+assert_text_contains "$PROV_TWEAK_SET" '$PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.dylib:$JBROOT/usr/lib/TweakInject/l8rebootui.dylib:0755:-' "roothide TWEAK_SET includes l8rebootui.dylib with mode 0755"
+assert_text_contains "$PROV_TWEAK_SET" '$PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.plist:$JBROOT/usr/lib/TweakInject/l8rebootui.plist:0644:-' "roothide TWEAK_SET includes l8rebootui.plist with mode 0644"
 PROV_TWEAKS=$(extract_section "$PROVISION" "# ------------------------------------------------------------------ tweaks" "# ------------------------------------------------------------------- cache")
-assert_text_contains "$PROV_TWEAKS" "payload/tweaks/TweakInject/l8rebootui.dylib" "tweaks preflight verifies l8rebootui.dylib signature/slices"
-assert_text_contains "$PROV_TWEAKS" 'for entry in $TWEAK_SET; do' "tweaks install iterates TWEAK_SET"
+assert_text_contains "$PROV_TWEAKS" 'for entry in $TWEAK_SET; do' "tweaks preflight and install iterate TWEAK_SET"
+assert_text_contains "$PROV_TWEAKS" '*.dylib|*/l8sepbag' "tweaks preflight verifies every TWEAK_SET dylib signature/slices"
 assert_text_contains "$PROV_TWEAKS" 'shasum -a 256 payload/.work/tweak.readback' "tweaks install verifies readback hash"
 
 printf '\n%s\n' "== device/sshrd_provision.sh (jbtools install + pin) =="
