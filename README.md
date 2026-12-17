@@ -175,6 +175,17 @@ The second `--check` is just so you can see it went through.
 
 **`--tfp0`** on `fw get-boot` adds the tfp0 kernel patches used by `libkrw0-tfp0`. iPhone 11 only, on every build in the table except 27.0 beta 4. Off by default. The slide is handed out only when the kernel task is the one being asked about, so every other process keeps its real `TASK_DYLD_INFO` and lldb still sees a module list.
 
+**`--with-sep`** (opt-in, off by default; cannot be combined with `--tfp0`) keeps hardware SEPOS live on normal boot and wires up stock `ctkd`, a persistent SEPOS keybag (`/private/var/jb/etc/l8sepbag.kb`), real `albert.apple.com` activation (`IC-Info.sisv` + APNs), and iCloud/Octagon/Keychain shims across provisioning, first-boot finalization, and repeat boots:
+
+```sh
+.build/release/liter8 fw provision --with-sep
+.build/release/liter8 fw get-boot --with-sep --fresh-ticket
+.build/release/liter8 fw boot --fresh-ticket
+.build/release/liter8 fw finalize --with-sep
+```
+
+Hardware-validated on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`); other boards and builds remain unverified, and setting a hardware device passcode remains unsupported on unencrypted `/private/var`.
+
 **TXM**: `fw get-boot` always builds TXM with its code-signing policy flags on (any signature, unrestricted local signing, relaxed profile trust, CS enforcement disabled, unrestricted task_for_pid) plus the patches C function hooks need. CoreTrust stays enforced. The boot manifest records it as `txmPlan: boot-permissive`.
 
 </details>

@@ -61,6 +61,8 @@ usage() {
 }
 
 CHECK_ONLY=0
+WITH_SEP=0
+[ "${LITER8_WITH_SEP:-0}" = 1 ] && WITH_SEP=1
 case "${1:-}" in
     --list|-h|--help) usage ;;
     --check) CHECK_ONLY=1; WANT="mounts verify" ;;
@@ -681,12 +683,64 @@ deploy_userland_daemon() {
     deploy_userland_patch "$U_NAME" "$U_DEVICE"
 }
 
+restore_stock_ctkd() {
+    C_DEVICE=/mnt1/System/Library/Frameworks/CryptoTokenKit.framework/ctkd
+    C_WORK=payload/.work/userland-ctkd
+    C_REF="${IPSW_ROOT:-}/System/Library/Frameworks/CryptoTokenKit.framework/ctkd"
+    mkdir -p "$C_WORK"
+    sh_dev "[ -f '$C_DEVICE' ]" || die "ctkd is absent at $C_DEVICE"
+    sh_dev "/bin/cat '$C_DEVICE'" > "$C_WORK/ctkd.active" \
+        || die "could not read on-device ctkd"
+    [ -s "$C_WORK/ctkd.active" ] || die "on-device ctkd is empty"
+
+    if sh_dev "[ -f '$C_DEVICE.orig' ]"; then
+        sh_dev "/bin/cat '$C_DEVICE.orig'" > "$C_WORK/ctkd.orig" \
+            || die "could not read on-device ctkd.orig"
+        [ -s "$C_WORK/ctkd.orig" ] || die "on-device ctkd.orig is empty"
+        if [ -n "${IPSW_ROOT:-}" ] && [ -f "$C_REF" ]; then
+            cmp -s "$C_WORK/ctkd.orig" "$C_REF" \
+                || die "on-device ctkd.orig does not match mounted rootfs under --with-sep"
+        fi
+        if cmp -s "$C_WORK/ctkd.orig" "$C_WORK/ctkd.active"; then
+            ok "ctkd is already stock (--with-sep)"
+            return
+        fi
+        must_dev "
+cp '$C_DEVICE.orig' '$C_DEVICE.usbl8r-new'
+chmod 0755 '$C_DEVICE.usbl8r-new'
+mv -f '$C_DEVICE.usbl8r-new' '$C_DEVICE'
+echo DONE_OK
+" "could not restore stock ctkd from ctkd.orig"
+        sh_dev "/bin/cat '$C_DEVICE'" > "$C_WORK/ctkd.readback" \
+            || die "could not read back restored stock ctkd"
+        cmp -s "$C_WORK/ctkd.orig" "$C_WORK/ctkd.readback" \
+            || die "restored stock ctkd readback mismatch"
+        ok "ctkd restored to stock from ctkd.orig (--with-sep)"
+        return
+    fi
+
+    if [ -n "${IPSW_ROOT:-}" ] && [ -f "$C_REF" ]; then
+        cmp -s "$C_WORK/ctkd.active" "$C_REF" \
+            || die "on-device ctkd does not match pristine rootfs under --with-sep"
+    elif codesign -dv "$C_WORK/ctkd.active" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
+        die "on-device ctkd is ad-hoc patched with no ctkd.orig backup under --with-sep"
+    fi
+    ok "ctkd kept stock (--with-sep)"
+}
+
 if wants userland && [ "$CHECK_ONLY" = 0 ]; then
     say "post-restore userland crash fixes"
     deploy_coreauth_library
-    for U_NAME in coreauthd mobileactivationd ctkd; do
-        deploy_userland_daemon "$U_NAME"
-    done
+    if [ "$WITH_SEP" = 1 ]; then
+        for U_NAME in coreauthd mobileactivationd; do
+            deploy_userland_daemon "$U_NAME"
+        done
+        restore_stock_ctkd
+    else
+        for U_NAME in coreauthd mobileactivationd ctkd; do
+            deploy_userland_daemon "$U_NAME"
+        done
+    fi
 fi
 
 if wants pairing && [ "$CHECK_ONLY" = 0 ]; then
@@ -2182,11 +2236,58 @@ verify_userland_patch() {
     fi
 }
 
+verify_stock_ctkd() {
+    V_DEVICE=/mnt1/System/Library/Frameworks/CryptoTokenKit.framework/ctkd
+    V_DIR=payload/.work/userland-verify
+    V_ACTIVE=$V_DIR/ctkd.active
+    V_ORIG=$V_DIR/ctkd.orig
+    V_REF="${IPSW_ROOT:-}/System/Library/Frameworks/CryptoTokenKit.framework/ctkd"
+    mkdir -p "$V_DIR"
+
+    sh_dev "/bin/cat '$V_DEVICE'" > "$V_ACTIVE" 2>/dev/null || true
+    if [ ! -s "$V_ACTIVE" ]; then
+        note "ctkd (--with-sep stock)" "UNREADABLE"
+        return
+    fi
+
+    if sh_dev "[ -f '$V_DEVICE.orig' ]"; then
+        sh_dev "/bin/cat '$V_DEVICE.orig'" > "$V_ORIG" 2>/dev/null || true
+        if [ ! -s "$V_ORIG" ]; then
+            note "ctkd (--with-sep stock)" "UNREADABLE"
+            return
+        fi
+        if ! cmp -s "$V_ORIG" "$V_ACTIVE"; then
+            note "ctkd (--with-sep stock)" "MISMATCH (patched; re-run fw provision --with-sep)"
+            return
+        fi
+        if [ -n "${IPSW_ROOT:-}" ] && [ -f "$V_REF" ] && ! cmp -s "$V_REF" "$V_ACTIVE"; then
+            note "ctkd (--with-sep stock)" "MISMATCH (differs from rootfs)"
+            return
+        fi
+        note "ctkd (--with-sep stock)" "OK"
+    elif [ -n "${IPSW_ROOT:-}" ] && [ -f "$V_REF" ]; then
+        if cmp -s "$V_REF" "$V_ACTIVE"; then
+            note "ctkd (--with-sep stock)" "OK"
+        else
+            note "ctkd (--with-sep stock)" "MISMATCH (differs from rootfs)"
+        fi
+    elif codesign -v "$V_ACTIVE" >/dev/null 2>&1 &&
+         ! codesign -dv "$V_ACTIVE" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
+        note "ctkd (--with-sep stock)" "OK"
+    else
+        note "ctkd (--with-sep stock)" "MISMATCH (ad-hoc patched)"
+    fi
+}
+
 verify_userland_patch coreauthd \
     /mnt1/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd
 verify_userland_patch mobileactivationd /mnt1/usr/libexec/mobileactivationd
-verify_userland_patch ctkd \
-    /mnt1/System/Library/Frameworks/CryptoTokenKit.framework/ctkd
+if [ "$WITH_SEP" = 1 ]; then
+    verify_stock_ctkd
+else
+    verify_userland_patch ctkd \
+        /mnt1/System/Library/Frameworks/CryptoTokenKit.framework/ctkd
+fi
 verify_userland_patch lockdownd /mnt1/usr/libexec/lockdownd
 verify_userland_patch remotepairingdeviced /mnt1/usr/libexec/remotepairingdeviced
 # The keychain path retires the l8wifi fallback (the wifi step handles this);
@@ -2657,6 +2758,12 @@ if [ "$FAIL" != 0 ]; then
 fi
 
 say "done, safe to reboot"
-echo "    next: pwn DFU, then  ./get_boot.py && ./boot.py"
-echo "    first normal boot:  liter8 fw finalize --check"
-echo "                        liter8 fw finalize"
+if [ "$WITH_SEP" = 1 ]; then
+    echo "    next: pwn DFU, then  liter8 fw get-boot --with-sep && liter8 fw boot"
+    echo "    first normal boot:  liter8 fw finalize --with-sep --check"
+    echo "                        liter8 fw finalize --with-sep"
+else
+    echo "    next: pwn DFU, then  ./get_boot.py && ./boot.py"
+    echo "    first normal boot:  liter8 fw finalize --check"
+    echo "                        liter8 fw finalize"
+fi

@@ -586,6 +586,15 @@ struct Firmware: ParsableCommand {
         )
         var rootfs: String?
 
+        @Flag(
+            name: .customLong("with-sep"),
+            help: """
+            Keep/restore stock ctkd so live hardware SEPOS and l8ctkd can serve \
+            native SEP keys and SIK attestation on --with-sep boots. Off by default.
+            """
+        )
+        var withSEP = false
+
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
@@ -594,7 +603,9 @@ struct Firmware: ParsableCommand {
             var environment = check.environment
             if let rootfs { environment["IPSW_ROOT"] = rootfs }
             try runPreparedFirmwareAction(
-                "provision", common: common, prepared: prepared, environment: environment
+                "provision", common: common, prepared: prepared,
+                withSEP: withSEP,
+                environment: environment
             )
         }
     }
@@ -603,13 +614,26 @@ struct Firmware: ParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Finish the bootstrap after the first normal boot."
         )
+
+        @Flag(
+            name: .customLong("with-sep"),
+            help: """
+            Verify live hardware SEPOS via l8sepbag, create/verify the persistent \
+            SEPOS keybag, arm the live-SEP/activation/iCloud tweak markers, and \
+            restart target daemons under lhook. Off by default.
+            """
+        )
+        var withSEP = false
+
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "finalize", common: common, prepared: prepared, environment: check.environment
+                "finalize", common: common, prepared: prepared,
+                withSEP: withSEP,
+                environment: check.environment
             )
         }
     }

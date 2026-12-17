@@ -22,10 +22,16 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
         d.mkdir(parents=True)
     usr_bin, usr_sbin = str(jb / "usr/bin"), str(jb / "usr/sbin")
     marker, flag = jb / ".lhook_autoenable", jb / ".lhook_enabled"
+    sep_ctkd_marker = jb / ".liter8-sep-ctkd"
+    real_act_marker = jb / ".liter8-real-activate"
+    icloud_marker = jb / ".liter8-icloud"
     binary = work / "l8boot"
     defines = {
         "L8BOOT_TMP": str(tmp), "L8BOOT_USR_BIN": usr_bin, "L8BOOT_USR_SBIN": usr_sbin,
         "L8BOOT_AUTO_MARKER": str(marker), "LHOOK_ENABLE_PATH": str(flag),
+        "L8BOOT_SEP_CTKD_MARKER": str(sep_ctkd_marker),
+        "L8BOOT_REAL_ACT_MARKER": str(real_act_marker),
+        "L8BOOT_ICLOUD_MARKER": str(icloud_marker),
         # pid 1 has been up far longer than the settle time, and must never be
         # killed, so the restart is compiled out here.
         "L8BOOT_SB_NAME": "launchd",
@@ -81,7 +87,33 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
     marker.chmod(0o644)
     out = run("auto").stdout
     assert "injection enabled for this boot" in out, out
+    assert "would restart" not in out, f"unexpected daemon restart with no opt-in markers: {out}"
     assert len(flag.read_bytes()) == 36 and flag.stat().st_mode & 0o777 == 0o644
     assert "already enabled" in run("auto").stdout, "second run must not republish"
+
+    # Opt-in SEP/iCloud daemon restarts: reject world-writable and symlink markers,
+    # restart only the exact daemons whose trusted markers are armed.
+    flag.unlink()
+    sep_ctkd_marker.write_text("")
+    sep_ctkd_marker.chmod(0o666)
+    target_file = work / "real-marker"
+    target_file.write_text("")
+    target_file.chmod(0o644)
+    real_act_marker.symlink_to(target_file)
+    out = run("auto").stdout
+    assert "injection enabled for this boot" in out, out
+    assert "would restart" not in out, f"unsafe markers must not trigger restarts: {out}"
+
+    flag.unlink()
+    sep_ctkd_marker.chmod(0o644)
+    real_act_marker.unlink()
+    real_act_marker.write_text("")
+    real_act_marker.chmod(0o644)
+    icloud_marker.write_text("")
+    icloud_marker.chmod(0o644)
+    out = run("auto").stdout
+    for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd"):
+        assert f"would restart {daemon}" in out, f"missing {daemon} restart in: {out}"
+
     print("PASS: PATH links fresh, idempotent and replacing planted entries; "
-          "auto-enable only for a well-formed marker")
+          "auto-enable and opt-in SEP/iCloud daemon restarts require well-formed markers")

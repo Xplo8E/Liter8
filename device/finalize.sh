@@ -29,6 +29,8 @@ PW=alpine
 SSHPASS=${0:A:h}/askpass-sshpass
 CHECK_ONLY=0
 [[ "${1:-}" == "--check" ]] && CHECK_ONLY=1
+WITH_SEP=0
+[[ "${LITER8_WITH_SEP:-0}" == "1" ]] && WITH_SEP=1
 
 RPATH='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin'
 REGISTRATION_MARKER=/var/jb/.liter8-system-apps-registered
@@ -600,6 +602,119 @@ else
     fi
 fi
 
+if (( WITH_SEP )); then
+    say "live hardware SEP and iCloud shims (--with-sep)"
+    sep_payload_out=$(sh_dev "$RPATH"'
+        for p in /var/jb/usr/bin/l8sepbag \
+                 /var/jb/usr/lib/TweakInject/l8ctkd.dylib \
+                 /var/jb/usr/lib/TweakInject/l8ctkd.plist \
+                 /var/jb/usr/lib/TweakInject/l8act.dylib \
+                 /var/jb/usr/lib/TweakInject/l8act.plist \
+                 /var/jb/usr/lib/TweakInject/l8icloud.dylib \
+                 /var/jb/usr/lib/TweakInject/l8icloud.plist \
+                 /var/jb/usr/lib/TweakInject/l8cdp.dylib \
+                 /var/jb/usr/lib/TweakInject/l8cdp.plist; do
+            if [ -L "$p" ] || [ ! -f "$p" ]; then
+                echo "FAULT:$p"
+                continue
+            fi
+            if [ "$p" = /var/jb/usr/bin/l8sepbag ] && [ ! -x "$p" ]; then
+                echo "FAULT:$p(not-exec)"
+                continue
+            fi
+            set -- $(ls -ln "$p"); m=${1%[.+]}
+            case "$m" in ?????w*|????????w*) echo "FAULT:$p(writable)"; continue ;; esac
+            [ "$3" = 0 ] || echo "FAULT:$p(uid=$3)"
+        done
+        echo PAYLOAD_CHECK_OK' < /dev/null 2>/dev/null | tr -d '\r') || true
+
+    if ! print -r -- "$sep_payload_out" | grep -qx 'PAYLOAD_CHECK_OK'; then
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: could not verify --with-sep payloads on device"
+            FINALIZE_INCOMPLETE=1
+        else
+            die "could not verify --with-sep payloads on device"
+        fi
+    else
+        sep_payload_missing=$(print -r -- "$sep_payload_out" | sed -n 's/^FAULT://p' | tr '\n' ' ')
+        if [[ -n "${sep_payload_missing// /}" ]]; then
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: missing or unsafe --with-sep payloads: ${sep_payload_missing}"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "missing or unsafe --with-sep payloads (${sep_payload_missing}); re-run fw provision --with-sep"
+            fi
+        else
+            ok "all --with-sep TweakInject shims and l8sepbag are present and root-owned"
+        fi
+    fi
+
+    SEP_BAG=/private/var/jb/etc/l8sepbag.kb
+    sep_bag_state=$(sh_dev "$RPATH"'
+        p=/private/var/jb/etc/l8sepbag.kb
+        if [ -L "$p" ]; then echo BAD
+        elif [ ! -e "$p" ]; then echo ABSENT
+        elif [ ! -f "$p" ] || [ ! -s "$p" ]; then echo BAD
+        else
+            set -- $(ls -ln "$p"); m=${1%[.+]}
+            case "$m" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
+            [ "$3" = 0 ] && echo OK || echo BAD
+        fi' < /dev/null 2>/dev/null | tr -d '\r') || true
+
+    if (( CHECK_ONLY )); then
+        if [[ "$sep_bag_state" == "OK" ]]; then
+            ok "persistent SEPOS keybag present at $SEP_BAG"
+        else
+            skip "INCOMPLETE: persistent SEPOS keybag $SEP_BAG is ${sep_bag_state:-UNREADABLE}"
+            FINALIZE_INCOMPLETE=1
+        fi
+    else
+        # l8sepbag is idempotent: verifies an existing bag or creates one on live
+        # hardware SEPOS. Fail closed before arming any markers if SEPOS is not live.
+        sep_bag_out=$(sh_dev "$RPATH; mkdir -p /private/var/jb/etc && /var/jb/usr/bin/l8sepbag '$SEP_BAG'" < /dev/null 2>&1) \
+            || die "l8sepbag failed (${sep_bag_out:-no output}); confirm the device booted with 'fw get-boot --with-sep'"
+        ok "${sep_bag_out//$'\r'/}"
+    fi
+
+    for SEP_MARKER in /private/var/jb/.liter8-sep-ctkd \
+                      /private/var/jb/.liter8-real-activate \
+                      /private/var/jb/.liter8-icloud; do
+        m_state=$(sh_dev "$RPATH
+            m='$SEP_MARKER'
+            if [ -L \"\$m\" ]; then echo BAD
+            elif [ ! -e \"\$m\" ]; then echo ABSENT
+            else
+                set -- \$(ls -ln \"\$m\"); mode=\${1%[.+]}
+                case \"\$mode\" in -*) ;; *) echo BAD; exit 0 ;; esac
+                case \"\$mode\" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
+                [ \"\$3\" = 0 ] && echo OK || echo BAD
+            fi" < /dev/null 2>/dev/null | tr -d '\r') || true
+        if [[ "$m_state" == "OK" ]]; then
+            ok "$SEP_MARKER is armed"
+        elif [[ "$m_state" != "ABSENT" && "$m_state" != "BAD" ]]; then
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: could not inspect $SEP_MARKER"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "could not inspect $SEP_MARKER"
+            fi
+        elif (( CHECK_ONLY )); then
+            skip "INCOMPLETE: $SEP_MARKER is $m_state"
+            FINALIZE_INCOMPLETE=1
+        else
+            sh_dev "$RPATH; rm -f '$SEP_MARKER' && : > '$SEP_MARKER' && chmod 0644 '$SEP_MARKER'" < /dev/null \
+                || die "could not create $SEP_MARKER"
+            ok "armed $SEP_MARKER"
+        fi
+    done
+
+    if (( ! CHECK_ONLY )); then
+        sh_dev "$RPATH; /var/jb/usr/bin/lhookctl enable" < /dev/null >/dev/null 2>&1 \
+            || die "could not enable lhook for this boot; cannot activate --with-sep shims"
+        ok "injection session flag active for this boot"
+    fi
+fi
+
 say "apt bootstrap dependencies"
 # A fresh Procursus bootstrap leaves `essential` waiting for a dpkg-registered
 # package manager (Sileo.app is initially staged outside dpkg) and `libkrw0`
@@ -711,5 +826,11 @@ say "SpringBoard restart"
 sh_dev "$RPATH; /var/jb/usr/bin/killall -9 SpringBoard" \
     || die "could not restart SpringBoard"
 ok "SpringBoard restart requested"
+
+if (( WITH_SEP )); then
+    say "SEP and iCloud daemon restart (--with-sep)"
+    sh_dev "$RPATH; /var/jb/usr/bin/killall -9 ctkd mobileactivationd akd accountsd Preferences 2>/dev/null || true" < /dev/null
+    ok "restarted ctkd, mobileactivationd, akd, accountsd, and Preferences under lhook"
+fi
 
 printf '\n[+] Liter8 post-boot finalization complete\n'

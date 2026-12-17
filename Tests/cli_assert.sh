@@ -96,6 +96,8 @@ expect_help "fw get-rd --help names boot-rd"         "boot-rd" fw get-rd --help
 expect_help "fw boot-rd --help names TSS"            "TSS" fw boot-rd --help
 expect_help "fw boot-rd --help names --serial"       "--serial" fw boot-rd --help
 expect_help "fw provision --help names --rootfs"     "--rootfs" fw provision --help
+expect_help "fw provision --help names --with-sep"   "--with-sep" fw provision --help
+expect_help "fw finalize --help names --with-sep"    "--with-sep" fw finalize --help
 expect_help "fw prepare --help names --file"         "--file" fw prepare --help
 expect_help "fw setup-debugger --help names --check" "--check" fw setup-debugger --help
 expect_help "resolve --help names <component>"       "component" resolve --help
@@ -156,9 +158,12 @@ expect_contains "fw boot --serial without --fresh-ticket explains why" "only val
 expect_fail "fw get-boot rejects --with-sep with --tfp0" fw get-boot --with-sep --tfp0
 expect_contains "fw get-boot --with-sep --tfp0 explains why" "cannot be combined with --tfp0" fw get-boot --with-sep --tfp0
 expect_fail "fw boot rejects --with-sep"           fw boot --with-sep
+expect_fail "fw prepare rejects --with-sep"        fw prepare --with-sep
 expect_fail "fw make-cfw rejects --with-sep"       fw make-cfw --with-sep
 expect_fail "fw get-rd rejects --with-sep"         fw get-rd --with-sep
 expect_ok "fw get-boot accepts --with-sep"         fw get-boot --with-sep --help
+expect_ok "fw provision accepts --with-sep"        fw provision --with-sep --help
+expect_ok "fw finalize accepts --with-sep"         fw finalize --with-sep --help
 expect_ok "fw boot accepts --fresh-ticket --serial" fw boot --fresh-ticket --serial --help
 expect_ok "fw get-boot accepts --fresh-ticket"      fw get-boot --fresh-ticket --help
 

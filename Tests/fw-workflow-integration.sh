@@ -153,6 +153,7 @@ handoff = {
 '''
 (work.parent / "resources" / "scripts" / "get_boot.py").write_text(boot_stub)
 (work.parent / "resources" / "scripts" / "device_boot.py").write_text(boot_stub)
+(work.parent / "resources" / "scripts" / "device_provision.py").write_text(boot_stub)
 PY
 
 # Resource discovery and firmware outputs must not depend on the directory from
@@ -250,6 +251,11 @@ elif mode == "get-boot-with-sep":
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
+elif mode in ("provision-default", "provision-with-sep", "finalize-default", "finalize-with-sep"):
+    want_action = "provision" if mode.startswith("provision-") else "finalize"
+    want_sep = "1" if mode.endswith("-with-sep") else "0"
+    assert handoff["action"] == want_action
+    assert handoff["with_sep"] == want_sep
 elif mode == "get-boot-fresh":
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "1"
@@ -363,6 +369,28 @@ rm -f "$WORK_DIR/stub-handoff.json"
 "$PATCHER" fw get-boot --with-sep --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff get-boot-with-sep "$REAL_TICKET"
+
+# 9b. fw provision and fw finalize propagate --with-sep explicitly and scrub
+#     any inherited LITER8_WITH_SEP=1 when the flag is omitted.
+rm -f "$WORK_DIR/stub-handoff.json"
+LITER8_WITH_SEP=1 "$PATCHER" fw provision --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff provision-default
+
+rm -f "$WORK_DIR/stub-handoff.json"
+"$PATCHER" fw provision --with-sep --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff provision-with-sep
+
+rm -f "$WORK_DIR/stub-handoff.json"
+LITER8_WITH_SEP=1 "$PATCHER" fw finalize --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff finalize-default
+
+rm -f "$WORK_DIR/stub-handoff.json"
+"$PATCHER" fw finalize --with-sep --work-dir "$WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff finalize-with-sep
 
 # 10. fw get-boot --with-sep --tfp0 fails closed before launching Python.
 rm -f "$WORK_DIR/stub-handoff.json"

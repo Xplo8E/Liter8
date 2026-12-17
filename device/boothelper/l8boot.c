@@ -51,6 +51,15 @@
 #ifndef L8BOOT_AUTO_MARKER
 #define L8BOOT_AUTO_MARKER "/var/jb/.lhook_autoenable"
 #endif
+#ifndef L8BOOT_SEP_CTKD_MARKER
+#define L8BOOT_SEP_CTKD_MARKER "/var/jb/.liter8-sep-ctkd"
+#endif
+#ifndef L8BOOT_REAL_ACT_MARKER
+#define L8BOOT_REAL_ACT_MARKER "/var/jb/.liter8-real-activate"
+#endif
+#ifndef L8BOOT_ICLOUD_MARKER
+#define L8BOOT_ICLOUD_MARKER "/var/jb/.liter8-icloud"
+#endif
 #ifndef L8BOOT_SB_NAME
 #define L8BOOT_SB_NAME "SpringBoard"
 #endif
@@ -141,10 +150,82 @@ static int ensure_path_links(void) {
 
 /* Same predicate every liter8 marker uses: a regular file, owned by the
  * expected uid, not writable by group or other. */
-static int auto_enable_requested(void) {
+static int trusted_marker(const char *path) {
     struct stat st;
-    return lstat(L8BOOT_AUTO_MARKER, &st) == 0 && S_ISREG(st.st_mode) &&
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
            st.st_uid == L8BOOT_OWNER_UID && !(st.st_mode & (S_IWGRP | S_IWOTH));
+}
+
+static int auto_enable_requested(void) {
+    return trusted_marker(L8BOOT_AUTO_MARKER);
+}
+
+#if L8BOOT_RESPRING
+/* Match a process by exact executable basename, handling names longer than
+ * Darwin's 16-char MAXCOMLEN (such as mobileactivationd = 17 chars) via
+ * KERN_PROCARGS2. Never matches pid <= 1 or self. */
+static int proc_matches_name(const struct kinfo_proc *proc, const char *name) {
+    pid_t pid = proc->kp_proc.p_pid;
+    if (pid <= 1 || pid == getpid()) return 0;
+    size_t name_len = strlen(name);
+    if (name_len < MAXCOMLEN) {
+        return strcmp(proc->kp_proc.p_comm, name) == 0;
+    }
+    if (strncmp(proc->kp_proc.p_comm, name, MAXCOMLEN) != 0) return 0;
+
+    int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+    char buf[4096];
+    size_t size = sizeof buf;
+    if (sysctl(mib, 3, buf, &size, NULL, 0) != 0 || size <= sizeof(int)) return 0;
+    size_t max_path = size - sizeof(int);
+    const char *exec_path = buf + sizeof(int);
+    const char *nul = memchr(exec_path, '\0', max_path);
+    if (!nul) return 0;
+    const char *slash = strrchr(exec_path, '/');
+    const char *base = slash ? slash + 1 : exec_path;
+    return strcmp(base, name) == 0;
+}
+
+static void restart_daemon_by_name(const char *name) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size == 0) return;
+    size += size / 4;
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs) return;
+    if (sysctl(mib, 3, procs, &size, NULL, 0) == 0) {
+        for (size_t i = 0; i < size / sizeof *procs; i++) {
+            if (!proc_matches_name(&procs[i], name)) continue;
+            pid_t pid = procs[i].kp_proc.p_pid;
+            if (kill(pid, SIGKILL) == 0) {
+                printf("l8boot: restarted %s (pid %d) so its tweaks load\n", name, (int)pid);
+            } else {
+                printf("l8boot: could not restart %s (pid %d): %s\n", name, (int)pid, strerror(errno));
+            }
+        }
+    }
+    free(procs);
+}
+#endif
+
+static void restart_opted_in_daemons(void) {
+    static const struct {
+        const char *marker;
+        const char *daemon;
+    } targets[] = {
+        { L8BOOT_SEP_CTKD_MARKER, "ctkd" },
+        { L8BOOT_REAL_ACT_MARKER, "mobileactivationd" },
+        { L8BOOT_ICLOUD_MARKER,   "akd" },
+        { L8BOOT_ICLOUD_MARKER,   "accountsd" },
+    };
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        if (!trusted_marker(targets[i].marker)) continue;
+#if L8BOOT_RESPRING
+        restart_daemon_by_name(targets[i].daemon);
+#else
+        printf("l8boot: marker armed, would restart %s\n", targets[i].daemon);
+#endif
+    }
 }
 
 /* The SpringBoard pid and how long it has been running, or 0 when absent. */
@@ -214,6 +295,7 @@ static void auto_enable(void) {
         return;
     }
     printf("l8boot: injection enabled for this boot\n");
+    restart_opted_in_daemons();
     if (!L8BOOT_RESPRING) return;
     // SpringBoard started before injection was on, so its tweaks need a fresh
     // process; launchd starts it again.

@@ -1363,6 +1363,45 @@ class Finding4LaunchdCacheGuardTests(unittest.TestCase):
         self.assertNotEqual(bad_res.returncode, 0)
         self.assertIn("MISMATCH com.jbboot", bad_res.stdout)
 
+    def test_sshrd_provision_with_sep_verifies_and_restores_stock_ctkd(self):
+        self.h.populate_valid_device_for_provision(launchd_cache_bytes=self.h.patched_cache)
+        self.h.set_mounts({})
+        sysvol = self.h.vol("disk1s1")
+        ctkd = sysvol / "System/Library/Frameworks/CryptoTokenKit.framework/ctkd"
+        ctkd_orig = ctkd.with_name("ctkd.orig")
+        self.assertEqual(ctkd.read_bytes(), ctkd_orig.read_bytes())
+
+        # 1. --check under LITER8_WITH_SEP=1 passes when ctkd matches stock ctkd.orig.
+        ok_res = self.h.run_script("sshrd_provision.sh", ["--check"], extra_env={"LITER8_WITH_SEP": "1"})
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+        self.assertIn("ctkd (--with-sep stock)", ok_res.stdout)
+        self.assertIn("OK", ok_res.stdout)
+
+        # 2. If ctkd was patched (differs from ctkd.orig), --check under LITER8_WITH_SEP=1 fails closed.
+        ctkd.write_bytes(b"patched-ctkd")
+        bad_res = self.h.run_script("sshrd_provision.sh", ["--check"], extra_env={"LITER8_WITH_SEP": "1"})
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("ctkd (--with-sep stock)", bad_res.stdout)
+        self.assertIn("MISMATCH", bad_res.stdout)
+
+        # 3. Running the userland step with LITER8_WITH_SEP=1 restores stock ctkd from ctkd.orig.
+        restore_res = self.h.run_script("sshrd_provision.sh", ["userland"], extra_env={"LITER8_WITH_SEP": "1"})
+        self.assertEqual(restore_res.returncode, 0, restore_res.stdout + restore_res.stderr)
+        self.assertEqual(ctkd.read_bytes(), ctkd_orig.read_bytes())
+        self.assertIn("ctkd restored to stock from ctkd.orig (--with-sep)", restore_res.stdout)
+
+        # 4. Armed SEP/iCloud tweak marker fails --check on provision (first boot must stay inert).
+        datavol = self.h.vol("disk1s2")
+        marker = datavol / "jb/.liter8-icloud"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b"")
+        marker.chmod(0o644)
+        armed_res = self.h.run_script("sshrd_provision.sh", ["--check"], extra_env={"LITER8_WITH_SEP": "1"})
+        self.assertNotEqual(armed_res.returncode, 0)
+        self.assertIn("l8icloud/l8cdp first boot", armed_res.stdout)
+        self.assertIn("ENABLED", armed_res.stdout)
+        marker.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()
