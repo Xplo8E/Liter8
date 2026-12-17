@@ -14,15 +14,17 @@ RC_IPSW_FILE="$TEST_ROOT/release-candidate.ipsw"
 RC_WORK_DIR="$TEST_ROOT/rc-work"
 D431_IPSW_FILE="$TEST_ROOT/d431.ipsw"
 D431_WORK_DIR="$TEST_ROOT/d431-work"
+D331_DUAL_IPSW_FILE="$TEST_ROOT/d331-22H390.ipsw"
+D331_DUAL_WORK_DIR="$TEST_ROOT/d331-22H390-work"
 DUAL_IPSW_FILE="$TEST_ROOT/dual-board.ipsw"
 DUAL_WORK_DIR="$TEST_ROOT/dual-board-work"
 BAD_WORK_DIR="$TEST_ROOT/bad-work"
 BAD_IPSW_FILE="$TEST_ROOT/traversal.ipsw"
 RESOURCE_DIR="$TEST_ROOT/resources"
 RUN_DIR="$TEST_ROOT/unrelated-current-directory"
-mkdir -p "$WORK_DIR" "$RC_WORK_DIR" "$D431_WORK_DIR" "$DUAL_WORK_DIR" "$BAD_WORK_DIR" "$RESOURCE_DIR/scripts" "$RUN_DIR"
+mkdir -p "$WORK_DIR" "$RC_WORK_DIR" "$D431_WORK_DIR" "$D331_DUAL_WORK_DIR" "$DUAL_WORK_DIR" "$BAD_WORK_DIR" "$RESOURCE_DIR/scripts" "$RUN_DIR"
 
-/usr/bin/python3 - "$IPSW_FILE" "$RC_IPSW_FILE" "$D431_IPSW_FILE" "$DUAL_IPSW_FILE" "$BAD_IPSW_FILE" "$WORK_DIR" <<'PY'
+/usr/bin/python3 - "$IPSW_FILE" "$RC_IPSW_FILE" "$D431_IPSW_FILE" "$D331_DUAL_IPSW_FILE" "$DUAL_IPSW_FILE" "$BAD_IPSW_FILE" "$WORK_DIR" <<'PY'
 import copy
 import plistlib
 import sys
@@ -32,9 +34,10 @@ from pathlib import Path
 ipsw = Path(sys.argv[1])
 rc_ipsw = Path(sys.argv[2])
 d431_ipsw = Path(sys.argv[3])
-dual_ipsw = Path(sys.argv[4])
-bad_ipsw = Path(sys.argv[5])
-work = Path(sys.argv[6])
+d331_dual_ipsw = Path(sys.argv[4])
+dual_ipsw = Path(sys.argv[5])
+bad_ipsw = Path(sys.argv[6])
+work = Path(sys.argv[7])
 manifest = {
     "ProductVersion": "27.0",
     "ProductBuildVersion": "24A5390f",
@@ -90,6 +93,31 @@ d431_identity["Info"]["DeviceClass"] = "d431ap"
 dual_manifest["BuildIdentities"] = [d421_identity, d431_identity]
 with zipfile.ZipFile(dual_ipsw, "w") as archive:
     archive.writestr("BuildManifest.plist", plistlib.dumps(dual_manifest))
+
+# 22H390 ships one IPSW for both d331 boards (d331ap and d331pap), both
+# profiled as .experimental, so a prepared tree matches two profiles until
+# --board selects one and --experimental opts in.
+d331_dual_manifest = copy.deepcopy(manifest)
+d331_dual_manifest["ProductVersion"] = "18.7.12"
+d331_dual_manifest["ProductBuildVersion"] = "22H390"
+d331_dual_manifest["SupportedProductTypes"] = ["iPhone11,2", "iPhone11,4", "iPhone11,6"]
+d331ap_identity = copy.deepcopy(d331_dual_manifest["BuildIdentities"][0])
+d331ap_identity["ApChipID"] = "0x8020"
+d331ap_identity["ApBoardID"] = "0x0A"
+d331ap_identity["Info"]["DeviceClass"] = "d331ap"
+d331ap_identity["Manifest"]["iBSS"]["Info"]["Path"] = "Firmware/dfu/iBSS.d331.RELEASE.im4p"
+d331ap_identity["Manifest"]["iBEC"]["Info"]["Path"] = "Firmware/dfu/iBEC.d331.RELEASE.im4p"
+d331ap_identity["Manifest"]["RestoreDeviceTree"]["Info"]["Path"] = "Firmware/all_flash/DeviceTree.d331ap.im4p"
+d331pap_identity = copy.deepcopy(d331_dual_manifest["BuildIdentities"][0])
+d331pap_identity["ApChipID"] = "0x8020"
+d331pap_identity["ApBoardID"] = "0x1A"
+d331pap_identity["Info"]["DeviceClass"] = "d331pap"
+d331pap_identity["Manifest"]["iBSS"]["Info"]["Path"] = "Firmware/dfu/iBSS.d331p.RELEASE.im4p"
+d331pap_identity["Manifest"]["iBEC"]["Info"]["Path"] = "Firmware/dfu/iBEC.d331p.RELEASE.im4p"
+d331pap_identity["Manifest"]["RestoreDeviceTree"]["Info"]["Path"] = "Firmware/all_flash/DeviceTree.d331pap.im4p"
+d331_dual_manifest["BuildIdentities"] = [d331ap_identity, d331pap_identity]
+with zipfile.ZipFile(d331_dual_ipsw, "w") as archive:
+    archive.writestr("BuildManifest.plist", plistlib.dumps(d331_dual_manifest))
 
 # The manifest is valid, but extraction must reject the parent traversal before
 # it can write outside Liter8's staging directory.
@@ -160,14 +188,18 @@ import json
 import os
 from pathlib import Path
 
-expected = Path.cwd() / "iPhone12,1_27.0_24A5390f_Restore"
-assert Path(os.environ["IPSW_SRC"]).resolve() == expected.resolve()
 assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resolve().parent.parent
 context = Path(os.environ["LITER8_CONTEXT"])
 assert context.resolve() == (Path.cwd() / "context.json").resolve()
+document = json.loads(context.read_text())
+assert document["schema"] == 3
+assert Path(os.environ["IPSW_SRC"]).resolve() == Path(document["sourceRoot"]).resolve()
+assert Path(os.environ["IPSW_SRC"]).resolve().parent == Path.cwd().resolve()
 handoff = {
     "action": os.environ.get("LITER8_FW_ACTION"),
     "check_only": os.environ.get("LITER8_CHECK_ONLY"),
+    "experimental_workflow": os.environ.get("LITER8_EXPERIMENTAL_WORKFLOW"),
+    "ipsw_src": os.environ.get("IPSW_SRC"),
     "has_ap_ticket": "LITER8_AP_TICKET" in os.environ,
     "fresh_ticket": os.environ.get("LITER8_FRESH_TICKET"),
     "has_launchd_sha": "LITER8_LAUNCHD_SHA" in os.environ,
@@ -263,10 +295,10 @@ context = json.loads(Path(sys.argv[3]).read_text())
 mode = sys.argv[4]
 
 if mode == "get-boot-default":
-    assert handoff["with_sep"] == "0"
     expected_ticket = Path(sys.argv[5]).resolve()
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "0"
+    assert handoff["with_sep"] == "0"
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
@@ -278,41 +310,41 @@ elif mode == "get-boot-with-sep":
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
-elif mode == "get-boot-fresh":
-    assert handoff["with_sep"] == "0"
-    assert handoff["action"] == "get-boot"
-    assert handoff["fresh_ticket"] == "1"
-    assert handoff["has_ap_ticket"] is False
-    assert isinstance(context["bootArguments"]["normal"], str)
-    assert context["bootArguments"]["normal"]
-    assert "serial=3" not in context["bootArguments"]["normal"]
-elif mode == "boot-default":
-    assert handoff["with_sep"] == "0"
-    assert handoff["action"] == "boot"
-    assert handoff["fresh_ticket"] == "0"
-    assert handoff["has_ap_ticket"] is False
-    assert handoff["serial"] == "0"
-elif mode == "boot-fresh-serial":
-    assert handoff["with_sep"] == "0"
-    assert handoff["action"] == "boot"
-    assert handoff["fresh_ticket"] == "1"
-    assert handoff["serial"] == "1"
-    assert handoff["has_ap_ticket"] is False
-    assert "serial=3" in context["bootArguments"]["normal"]
-    assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
-elif mode == "boot-fresh-no-serial":
-    assert handoff["with_sep"] == "0"
-    assert handoff["action"] == "boot"
-    assert handoff["fresh_ticket"] == "1"
-    assert handoff["serial"] == "0"
-    assert handoff["has_ap_ticket"] is False
-    assert "serial=3" not in context["bootArguments"]["normal"]
-    assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
 elif mode in ("provision-default", "provision-with-sep", "finalize-default", "finalize-with-sep"):
     want_action = "provision" if mode.startswith("provision-") else "finalize"
     want_sep = "1" if mode.endswith("-with-sep") else "0"
     assert handoff["action"] == want_action
     assert handoff["with_sep"] == want_sep
+elif mode == "get-boot-fresh":
+    assert handoff["action"] == "get-boot"
+    assert handoff["fresh_ticket"] == "1"
+    assert handoff["with_sep"] == "0"
+    assert handoff["has_ap_ticket"] is False
+    assert isinstance(context["bootArguments"]["normal"], str)
+    assert context["bootArguments"]["normal"]
+    assert "serial=3" not in context["bootArguments"]["normal"]
+elif mode == "boot-default":
+    assert handoff["action"] == "boot"
+    assert handoff["fresh_ticket"] == "0"
+    assert handoff["with_sep"] == "0"
+    assert handoff["has_ap_ticket"] is False
+    assert handoff["serial"] == "0"
+elif mode == "boot-fresh-serial":
+    assert handoff["action"] == "boot"
+    assert handoff["fresh_ticket"] == "1"
+    assert handoff["with_sep"] == "0"
+    assert handoff["serial"] == "1"
+    assert handoff["has_ap_ticket"] is False
+    assert "serial=3" in context["bootArguments"]["normal"]
+    assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
+elif mode == "boot-fresh-no-serial":
+    assert handoff["action"] == "boot"
+    assert handoff["fresh_ticket"] == "1"
+    assert handoff["with_sep"] == "0"
+    assert handoff["serial"] == "0"
+    assert handoff["has_ap_ticket"] is False
+    assert "serial=3" not in context["bootArguments"]["normal"]
+    assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
 elif mode == "userspace-reboot-default":
     expected_src = (work_dir / "iPhone12,1_27.0_24A5390f_Restore").resolve()
     assert handoff["action"] == "userspace-reboot"
@@ -379,6 +411,7 @@ assert_handoff() {
     assert_handoff_in "$WORK_DIR" "$@"
 }
 
+# 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1 and passes --ticket.
 # 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1 and LITER8_WITH_SEP=1 and passes --ticket.
 rm -f "$WORK_DIR/stub-handoff.json"
 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 \
@@ -577,7 +610,11 @@ fi
 grep -q 'is experimental; rerun with --experimental' "$TEST_ROOT/userspace-reboot-experimental.log"
 test ! -e "$D431_WORK_DIR/stub-handoff.json"
 
-echo "fw workflow integration: passed"
+# Prepare a multi-board 22H390 (d331ap + d331pap) synthetic work directory.
+"$PATCHER" fw prepare --file "$D331_DUAL_IPSW_FILE" --work-dir "$D331_DUAL_WORK_DIR" \
+    --experimental --board d331pap > "$TEST_ROOT/d331-22H390-prepare.log"
+grep -q 'firmware profile: iphone11,6-d331pap-22H390' "$TEST_ROOT/d331-22H390-prepare.log"
+test -f "$D331_DUAL_WORK_DIR/iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore/.extract-complete"
 
 # 15. Multi-board 22H390 (d331ap + d331pap): fw userspace-reboot without --board
 #     fails closed before launching Python (ambiguity with --experimental;
@@ -639,4 +676,3 @@ rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
 assert_handoff_in "$D331_DUAL_WORK_DIR" userspace-reboot-d331pap-check
 
 echo "fw workflow integration: passed"
-
