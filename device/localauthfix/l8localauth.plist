@@ -3,17 +3,19 @@
 <plist version="1.0">
 <dict>
 	<!--
-	  ElleKit/Substrate filter. Foundation is in every Objective-C process,
-	  so this reaches apps and daemons alike (Settings, the marketplace's
-	  AppDistributionLaunchAngel, lockdownd). l8localauth does not link
-	  LocalAuthentication: it hooks LAContext when the host loads the
-	  framework, so processes that never use it do not pay for it.
+	  ElleKit/Substrate filter. Scoped strictly to SpringBoard, Preferences,
+	  and coreauthd so Sileo, akd, accountsd, ctkd, mobileactivationd,
+	  Setup, and third-party apps are never injected. Stays 100% dormant
+	  unless /private/var/jb/.liter8-localauth exists as a root-owned
+	  regular file not writable by group or others.
 	-->
 	<key>Filter</key>
 	<dict>
-		<key>Bundles</key>
+		<key>Executables</key>
 		<array>
-			<string>com.apple.Foundation</string>
+			<string>SpringBoard</string>
+			<string>Preferences</string>
+			<string>coreauthd</string>
 		</array>
 	</dict>
 </dict>

@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
     sep_ctkd_marker = jb / ".liter8-sep-ctkd"
     real_act_marker = jb / ".liter8-real-activate"
     icloud_marker = jb / ".liter8-icloud"
+    localauth_marker = jb / ".liter8-localauth"
     binary = work / "l8boot"
     defines = {
         "L8BOOT_TMP": str(tmp), "L8BOOT_USR_BIN": usr_bin, "L8BOOT_USR_SBIN": usr_sbin,
@@ -32,6 +33,7 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
         "L8BOOT_SEP_CTKD_MARKER": str(sep_ctkd_marker),
         "L8BOOT_REAL_ACT_MARKER": str(real_act_marker),
         "L8BOOT_ICLOUD_MARKER": str(icloud_marker),
+        "L8BOOT_LOCALAUTH_MARKER": str(localauth_marker),
         # pid 1 has been up far longer than the settle time, and must never be
         # killed, so the restart is compiled out here.
         "L8BOOT_SB_NAME": "launchd",
@@ -91,8 +93,9 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
     assert len(flag.read_bytes()) == 36 and flag.stat().st_mode & 0o777 == 0o644
     assert "already enabled" in run("auto").stdout, "second run must not republish"
 
-    # Opt-in SEP/iCloud daemon restarts: reject world-writable and symlink markers,
-    # restart only the exact daemons whose trusted markers are armed.
+    # Opt-in SEP/iCloud/localauth daemon restarts: reject group/world-writable
+    # and symlink markers, restart only the exact daemons whose trusted markers
+    # are armed.
     flag.unlink()
     sep_ctkd_marker.write_text("")
     sep_ctkd_marker.chmod(0o666)
@@ -100,11 +103,22 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
     target_file.write_text("")
     target_file.chmod(0o644)
     real_act_marker.symlink_to(target_file)
+    localauth_marker.write_text("")
+    localauth_marker.chmod(0o620)  # group-writable must be rejected
     out = run("auto").stdout
     assert "injection enabled for this boot" in out, out
     assert "would restart" not in out, f"unsafe markers must not trigger restarts: {out}"
 
     flag.unlink()
+    localauth_marker.unlink()
+    localauth_marker.symlink_to(target_file)
+    out = run("auto").stdout
+    assert "injection enabled for this boot" in out, out
+    assert "would restart" not in out, f"symlink .liter8-localauth must not restart coreauthd: {out}"
+
+    # Armed SEP/iCloud markers without .liter8-localauth must NOT restart coreauthd.
+    flag.unlink()
+    localauth_marker.unlink()
     sep_ctkd_marker.chmod(0o644)
     real_act_marker.unlink()
     real_act_marker.write_text("")
@@ -114,6 +128,25 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
     out = run("auto").stdout
     for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd"):
         assert f"would restart {daemon}" in out, f"missing {daemon} restart in: {out}"
+    assert "coreauthd" not in out, f"coreauthd must not restart without .liter8-localauth: {out}"
+
+    # Trusted .liter8-localauth restarts coreauthd alongside the existing opt-in daemons.
+    flag.unlink()
+    localauth_marker.write_text("")
+    localauth_marker.chmod(0o644)
+    out = run("auto").stdout
+    for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd", "coreauthd"):
+        assert f"would restart {daemon}" in out, f"missing {daemon} restart in: {out}"
+
+    # Trusted .liter8-localauth alone restarts only coreauthd.
+    flag.unlink()
+    sep_ctkd_marker.unlink()
+    real_act_marker.unlink()
+    icloud_marker.unlink()
+    out = run("auto").stdout
+    assert "would restart coreauthd" in out, f"missing coreauthd restart in: {out}"
+    for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd"):
+        assert daemon not in out, f"unexpected {daemon} restart in: {out}"
 
     print("PASS: PATH links fresh, idempotent and replacing planted entries; "
-          "auto-enable and opt-in SEP/iCloud daemon restarts require well-formed markers")
+          "auto-enable and opt-in SEP/iCloud/localauth daemon restarts require well-formed markers")

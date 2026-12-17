@@ -28,6 +28,7 @@ Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 - **App Store**: Apple ID sign-in and app installs
 - **Tweaks**: ElleKit injection, ObjC and C function hooks. See [using the tweak loader](docs/USING_TWEAKS.md)
 - **Keychain**: software class-key provider (`l8keychain.dylib`, including iOS 18 extended classes and RFC 3394 compact wrap)
+- **Domestic software passcode (opt-in)**: PBKDF2-HMAC-SHA256 software passcode via `l8localauth.dylib` (gated by `/private/var/jb/.liter8-localauth`, scoped to `SpringBoard`, `Preferences`, and `coreauthd`) with native Settings Turn On / Change / Turn Off, dynamic Lock Screen keypad styles, and instant SSH recovery (`rm /private/var/jb/.liter8-localauth`). Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`, `--with-sep`); iPhone 11 / iOS 27 is host-tested only
 - **tfp0**: kernel read/write for `libkrw0-tfp0`, with `fw get-boot --tfp0` (iPhone 11; mutually exclusive with `--with-sep`)
 - **Cellular**: no flags needed. SIM ready, carrier bundle matched, registered on the network
 - **Calls and SMS**: over IMS, carried by WiFi Calling, so they need WiFi connected *and* WiFi Calling on
@@ -35,7 +36,7 @@ Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 
 ### Doesn't work yet
 
-- **Device passcode**: setting a hardware passcode ("Turn Passcode On") still fails (`ACM verification failed: -3`) because `/private/var` is unencrypted without content protection, including on `--with-sep` boots
+- **Hardware SEP device passcode**: domestic software passcode works opt-in via `/private/var/jb/.liter8-localauth` (see [using the tweak loader](docs/USING_TWEAKS.md)), but hardware SEP passcode enrollment and APFS Content Protection encryption remain unsupported because `/private/var` runs unencrypted, including on `--with-sep` boots
 - **Live SEP & Apple services on A13 / iOS 27**: `--with-sep` is only hardware-validated on iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`). Default SEP-less iOS 27 boots remain without SEP, APNs push, or iCloud (the App Store is the exception, see above)
 - **Cellular data**, and VoLTE with it. The bearer comes up with a real carrier address and the modem acknowledges every instruction, but nothing ever comes back. Narrowed to inside the baseband, with everything above it ruled out: [the blocker, and what was eliminated](docs/CELLULAR_DATA_BLOCKER.md)
 - **MobileBackup2**. Both clients reach the service and negotiate, then the backup fails because the boot has no normal persona state

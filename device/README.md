@@ -106,12 +106,16 @@ The stored password is not encrypted: the file is protected only by Unix mode
 lockdownd RSA key. Removing the marker from SSHRD returns the loaded dylib to
 complete pass-through behavior.
 
-`coreauthd` also weak-loads `/usr/lib/l8coreauth.dylib`. On the SEP-less boot
-path ACM can return an empty DTO ratchet-state `NSData` without an error;
-LocalAuthenticationCore 24A446 otherwise copies 75 bytes from offset `0x100`
-and crashes at NULL + `0x120` after the user accepts the Trust dialog. The
-guard pads only short state blobs to the parser's 331-byte layout. Valid SEP
-state is passed through unchanged, and the hook is restricted to `coreauthd`.
+`coreauthd` also weak-loads `/usr/lib/l8coreauth.dylib`. On SEP-less and
+stubbed-ACM boots, ACM can return an empty DTO ratchet-state `NSData` without an
+error; `LocalAuthenticationCore` otherwise reads past the end of the buffer and
+crashes in `LACDTORatchetSEPStateParser` (on iOS 27 `24A446` in
+`ratchetStateFromState:` / `watchdogPackFromState:` at `NULL + 0x120`, and on iOS
+18 `22H390` in `gracePeriodStateFromState:` / `timerConfigurationFromState:`).
+The guard installs idempotently via `dispatch_once` with exact method arity and
+non-block object encoding checks, padding only short state blobs to the parser's
+331-byte layout. Valid SEP state is passed through unchanged, and the hook is
+restricted to `coreauthd`.
 
 `remotepairingdeviced` weak-loads `/usr/lib/l8remotepairing.dylib`. After its
 own visible Trust dialog, the 24A446 daemon skips policy 1013 only when
@@ -184,3 +188,57 @@ with `--with-sep` verified live SEPOS SIK attestation, real Apple activation
 Octagon circle join (`CliqueStatusIn = 0`), PCS (`status: on`), and iCloud Keychain
 sync. Other boards/builds remain unverified for this path, and setting a hardware
 device passcode remains unsupported on unencrypted `/private/var`.
+
+### Opt-in domestic software passcode (`l8localauth.dylib`)
+
+When a software lock-screen and Settings passcode is wanted without hardware
+SEP credential storage, `l8localauth.dylib` (`localauthfix/`) provides a
+marker-gated domestic software passcode using PPL-safe Objective-C
+`method_setImplementation` swizzles (no inline C function hooks):
+
+- **Process scoping and marker gate:** `l8localauth.plist` filters injection
+  strictly to `SpringBoard`, `Preferences`, and `coreauthd` (never global
+  `Foundation`). All hooks remain 100% dormant stock pass-through unless the
+  root-owned, non-group/other-writable marker `/private/var/jb/.liter8-localauth`
+  exists (`lstat`, `S_ISREG`, `st_uid == 0`, `!(st_mode & (S_IWGRP | S_IWOTH))`).
+  When `.liter8-localauth` is armed at boot, `l8boot` restarts `coreauthd` after
+  `lhook` enables injection so `coreauthd` reloads with `l8localauth.dylib`.
+- **PBKDF2-HMAC-SHA256 verifier store:** Passcode state is persisted at
+  `/var/mobile/Library/Preferences/com.liter8.passcode.db` using
+  PBKDF2-HMAC-SHA256 (100,000 iterations, 32-byte CSPRNG salt, constant-time
+  `timingsafe_bcmp`, escalating failed-attempt backoff, atomic `O_NOFOLLOW`
+  writes, and `memset_s` scrubbing with no plaintext passcode stored on disk).
+  Hooks drive native Settings (`Preferences`) Turn On / Change / Turn Off flows
+  on both iOS 18 (`22H390`) and iOS 27 (`LAPSPasscode*` including `LAAdapter`
+  and `CDPAdapter` isolation, `LACDTORatchetManager`, `MCProfileConnection`,
+  `DevicePINController`), native Lock Screen unlocking (`SpringBoard` CoverSheet
+  via `SBFMobileKeyBag`, `SBFMobileKeyBagState`, `SBFUserAuthenticationController`,
+  `SBFDeviceLockOutController`, `SBBacklightController`, and dynamic keypad styles
+  via `SBUIPasscodeLockViewFactory`), and `coreauthd` (`LACPasscodeHelper`,
+  `LAContext`, and an in-process `LACDTORatchetSEPStateParser` short-state guard
+  for already-booted devices).
+- **Zero-lockout emergency recovery:** Because `dropbear` is on `lhook`'s
+  compiled-in `kHardDeny` list and SSH stays accessible regardless of lock
+  state, deleting `/private/var/jb/.liter8-localauth` over SSH
+  (`rm /private/var/jb/.liter8-localauth`) immediately disables domestic locking
+  in `SpringBoard` on the next auth or lock check (even while locked) and
+  restores stock pass-through without requiring the passcode or a reboot.
+- **`--with-sep` iCloud / Keychain / Octagon isolation:** Because
+  `l8localauth.dylib` never injects into `akd`, `accountsd`, `Setup`, `ctkd`,
+  `mobileactivationd`, `cdpd`, `securityd`, `keybagd`, or `Sileo`, intercepts
+  `LAPSPasscodePersistenceCDPAdapter` locally in `Preferences`, and keeps System
+  Keybag slot `0` unloaded (`sls=3`, `noPin|beenUnlocked`), `--with-sep`
+  iCloud sign-in, Octagon/CDP, iCloud Keychain sync, `l8ctkd`, and real Apple
+  activation remain isolated and unaffected.
+- **Validation and limits:** Hardware-validated on iPhone XS Max (`iPhone11,6` /
+  `d331pap`, iOS `18.7.12` / `22H390`, `--with-sep`) across live real-framework
+  probes and interactive Settings Turn Passcode On, Lock Screen prompt,
+  wrong-PIN rejection, correct-PIN unlock, Settings Change Passcode, and Turn
+  Passcode Off with zero crashes and intact `--with-sep` daemons. iPhone 11 /
+  iOS 27 and System-volume SSHRD re-provisioning of the updated
+  `/usr/lib/l8coreauth.dylib` and `/usr/local/bin/l8boot` remain host-tested
+  only. This is a **domestic software lock** enforced by the hooked userspace
+  processes (`SpringBoard`, `Preferences`, `coreauthd`), not hardware SEP /
+  kernel Data Protection: `/private/var` stays unencrypted (no APFS Content
+  Protection or effaceable storage), and hardware SEP passcode enrollment and
+  hardware Apple Pay remain unsupported.

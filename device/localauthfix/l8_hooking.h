@@ -1,120 +1,173 @@
 /*
  * Shared plumbing for the l8localauth swizzle sections: the kill-switch
- * marker, the encoding-letter helper and the guarded swap. Kept as static
- * inline so each section file compiles its own copy and the build stays
- * flat; the helpers are a dozen lines each and unlikely to diverge.
+ * marker, process scoping, encoding-letter helper, thread-safe guarded swap,
+ * and common LACError builder. Single source of truth across all sections.
  */
 #ifndef L8_HOOKING_H
 #define L8_HOOKING_H
+
+#ifndef __STDC_WANT_LIB_EXT1__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
 
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <os/log.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
-/* l8_acm.m - the software credential crypto section. */
+/* Shared swizzle serialization lock (defined in l8localauth.m). */
+extern pthread_mutex_t gL8SwizzleLock;
+
+#define L8_LOAD_IMP(var) \
+    ((IMP)__atomic_load_n((void *const *)&(var), __ATOMIC_ACQUIRE))
+
+/* Section entry points. */
 void l8_acm_install_if_ready(void);
 BOOL l8_acm_installed(void);
 
-/* l8_acmpool.m - the daemon-side ACM pool accounting override. */
 void l8_acmpool_install_if_ready(void);
 BOOL l8_acmpool_installed(void);
 
-/* l8_acmdaemon.m - the daemon-side credential read-back server. */
 void l8_acmdaemon_install_if_ready(void);
 BOOL l8_acmdaemon_installed(void);
 
-/* The passcode-set state file: the daemon blob store (l8_acmdaemon.m, in
- * coreauthd) writes it when a credential is stored; the client-side pane
- * overrides read it so the UI flips to Turn Passcode Off once the shim's
- * software store actually holds a credential. */
-#ifndef LITER8_PASSCODE_STATE
-#define LITER8_PASSCODE_STATE "/var/mobile/Library/l8acm.passcode-set"
-#endif
-
-static inline BOOL l8_passcode_state_on(void) {
-    struct stat st;
-    if (stat(LITER8_PASSCODE_STATE, &st) != 0) return NO;
-    return S_ISREG(st.st_mode) && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
-}
-
-/* l8_passcodematch.m - the confirm-compare plaintext hook. */
 void l8_passcodematch_install_if_ready(void);
 BOOL l8_passcodematch_installed(void);
 
-/* l8_lockstate.m - the lock-screen passcode-prompt enabler. */
-void l8_lockstate_install_if_ready(void);
-BOOL l8_lockstate_installed(void);
+void l8_springboard_install_if_ready(void);
+BOOL l8_springboard_installed(void);
+
+/* Process-name helpers (defined in l8localauth.m). */
+const char *l8_progname(void);
+#ifdef LITER8_LOCALAUTH_TEST
+void l8_set_test_progname(const char *name);
+#endif
+
+static inline BOOL l8_is_springboard_process(void) {
+    const char *p = l8_progname();
+    return p != NULL && strcmp(p, "SpringBoard") == 0;
+}
+
+static inline BOOL l8_is_preferences_process(void) {
+    const char *p = l8_progname();
+    return p != NULL && strcmp(p, "Preferences") == 0;
+}
+
+static inline BOOL l8_is_coreauthd_process(void) {
+    const char *p = l8_progname();
+    return p != NULL && strcmp(p, "coreauthd") == 0;
+}
+
+static inline BOOL l8_is_allowed_process(void) {
+    return l8_is_springboard_process() || l8_is_preferences_process() ||
+           l8_is_coreauthd_process();
+}
 
 #ifndef LITER8_LOCALAUTH_MARKER
 #define LITER8_LOCALAUTH_MARKER "/private/var/jb/.liter8-localauth"
 #endif
-/* The device marker must be root-owned; the host self-test runs unprivileged
- * and re-declares both as -D flags from build.sh. */
-#ifndef LITER8_LOCALAUTH_MARKER_UID
-#define LITER8_LOCALAUTH_MARKER_UID 0
-#endif
 
+static inline const char *l8_marker_path(void) {
+#ifdef LITER8_LOCALAUTH_TEST
+    const char *env = getenv("L8_LOCALAUTH_MARKER_PATH");
+    if (env != NULL && env[0] != '\0') return env;
+#endif
+    return LITER8_LOCALAUTH_MARKER;
+}
+
+/* Single source of truth for the runtime kill-switch marker:
+ * must be a regular file (lstat refuses symlinks), not group/world writable,
+ * owned by root (uid 0) on device or geteuid() in host tests. */
 static inline BOOL l8_marker_enabled(void) {
     struct stat st;
-    if (lstat(LITER8_LOCALAUTH_MARKER, &st) != 0) return NO;
-    return S_ISREG(st.st_mode) && st.st_uid == LITER8_LOCALAUTH_MARKER_UID &&
-           (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+    const char *path = l8_marker_path();
+    if (path == NULL || lstat(path, &st) != 0) return NO;
+    if (!S_ISREG(st.st_mode)) return NO;
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return NO;
+#ifdef LITER8_LOCALAUTH_TEST
+    return st.st_uid == geteuid();
+#else
+    return st.st_uid == 0;
+#endif
 }
 
-/* A method's type encoding with the frame offsets stripped, leaving only the
- * type letters. The offsets are frame-layout detail and say nothing about
- * whether a fixed-signature cast is valid; the letters are exactly what the
- * casts depend on. */
-static inline void l8_encoding_letters(const char *encoding, char *out, size_t size) {
+/* Strip frame-offset digits from an ObjC type encoding, failing closed if the
+ * encoding is NULL or exceeds the destination buffer. */
+static inline BOOL l8_encoding_letters(const char *encoding, char *out, size_t size) {
+    if (encoding == NULL || out == NULL || size == 0) return NO;
     size_t n = 0;
-    for (const char *p = encoding; p != NULL && *p != '\0' && n + 1 < size; p++) {
-        if (*p < '0' || *p > '9') out[n++] = *p;
+    const char *p = encoding;
+    for (; *p != '\0'; p++) {
+        if (*p >= '0' && *p <= '9') continue;
+        if (n + 1 >= size) {
+            out[0] = '\0';
+            return NO;
+        }
+        out[n++] = *p;
     }
     out[n] = '\0';
+    return n > 0;
 }
 
-/* Swizzle one instance or class method if it exists with the expected
- * argument count and one of the acceptable encodings. The original is
- * published before the replacement is installed, so a thread that enters the
- * hook at once never sees a NULL original. An unrecognised encoding leaves
- * the method alone and says so: forwarding through a guessed cast corrupts
- * arguments or kills the host process, and the marker does not prevent it
- * because the swizzle happens either way. For class methods pass the result
- * of class_getClassMethod (the metaclass-owned Method).
- *
- * Idempotent by design: some install paths deliberately run per image-load
- * pass so classes that appear late still get hooked (l8_dto_install and the
- * ratchet probes). A second pass over an already-hooked method must not save
- * the replacement as its own original - that turns every forwarding call into
- * unbounded recursion, marker or no marker. The already-swapped method is
- * recognised by its implementation and left exactly as it is. */
+/* Thread-safe swizzle helper: verifies method existence, exact argument count,
+ * and exact stripped type-encoding match against candidates before replacing
+ * the IMP under gL8SwizzleLock. Publishes *original with release semantics
+ * before method_setImplementation and preserves idempotency on repeat calls. */
 static inline BOOL l8_swap_any(Method method, const char *name, unsigned arguments,
                                const char *const *candidates, unsigned candidate_count,
                                IMP replacement, IMP *original) {
-    if (method == NULL || method_getNumberOfArguments(method) != arguments) return NO;
+    if (method == NULL || replacement == NULL || original == NULL ||
+        candidates == NULL || candidate_count == 0) {
+        return NO;
+    }
+    if (method_getNumberOfArguments(method) != arguments) return NO;
+
     char letters[160];
-    l8_encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
+    if (!l8_encoding_letters(method_getTypeEncoding(method), letters, sizeof(letters))) {
+        return NO;
+    }
+
+    BOOL matched = NO;
     for (unsigned i = 0; i < candidate_count; i++) {
-        if (strcmp(letters, candidates[i]) != 0) continue;
-        IMP current = method_getImplementation(method);
-        if (current == replacement) return YES;
-        *original = current;
-        method_setImplementation(method, replacement);
+        if (candidates[i] != NULL && strcmp(letters, candidates[i]) == 0) {
+            matched = YES;
+            break;
+        }
+    }
+    if (!matched) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "l8localauth: %{public}s encoding is %{public}s, expected %{public}s; "
+                     "not hooked",
+                     name ? name : "?", letters, candidates[0] ? candidates[0] : "?");
+        return NO;
+    }
+
+    pthread_mutex_lock(&gL8SwizzleLock);
+    IMP current = method_getImplementation(method);
+    if (current == replacement) {
+        pthread_mutex_unlock(&gL8SwizzleLock);
         return YES;
     }
-    os_log_error(OS_LOG_DEFAULT,
-                 "l8localauth: %{public}s encoding is %{public}s, expected one of "
-                 "%{public}s; not hooked",
-                 name, letters, candidates[0]);
-    return NO;
+    __atomic_store_n((void **)original, (void *)current, __ATOMIC_RELEASE);
+    IMP prev = method_setImplementation(method, replacement);
+    if (prev != NULL && prev != current && prev != replacement) {
+        __atomic_store_n((void **)original, (void *)prev, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&gL8SwizzleLock);
+    return YES;
 }
 
-/* The error shape every failing call in this shim reports: LACError when the
- * class exists (matching what LocalAuthenticationCore itself produces),
- * otherwise an NSError in LAErrorDomain with the same code. */
+static inline BOOL l8_swap_exact(Method method, const char *name, unsigned arguments,
+                                 const char *expected, IMP replacement, IMP *original) {
+    return l8_swap_any(method, name, arguments, &expected, 1, replacement, original);
+}
+
 static inline NSError *l8_make_lac_error(NSInteger code, NSString *debug) {
     Class lacError = NSClassFromString(@"LACError");
     SEL factory = sel_registerName("errorWithCode:debugDescription:");
@@ -124,7 +177,8 @@ static inline NSError *l8_make_lac_error(NSInteger code, NSString *debug) {
         return ((id (*)(id, SEL, NSInteger, NSString *))objc_msgSend)(
             (id)lacError, factory, code, debug);
     }
-    return [NSError errorWithDomain:@"com.apple.LocalAuthentication" code:code userInfo:nil];
+    NSDictionary *info = debug != nil ? @{NSDebugDescriptionErrorKey: debug} : nil;
+    return [NSError errorWithDomain:@"com.apple.LocalAuthentication" code:code userInfo:info];
 }
 
 #endif

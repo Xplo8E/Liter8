@@ -60,6 +60,9 @@
 #ifndef L8BOOT_ICLOUD_MARKER
 #define L8BOOT_ICLOUD_MARKER "/var/jb/.liter8-icloud"
 #endif
+#ifndef L8BOOT_LOCALAUTH_MARKER
+#define L8BOOT_LOCALAUTH_MARKER "/private/var/jb/.liter8-localauth"
+#endif
 #ifndef L8BOOT_SB_NAME
 #define L8BOOT_SB_NAME "SpringBoard"
 #endif
@@ -213,10 +216,11 @@ static void restart_opted_in_daemons(void) {
         const char *marker;
         const char *daemon;
     } targets[] = {
-        { L8BOOT_SEP_CTKD_MARKER, "ctkd" },
-        { L8BOOT_REAL_ACT_MARKER, "mobileactivationd" },
-        { L8BOOT_ICLOUD_MARKER,   "akd" },
-        { L8BOOT_ICLOUD_MARKER,   "accountsd" },
+        { L8BOOT_SEP_CTKD_MARKER,  "ctkd" },
+        { L8BOOT_REAL_ACT_MARKER,  "mobileactivationd" },
+        { L8BOOT_ICLOUD_MARKER,    "akd" },
+        { L8BOOT_ICLOUD_MARKER,    "accountsd" },
+        { L8BOOT_LOCALAUTH_MARKER, "coreauthd" },
     };
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
         if (!trusted_marker(targets[i].marker)) continue;

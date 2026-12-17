@@ -28,7 +28,7 @@ Your own Theos builds can do the same with `<TweakName>_CODESIGN_FLAGS = -S -Cad
 Two of the shipped tweaks sit dormant until their marker exists:
 
 ```sh
-# passcode prompts
+# domestic software passcode (and SEP-less ACM -3 -> -5 translation when unset)
 ssh -p 2222 root@localhost \
   'touch /var/jb/.liter8-localauth && chmod 644 /var/jb/.liter8-localauth'
 
@@ -37,8 +37,15 @@ ssh -p 2222 root@localhost \
   'touch /var/jb/.liter8-persona && chmod 644 /var/jb/.liter8-persona'
 ```
 
-- `.liter8-localauth` translates the SEP-less ACM `-3` failure into "passcode not
-  set", so passcode prompts stop hard-failing
+- `.liter8-localauth` arms `l8localauth.dylib` (scoped strictly to `SpringBoard`,
+  `Preferences`, and `coreauthd`): enables native Settings Turn Passcode On,
+  Change Passcode, Turn Passcode Off, and Lock Screen passcode unlock backed by
+  a PBKDF2-HMAC-SHA256 verifier at
+  `/var/mobile/Library/Preferences/com.liter8.passcode.db` (`0600`), while
+  translating SEP-less ACM `-3` to `-5` when no domestic passcode is set. This
+  is a userspace software lock (not hardware SEP / APFS Data Protection).
+  Emergency unlock over SSH never requires the passcode or a reboot: run
+  `rm /private/var/jb/.liter8-localauth` and swipe up.
 - `.liter8-persona` lets app installs resolve a persona
 
 Both must be root-owned and not group or world writable, or the tweak ignores them.
