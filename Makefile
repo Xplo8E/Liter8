@@ -86,6 +86,10 @@ integration: build test-host-files
 	# The per-boot helper: SSH PATH links in a world-writable /tmp and the
 	# lhook auto-enable opt-in, compiled for the host with redirected paths.
 	python3 Tests/l8boot-tests.py
+	# The userspace reboot helper: host behavioral tests, wrapper forwarding,
+	# iPhoneOS SDK cross-compile/entitlement checks, and provisioning wiring.
+	python3 Tests/l8reboot-tests.py
+	bash Tests/l8reboot-provision-assert.sh
 	# Both launchd load-command shapes: the append the reference builds use, and
 	# the metadata reclaim iOS 18.7.12's 16-byte slack forces. Boot-critical and
 	# otherwise uncovered; point L18_LAUNCHD at a 22H390 /sbin/launchd to repeat

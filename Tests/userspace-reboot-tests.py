@@ -96,12 +96,16 @@ class FakeDevice:
         self.autoenable_present = True
         self.trigger_returncode = 255
         self.trigger_stderr = ""
+        self.trigger_timeout = False
         self.ps_returncode = 0
         self.ps_output = (
             "root   1 0.0 0.1 /sbin/launchd\n"
             "root  42 0.0 0.1 /usr/local/bin/pfwatch\n"
         )
         self.poll_mount_sequence: list[tuple[int, str]] | None = None
+        self.poll_status_sequence: list[tuple[int, str]] | None = None
+        self.poll_jbboot_sequence: list[tuple[int, str]] | None = None
+        self.poll_ps_sequence: list[tuple[int, str]] | None = None
         self.after_trigger_hook: Callable[[], None] | None = None
 
         self.triggered = False
@@ -142,6 +146,8 @@ class FakeDevice:
                 "-o",
                 "UserKnownHostsFile=/dev/null",
                 "-o",
+                "LogLevel=ERROR",
+                "-o",
                 "ConnectTimeout=5",
                 "-o",
                 "HostKeyAlgorithms=+ecdsa-sha2-nistp521",
@@ -152,6 +158,14 @@ class FakeDevice:
         self.test.assertEqual(command[-2], f"root@{self.host}")
         remote_cmd = command[-1]
         self.remote_commands.append(remote_cmd)
+
+        if remote_cmd == "/usr/local/bin/l8reboot" and self.trigger_timeout:
+            self.triggered = True
+            if self.after_trigger_hook is not None:
+                self.after_trigger_hook()
+            raise subprocess.TimeoutExpired(
+                cmd=command, timeout=device_userspace_reboot.SSH_COMMAND_TIMEOUT
+            )
 
         rc, out, err = self._dispatch(remote_cmd)
         return subprocess.CompletedProcess(command, rc, stdout=out, stderr=err)
@@ -187,9 +201,15 @@ class FakeDevice:
             return (0, b"", b"") if self.wrapper_executable else (1, b"", b"")
 
         if remote_cmd == "/usr/local/bin/l8reboot status":
+            if self.triggered and self.poll_status_sequence:
+                rc, text = self.poll_status_sequence.pop(0)
+                return rc, text.encode("utf-8"), b""
             return self.status_returncode, self.status_stdout.encode("utf-8"), b""
 
         if remote_cmd == "if [ -f /var/mobile/jbboot.log ]; then cat /var/mobile/jbboot.log; fi":
+            if self.triggered and self.poll_jbboot_sequence:
+                rc, text = self.poll_jbboot_sequence.pop(0)
+                return rc, text.encode("utf-8"), b""
             if self.jbboot_log is None:
                 return 0, b"", b""
             return 0, self.jbboot_log.encode("utf-8"), b""
@@ -203,7 +223,10 @@ class FakeDevice:
                 self.after_trigger_hook()
             return self.trigger_returncode, b"", self.trigger_stderr.encode("utf-8")
 
-        if remote_cmd == "ps aux":
+        if remote_cmd == "/bin/ps aux":
+            if self.triggered and self.poll_ps_sequence:
+                rc, text = self.poll_ps_sequence.pop(0)
+                return rc, text.encode("utf-8"), b""
             return self.ps_returncode, self.ps_output.encode("utf-8"), b""
 
         self.test.fail(f"unexpected remote command: {remote_cmd!r}")
@@ -507,21 +530,24 @@ class UserspaceRebootTests(unittest.TestCase):
             with self.subTest(initial_log=initial_log):
                 device = FakeDevice(self, askpass=self.askpass)
                 device.jbboot_log = initial_log
-                device.poll_mount_sequence = [(0, NORMAL_MOUNTS)]
-                with self.assertRaisesRegex(WorkflowError, "did not increment"):
-                    self._run_core(device)
+                with self.assertRaisesRegex(
+                    WorkflowError, r"timed out after 15s.*jbboot\.log start count did not increment"
+                ):
+                    self._run_core(device, poll_interval=5.0, timeout=15.0)
+                # 1 preflight + 3 poll attempts (t=5, 10, 15).
+                self.assertEqual(device.remote_commands.count("/sbin/mount"), 4)
 
     def test_normal_mode_fails_closed_when_pfwatch_absent_after_reboot(self) -> None:
         device = FakeDevice(self, askpass=self.askpass)
-        device.poll_mount_sequence = [(0, NORMAL_MOUNTS)]
         device.ps_output = "root   1 0.0 0.1 /sbin/launchd\n"
         device.after_trigger_hook = lambda: setattr(
             device,
             "jbboot_log",
             "=== jbboot start ===\n=== jbboot start ===\n",
         )
-        with self.assertRaisesRegex(WorkflowError, "pfwatch is not running"):
-            self._run_core(device)
+        with self.assertRaisesRegex(WorkflowError, r"timed out after 15s.*pfwatch is not running"):
+            self._run_core(device, poll_interval=5.0, timeout=15.0)
+        self.assertEqual(device.remote_commands.count("/bin/ps aux"), 3)
 
     def test_normal_mode_fails_closed_when_post_reboot_status_not_jailbroken(self) -> None:
         device = FakeDevice(self, askpass=self.askpass)
@@ -534,21 +560,225 @@ class UserspaceRebootTests(unittest.TestCase):
 
         device.after_trigger_hook = on_trigger
         with self.assertRaisesRegex(WorkflowError, "status check failed"):
-            self._run_core(device)
+            self._run_core(device, poll_interval=5.0, timeout=600.0)
+        # Immediate fail-closed with no retry after seeing NOT_JAILBROKEN.
+        self.assertEqual(device.remote_commands.count("/sbin/mount"), 2)
+        self.assertEqual(device.remote_commands.count("/usr/local/bin/l8reboot status"), 2)
 
     def test_normal_mode_fails_closed_when_post_reboot_returns_in_sshrd(self) -> None:
         device = FakeDevice(self, askpass=self.askpass)
         device.poll_mount_sequence = [(0, SSHRD_MOUNTS)]
         with self.assertRaisesRegex(WorkflowError, r"SSHRD \(md0 on /\)"):
             self._run_core(device, poll_interval=5.0, timeout=600.0)
+        # Immediate fail-closed with no retry after seeing md0 on /.
+        self.assertEqual(device.remote_commands.count("/sbin/mount"), 2)
+        self.assertNotIn("/bin/ps aux", device.remote_commands)
 
     def test_normal_mode_fails_closed_on_dropbear_poll_timeout(self) -> None:
         device = FakeDevice(self, askpass=self.askpass)
         device.poll_mount_sequence = []
-        with self.assertRaisesRegex(WorkflowError, "timed out after 15s"):
+        with self.assertRaisesRegex(WorkflowError, r"timed out after 15s.*Dropbear unreachable"):
             self._run_core(device, poll_interval=5.0, timeout=15.0)
         # 1 preflight /sbin/mount + 3 poll attempts (t=5, 10, 15).
         self.assertEqual(device.remote_commands.count("/sbin/mount"), 4)
+
+    def test_trigger_timeout_enters_polling_and_succeeds(self) -> None:
+        device = FakeDevice(self, askpass=self.askpass)
+        device.trigger_timeout = True
+        device.poll_mount_sequence = [(255, ""), (0, NORMAL_MOUNTS)]
+        device.after_trigger_hook = lambda: setattr(
+            device,
+            "jbboot_log",
+            "=== jbboot start ===\n=== jbboot start ===\n",
+        )
+        output, sleeps = self._run_core(device, poll_interval=5.0, timeout=60.0)
+        self.assertEqual(sleeps, [5.0, 5.0])
+        self.assertIn("userspace reboot complete", output)
+
+    def test_pre_reboot_dropbear_stale_jbboot_then_disconnect_then_recovery_succeeds(self) -> None:
+        device = FakeDevice(self, askpass=self.askpass)
+        # Poll 1: pre-reboot Dropbear responds with stale jbboot.log (1 start).
+        # Poll 2: Dropbear tears down (255).
+        # Poll 3: post-reboot Dropbear responds with fresh jbboot.log (2 starts) and pfwatch.
+        device.poll_mount_sequence = [(0, NORMAL_MOUNTS), (255, ""), (0, NORMAL_MOUNTS)]
+        device.poll_jbboot_sequence = [
+            (0, "=== jbboot start ===\npersona 99 created\n"),
+            (0, "=== jbboot start ===\n=== jbboot start ===\n"),
+        ]
+        output, sleeps = self._run_core(device, poll_interval=5.0, timeout=60.0)
+        self.assertEqual(sleeps, [5.0, 5.0, 5.0])
+        self.assertIn("start count incremented: 1 -> 2", output)
+        self.assertIn("userspace reboot complete", output)
+
+    def test_jbboot_and_pfwatch_becoming_ready_on_later_polls_succeeds(self) -> None:
+        device = FakeDevice(self, askpass=self.askpass)
+        # Poll 1: jbboot.log still stale (1 start).
+        # Poll 2: jbboot.log incremented (2 starts), but pfwatch not running yet.
+        # Poll 3: jbboot.log incremented and pfwatch running.
+        device.poll_jbboot_sequence = [
+            (0, "=== jbboot start ===\n"),
+            (0, "=== jbboot start ===\n=== jbboot start ===\n"),
+            (0, "=== jbboot start ===\n=== jbboot start ===\n"),
+        ]
+        device.poll_ps_sequence = [
+            (0, "root   1 0.0 0.1 /sbin/launchd\n"),
+            (0, "root   1 0.0 0.1 /sbin/launchd\nroot  42 0.0 0.1 /usr/local/bin/pfwatch\n"),
+        ]
+        output, sleeps = self._run_core(device, poll_interval=5.0, timeout=60.0)
+        self.assertEqual(sleeps, [5.0, 5.0, 5.0])
+        self.assertIn("pfwatch is running", output)
+        self.assertIn("userspace reboot complete", output)
+
+    def test_transient_status_disconnect_and_timeout_continue_polling(self) -> None:
+        device = FakeDevice(self, askpass=self.askpass)
+        device.after_trigger_hook = lambda: setattr(
+            device,
+            "jbboot_log",
+            "=== jbboot start ===\n=== jbboot start ===\n",
+        )
+        status_calls = 0
+
+        def flaky_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            nonlocal status_calls
+            if device.triggered and command[-1] == "/usr/local/bin/l8reboot status":
+                status_calls += 1
+                if status_calls == 1:
+                    raise subprocess.TimeoutExpired(cmd=command, timeout=30)
+                if status_calls == 2:
+                    return subprocess.CompletedProcess(command, 255, stdout=b"", stderr=b"")
+            return device.run_ssh(command, **kwargs)
+
+        clock = [0.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        stdout = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("device_userspace_reboot.subprocess.run", side_effect=flaky_run),
+            patch("device_userspace_reboot.subprocess.Popen", side_effect=device.spawn_iproxy),
+            redirect_stdout(stdout),
+        ):
+            userspace_reboot(
+                self.context,
+                poll_interval=5.0,
+                timeout=60.0,
+                sleep_fn=fake_sleep,
+                monotonic_fn=lambda: clock[0],
+            )
+        self.assertEqual(status_calls, 3)
+        self.assertEqual(sleeps, [5.0, 5.0, 5.0])
+        self.assertIn("userspace reboot complete", stdout.getvalue())
+
+    def test_transient_jbboot_and_ps_teardown_errors_continue_polling(self) -> None:
+        device = FakeDevice(self, askpass=self.askpass)
+        device.poll_jbboot_sequence = [
+            (255, ""),
+            (0, "=== jbboot start ===\n=== jbboot start ===\n"),
+            (0, "=== jbboot start ===\n=== jbboot start ===\n"),
+        ]
+        ps_calls = 0
+
+        def flaky_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            nonlocal ps_calls
+            if device.triggered and command[-1] == "/bin/ps aux":
+                ps_calls += 1
+                if ps_calls == 1:
+                    raise subprocess.TimeoutExpired(cmd=command, timeout=30)
+            return device.run_ssh(command, **kwargs)
+
+        clock = [0.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        stdout = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("device_userspace_reboot.subprocess.run", side_effect=flaky_run),
+            patch("device_userspace_reboot.subprocess.Popen", side_effect=device.spawn_iproxy),
+            redirect_stdout(stdout),
+        ):
+            userspace_reboot(
+                self.context,
+                poll_interval=5.0,
+                timeout=60.0,
+                sleep_fn=fake_sleep,
+                monotonic_fn=lambda: clock[0],
+            )
+        self.assertEqual(ps_calls, 2)
+        self.assertEqual(sleeps, [5.0, 5.0, 5.0])
+        self.assertIn("userspace reboot complete", stdout.getvalue())
+
+    def test_status_error_redacts_dropbear_password(self) -> None:
+        secret = device_userspace_reboot._DROPBEAR_PASSWORD
+        device = FakeDevice(self, askpass=self.askpass)
+        device.status_returncode = 1
+        device.status_stdout = f"{secret}\n"
+        with self.assertRaisesRegex(WorkflowError, r"status=<redacted>") as ctx:
+            self._run_core(device, check_only=True)
+        self.assertNotIn(secret, str(ctx.exception))
+
+    def test_find_iproxy_searches_path_then_homebrew(self) -> None:
+        seen_paths: list[str | None] = []
+
+        def fake_which(name: str, path: str | None = None) -> str | None:
+            self.assertEqual(name, "iproxy")
+            seen_paths.append(path)
+            return "/opt/homebrew/bin/iproxy"
+
+        with (
+            patch.dict(os.environ, {"PATH": "/custom/bin:/usr/bin"}, clear=True),
+            patch("device_userspace_reboot.shutil.which", side_effect=fake_which),
+            patch("device_userspace_reboot.subprocess.Popen", return_value=FakePopen(["iproxy", "2222:22"])),
+        ):
+            device_userspace_reboot._start_iproxy()
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("device_userspace_reboot.shutil.which", side_effect=fake_which),
+            patch("device_userspace_reboot.subprocess.Popen", return_value=FakePopen(["iproxy", "2222:22"])),
+        ):
+            device_userspace_reboot._start_iproxy()
+
+        self.assertEqual(
+            seen_paths,
+            [
+                "/custom/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin",
+                "/opt/homebrew/bin:/usr/local/bin",
+            ],
+        )
+
+    def test_stop_iproxy_ignores_timeout_or_oserror_after_kill(self) -> None:
+        class StubbornPopen(FakePopen):
+            def __init__(self, second_exc: BaseException) -> None:
+                super().__init__(["iproxy", "2222:22"])
+                self.wait_calls = 0
+                self.second_exc = second_exc
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_calls += 1
+                if self.wait_calls == 1:
+                    raise subprocess.TimeoutExpired(cmd=self.command, timeout=timeout or 5)
+                raise self.second_exc
+
+        for exc in (subprocess.TimeoutExpired(cmd=["iproxy"], timeout=5), OSError("wait failed")):
+            proc = StubbornPopen(exc)
+            device_userspace_reboot._stop_iproxy(proc)
+            self.assertTrue(proc.terminated)
+            self.assertTrue(proc.killed)
+            self.assertEqual(proc.wait_calls, 2)
 
     def test_normal_mode_tolerates_transient_ssh_timeout_during_polling(self) -> None:
         device = FakeDevice(self, askpass=self.askpass)

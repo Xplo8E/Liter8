@@ -13,7 +13,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from liter8_workflow import Context, WorkflowError, main_guard
+from liter8_workflow import (
+    HOMEBREW_BINARY_DIRECTORIES,
+    Context,
+    WorkflowError,
+    main_guard,
+)
 
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -83,6 +88,8 @@ def build_ssh_command(askpass: Path, host: str, port: str, remote_command: str) 
         "-o",
         "UserKnownHostsFile=/dev/null",
         "-o",
+        "LogLevel=ERROR",
+        "-o",
         f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
         "-o",
         "HostKeyAlgorithms=+ecdsa-sha2-nistp521",
@@ -126,12 +133,24 @@ def _invoke_ssh(
     )
 
 
+def _find_iproxy() -> str | None:
+    directories = [
+        directory
+        for directory in (os.environ.get("PATH") or "").split(os.pathsep)
+        if directory
+    ]
+    search_path = os.pathsep.join(
+        dict.fromkeys([*directories, *HOMEBREW_BINARY_DIRECTORIES])
+    )
+    return shutil.which("iproxy", path=search_path)
+
+
 def _start_iproxy(
     iproxy_starter: Callable[[], subprocess.Popen[bytes]] | None = None,
 ) -> subprocess.Popen[bytes]:
     if iproxy_starter is not None:
         return iproxy_starter()
-    iproxy_bin = shutil.which("iproxy")
+    iproxy_bin = _find_iproxy()
     if not iproxy_bin:
         raise WorkflowError("iproxy not found (brew install libimobiledevice)")
     try:
@@ -156,7 +175,10 @@ def _stop_iproxy(process: subprocess.Popen[bytes] | None) -> None:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait(timeout=5)
+                try:
+                    process.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         else:
             process.wait()
     except ProcessLookupError:
@@ -191,18 +213,27 @@ def _require_normal_boot(
         )
 
 
-def _check_l8reboot_status(call_ssh: Callable[[str], SshResult]) -> list[str]:
-    result = call_ssh(f"{L8REBOOT_BIN} status")
+def _parse_l8reboot_status(result: SshResult) -> tuple[bool, list[str], str]:
     text = result.stdout.decode("utf-8", errors="replace")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     first_line = lines[0] if lines else ""
-    if result.returncode != 0 or first_line != "JAILBROKEN":
-        detail = _decode_error_detail(result)
-        suffix = f": {detail}" if detail else ""
-        raise WorkflowError(
-            f"{L8REBOOT_BIN} status check failed "
-            f"(exit {result.returncode}, status={first_line or 'empty'}){suffix}"
-        )
+    if result.returncode == 0 and first_line == "JAILBROKEN":
+        return True, lines, ""
+    detail = _decode_error_detail(result)
+    suffix = f": {detail}" if detail else ""
+    status_summary = _scrub_secret(first_line) or "empty"
+    reason = (
+        f"{L8REBOOT_BIN} status check failed "
+        f"(exit {result.returncode}, status={status_summary}){suffix}"
+    )
+    return False, lines, reason
+
+
+def _check_l8reboot_status(call_ssh: Callable[[str], SshResult]) -> list[str]:
+    result = call_ssh(f"{L8REBOOT_BIN} status")
+    ok, lines, reason = _parse_l8reboot_status(result)
+    if not ok:
+        raise WorkflowError(reason)
     return lines
 
 
@@ -248,16 +279,25 @@ def _verify_l8reboot_binary(call_ssh: Callable[[str], SshResult], expected_sha25
     return actual_sha256
 
 
-def _count_jbboot_starts(call_ssh: Callable[[str], SshResult]) -> int:
-    result = call_ssh(f"if [ -f {JBBOOT_LOG_PATH} ]; then cat {JBBOOT_LOG_PATH}; fi")
+def _read_jbboot_starts(call_ssh: Callable[[str], SshResult]) -> tuple[int | None, str]:
+    try:
+        result = call_ssh(f"if [ -f {JBBOOT_LOG_PATH} ]; then cat {JBBOOT_LOG_PATH}; fi")
+    except _SshTimeoutError:
+        return None, f"Dropbear SSH timed out reading {JBBOOT_LOG_PATH}"
     if result.returncode != 0:
         detail = _decode_error_detail(result)
         suffix = f": {detail}" if detail else ""
-        raise WorkflowError(
-            f"failed to read {JBBOOT_LOG_PATH} (exit {result.returncode}){suffix}"
-        )
+        return None, f"failed to read {JBBOOT_LOG_PATH} (exit {result.returncode}){suffix}"
     text = result.stdout.decode("utf-8", errors="replace")
-    return sum(1 for line in text.splitlines() if line.strip() == JBBOOT_START_LINE)
+    count = sum(1 for line in text.splitlines() if line.strip() == JBBOOT_START_LINE)
+    return count, ""
+
+
+def _count_jbboot_starts(call_ssh: Callable[[str], SshResult]) -> int:
+    count, reason = _read_jbboot_starts(call_ssh)
+    if count is None:
+        raise WorkflowError(reason)
+    return count
 
 
 def _has_autoenable_marker(call_ssh: Callable[[str], SshResult]) -> bool:
@@ -371,8 +411,11 @@ def userspace_reboot(
         pre_autoenable = _has_autoenable_marker(call_ssh)
 
         print(f"[*] triggering userspace reboot via {L8REBOOT_BIN}", flush=True)
-        trigger = call_ssh(L8REBOOT_BIN)
-        if trigger.returncode not in (0, 255):
+        try:
+            trigger = call_ssh(L8REBOOT_BIN)
+        except _SshTimeoutError:
+            trigger = None
+        if trigger is not None and trigger.returncode not in (0, 255):
             detail = _decode_error_detail(trigger)
             suffix = f": {detail}" if detail else ""
             raise WorkflowError(
@@ -385,11 +428,13 @@ def userspace_reboot(
             flush=True,
         )
         deadline = monotonic() + timeout
+        last_reason = "Dropbear unreachable"
         while True:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise WorkflowError(
-                    f"timed out after {timeout:.0f}s waiting for Dropbear SSH after userspace reboot"
+                    f"timed out after {timeout:.0f}s waiting for post-userspace-reboot "
+                    f"verification ({last_reason})"
                 )
             sleep(min(poll_interval, remaining))
             if owned_iproxy is not None and owned_iproxy.poll() is not None:
@@ -398,37 +443,68 @@ def userspace_reboot(
                 settle = min(IPROXY_SETTLE_SECONDS, max(0.0, deadline - monotonic()))
                 if settle > 0:
                     sleep(settle)
+
             try:
                 mount_probe = call_ssh("/sbin/mount")
             except _SshTimeoutError:
+                last_reason = "Dropbear SSH timed out during /sbin/mount"
                 continue
-            if mount_probe.returncode == 0:
-                mounts_out = mount_probe.stdout.decode("utf-8", errors="replace")
-                if "md0 on /" in mounts_out:
-                    raise WorkflowError(
-                        "device appears to be in SSHRD (md0 on /) after userspace reboot; "
-                        "expected a normal-boot iOS session"
-                    )
-                break
+            if mount_probe.returncode != 0:
+                detail = _decode_error_detail(mount_probe)
+                suffix = f": {detail}" if detail else ""
+                last_reason = (
+                    f"Dropbear unreachable (/sbin/mount exit {mount_probe.returncode}{suffix})"
+                )
+                continue
+            mounts_out = mount_probe.stdout.decode("utf-8", errors="replace")
+            if "md0 on /" in mounts_out:
+                raise WorkflowError(
+                    "device appears to be in SSHRD (md0 on /) after userspace reboot; "
+                    "expected a normal-boot iOS session"
+                )
 
-        post_status_lines = _check_l8reboot_status(call_ssh)
-        post_jbboot_count = _count_jbboot_starts(call_ssh)
-        if post_jbboot_count <= pre_jbboot_count:
-            raise WorkflowError(
-                f"{JBBOOT_LOG_PATH} start count did not increment after userspace reboot "
-                f"(before={pre_jbboot_count}, after={post_jbboot_count})"
-            )
+            try:
+                status_result = call_ssh(f"{L8REBOOT_BIN} status")
+            except _SshTimeoutError:
+                last_reason = f"Dropbear SSH timed out during {L8REBOOT_BIN} status"
+                continue
+            status_ok, post_status_lines, status_reason = _parse_l8reboot_status(status_result)
+            if not status_ok:
+                first_line = post_status_lines[0] if post_status_lines else ""
+                if status_result.returncode == 1 and first_line == "NOT_JAILBROKEN":
+                    raise WorkflowError(status_reason)
+                last_reason = status_reason
+                continue
 
-        ps_result = call_ssh("ps aux")
-        if ps_result.returncode != 0:
-            detail = _decode_error_detail(ps_result)
-            suffix = f": {detail}" if detail else ""
-            raise WorkflowError(
-                f"failed to list device processes (exit {ps_result.returncode}){suffix}"
-            )
-        ps_text = ps_result.stdout.decode("utf-8", errors="replace")
-        if "pfwatch" not in ps_text:
-            raise WorkflowError("pfwatch is not running after userspace reboot")
+            post_jbboot_count, jbboot_err = _read_jbboot_starts(call_ssh)
+            if post_jbboot_count is None:
+                last_reason = jbboot_err
+                continue
+            if post_jbboot_count <= pre_jbboot_count:
+                last_reason = (
+                    f"jbboot.log start count did not increment "
+                    f"(before={pre_jbboot_count}, after={post_jbboot_count})"
+                )
+                continue
+
+            try:
+                ps_result = call_ssh("/bin/ps aux")
+            except _SshTimeoutError:
+                last_reason = "Dropbear SSH timed out during /bin/ps aux"
+                continue
+            if ps_result.returncode != 0:
+                detail = _decode_error_detail(ps_result)
+                suffix = f": {detail}" if detail else ""
+                last_reason = (
+                    f"failed to list device processes (exit {ps_result.returncode}){suffix}"
+                )
+                continue
+            ps_text = ps_result.stdout.decode("utf-8", errors="replace")
+            if "pfwatch" not in ps_text:
+                last_reason = "pfwatch is not running"
+                continue
+
+            break
 
         post_autoenable = _has_autoenable_marker(call_ssh)
 

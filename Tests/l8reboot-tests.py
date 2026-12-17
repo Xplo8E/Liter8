@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 REBOOT_DIR = ROOT / "device/reboot"
@@ -77,8 +78,11 @@ def resolve_ios_sdk() -> str | None:
 
 def resolve_ldid() -> str:
     if TOOLS_LDID.exists():
-        probe = subprocess.run([str(TOOLS_LDID), "-v"], capture_output=True, text=True)
-        if "Link Identity Editor" in (probe.stdout + probe.stderr):
+        try:
+            probe = subprocess.run([str(TOOLS_LDID), "-v"], capture_output=True, text=True)
+        except OSError:
+            probe = None
+        if probe is not None and "Link Identity Editor" in (probe.stdout + probe.stderr):
             return str(TOOLS_LDID)
     which_ldid = shutil.which("ldid")
     if which_ldid:
@@ -392,6 +396,14 @@ class L8RebootIOSSDKBuildTests(unittest.TestCase):
                 self.assertIn("_reboot3", imports)
                 self.assertNotIn("_reboot", imports)
                 self.assertNotIn("_kill", imports)
+
+    def test_resolve_ldid_falls_back_on_oserror(self) -> None:
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch("subprocess.run", side_effect=OSError(86, "Bad CPU type in executable")),
+            patch("shutil.which", return_value="/usr/local/bin/ldid"),
+        ):
+            self.assertEqual(resolve_ldid(), "/usr/local/bin/ldid")
 
 
 if __name__ == "__main__":

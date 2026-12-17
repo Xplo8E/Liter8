@@ -680,12 +680,13 @@ struct Firmware: ParsableCommand {
     struct UserspaceReboot: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "userspace-reboot",
-            abstract: "Semi-tethered userspace reboot over normal-boot SSH.",
+            abstract: "Semi-tethered userspace reboot over normal-boot SSH (hardware-unverified).",
             discussion: """
             Triggers an on-device userspace reboot (`l8reboot`) over normal-boot \
-            SSH, keeping the patched kernel without the Mac or RP2350. A full \
-            reboot (power-off, battery drain, panic, or DFU) boots stock and \
-            still requires `fw boot`.
+            SSH, keeping the patched kernel without the Mac or RP2350 \
+            (hardware-unverified). A full reboot (power-off, battery drain, \
+            panic, or DFU) drops the patched kernel and requires `fw boot` \
+            from pwn DFU (stock cold-boot behavior is unverified).
             """
         )
         @OptionGroup var common: FirmwareCommonOptions
