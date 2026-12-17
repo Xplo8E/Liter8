@@ -9,10 +9,11 @@
 > or any device USB/SSH transport without explicit operator direction for the
 > exact device, build, work directory, action, and expected data loss.
 
-This is a **runbook, not a run record**. Neither the `d331pap` / `22H390` device
-workflow nor the semi-tethered userspace-reboot path (`l8reboot` and
-`liter8 fw userspace-reboot`) has completed a hardware run, so nothing here is
-claimed as observed. [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md) is
+This is a **runbook, not a run record**. The maintainer reports the `d331pap` /
+`22H390` restore, normal boot and reboot (including `--with-sep`) as hardware-tested
+on `main`, but no device-run record exists under `docs/runs/` yet, and the
+semi-tethered userspace-reboot path (`l8reboot` and `liter8 fw userspace-reboot`)
+has had no hardware run, so nothing here is claimed as observed. [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md) is
 the form a completed run record takes, and
 [`IPHONE11_6_22H390_RUNBOOK.md`](IPHONE11_6_22H390_RUNBOOK.md) is the base
 `22H390` device runbook.
@@ -170,17 +171,17 @@ is still required for:
 
 ## Hardware-unverified
 
-Every item below combines the unresolved `d331` / `22H390` port behaviors and
-the semi-tethered userspace-reboot behaviors; **none have been exercised on
-`d331pap` hardware** (and userspace reboot is unverified on all hardware). Each
+Every item below combines the `d331` / `22H390` port behaviors and the
+semi-tethered userspace-reboot behaviors. Userspace reboot is **unverified on all
+hardware**; the port items are those the `--with-sep` run did not write up as a run
+record, so they stand until that record exists. Each
 item carries the smallest discriminating on-device test.
 
 1. **First-ever end-to-end `d331pap` (`22H390`) CFW restore, SSHRD provision, and normal boot.**
-   Only stock restore, partial SSHRD bring-up reaching PID 1 before
-   `kernel-ppl-trust-cache` existed, and recovery-stage probes have touched
-   `d331pap` hardware (`docs/plans/IPHONE11_4_IOS18_PORT_DESIGN.md`). No
-   patched `fw restore-cfw` → `fw boot-rd` → `fw provision` → `fw boot` →
-   `fw finalize` chain has ever completed on `d331pap`.
+   The maintainer reports this chain completed on `d331pap` (with `--with-sep`) on
+   `main`, but it is not written up as a `docs/runs/` record. Until it is, re-run it
+   here and record it, so the userspace-reboot steps below rest on a documented
+   boot rather than on a report.
    *Smallest test:* Execute Steps 1–15 with `--work-dir <work> --board d331pap --experimental`
    (adding `--serial` on `make-cfw`/`get-rd`/`get-boot` if UART is connected)
    and record each stage's exit/reachability boundary (`restore-cfw` completion,
