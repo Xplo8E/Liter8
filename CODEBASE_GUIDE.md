@@ -56,12 +56,12 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 6. Verify the output hashes, publish the set atomically.
 7. Send the restore, SSHRD or normal-boot sequence.
 
-For an already-booted jailbroken device, `fw userspace-reboot [--check]` dispatches through `scripts/device_userspace_reboot.py` to verify and run `/usr/local/bin/l8reboot` over normal-boot SSH without the Mac or RP2350 (hardware-unverified; a full reboot still requires step 7 from pwn DFU).
+For an already-booted jailbroken device, `fw userspace-reboot [--check]` validates the prepared `BuildManifest.plist` via `FirmwareWorkflowRunner` (requiring `--board` on multi-board IPSWs and `--experimental` for experimental profiles, e.g. `--board d331pap --experimental` on A12 / iOS 18.7.12 `22H390`) before dispatching through `scripts/device_userspace_reboot.py` to verify and run `/usr/local/bin/l8reboot` over normal-boot SSH. `l8reboot` checks `uname.version` for `/PATCHED_ARM64_` and restarts userspace via `reboot3(RB2_USERREBOOT)` while preserving the active patched kernel, trustcaches, and PPL/TXM state (permissive TXM on A13 iOS 27; PPL without TXM/SPTM on A12 `T8020`) without the Mac or RP2350. This path is **hardware-unverified** (and `d331pap` / `22H390` itself has not completed a device boot — see [docs/runs/UNTETHERED_RUNBOOK.md](docs/runs/UNTETHERED_RUNBOOK.md)); a full reboot still requires step 7 (`fw boot`) from pwn DFU.
 
 ## Supported builds
 
-Twenty `DeviceWorkflowProfile` entries. Nine are iPhone 11 `n104ap`, and all
-nine are `.reviewed` after full device runs:
+Twenty-two `DeviceWorkflowProfile` entries. Ten are iPhone 11 `n104ap`, and all
+ten are `.reviewed` after full device runs:
 
 | Build | Version | State |
 | --- | --- | --- |
@@ -76,25 +76,29 @@ nine are `.reviewed` after full device runs:
 | `24B156` | 27.2.1 | reviewed |
 | `24C5037i` | 27.3 beta 1 | reviewed |
 
-The remaining eleven are `.experimental` entries for `d421ap` and `d431ap` on
+Ten more are `.experimental` entries for `d421ap` and `d431ap` on
 `24A437`, `24A446`, `24B119`, `24B156` and `24C5037i`, which have no device run
-on those boards.
+on those boards. The remaining two are `.experimental` entries for A12 T8020
+(`iPhone11,6` `d331pap` and `iPhone11,4` `d331ap`) on iOS 18.7.12 (`22H390`,
+PPL without TXM/SPTM), which also require `--board <device-class> --experimental`
+and have not completed a device restore or boot.
 
 `supports()` requires an exact build match, so anything else fails at `fw prepare`.
 
-Resolver profiles are a separate list and do not line up one to one. `ios27-24A435-n104ap` covers `24A435`, `24A437` and `24A446` because the kernels share an XNU fingerprint, and `ios272-24B119-n104ap` covers all three 24B119 boards plus `24B156` for the same reason: `kernelcache.release.iphone12` and `kernelcache.release.iphone12b` are different artifacts that embed the same XNU string, so they cannot be given separate profiles without making `detect` ambiguous. 24B156 joined that profile's `builds` because its kernelcache is byte-identical to 24B119's apart from UUID/version metadata and every kernel plan resolves to identical records on both. `ios273b1-24C5037i-n104ap` is the same situation again for 27.3 beta 1: both kernelcaches were measured (every applicable plan resolves on each) and the full userland set resolves against each board's own ramdisk and root filesystem. The n104 device entry is reviewed after a full device run; the Pro boards behind it stay experimental. `ios27-beta2-24A5370h-d421ap` exists only as a credential-manager signature reference for `d421ap`/`d431ap`, with no workflow behind it. A resolver profile existing says nothing about whether the device workflow is supported.
+Resolver profiles are a separate list and do not line up one to one. `ios18_7_12-22H390-d331` matches the `xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020` kernelcache shared by `22H390` (`d331ap`/`d331pap`), registering T8020 PPL trust-cache and restricted-entitlements variants (no TXM/SPTM) alongside the `22H390` ACM family. `ios27-24A435-n104ap` covers `24A435`, `24A437` and `24A446` because the kernels share an XNU fingerprint, and `ios272-24B119-n104ap` covers all three 24B119 boards plus `24B156` for the same reason: `kernelcache.release.iphone12` and `kernelcache.release.iphone12b` are different artifacts that embed the same XNU string, so they cannot be given separate profiles without making `detect` ambiguous. 24B156 joined that profile's `builds` because its kernelcache is byte-identical to 24B119's apart from UUID/version metadata and every kernel plan resolves to identical records on both. `ios273b1-24C5037i-n104ap` is the same situation again for 27.3 beta 1: both kernelcaches were measured (every applicable plan resolves on each) and the full userland set resolves against each board's own ramdisk and root filesystem. The n104 device entry is reviewed after a full device run; the Pro boards behind it stay experimental. `ios27-beta2-24A5370h-d421ap` exists only as a credential-manager signature reference for `d421ap`/`d431ap`, with no workflow behind it. A resolver profile existing says nothing about whether the device workflow is supported.
 
 `.experimental` means the build's exact-build data is recorded and every plan
 resolves, but no restore or boot has been run on that board. `fw prepare` and
 every prepared device action refuse such a build unless `--experimental` is
-passed. The six `d421ap`/`d431ap` entries are in that state: their oracles were
-measured from their own root filesystems, but nobody has restored or booted an
-11 Pro or Pro Max.
+passed. The ten `d421ap`/`d431ap` entries and the two `d331pap`/`d331ap` `22H390`
+entries are in that state: their oracles were measured from their own root
+filesystems, but none of those boards have completed a restore and normal boot.
 
 ## Flags and environment
 
 - `--file`, then `IPSW_FILE`: the input IPSW.
 - `--work-dir`, then `WORK_DIR`, then cwd: where mutable state lands.
+- `--board`: select a board on multi-board IPSWs (e.g., `d331pap` / `d331ap`, or `d421ap` / `d431ap`).
 - `--experimental`: opt into a profile that has not finished device validation.
 - `--serial`: add `serial=3` to the artifact being built, moving the kernel console to UART. Per artifact, because the literal is baked in at build time.
 - `--ticket`: supply an IM4M instead of using the captured one (`fw get-boot` only; `fw get-rd` signs nothing and `fw boot-rd` mints its own).

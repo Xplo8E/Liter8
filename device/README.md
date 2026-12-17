@@ -53,7 +53,13 @@ Commands have deliberately narrow device states:
   (`reboot/l8reboot-wrapper.sh`) with SHA-256 readback and `0755`
   root-ownership verification, re-checked by `fw finalize --check`.
 - `liter8 fw userspace-reboot [--check]` runs only over normal-boot SSH
-  (refusing SSHRD). It verifies `/usr/local/bin/l8reboot` against
+  (refusing SSHRD). Profile selection is device-agnostic through
+  `FirmwareWorkflowRunner`: it validates the prepared `BuildManifest.plist`
+  against `DeviceWorkflowRegistry` and accepts `--work-dir` plus
+  `--board <device-class>` and `--experimental` when required (for example,
+  `--board d331pap --experimental` on the experimental A12 / iOS 18.7.12
+  `22H390` iPhone XS Max profile, or `--board d331ap --experimental` for
+  iPhone XS). It verifies `/usr/local/bin/l8reboot` against
   `/private/var/root/.liter8/l8reboot.sha256`, checks `/var/jb/usr/bin/l8reboot`,
   and checks `l8reboot status` (`JAILBROKEN` via `/PATCHED_ARM64_` in
   `uname.version`). Without `--check`, it triggers `/usr/local/bin/l8reboot`
@@ -62,9 +68,13 @@ Commands have deliberately narrow device states:
   unchanged), polls Dropbear SSH (5s interval, 600s timeout), and verifies that
   `l8reboot status` reports `JAILBROKEN`, `com.jbboot` re-ran in
   `/var/mobile/jbboot.log`, and `pfwatch` is running. Userspace reboots keep the
-  patched kernel without the Mac or RP2350, whereas a full reboot still requires
-  `fw boot` from pwn DFU. This userspace-reboot path is **hardware-unverified**
-  until an operator runs it on a real device (see
+  patched kernel, loaded trustcaches (`RestoreTrustCache` on `n104ap`;
+  `StaticTrustCache` on `22H390`), and PPL/TXM state (permissive TXM on A13
+  iOS 27; PPL without TXM/SPTM on A12 `T8020`) in memory without the Mac or
+  RP2350, whereas a full reboot still requires `fw boot` from pwn DFU. Both the
+  userspace-reboot path and ad-hoc System execution on experimental A12
+  `22H390` (`d331pap`, PPL without TXM, `--reclaim-metadata` on `/sbin/launchd`)
+  are **hardware-unverified** until an operator runs them on a real device (see
   [the userspace reboot runbook](../docs/runs/UNTETHERED_RUNBOOK.md)).
 
 Provisioning also installs the os_log reader as `/var/root/oslog`. A normally
