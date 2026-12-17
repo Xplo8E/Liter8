@@ -229,6 +229,12 @@ find "$JBROOT" -type l | {
                     err=1
                     continue
                 }
+                if [ "$target" = "/$rel_link" ]; then
+                    # Host-iOS passthrough symlink (e.g. bin/df -> /bin/df,
+                    # sbin/mount -> /sbin/mount, etc/hosts -> /etc/hosts):
+                    # converting it to a relative path would create a self-loop.
+                    continue
+                fi
                 if [ -z "$internal_rel" ]; then
                     candidate=$JBROOT
                 else

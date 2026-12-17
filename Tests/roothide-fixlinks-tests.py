@@ -652,6 +652,47 @@ class RoothideFixlinksTests(unittest.TestCase):
             "usr/lib/ellekit/libinjector.dylib usr/lib/ellekit/MobileSafety.dylib usr/lib/libellekit.dylib",
         )
 
+    def test_host_passthrough_symlinks_are_preserved_in_py_and_sh(self):
+        """Self-path host-iOS passthrough symlinks (e.g. bin/df -> /bin/df) must not become self-loops."""
+        for rel in ("bin/df", "sbin/mount", "etc/hosts", "usr/share/zoneinfo"):
+            link = self.jbroot / rel
+            link.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(f"/{rel}", link)
+
+        # Real internal absolute symlink should still be converted.
+        target_bin = self.jbroot / "usr/lib/ellekit/libinjector.dylib"
+        write_synthetic_macho(target_bin)
+        os.symlink("/usr/lib/ellekit/libinjector.dylib", self.jbroot / "usr/lib/TweakLoader.dylib")
+
+        r_py = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_py.returncode, 0, r_py.stderr)
+        r_chk = subprocess.run(
+            ["python3", str(FIXLINKS_PY), "--check", str(self.jbroot)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+        for rel in ("bin/df", "sbin/mount", "etc/hosts", "usr/share/zoneinfo"):
+            self.assertEqual(os.readlink(self.jbroot / rel), f"/{rel}")
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/TweakLoader.dylib"),
+            "ellekit/libinjector.dylib",
+        )
+
+        # On-device shell script must preserve the same passthrough symlinks too.
+        sh_dst = self.jbroot / "usr/libexec/liter8/roothide-fixlinks"
+        sh_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(FIXLINKS_SH, sh_dst)
+        sh_dst.chmod(0o755)
+        r_sh = subprocess.run([str(sh_dst)], capture_output=True, text=True)
+        self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+        for rel in ("bin/df", "sbin/mount", "etc/hosts", "usr/share/zoneinfo"):
+            self.assertEqual(os.readlink(self.jbroot / rel), f"/{rel}")
+
 
 if __name__ == "__main__":
     unittest.main()

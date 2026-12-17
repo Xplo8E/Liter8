@@ -275,6 +275,11 @@ def fix_or_check_jbroot(
                 continue
 
             assert rel_target is not None
+            if target == "/" + rel_link:
+                # Host-iOS passthrough symlink (e.g. bin/df -> /bin/df,
+                # sbin/mount -> /sbin/mount, etc/hosts -> /etc/hosts):
+                # converting it to a relative path would create a self-loop.
+                continue
             candidate = root_real if rel_target == "." else os.path.join(root_real, rel_target)
             if not os.path.lexists(candidate):
                 if target.startswith("/var/") or target == "/var":
