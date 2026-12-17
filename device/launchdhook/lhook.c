@@ -110,11 +110,95 @@ static const char *kDefaultDeny[] = {
     NULL
 };
 
+#define LHOOK_SESSION_ENV_KEY "LITER8_BOOT_SESSION"
+
 static pthread_mutex_t g_jbroot_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_jbroot_cached = 0;
 static int g_jbroot_is_roothide = 0;
 static char g_cached_jbroot[L8_JBROOT_SCRATCH_MAX];
 static char *g_saved_tokens[GRANT_COUNT] = {0};
+static char g_saved_session[64] = {0};
+
+static int is_hex_char(char c) {
+    return (c >= '0' && c <= '9') ||
+           (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+static int is_valid_uuid36(const char *s) {
+    if (!s) return 0;
+    for (size_t i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return 0;
+        } else if (!is_hex_char(s[i])) {
+            return 0;
+        }
+    }
+    return s[36] == '\0';
+}
+
+/* Read and strictly validate the boot UUID stored in <jbroot>/.lhook_enabled. */
+static int read_enable_uuid(const char *enable_path, char *out, size_t cap) {
+    if (!enable_path || !out || cap < 37) return -1;
+    int fd = open(enable_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+#ifdef L8_JBROOT_SKIP_UID_CHECK
+        (st.st_uid != 0 && st.st_uid != geteuid()) ||
+#else
+        st.st_uid != 0 ||
+#endif
+        (st.st_mode & 022) != 0 ||
+        st.st_size < 36 || st.st_size > 64) {
+        close(fd);
+        return -1;
+    }
+    char buf[64];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    if (n < 36 || (size_t)n >= sizeof(buf)) return -1;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+        buf[--n] = '\0';
+    }
+    if (!is_valid_uuid36(buf)) return -1;
+    memcpy(out, buf, 37);
+    return 0;
+}
+
+/* Verify that the current boot session is enabled. Unsandboxed processes query
+ * kern.bootsessionuuid directly and ignore candidate_uuid. Seatbelt container
+ * profiles deny sysctl-read kern.bootsessionuuid with EPERM, so those processes
+ * verify the LITER8_BOOT_SESSION UUID propagated from an unsandboxed parent
+ * against <jbroot>/.lhook_enabled before continuing. */
+static int session_active_at(const char *enable_path,
+                             const char *candidate_uuid,
+                             char *verified_out, size_t verified_cap) {
+    char current[64] = {0};
+    errno = 0;
+    if (lhook_boot_id(current)) {
+        if (!lhook_session_enabled_at(enable_path)) return 0;
+        if (verified_out && verified_cap > strlen(current)) {
+            memcpy(verified_out, current, strlen(current) + 1);
+        }
+        return 1;
+    }
+    if (errno != EPERM && errno != EACCES) return 0;
+    if (!is_valid_uuid36(candidate_uuid)) return 0;
+    char stored[64];
+    if (read_enable_uuid(enable_path, stored, sizeof(stored)) != 0) return 0;
+    if (strcmp(candidate_uuid, stored) != 0) return 0;
+    if (verified_out && verified_cap >= sizeof(stored)) {
+        memcpy(verified_out, stored, strlen(stored) + 1);
+    }
+    return 1;
+}
 
 static int file_exists(const char *path) {
     struct stat st;
@@ -427,16 +511,18 @@ static void *marker_thread(void *unused) {
  * dlopened by our constructor instead of being inserted here. */
 static const char kInsertKey[]   = "DYLD_INSERT_LIBRARIES=";
 static const char kRootKey[]     = L8_JBROOT_ENV_ROOT "=";
+static const char kSessionKey[]  = LHOOK_SESSION_ENV_KEY "=";
 static const char kSafeModeKey[] = "_SafeMode=";
 static const char kMSSafeKey[]   = "_MSSafeMode=";
 #define INSERT_KEY_LEN   (sizeof(kInsertKey) - 1)
 #define ROOT_KEY_LEN     (sizeof(kRootKey) - 1)
+#define SESSION_KEY_LEN  (sizeof(kSessionKey) - 1)
 #define SAFEMODE_KEY_LEN (sizeof(kSafeModeKey) - 1)
 #define MSSAFE_KEY_LEN   (sizeof(kMSSafeKey) - 1)
 
-/* Ownership is explicit: only the array, insert value, root value and token values
- * are ours. Other environment entries remain borrowed from the caller. */
-struct child_env { char **values; char *insert; char *root; char *tokens[GRANT_COUNT]; };
+/* Ownership is explicit: only the array, insert value, root value, session value,
+ * and token values are ours. Other environment entries remain borrowed from the caller. */
+struct child_env { char **values; char *insert; char *root; char *session; char *tokens[GRANT_COUNT]; };
 
 /* Index of the grant whose key prefixes this entry, or -1. */
 static int grant_key(const char *entry) {
@@ -483,6 +569,7 @@ static int env_has_our_keys(char *const envp[]) {
     for (int i = 0; envp && envp[i]; i++) {
         if (!strncmp(envp[i], kInsertKey, INSERT_KEY_LEN)) return 1;
         if (!strncmp(envp[i], kRootKey, ROOT_KEY_LEN)) return 1;
+        if (!strncmp(envp[i], kSessionKey, SESSION_KEY_LEN)) return 1;
         if (!strncmp(envp[i], kSafeModeKey, SAFEMODE_KEY_LEN)) return 1;
         if (!strncmp(envp[i], kMSSafeKey, MSSAFE_KEY_LEN)) return 1;
         if (grant_key(envp[i]) >= 0) return 1;
@@ -493,6 +580,7 @@ static int env_has_our_keys(char *const envp[]) {
 static void free_child_env(struct child_env *env) {
     free(env->insert);
     free(env->root);
+    free(env->session);
     for (size_t g = 0; g < GRANT_COUNT; g++) free(env->tokens[g]);
     free(env->values);
 }
@@ -517,7 +605,7 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
         + (existing ? strlen(existing) : 0) + 4;
     char *libraries = calloc(1, capacity);
     char *copy = existing ? strdup(existing) : NULL;
-    out->values = calloc(count + 3 + GRANT_COUNT, sizeof(char *));
+    out->values = calloc(count + 4 + GRANT_COUNT, sizeof(char *));
     if (!libraries || (existing && !copy) || !out->values) {
         free(libraries); free(copy); return ENOMEM;
     }
@@ -545,6 +633,22 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
     if (inject) {
         if (asprintf(&out->root, "%s%s", kRootKey, jbroot) < 0) {
             out->root = NULL; return ENOMEM;
+        }
+        char session_uuid[64] = {0};
+        errno = 0;
+        if (!lhook_boot_id(session_uuid)) {
+            session_uuid[0] = '\0';
+            if (errno == EPERM || errno == EACCES) {
+                pthread_mutex_lock(&g_jbroot_mutex);
+                if (g_saved_session[0] != '\0') {
+                    snprintf(session_uuid, sizeof(session_uuid), "%s", g_saved_session);
+                }
+                pthread_mutex_unlock(&g_jbroot_mutex);
+            }
+        }
+        if (is_valid_uuid36(session_uuid) &&
+            asprintf(&out->session, "%s%s", kSessionKey, session_uuid) < 0) {
+            out->session = NULL; return ENOMEM;
         }
     }
 
@@ -580,6 +684,7 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
     for (size_t i = 0; i < count; i++) {
         if (!strncmp(input[i], kInsertKey, INSERT_KEY_LEN) ||
             !strncmp(input[i], kRootKey, ROOT_KEY_LEN) ||
+            !strncmp(input[i], kSessionKey, SESSION_KEY_LEN) ||
             grant_key(input[i]) >= 0) {
             continue;
         }
@@ -591,6 +696,7 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
     }
     if (out->insert) out->values[used++] = out->insert;
     if (out->root) out->values[used++] = out->root;
+    if (out->session) out->values[used++] = out->session;
     for (size_t g = 0; g < GRANT_COUNT; g++)
         if (out->tokens[g]) out->values[used++] = out->tokens[g];
     return 0;
@@ -606,10 +712,16 @@ static int spawn_common(int (*real)(pid_t *, const char *,
     char jbroot[L8_JBROOT_SCRATCH_MAX];
     int have_root = (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0);
     char enable_path[L8_JBROOT_SCRATCH_MAX];
+    char saved_session[64] = {0};
+    pthread_mutex_lock(&g_jbroot_mutex);
+    if (g_saved_session[0] != '\0') {
+        snprintf(saved_session, sizeof(saved_session), "%s", g_saved_session);
+    }
+    pthread_mutex_unlock(&g_jbroot_mutex);
     int session_on = have_root &&
                      l8_jbroot_join(enable_path, sizeof(enable_path),
                                     jbroot, ".lhook_enabled") == 0 &&
-                     lhook_session_enabled_at(enable_path);
+                     session_active_at(enable_path, saved_session, NULL, 0);
     int inject = session_on &&
                  !denied_at(path, jbroot) &&
                  any_payload_exists(jbroot);
@@ -688,6 +800,7 @@ static void scrub_child_env(const char *jbroot) {
         unsetenv(name);
     }
     unsetenv(L8_JBROOT_ENV_ROOT);
+    unsetenv(LHOOK_SESSION_ENV_KEY);
 
     const char *existing = getenv("DYLD_INSERT_LIBRARIES");
     if (!existing) return;
@@ -749,7 +862,20 @@ static int consume_grant(size_t g) {
 int liter8_load_tweaks(void) {
     if (getpid() == 1) return 0;
 
-    save_child_tokens();
+    pthread_mutex_lock(&g_jbroot_mutex);
+    g_saved_session[0] = '\0';
+    pthread_mutex_unlock(&g_jbroot_mutex);
+
+    char env_session[64] = {0};
+    const char *raw_session = getenv(LHOOK_SESSION_ENV_KEY);
+    if (raw_session && strlen(raw_session) < sizeof(env_session)) {
+        snprintf(env_session, sizeof(env_session), "%s", raw_session);
+    }
+
+    int is_ugid = issetugid();
+    if (!is_ugid) {
+        save_child_tokens();
+    }
 
     char jbroot[L8_JBROOT_SCRATCH_MAX];
     int have_root = (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0);
@@ -757,7 +883,7 @@ int liter8_load_tweaks(void) {
     /* Remove Liter8's internal propagation variables and System insert paths from
      * environ before TweakLoader/tweaks or main() observe the child environment. */
     scrub_child_env(have_root ? jbroot : NULL);
-    if (issetugid()) return 0;
+    if (is_ugid) return 0;
 
     /* Read first: the checks below are themselves reads of <jbroot>. Deciding
      * before consuming it cost injection in every profile that denies the
@@ -769,10 +895,16 @@ int liter8_load_tweaks(void) {
     if (!have_root) return 0;
 
     char enable_path[L8_JBROOT_SCRATCH_MAX];
+    char verified_session[64] = {0};
     if (l8_jbroot_join(enable_path, sizeof(enable_path), jbroot, ".lhook_enabled") != 0 ||
-        !lhook_session_enabled_at(enable_path)) {
+        !session_active_at(enable_path, env_session,
+                           verified_session, sizeof(verified_session))) {
         return 0;
     }
+
+    pthread_mutex_lock(&g_jbroot_mutex);
+    snprintf(g_saved_session, sizeof(g_saved_session), "%s", verified_session);
+    pthread_mutex_unlock(&g_jbroot_mutex);
 
     const char *prog = getprogname();
     if (!prog || !strcmp(prog, "xpcproxy")) return 0;

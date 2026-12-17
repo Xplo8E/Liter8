@@ -516,6 +516,17 @@ static BOOL l8_performButtonActionForSpecifier(id self, SEL _cmd, id spec) {
     return NO;
 }
 
+static void l8_rebootRowAction(id self, SEL _cmd, id spec) {
+    (void)_cmd;
+    Class generalCls = L8_LOAD_CLASS(gGeneralClass);
+    if (l8_is_preferences_process() &&
+        generalCls != Nil &&
+        [self isKindOfClass:generalCls] &&
+        l8_is_reboot_specifier(spec)) {
+        l8_present_reboot_alert(self);
+    }
+}
+
 /* --- Installation & lazy-image watching --- */
 
 static void l8_rebootui_install_if_ready(void) {
@@ -549,9 +560,16 @@ static void l8_rebootui_install_if_ready(void) {
         "PSGGeneralController performButtonActionForSpecifier:", 3, kBoolObj, 2,
         (IMP)l8_performButtonActionForSpecifier, &gOrigPerformButtonAction);
 
+    SEL rowActionSel = sel_registerName("l8_rebootRowAction:");
+    BOOL okAction = class_getInstanceMethod(generalCls, rowActionSel) != NULL;
+    if (!okAction && (okSelect || okBtn)) {
+        okAction = class_addMethod(
+            generalCls, rowActionSel, (IMP)l8_rebootRowAction, "v@:@");
+    }
+
     os_log(OS_LOG_DEFAULT,
-           "l8rebootui: hooked PSGGeneralController spec=%d select=%d btn=%d",
-           okSpec ? 1 : 0, okSelect ? 1 : 0, okBtn ? 1 : 0);
+           "l8rebootui: hooked PSGGeneralController spec=%d select=%d btn=%d action=%d",
+           okSpec ? 1 : 0, okSelect ? 1 : 0, okBtn ? 1 : 0, okAction ? 1 : 0);
 }
 
 /* Pure Mach-O inspection: runs inside objc_addLoadImageFunc with libobjc's
@@ -1201,6 +1219,32 @@ int main(void) {
                   general.presentCount == 2 &&
                   alert2 != nil &&
                   [alert2.actions count] == 2);
+
+        /* Direct buttonAction selector is registered strictly on PSGGeneralController
+         * and handles direct target-action dispatch without NSInvalidArgumentException. */
+        check("rebootSpec buttonAction is implemented strictly on PSGGeneralController",
+              rebootSpec.buttonAction == sel_registerName("l8_rebootRowAction:") &&
+                  [general respondsToSelector:rebootSpec.buttonAction] &&
+                  ![other respondsToSelector:rebootSpec.buttonAction]);
+
+        general.presentedViewController = nil;
+        ((void (*)(id, SEL, id))objc_msgSend)(
+            general, rebootSpec.buttonAction, [specsReloaded objectAtIndex:1]);
+        check("buttonAction ignores non-reboot specifier",
+              general.presentedViewController == nil && general.presentCount == 2);
+
+        l8_set_test_progname("Safari");
+        ((void (*)(id, SEL, id))objc_msgSend)(general, rebootSpec.buttonAction, rebootSpec);
+        check("buttonAction is a no-op outside Preferences process",
+              general.presentedViewController == nil && general.presentCount == 2);
+        l8_set_test_progname("Preferences");
+
+        ((void (*)(id, SEL, id))objc_msgSend)(general, rebootSpec.buttonAction, rebootSpec);
+        UIAlertController *alert3 = (UIAlertController *)general.presentedViewController;
+        check("direct buttonAction dispatch presents confirm alert",
+              general.presentCount == 3 &&
+                  alert3 != nil &&
+                  [alert3.actions count] == 2);
 
         /* 7. Confirm handler atomically creates request file with mode 0600, "1\n", no leftovers. */
         UIAlertAction *confirmAct = [alert2.actions objectAtIndex:1];

@@ -339,6 +339,371 @@ def test_setuid_and_fairplay_exclusions() -> None:
         print("PASS: setuid/setgid exclusion, kSetuidDeny, fairplayd/fairplayd.H2 deny, issetugid guard, and zsh injection verified")
 
 
+SANDBOX_SESSION_HARNESS_C = r'''
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <os/log.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+static int g_sysctl_mode = 0; /* 0: allow boot UUID, 1: EPERM (Seatbelt), 2: ENOENT */
+static const char g_mock_uuid[] = "11111111-2222-3333-4444-555555555555";
+static int test_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                             void *newp, size_t newlen) {
+    (void)newp;
+    (void)newlen;
+    if (name && strcmp(name, "kern.bootsessionuuid") == 0) {
+        if (g_sysctl_mode == 1) {
+            errno = EPERM;
+            return -1;
+        }
+        if (g_sysctl_mode == 2) {
+            errno = ENOENT;
+            return -1;
+        }
+        size_t need = strlen(g_mock_uuid) + 1;
+        if (!oldlenp) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (oldp && *oldlenp >= need) {
+            memcpy(oldp, g_mock_uuid, need);
+        }
+        *oldlenp = need;
+        return 0;
+    }
+    return sysctlbyname(name, oldp, oldlenp, newp, newlen);
+}
+
+static int g_dlopen_calls = 0;
+static char g_last_dlopen[512] = {0};
+static int g_dlopen_saw_session_env = -1;
+static void *test_dlopen(const char *path, int mode) {
+    (void)mode;
+    g_dlopen_calls++;
+    snprintf(g_last_dlopen, sizeof(g_last_dlopen), "%s", path ? path : "");
+    g_dlopen_saw_session_env = (getenv("LITER8_BOOT_SESSION") != NULL);
+    return (void *)(uintptr_t)0x1;
+}
+
+static int g_consume_calls = 0;
+static int64_t mock_consume(const char *token) {
+    g_consume_calls++;
+    if (token && strcmp(token, "bad-token") == 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void *test_dlsym(void *handle, const char *sym) {
+    if (sym && strcmp(sym, "sandbox_extension_consume") == 0) {
+        return (void *)(uintptr_t)mock_consume;
+    }
+    if (sym && strcmp(sym, "sandbox_extension_issue_file") == 0) {
+        return NULL;
+    }
+    return dlsym(handle, sym);
+}
+
+#define sysctlbyname test_sysctlbyname
+#define dlopen test_dlopen
+#define dlsym test_dlsym
+#define LHOOK_NO_CONSTRUCTOR 1
+#include "lhook.c"
+
+static int g_spawn_calls = 0;
+static char *g_captured_env[64] = {0};
+static size_t g_captured_count = 0;
+
+static void reset_captured_env(void) {
+    for (size_t i = 0; i < g_captured_count; i++) {
+        free(g_captured_env[i]);
+        g_captured_env[i] = NULL;
+    }
+    g_captured_count = 0;
+}
+
+static int mock_spawn_capture(pid_t *pid, const char *path,
+                              const posix_spawn_file_actions_t *actions,
+                              const posix_spawnattr_t *attr,
+                              char *const argv[], char *const envp[]) {
+    (void)path;
+    (void)actions;
+    (void)attr;
+    (void)argv;
+    if (pid) *pid = 4321;
+    g_spawn_calls++;
+    reset_captured_env();
+    for (size_t i = 0; envp && envp[i] && g_captured_count < 64; i++) {
+        g_captured_env[g_captured_count++] = strdup(envp[i]);
+    }
+    return 0;
+}
+
+static const char *find_captured_env(const char *prefix) {
+    size_t len = strlen(prefix);
+    for (size_t i = 0; i < g_captured_count; i++) {
+        if (strncmp(g_captured_env[i], prefix, len) == 0) {
+            return g_captured_env[i] + len;
+        }
+    }
+    return NULL;
+}
+
+static void write_flag_file(const char *path, const char *content, mode_t mode) {
+    unlink(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { perror("open flag"); exit(1); }
+    size_t len = strlen(content);
+    if (write(fd, content, len) != (ssize_t)len) { perror("write flag"); exit(1); }
+    close(fd);
+    if (chmod(path, mode) != 0) { perror("chmod flag"); exit(1); }
+}
+
+static void prepare_injected_env(const char *session, const char *read_tok, const char *exec_tok) {
+    setenv("__LHOOK_ROOT", TEST_JBROOT_PATH, 1);
+    setenv("DYLD_INSERT_LIBRARIES", LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A, 1);
+    if (session) setenv("LITER8_BOOT_SESSION", session, 1);
+    else unsetenv("LITER8_BOOT_SESSION");
+    if (read_tok) setenv("LITER8_SANDBOX_READ_TOKEN", read_tok, 1);
+    else unsetenv("LITER8_SANDBOX_READ_TOKEN");
+    if (exec_tok) setenv("LITER8_SANDBOX_EXEC_TOKEN", exec_tok, 1);
+    else unsetenv("LITER8_SANDBOX_EXEC_TOKEN");
+}
+
+static void check(int cond, const char *msg) {
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", msg);
+        exit(1);
+    }
+}
+
+int main(void) {
+    char enable_path[512];
+    snprintf(enable_path, sizeof(enable_path), "%s/.lhook_enabled", TEST_JBROOT_PATH);
+    char link_path[512];
+    snprintf(link_path, sizeof(link_path), "%s/.lhook_enabled_target", TEST_JBROOT_PATH);
+    char loader_path[512];
+    snprintf(loader_path, sizeof(loader_path), "%s/usr/lib/TweakLoader.dylib", TEST_JBROOT_PATH);
+
+    write_flag_file(enable_path, "11111111-2222-3333-4444-555555555555\n", 0644);
+    write_flag_file(link_path, "11111111-2222-3333-4444-555555555555", 0644);
+
+    /* 1. Unsandboxed parent spawns app: propagates LITER8_BOOT_SESSION and strips for denied target. */
+    g_sysctl_mode = 0;
+    char *base_argv[] = { "App", NULL };
+    char *base_env[] = { "PATH=/usr/bin", NULL };
+    check(spawn_common(mock_spawn_capture, NULL, "/Applications/App.app/App", NULL, NULL, base_argv, base_env) == 0,
+          "unsandboxed spawn succeeds");
+    const char *got_session = find_captured_env("LITER8_BOOT_SESSION=");
+    check(got_session && strcmp(got_session, g_mock_uuid) == 0,
+          "unsandboxed spawn_common sets LITER8_BOOT_SESSION to real boot UUID");
+    check(find_captured_env("DYLD_INSERT_LIBRARIES=") != NULL,
+          "unsandboxed spawn_common sets DYLD_INSERT_LIBRARIES");
+
+    char *spoof_env[] = {
+        "PATH=/usr/bin",
+        "DYLD_INSERT_LIBRARIES=/usr/lib/lhook:/usr/lib/third.dylib",
+        "LITER8_BOOT_SESSION=11111111-2222-3333-4444-555555555555",
+        NULL
+    };
+    check(spawn_common(mock_spawn_capture, NULL, "/usr/libexec/fairplayd.H2", NULL, NULL, base_argv, spoof_env) == 0,
+          "denied spawn succeeds");
+    check(find_captured_env("LITER8_BOOT_SESSION=") == NULL,
+          "denied target strips LITER8_BOOT_SESSION");
+    const char *ins = find_captured_env("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, "/usr/lib/third.dylib") == 0,
+          "denied target keeps only unrelated insert libraries");
+
+    /* 2. Sandboxed container child (sysctl EPERM): matching session loads TweakLoader and scrubs env. */
+    g_sysctl_mode = 1;
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    int rc = liter8_load_tweaks();
+    check(rc == 1, "sandboxed child with matching LITER8_BOOT_SESSION loads tweaks");
+    check(g_dlopen_calls == 1, "TweakLoader dlopen called once");
+    check(strcmp(g_last_dlopen, loader_path) == 0, "dlopen targeted <jbroot>/usr/lib/TweakLoader.dylib");
+    check(g_dlopen_saw_session_env == 0, "LITER8_BOOT_SESSION scrubbed from environ before dlopen");
+    check(getenv("LITER8_BOOT_SESSION") == NULL, "LITER8_BOOT_SESSION absent after liter8_load_tweaks");
+    check(getenv("__LHOOK_ROOT") == NULL, "__LHOOK_ROOT absent after liter8_load_tweaks");
+    check(getenv("LITER8_SANDBOX_READ_TOKEN") == NULL, "READ token absent after liter8_load_tweaks");
+
+    /* 2b. Sandboxed child with exact 36-byte (no trailing newline) flag also loads. */
+    write_flag_file(enable_path, g_mock_uuid, 0644);
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 1 && g_dlopen_calls == 1,
+          "sandboxed child accepts exact 36-byte .lhook_enabled without newline");
+
+    /* 3. Sandboxed parent (post-scrub) spawns grandchild under EPERM: propagates verified session & tokens. */
+    check(spawn_common(mock_spawn_capture, NULL, "/Applications/Child.app/Child", NULL, NULL, base_argv, base_env) == 0,
+          "sandboxed parent spawn succeeds");
+    got_session = find_captured_env("LITER8_BOOT_SESSION=");
+    check(got_session && strcmp(got_session, g_mock_uuid) == 0,
+          "sandboxed parent propagates cached LITER8_BOOT_SESSION after scrub");
+    const char *got_rtok = find_captured_env("LITER8_SANDBOX_READ_TOKEN=");
+    check(got_rtok && strcmp(got_rtok, "good-read") == 0,
+          "sandboxed parent propagates saved READ token");
+
+    /* 3b. Spoofed LITER8_BOOT_SESSION passed to denied spawn is still stripped. */
+    check(spawn_common(mock_spawn_capture, NULL, "/usr/libexec/fairplayd.H2", NULL, NULL, base_argv, spoof_env) == 0,
+          "sandboxed parent denied spawn succeeds");
+    check(find_captured_env("LITER8_BOOT_SESSION=") == NULL,
+          "sandboxed parent strips LITER8_BOOT_SESSION on denied target");
+
+    /* 3c. lhookctl disable while running immediately stops future sandboxed-parent spawns. */
+    unlink(enable_path);
+    check(spawn_common(mock_spawn_capture, NULL, "/Applications/Child2.app/Child2", NULL, NULL, base_argv, base_env) == 0,
+          "disabled session spawn succeeds");
+    check(find_captured_env("LITER8_BOOT_SESSION=") == NULL &&
+          find_captured_env("DYLD_INSERT_LIBRARIES=") == NULL,
+          "unlinked .lhook_enabled disables sandboxed parent injection immediately");
+
+    /* Restore valid flag for negative tests. */
+    write_flag_file(enable_path, "11111111-2222-3333-4444-555555555555\n", 0644);
+
+    /* 4. Uninjected/failed child never leaks cached g_saved_session into subsequent calls. */
+    g_dlopen_calls = 0;
+    prepare_injected_env(NULL, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0,
+          "missing LITER8_BOOT_SESSION under EPERM fails closed");
+    check(spawn_common(mock_spawn_capture, NULL, "/Applications/Child3.app/Child3", NULL, NULL, base_argv, spoof_env) == 0,
+          "uninjected sandboxed parent spawn succeeds");
+    check(find_captured_env("LITER8_BOOT_SESSION=") == NULL &&
+          find_captured_env("DYLD_INSERT_LIBRARIES=") != NULL &&
+          strcmp(find_captured_env("DYLD_INSERT_LIBRARIES="), "/usr/lib/third.dylib") == 0,
+          "uninjected sandboxed parent refuses caller-supplied LITER8_BOOT_SESSION in envp and strips it");
+
+    /* 5. Exhaustive fail-closed matrix under EPERM. */
+    const char *bad_sessions[] = {
+        "not-a-uuid",
+        "11111111-2222-3333-4444-555555555555-extra",
+        "111111112222-3333-4444-555555555555",
+        "11111111-2222-3333-4444-55555555555g",
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    };
+    for (size_t i = 0; i < sizeof(bad_sessions) / sizeof(bad_sessions[0]); i++) {
+        g_dlopen_calls = 0;
+        prepare_injected_env(bad_sessions[i], "good-read", "good-exec");
+        check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0,
+              "malformed or mismatched LITER8_BOOT_SESSION under EPERM fails closed");
+        check(getenv("LITER8_BOOT_SESSION") == NULL,
+              "scrubs even invalid LITER8_BOOT_SESSION from environ");
+    }
+
+    /* Missing file */
+    unlink(enable_path);
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0, "missing .lhook_enabled fails closed");
+
+    /* Symlink .lhook_enabled */
+    check(symlink(link_path, enable_path) == 0, "create symlink flag");
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0, "symlink .lhook_enabled fails closed (O_NOFOLLOW)");
+    unlink(enable_path);
+
+    /* Group-writable and world-writable .lhook_enabled */
+    write_flag_file(enable_path, g_mock_uuid, 0664);
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0, "group-writable .lhook_enabled fails closed");
+    write_flag_file(enable_path, g_mock_uuid, 0646);
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0, "world-writable .lhook_enabled fails closed");
+
+    /* Trailing garbage inside .lhook_enabled */
+    write_flag_file(enable_path, "11111111-2222-3333-4444-555555555555 extra\n", 0644);
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0, "trailing garbage in .lhook_enabled fails closed");
+
+    /* Bad READ sandbox token refuses load (fresh token state, as in process startup) */
+    for (size_t g = 0; g < GRANT_COUNT; g++) {
+        free(g_saved_tokens[g]);
+        g_saved_tokens[g] = NULL;
+    }
+    write_flag_file(enable_path, "11111111-2222-3333-4444-555555555555\n", 0644);
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "bad-token", "good-exec");
+    check(liter8_load_tweaks() == -1 && g_dlopen_calls == 0, "refused READ grant fails closed");
+    check(g_saved_session[0] == '\0', "refused READ grant does not cache g_saved_session");
+    for (size_t g = 0; g < GRANT_COUNT; g++) {
+        free(g_saved_tokens[g]);
+        g_saved_tokens[g] = NULL;
+    }
+
+    /* Non-EPERM sysctl failure (ENOENT) refuses env fallback */
+    g_sysctl_mode = 2;
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0, "non-EPERM sysctl error refuses env fallback");
+
+    /* Unsandboxed spoof prevention: real boot UUID != (.lhook_enabled & LITER8_BOOT_SESSION) */
+    g_sysctl_mode = 0;
+    write_flag_file(enable_path, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n", 0644);
+    g_dlopen_calls = 0;
+    prepare_injected_env("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0,
+          "unsandboxed process ignores stale LITER8_BOOT_SESSION matching old flag");
+
+    reset_captured_env();
+    printf("sandbox boot session fallback and fail-closed tests ok\n");
+    return 0;
+}
+'''
+
+
+def test_sandbox_boot_session_fallback() -> None:
+    with tempfile.TemporaryDirectory(prefix="l8-lhook-sbx-session-") as work:
+        work = pathlib.Path(work)
+        var_jb = work / "var/jb"
+        apps_dir = work / "apps"
+        (var_jb / "usr/lib").mkdir(parents=True)
+        (var_jb / "etc").mkdir(parents=True)
+        apps_dir.mkdir(parents=True)
+
+        mock_self = work / "usr_lib_lhook"
+        mock_self.write_text("")
+        mock_icons = work / "usr_lib_systemhook.dylib"
+        mock_icons.write_text("")
+        loader = var_jb / "usr/lib/TweakLoader.dylib"
+        loader.write_text("")
+
+        harness_c = work / "test_sandbox_session.c"
+        harness_c.write_text(SANDBOX_SESSION_HARNESS_C)
+        harness_bin = work / "test_sandbox_session"
+
+        flags = [
+            "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-I", str(SRC), "-I", str(COMMON),
+            "-DL8_JBROOT_SKIP_UID_CHECK",
+            f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+            f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+            f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+            f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+            f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+            f"-DTEST_JBROOT_PATH={c_str(str(var_jb))}",
+        ]
+        subprocess.run(["xcrun", "clang", *flags, str(harness_c), "-o", str(harness_bin)], check=True)
+        res = subprocess.run([str(harness_bin)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        print(res.stdout, end="")
+        print("PASS: sandbox boot-session propagation, fail-closed checks, and TweakLoader dlopen verified")
+
+
 if __name__ == "__main__":
     test_session_flags()
     test_setuid_and_fairplay_exclusions()
+    test_sandbox_boot_session_fallback()

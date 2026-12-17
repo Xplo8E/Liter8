@@ -64,4 +64,46 @@
   1. **`Files` crash confirmed:** `Files-2026-12-17-195526.ips` shows `EXC_BREAKPOINT / SIGTRAP` in `libswiftCore.dylib _assertionFailure(_:_:file:line:flags:)` inside `Files`, matching the `DOCBrowserNavigationDataSource` `source == nil` trap. `l8files.dylib`, `l8files.plist`, and `/var/jb/.liter8-files` (`0644 root:wheel`) were staged to `/var/jb/usr/lib/TweakInject/` and `fileproviderd` was restarted (interactive UI verification of Files/Safari Downloads requires unlocking the screen).
   2. **`/private/var` `nosuid` confirmed sticky on `22H390`:** `/var/jb/usr/bin/sudo` and `/var/jb/usr/bin/su` are both `-rwsr-xr-x 1 root wheel` on disk, `/private/var` (and `/private/preboot`) are mounted `nosuid`, and both `/sbin/mount -u -o suid,nodev,noatime /private/var` and `/sbin/mount_apfs -o update,suid,nodev,noatime /dev/disk1s2 /private/var` exit `0` while keeping `nosuid` set. Tier 1 (`l8boot` `ensure_var_suid()`) is safe and non-fatal, and this proves Tier 2 (a semantic `KernelExecSugidResolver` on `exec_check_permissions()` against private kernelcache fixtures, plus DFU boot) is required to allow setuid execution from `/private/var` on `22H390`.
   3. **Bug 5 crash confirmed:** `prod-2026-12-17-195600.ips` (newly installed App Store app) shows `CODESIGNING / Invalid Page` (`EXC_BAD_ACCESS / SIGKILL / KERN_PROTECTION_FAILURE`) on a `mapped file` (`r--/r-- SM=COW`) while `lhook` is loaded. Because `22H390` deliberately omits `kernel-codesign-invalid`, further investigation of why the mapped page fails code-signature validation on launch #1 vs. launch #2 requires live `oslog` capture during an install + first-launch cycle.
-  4. **Remaining unverified on hardware:** Interactive UI verification of Files/Safari Downloads under `l8files.dylib`, `coreauthd` `<jbroot>/var/mobile/Library/l8acm.master` read/write under `l8localauth`, and `iconservicesagent` `systemhook.dylib` load after `l8boot` restart.
+  4. **Remaining unverified on hardware (Round 1):** Interactive UI verification of Files/Safari Downloads under `l8files.dylib`, `coreauthd` `<jbroot>/var/mobile/Library/l8acm.master` read/write under `l8localauth`, and `iconservicesagent` `systemhook.dylib` load after `l8boot` restart.
+
+## 4. Round 2 Live-Evidence Fixes and Audit Follow-Up
+
+- **Date:** 2026-12-17
+- **Base Commit:** `51a31c8` (cherry-picked from `4d3aa51` onto `main` `9651ce0`)
+
+### 4.1 Gap 1 (`l8files` `fileproviderd` Crash and `BrowserEngineKit.Intermediary` Downloads XPC)
+
+- **Live crash evidence:** After Round 1 deployed `l8files.dylib`, `fileproviderd` crashed 17 times (`EXC_CRASH / SIGABRT` in `FileProvider` `FPPerformWithPersona` called from `-[FPDVolume _computeKnownPathsForRole:]`). Disassembly of `22H390` `UserManagement` and `FileProvider` proved two root causes:
+  1. On ephemeral-storage boots where `voucher_get_current_persona() == -1`, `-[UMUserPersona init]` leaves `_userPersonaUniqueString = nil` and `_userPersonaType = 1000`. Round 1 synthesized `personaAttributesForPersonaType:0` with `FEEDEEEE-DDDD-CCCC-BBBB-550000000000` while leaving `-[UMUserPersona userPersonaUniqueString]` unhooked (`nil`), tripping `FPPerformWithPersona`'s assertion `(requested != nil) == (existing != nil)`.
+  2. Cross-persona adoption paths in `FileProvider`, `FileProviderDaemon`, and `DocumentManagerCore` also call `copyCurrentPersonaContextWithError:`, `generateAndRestorePersonaContextWithPersonaUniqueString:` / `WithIdentityString:`, `createPersonaContextForBackgroundProcessingWithPersonaUniqueString:` / `WithIdentityString:`, `restorePersonaWithSavedPersonaContext:`, `listAllPersonaWithAttributes` / `listAllPersonaAttributesWithError:`, and `personaAttributesForPersonaUniqueString:` / `WithError:`.
+  3. `BrowserEngineKit.Intermediary` connects to XPC service `com.apple.DocumentManagerCore.Downloads` (`CFBundleExecutable = "com.apple.DocumentManagerCore.Downloads"`, not `"Downloads"`).
+- **Fix (`device/filesfix/`):**
+  - Expanded `l8files.plist` and `l8files_is_allowed_process()` to include `com.apple.DocumentManagerCore.Downloads`, `com.apple.DocumentManagerCore.Rename`, `SaveToFiles`, and `com.apple.DocumentManager.Service`.
+  - Added pure ObjC `method_setImplementation` + exact arity/type-encoding validated hooks on `UMUserPersona`, `UMUserPersonaAttributes`, and `UMUserManager` so persona lookup, listing, and context save/adopt/restore succeed cleanly strictly for `FEEDEEEE-DDDD-CCCC-BBBB-550000000000` (with thread-local scope depth and nested genuine-persona pass-through, preserving `*error` when synthesis fails, and zero swizzling when a genuine `type 0` persona exists).
+  - Updated `device/filesfix/build.sh` for `LITER8_JB_MODE=roothide` (`@rpath/l8files.dylib`) and per-slice `ldid -e` / `codesign` validation, and expanded `device/filesfix/test_l8files.m` to 116 host assertions.
+
+### 4.2 Gap 2 (Semantic Kernel Resolver for Sticky `MNT_NOSUID` in `mount_common`)
+
+- **Real `22H390` kernelcache root cause (`bsd/vfs/vfs_syscalls.c` `mount_common`):**
+  - `apfs.kext` does not re-impose `MNT_NOSUID` during `MNT_UPDATE`. Instead, `mount_common()` strips bit 3 (`MNT_NOSUID`, `0x8`) from the caller's keep-mask (`0x927004f6`), unconditionally forces `orr w9, w8, #8` before storing `mp->mnt_flag`, and also ORs `0x04000008` (`MNT_MULTILABEL | MNT_NOSUID`) when `MNT_MULTILABEL` is set.
+- **Fix (`Sources/Liter8Core/Resolvers/Kernel/KernelMountSuidResolver.swift`):**
+  - Implemented `KernelMountSuidResolver` (`kernel-mount-suid`), which locates `mount_common()` semantically via its unique error string xref (`"mount_common(): mount of %s filesystem failed with %d, but vnode list is not empty."`), dynamically decodes the register, `mnt_flag` offset, and `MOVZ+MOVK` masks, and emits 3 guarded 4-byte patches: include `MNT_NOSUID` in `cmdflags` keep-mask, replace unconditional `orr ..., #8` with `mov`, and clear `MNT_NOSUID` from the `MNT_MULTILABEL` constant.
+  - Opted in on `ios18_7_12-22H390-d331` (`boot-jit`, `boot-sep`, and standalone `liter8 resolve kernel mount-suid`), preserving `exec_check_permissions()` `MNT_NOSUID` enforcement on `/dev`, `/private/preboot`, non-root mounts, and snapshots while allowing root's `l8boot` `ensure_var_suid()` to clear `MNT_NOSUID` on `/private/var` only.
+  - Regenerated `fixtures/22H390/d331{ap,pap}/kernel-boot-jit-*-22H390.json` and added `kernel-mount-suid-*-22H390.json` verified against the real `22H390` kernelcache.
+  - Live read-only userspace audit confirmed `/var/jb/etc/sudoers`, `sudoers.d/procursus`, `pam.d/sudo`, `master.passwd`, and Procursus `PATH` are ready for `mobile` `sudo` once `/private/var` clears `MNT_NOSUID` on next DFU boot.
+
+### 4.3 Gap 3 (`TweakLoader` Absent in Sandboxed App Store Apps and First-Launch `CODESIGNING` Investigation)
+
+- **Proven root cause for missing `TweakLoader.dylib` in App Store apps:**
+  - Live `container`-sandboxed apps (`prod`, `Runner`, `TikTok`) failed `sysctlbyname("kern.bootsessionuuid")` with `EPERM` inside `lhook_session_enabled_at()`, causing `lhook` to evaluate `session_on = 0` and skip `dlopen("<jbroot>/usr/lib/TweakLoader.dylib")`.
+  - Fixed in `device/launchdhook/lhook.c` via fail-closed `LITER8_BOOT_SESSION` propagation (strictly validated 36-char UUID matching `<jbroot>/.lhook_enabled` only on `EPERM`/`EACCES`, scrubbed from child env before `dlopen`, stripped for denied/setuid targets, and immediately disabled when `.lhook_enabled` is removed), with full host regression tests in `Tests/lhook-session-tests.py`.
+- **First-launch `CODESIGNING / Invalid Page` (`prod-2026-12-17-195600.ips`):**
+  - Live `22H390` `vm_remap`/`vm_protect` probes confirmed `22H390` strips `VM_PROT_EXECUTE` on non-base `+0x4000` `vm_remap` pages and rejects `vm_protect` re-adding execute (`22H390` currently omits `kernel-codesign-invalid`). Cold App Store first-launch capture with updated `/usr/lib/lhook` and comparison with/without `kernel-codesign-invalid` remains **unverified on hardware** after USB disconnected during the final probe.
+
+### 4.4 Gap 4 (Live Device Audit and `l8rebootui` Fix)
+
+- Audited all 44 `.ips` reports, `dmesg`, running daemons, markers, and stale payloads:
+  - `Preferences-2026-12-17-104720.ips` was a stock scene-update watchdog timeout during startup CPU starvation (unrelated to Liter8 tweaks).
+  - `SpringBoard.diskwrites_resource-2026-12-17-194626.ips` was driven primarily by `assetsd`/`cloudd` plus stale System `/usr/local/bin/pfwatch` (predating `a536a58` / `6d7e9a3` log throttling).
+  - Found and fixed a concrete bug in `device/rebootui/l8rebootui.m`: `l8_specifiers` set `buttonAction = @selector(l8_rebootRowAction:)` without registering `l8_rebootRowAction:` on `PSGGeneralController` via `class_addMethod`. Registered the gated action selector and added 4 host tests.
+- **Hardware verification status:** USB disconnected before final Data-volume redeployment, so live `l8files.dylib` redeployment / `fileproviderd` stability, refreshed Data-volume tweaks, System-volume `/usr/lib/lhook` + `/usr/local/bin/pfwatch` + `/usr/local/bin/l8boot`, and DFU boot with `kernel-mount-suid` remain **unverified on hardware** until USB reconnect / next provision + DFU boot.

@@ -22,7 +22,9 @@ if grep -q 'com\.apple\.Foundation' l8files.plist; then
     echo "[!] l8files.plist must not target com.apple.Foundation" >&2
     exit 1
 fi
-for proc in fileproviderd LocalStorageFileProvider Files Downloads MobileSafari; do
+for proc in fileproviderd LocalStorageFileProvider Files Downloads \
+    com.apple.DocumentManagerCore.Downloads com.apple.DocumentManagerCore.Rename \
+    SaveToFiles com.apple.DocumentManager.Service MobileSafari; do
     if ! grep -q "<string>$proc</string>" l8files.plist; then
         echo "[!] l8files.plist missing target executable: $proc" >&2
         exit 1
@@ -88,6 +90,10 @@ for arch in arm64 arm64e; do
         || { echo "[!] unexpected install_name ($arch): $install_name (expected $INSTALL_NAME)" >&2; exit 1; }
 
     otool -arch "$arch" -L l8files.dylib > "$SANDBOX/otool_L_$arch.txt"
+    if ! grep -q '/System/Library/Frameworks/Foundation\.framework/Foundation' "$SANDBOX/otool_L_$arch.txt"; then
+        echo "[!] l8files.dylib ($arch) does not link Foundation.framework" >&2
+        exit 1
+    fi
     if grep -qE 'UserManagement|FileProvider|DocumentManager|SafariServices|InstalledContentLibrary' "$SANDBOX/otool_L_$arch.txt"; then
         echo "[!] l8files.dylib ($arch) unexpectedly links private/target frameworks" >&2
         exit 1
@@ -116,14 +122,23 @@ done
 
 [ -z "$("$LDID" -e l8files.dylib)" ] \
     || { echo "[!] l8files.dylib unexpectedly carries entitlements" >&2; exit 1; }
+for arch in arm64 arm64e; do
+    lipo -thin "$arch" l8files.dylib -output "$SANDBOX/l8files.$arch.dylib"
+    [ -z "$("$LDID" -e "$SANDBOX/l8files.$arch.dylib")" ] \
+        || { echo "[!] l8files.dylib ($arch) carries entitlements" >&2; exit 1; }
+done
 codesign -d --entitlements :- l8files.dylib > "$SANDBOX/entitlements.txt" 2>/dev/null || true
-if grep -q get-task-allow "$SANDBOX/entitlements.txt"; then
-    echo "[!] l8files.dylib carries get-task-allow, AMFI will kill it" >&2
+if grep -qE 'get-task-allow|task_for_pid-allow' "$SANDBOX/entitlements.txt"; then
+    echo "[!] l8files.dylib carries forbidden entitlements" >&2
     exit 1
 fi
 codesign -dv l8files.dylib > "$SANDBOX/codesign.txt" 2>&1
 if ! grep -q 'flags=0x2(adhoc)' "$SANDBOX/codesign.txt"; then
     echo "[!] l8files.dylib is not ad-hoc signed" >&2
+    exit 1
+fi
+if ! grep -q 'Identifier=com.liter8.l8files' "$SANDBOX/codesign.txt"; then
+    echo "[!] l8files.dylib missing Identifier=com.liter8.l8files" >&2
     exit 1
 fi
 codesign -v l8files.dylib

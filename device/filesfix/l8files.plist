@@ -4,9 +4,9 @@
 <dict>
 	<!--
 	  ElleKit/Substrate filter. Personal persona fallback for FileProvider,
-	  LocalStorageFileProvider.appex, Files.app, Downloads.xpc, and MobileSafari
-	  on SEP-less / ephemeral-storage boots that skip UserManagement type 0
-	  personal persona initialization.
+	  LocalStorageFileProvider.appex, Files.app, DocumentManager helpers, and
+	  MobileSafari on SEP-less / ephemeral-storage boots that skip UserManagement
+	  type 0 personal persona initialization.
 	-->
 	<key>Filter</key>
 	<dict>
@@ -16,6 +16,10 @@
 			<string>LocalStorageFileProvider</string>
 			<string>Files</string>
 			<string>Downloads</string>
+			<string>com.apple.DocumentManagerCore.Downloads</string>
+			<string>com.apple.DocumentManagerCore.Rename</string>
+			<string>SaveToFiles</string>
+			<string>com.apple.DocumentManager.Service</string>
 			<string>MobileSafari</string>
 		</array>
 	</dict>

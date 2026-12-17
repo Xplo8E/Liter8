@@ -402,8 +402,9 @@ final class Release22H390FixtureTests: XCTestCase {
                 (name("kernel-sep"), .sep, 29),
                 (name("kernel-sep-silence"), .sepSilence, 7),
                 (name("kernel-valeria"), .valeria, 15),
+                (name("kernel-mount-suid"), .mountSuid, 3),
                 (name("kernel-diagnostic"), .diagnostic, 44),
-                (name("kernel-boot-jit"), .bootJIT, 132),
+                (name("kernel-boot-jit"), .bootJIT, 137),
             ],
             other: [
                 (name("ibss-validate"), iBoot, 2),
@@ -468,7 +469,7 @@ final class Release22H390FixtureTests: XCTestCase {
                 checked += records.count
             }
         }
-        XCTAssertEqual(checked, 750, "every 22H390 record must be covered")
+        XCTAssertEqual(checked, 766, "every 22H390 record must be covered")
     }
 
     /// One kernelcache, two iBoot payloads - asserted, not assumed.
