@@ -15,6 +15,7 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -23,9 +24,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef LITER8_ACM_MASTER
-#define LITER8_ACM_MASTER "/var/mobile/Library/l8acm.master"
-#endif
+#define L8_ACM_DEFAULT_MASTER "/private/var/jb/var/mobile/Library/l8acm.master"
+#define L8_ACM_LEGACY_MASTER "/var/mobile/Library/l8acm.master"
 
 static IMP gOriginalEncode;
 static IMP gOriginalDecode;
@@ -39,6 +39,7 @@ static char kL8ExtractableBlobKey;
 
 static uint8_t gMasterKey[L8_ACM_MASTER_LEN];
 static BOOL gMasterLoaded = NO;
+static pthread_mutex_t gMasterMutex = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t gEphemeralKey[L8_ACM_MASTER_LEN];
 
 static atomic_bool gAcmHelperDone = ATOMIC_VAR_INIT(false);
@@ -57,12 +58,62 @@ static void l8_ensure_ephemeral_key(void) {
     });
 }
 
-static const char *l8_acm_master_path(void) {
+#ifndef LITER8_ACM_MASTER
+static char gResolvedMasterPath[L8_JBROOT_SCRATCH_MAX];
+static pthread_once_t gMasterPathOnce = PTHREAD_ONCE_INIT;
+
+static void l8_init_master_path(void) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_from_dso((const void *)&l8_init_master_path,
+                           jbroot, sizeof(jbroot), NULL) != 0 ||
+        l8_jbroot_join(gResolvedMasterPath, sizeof(gResolvedMasterPath),
+                       jbroot, "var/mobile/Library/l8acm.master") != 0) {
+        snprintf(gResolvedMasterPath, sizeof(gResolvedMasterPath), "%s",
+                 L8_ACM_DEFAULT_MASTER);
+    }
+}
+#endif
+
 #ifdef LITER8_LOCALAUTH_TEST
+const char *l8_acm_master_path(void) {
     const char *env = getenv("L8_ACM_MASTER_PATH");
     if (env != NULL && env[0] != '\0') return env;
-#endif
+#ifdef LITER8_ACM_MASTER
     return LITER8_ACM_MASTER;
+#else
+    pthread_once(&gMasterPathOnce, l8_init_master_path);
+    return gResolvedMasterPath;
+#endif
+}
+#else
+static const char *l8_acm_master_path(void) {
+#ifdef LITER8_ACM_MASTER
+    return LITER8_ACM_MASTER;
+#else
+    pthread_once(&gMasterPathOnce, l8_init_master_path);
+    return gResolvedMasterPath;
+#endif
+}
+#endif
+
+static const char *l8_acm_legacy_master_path(void) {
+    /* coreauthd runs under temporary-sandbox with read access only to
+     * <jbroot>; never touch the legacy path there so absent keys do not
+     * trigger sandbox denials. */
+    if (l8_is_coreauthd_process()) {
+        return NULL;
+    }
+#ifdef LITER8_LOCALAUTH_TEST
+    const char *legacy_env = getenv("L8_ACM_LEGACY_PATH");
+    if (legacy_env != NULL && legacy_env[0] != '\0') {
+        return legacy_env;
+    }
+    const char *env = getenv("L8_ACM_MASTER_PATH");
+    if (env != NULL && env[0] != '\0') {
+        return NULL;
+    }
+#endif
+    return L8_ACM_LEGACY_MASTER;
 }
 
 static BOOL l8_acm_validate_fd(int fd) {
@@ -92,9 +143,224 @@ static BOOL l8_acm_read_full(int fd, uint8_t out[L8_ACM_MASTER_LEN]) {
     return YES;
 }
 
+static BOOL l8_acm_path_under_var_mobile(const char *dir) {
+    if (dir == NULL) return NO;
+    if (strstr(dir, "/var/mobile/") != NULL) return YES;
+    size_t len = strlen(dir);
+    const char suffix[] = "/var/mobile";
+    size_t suffix_len = sizeof(suffix) - 1;
+    return len >= suffix_len &&
+           strcmp(dir + (len - suffix_len), suffix) == 0;
+}
+
+static BOOL l8_acm_ensure_parent_dirs_locked(const char *path) {
+    if (path == NULL || path[0] == '\0') return NO;
+    const char *last_slash = strrchr(path, '/');
+    if (last_slash == NULL || last_slash == path) {
+        return YES;
+    }
+    size_t dir_len = (size_t)(last_slash - path);
+    if (dir_len >= PATH_MAX) {
+        return NO;
+    }
+    char cur[PATH_MAX];
+    memcpy(cur, path, dir_len);
+    cur[dir_len] = '\0';
+
+    char *p = cur;
+    if (*p == '/') {
+        p++;
+    }
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        while (*p != '\0' && *p != '/') p++;
+        char saved = *p;
+        *p = '\0';
+
+        struct stat st;
+        if (lstat(cur, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) {
+                /* Never traverse symlinks at or beneath var/mobile; allow
+                 * pre-existing system ancestor symlinks such as /var or /tmp. */
+                if (l8_acm_path_under_var_mobile(cur)) {
+                    return NO;
+                }
+                struct stat target_st;
+                if (stat(cur, &target_st) != 0 || !S_ISDIR(target_st.st_mode)) {
+                    return NO;
+                }
+            } else if (!S_ISDIR(st.st_mode)) {
+                return NO;
+            }
+        } else {
+            if (errno != ENOENT) {
+                return NO;
+            }
+            BOOL created = NO;
+            if (mkdir(cur, 0755) == 0) {
+                created = YES;
+            } else if (errno != EEXIST) {
+                return NO;
+            }
+            int dfd = open(cur, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dfd < 0) {
+                return NO;
+            }
+            if (created) {
+                if (fchmod(dfd, 0755) != 0) {
+                    close(dfd);
+                    return NO;
+                }
+#ifndef LITER8_LOCALAUTH_TEST
+                if (geteuid() == 0 && l8_acm_path_under_var_mobile(cur)) {
+                    if (fchown(dfd, 501, 501) != 0 || fchmod(dfd, 0755) != 0) {
+                        close(dfd);
+                        return NO;
+                    }
+                }
+#endif
+            }
+            close(dfd);
+        }
+
+        *p = saved;
+        if (*p == '/') {
+            p++;
+        }
+    }
+    return YES;
+}
+
+static BOOL l8_acm_write_atomic_locked(const char *path,
+                                       const uint8_t key[L8_ACM_MASTER_LEN],
+                                       BOOL *out_eexist) {
+    if (out_eexist != NULL) *out_eexist = NO;
+    if (path == NULL || path[0] == '\0' || key == NULL) return NO;
+
+    size_t path_len = strlen(path);
+    if (path_len == 0 || path_len > PATH_MAX - 64) {
+        return NO;
+    }
+
+    const char *slash = strrchr(path, '/');
+    char dir[PATH_MAX];
+    BOOL has_dir = NO;
+    if (slash != NULL && slash > path) {
+        size_t dir_len = (size_t)(slash - path);
+        if (dir_len >= sizeof(dir)) {
+            return NO;
+        }
+        memcpy(dir, path, dir_len);
+        dir[dir_len] = '\0';
+        has_dir = YES;
+    } else if (slash == path) {
+        strcpy(dir, "/");
+        has_dir = YES;
+    }
+
+    if (has_dir) {
+        struct stat parent_st;
+        if (lstat(dir, &parent_st) == 0) {
+            if (S_ISLNK(parent_st.st_mode)) {
+                if (l8_acm_path_under_var_mobile(dir)) {
+                    return NO;
+                }
+                struct stat target_st;
+                if (stat(dir, &target_st) != 0 || !S_ISDIR(target_st.st_mode)) {
+                    return NO;
+                }
+            } else if (!S_ISDIR(parent_st.st_mode)) {
+                return NO;
+            }
+        } else if (errno == ENOENT) {
+            if (!l8_acm_ensure_parent_dirs_locked(path)) {
+                return NO;
+            }
+        } else {
+            return NO;
+        }
+    }
+
+    struct stat existing_st;
+    if (lstat(path, &existing_st) == 0) {
+        if (!S_ISREG(existing_st.st_mode)) {
+            return NO;
+        }
+        if (out_eexist != NULL) *out_eexist = YES;
+        return NO;
+    }
+
+    char temp[PATH_MAX];
+    int fd = -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        int n = snprintf(temp, sizeof(temp), "%s.new.%d.%u", path,
+                         (int)getpid(), arc4random());
+        if (n < 0 || (size_t)n >= sizeof(temp)) {
+            return NO;
+        }
+        fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                  0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            return NO;
+        }
+    }
+    if (fd < 0) return NO;
+
+    BOOL ok = YES;
+    if (fchmod(fd, 0600) != 0) ok = NO;
+#ifndef LITER8_LOCALAUTH_TEST
+    /* If root (e.g. coreauthd) creates l8acm.master before mobile
+     * (Preferences), hand ownership to mobile (uid 501) matching the
+     * parent directory so Preferences is never locked out with EACCES. */
+    if (ok && geteuid() == 0 && has_dir) {
+        struct stat dir_st;
+        if (stat(dir, &dir_st) == 0 && dir_st.st_uid == 501) {
+            if (fchown(fd, 501, dir_st.st_gid) != 0 || fchmod(fd, 0600) != 0) {
+                ok = NO;
+            }
+        }
+    }
+#endif
+    if (ok) {
+        size_t put = 0;
+        while (put < L8_ACM_MASTER_LEN) {
+            ssize_t n = write(fd, key + put, L8_ACM_MASTER_LEN - put);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                ok = NO;
+                break;
+            }
+            if (n == 0) {
+                ok = NO;
+                break;
+            }
+            put += (size_t)n;
+        }
+    }
+    if (ok && fsync(fd) != 0) ok = NO;
+    if (close(fd) != 0) ok = NO;
+
+    if (ok && lstat(path, &existing_st) == 0) {
+        if (S_ISREG(existing_st.st_mode) && out_eexist != NULL) {
+            *out_eexist = YES;
+        }
+        ok = NO;
+    }
+
+    if (ok && rename(temp, path) == 0) {
+        return YES;
+    }
+    unlink(temp);
+    return NO;
+}
+
 static void l8_acm_load_master_locked(void) {
     if (gMasterLoaded) return;
     const char *path = l8_acm_master_path();
+    if (path == NULL || path[0] == '\0') return;
+
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
         BOOL ok = l8_acm_validate_fd(fd) && l8_acm_read_full(fd, gMasterKey);
@@ -108,60 +374,50 @@ static void l8_acm_load_master_locked(void) {
     }
     if (errno != ENOENT) return;
 
-    char temp[1024];
-    if (snprintf(temp, sizeof(temp), "%s.new.%d.%u", path, (int)getpid(), arc4random()) >=
-        (int)sizeof(temp)) {
-        return;
+    BOOL raced = NO;
+    const char *legacy = l8_acm_legacy_master_path();
+    if (legacy != NULL && legacy[0] != '\0' && strcmp(legacy, path) != 0) {
+        int lfd = open(legacy, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (lfd >= 0) {
+            uint8_t candidate[L8_ACM_MASTER_LEN];
+            BOOL ok = l8_acm_validate_fd(lfd) &&
+                      l8_acm_read_full(lfd, candidate);
+            close(lfd);
+            if (!ok) {
+                memset_s(candidate, sizeof(candidate), 0, sizeof(candidate));
+                return;
+            }
+            BOOL existed = NO;
+            if (l8_acm_write_atomic_locked(path, candidate, &existed)) {
+                memcpy(gMasterKey, candidate, sizeof(gMasterKey));
+                memset_s(candidate, sizeof(candidate), 0, sizeof(candidate));
+                gMasterLoaded = YES;
+                (void)unlink(legacy);
+                return;
+            }
+            memset_s(candidate, sizeof(candidate), 0, sizeof(candidate));
+            if (!existed) {
+                return;
+            }
+            raced = YES;
+        } else if (errno != ENOENT) {
+            return;
+        }
     }
-    fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd >= 0) {
-        BOOL ok = YES;
-#ifndef LITER8_LOCALAUTH_TEST
-        /* If root (e.g. coreauthd) creates l8acm.master before mobile
-         * (Preferences), hand ownership to mobile (uid 501) matching the
-         * parent directory so Preferences is never locked out with EACCES. */
-        if (geteuid() == 0) {
-            const char *slash = strrchr(path, '/');
-            if (slash != NULL && slash > path) {
-                char dirbuf[1024];
-                size_t dlen = (size_t)(slash - path);
-                if (dlen < sizeof(dirbuf)) {
-                    memcpy(dirbuf, path, dlen);
-                    dirbuf[dlen] = '\0';
-                    struct stat dir_st;
-                    if (stat(dirbuf, &dir_st) == 0 && dir_st.st_uid == 501) {
-                        if (fchown(fd, 501, dir_st.st_gid) != 0) ok = NO;
-                    }
-                }
-            }
-        }
-#endif
-        if (ok && fchmod(fd, 0600) != 0) ok = NO;
-        if (ok) arc4random_buf(gMasterKey, L8_ACM_MASTER_LEN);
-        if (ok) {
-            size_t put = 0;
-            while (put < L8_ACM_MASTER_LEN) {
-                ssize_t n = write(fd, gMasterKey + put, L8_ACM_MASTER_LEN - put);
-                if (n < 0) {
-                    if (errno == EINTR) continue;
-                    ok = NO;
-                    break;
-                }
-                if (n == 0) { ok = NO; break; }
-                put += (size_t)n;
-            }
-        }
-        if (ok && fsync(fd) != 0) ok = NO;
-        if (close(fd) != 0) ok = NO;
-        if (ok && rename(temp, path) == 0) {
+
+    if (!raced) {
+        uint8_t minted[L8_ACM_MASTER_LEN];
+        arc4random_buf(minted, sizeof(minted));
+        BOOL existed = NO;
+        BOOL wrote = l8_acm_write_atomic_locked(path, minted, &existed);
+        if (wrote) {
+            memcpy(gMasterKey, minted, sizeof(gMasterKey));
+            memset_s(minted, sizeof(minted), 0, sizeof(minted));
             gMasterLoaded = YES;
             return;
         }
-        unlink(temp);
-        memset_s(gMasterKey, sizeof(gMasterKey), 0, sizeof(gMasterKey));
-        if (!ok) return;
-    } else if (errno != EEXIST) {
-        return;
+        memset_s(minted, sizeof(minted), 0, sizeof(minted));
+        if (!existed) return;
     }
 
     for (int attempt = 0; attempt < 50; attempt++) {
@@ -181,15 +437,36 @@ static void l8_acm_load_master_locked(void) {
 }
 
 static BOOL l8_acm_load_master(void) {
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&mu);
+    pthread_mutex_lock(&gMasterMutex);
     if (!gMasterLoaded) {
         l8_acm_load_master_locked();
     }
     BOOL loaded = gMasterLoaded;
-    pthread_mutex_unlock(&mu);
+    pthread_mutex_unlock(&gMasterMutex);
     return loaded;
 }
+
+#ifdef LITER8_LOCALAUTH_TEST
+void l8_acm_reset_for_test(void) {
+    pthread_mutex_lock(&gMasterMutex);
+    gMasterLoaded = NO;
+    memset_s(gMasterKey, sizeof(gMasterKey), 0, sizeof(gMasterKey));
+    pthread_mutex_unlock(&gMasterMutex);
+}
+
+BOOL l8_acm_load_master_for_test(uint8_t out_key[L8_ACM_MASTER_LEN]) {
+    pthread_mutex_lock(&gMasterMutex);
+    if (!gMasterLoaded) {
+        l8_acm_load_master_locked();
+    }
+    BOOL loaded = gMasterLoaded;
+    if (loaded && out_key != NULL) {
+        memcpy(out_key, gMasterKey, L8_ACM_MASTER_LEN);
+    }
+    pthread_mutex_unlock(&gMasterMutex);
+    return loaded;
+}
+#endif
 
 static void l8_acm_seedWithReply(id self, SEL sel, id reply) {
     if ((!l8_is_preferences_process() && !l8_is_coreauthd_process()) ||

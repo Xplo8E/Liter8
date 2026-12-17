@@ -4935,6 +4935,55 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
         self.assertIn("$JBROOT/.liter8-lsrebuild", finalizer)
         self.assertIn("killall' -9 installd installcoordinationd appstored 2>/dev/null || true", finalizer)
 
+    def test_l8files_wired_into_fetch_provision_and_finalize(self):
+        fetcher = (DEVICE / "fetch_payloads.sh").read_text(encoding="utf-8")
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text(encoding="utf-8")
+        finalizer = (DEVICE / "finalize.sh").read_text(encoding="utf-8")
+
+        self.assertIn("( cd filesfix && ./build.sh )", fetcher)
+        self.assertIn("filesfix/l8files", fetcher)
+        self.assertIn("$OUT/tweaks/TweakInject/l8files.dylib", fetcher)
+
+        tweak_sets = re.findall(r'TWEAK_SET="(.*?)"', provisioner, re.S)
+        self.assertGreaterEqual(len(tweak_sets), 2)
+        all_tweak_sets = "\n".join(tweak_sets)
+        self.assertIn(
+            "payload/tweaks/TweakInject/l8files.dylib:/mnt2/jb/usr/lib/TweakInject/l8files.dylib:0755:-",
+            all_tweak_sets,
+        )
+        self.assertIn(
+            "payload/tweaks/TweakInject/l8files.plist:/mnt2/jb/usr/lib/TweakInject/l8files.plist:0644:-",
+            all_tweak_sets,
+        )
+        self.assertIn(
+            "$PAYLOAD_DIR/tweaks/TweakInject/l8files.dylib:$JBROOT/usr/lib/TweakInject/l8files.dylib:0755:-",
+            all_tweak_sets,
+        )
+        self.assertIn(
+            "$PAYLOAD_DIR/tweaks/TweakInject/l8files.plist:$JBROOT/usr/lib/TweakInject/l8files.plist:0644:-",
+            all_tweak_sets,
+        )
+        markers_fn = re.search(
+            r"^set_aside_tweak_markers\(\) \{\n(.*?)^\}", provisioner, re.M | re.S
+        )
+        self.assertIsNotNone(markers_fn)
+        assert markers_fn is not None
+        self.assertIn(".liter8-files", markers_fn.group(1))
+        self.assertIn(
+            'note "l8files first boot" "$(tweak_marker "$V_JBROOT/.liter8-files")"',
+            provisioner,
+        )
+
+        sep_block = finalizer.split("if (( WITH_SEP )); then", 1)[1].split("\nfi\n", 1)[0]
+        self.assertNotIn("l8files", sep_block)
+        self.assertNotIn(".liter8-files", sep_block)
+        self.assertIn("$JBROOT/usr/lib/TweakInject/l8files.dylib", finalizer)
+        self.assertIn("$JBROOT/usr/lib/TweakInject/l8files.plist", finalizer)
+        self.assertIn("/private/var/jb/.liter8-files", finalizer)
+        self.assertIn("$JBROOT/.liter8-files", finalizer)
+        self.assertIn("killall' -9 fileproviderd 2>/dev/null || true", finalizer)
+        self.assertIn("killall' -9 iconservicesagent 2>/dev/null || true", finalizer)
+
     def test_no_missing_at_suffix_in_ls_ln_stripping(self):
         for rel in ("finalize.sh", "sshrd_provision.sh", "install_bootstrap.sh"):
             text = (DEVICE / rel).read_text(encoding="utf-8")
@@ -5041,11 +5090,13 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
         l8r_dst.write_bytes((DEVICE / "reboot/l8reboot-wrapper.sh").read_bytes())
         l8r_dst.chmod(0o755)
 
-        # Install l8persona, l8lsrebuild, and --with-sep TweakInject files.
+        # Install l8persona, l8files, l8lsrebuild, and --with-sep TweakInject files.
         if install_tweaks:
             for name in (
                 "l8persona.dylib",
                 "l8persona.plist",
+                "l8files.dylib",
+                "l8files.plist",
                 "l8lsrebuild.dylib",
                 "l8lsrebuild.plist",
                 "l8ctkd.dylib",
@@ -5064,7 +5115,12 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
 
         # Fake host/device utilities (also placed in /var/jb/usr/bin so $RPATH picks them up).
         jb_bin = dev / "private/var/jb/usr/bin"
-        self._write_exec(bin_dir / "mount", "#!/bin/sh\necho '/dev/disk1s1 on / (apfs)'\n")
+        self._write_exec(
+            bin_dir / "mount",
+            "#!/bin/sh\n"
+            "echo '/dev/disk1s1 on / (apfs)'\n"
+            "echo '/dev/disk1s2 on /private/var (apfs, local, nodev, journaled)'\n",
+        )
         self._write_exec(bin_dir / "ps", "#!/bin/sh\necho 'root 42 0.0 0.1 /usr/local/bin/pfwatch'\n")
         for target_dir in (bin_dir, jb_bin):
             self._write_exec(target_dir / "sha256sum", '#!/bin/sh\nexec /usr/bin/shasum -a 256 "$@"\n')
@@ -5117,6 +5173,7 @@ translated=$(printf '%s' "$cmd" | /usr/bin/sed \\
     -e "s#__VJB__#__DEV__/private/var/jb#g" \\
     -e "s#__PVAR__#__DEV__/private/var/#g" \\
     -e "s#/var/mobile/#__DEV__/private/var/mobile/#g" \\
+    -e "s#/Applications/Sileo.app#__DEV__/Applications/Sileo.app#g" \\
     -e "s#__KEEP_MASTER_ZSH__#:/var/jb/usr/bin/zsh#g" \\
     -e "s#/usr/local/bin/l8boot#__DEV__/usr/local/bin/l8boot#g" \\
     -e "s#/sbin/mount#__BIN__/mount#g" \\
@@ -5145,27 +5202,32 @@ exec /bin/sh -c "$translated"
         )
 
     def test_finalize_persona_lsrebuild_checks_arming_and_daemon_restart_behavior(self):
-        # 1. SEP-less --check fails INCOMPLETE when .liter8-persona / .liter8-lsrebuild are absent.
+        # 1. SEP-less --check fails INCOMPLETE when .liter8-persona / .liter8-files / .liter8-lsrebuild are absent.
         dev, work_dev, bin_dir, log_file = self._prepare_finalize_sandbox(lhook_enabled=True)
         res = self._run_finalize(work_dev, bin_dir, ["--check"], with_sep=False)
         self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("INCOMPLETE: /private/var/jb/.liter8-persona is ABSENT", res.stdout)
+        self.assertIn("INCOMPLETE: /private/var/jb/.liter8-files is ABSENT", res.stdout)
         self.assertIn("INCOMPLETE: /private/var/jb/.liter8-lsrebuild is ABSENT", res.stdout)
 
-        # 2. Normal SEP-less finalize arms both markers (0644) and restarts installd/installcoordinationd/appstored.
+        # 2. Normal SEP-less finalize arms all three markers (0644) and restarts SpringBoard,
+        # iconservicesagent, installd/installcoordinationd/appstored, and fileproviderd.
         res = self._run_finalize(work_dev, bin_dir, [], with_sep=False)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        for marker_name in (".liter8-persona", ".liter8-lsrebuild"):
+        for marker_name in (".liter8-persona", ".liter8-files", ".liter8-lsrebuild"):
             marker = dev / "private/var/jb" / marker_name
             self.assertTrue(marker.is_file() and not marker.is_symlink(), marker_name)
             self.assertEqual(marker.stat().st_mode & 0o777, 0o644)
         kills = log_file.read_text(encoding="utf-8")
+        self.assertIn("-9 SpringBoard", kills)
+        self.assertIn("-9 iconservicesagent", kills)
         self.assertIn("-9 installd installcoordinationd appstored", kills)
+        self.assertIn("-9 fileproviderd", kills)
 
         # 3. Repeat --check with '@' xattr suffixes in ls -ln passes completely.
         dev_at, work_dev_at, bin_dir_at, _ = self._prepare_finalize_sandbox(lhook_enabled=True, xattr_at=True)
         # Pre-arm markers and autoenable to verify clean --check pass under '@' suffixes.
-        for name in (".lhook_autoenable", ".liter8-persona", ".liter8-lsrebuild"):
+        for name in (".lhook_autoenable", ".liter8-persona", ".liter8-files", ".liter8-lsrebuild"):
             p = dev_at / "private/var/jb" / name
             p.write_bytes(b"")
             p.chmod(0o644)
@@ -5173,43 +5235,204 @@ exec /bin/sh -c "$translated"
         self.assertEqual(res_at.returncode, 0, res_at.stdout + res_at.stderr)
         self.assertIn("post-boot finalization is complete", res_at.stdout)
 
-        # 4. Disabled injection does NOT restart installd/installcoordinationd/appstored.
+        # 4. Disabled injection does NOT restart installd/installcoordinationd/appstored or fileproviderd,
+        # while SpringBoard and iconservicesagent still restart.
         dev_off, work_off, bin_off, log_off = self._prepare_finalize_sandbox(lhook_enabled=False)
         res_off = self._run_finalize(work_off, bin_off, [], with_sep=False)
         self.assertEqual(res_off.returncode, 0, res_off.stdout + res_off.stderr)
         self.assertIn("injection is disabled for this boot", res_off.stdout)
-        self.assertNotIn("installd installcoordinationd appstored", log_off.read_text(encoding="utf-8"))
+        off_kills = log_off.read_text(encoding="utf-8")
+        self.assertIn("-9 iconservicesagent", off_kills)
+        self.assertNotIn("installd installcoordinationd appstored", off_kills)
+        self.assertNotIn("fileproviderd", off_kills)
 
-        # 5. Unsafe/corrupt l8lsrebuild.dylib fails closed without arming markers.
-        dev_bad, work_bad, bin_bad, _ = self._prepare_finalize_sandbox(lhook_enabled=True)
-        bad_dylib = dev_bad / "private/var/jb/usr/lib/TweakInject/l8lsrebuild.dylib"
-        bad_dylib.chmod(0o775)  # group-writable
-        res_bad_check = self._run_finalize(work_bad, bin_bad, ["--check"], with_sep=False)
-        self.assertNotEqual(res_bad_check.returncode, 0)
-        self.assertIn("INCOMPLETE: missing or unsafe l8persona/l8lsrebuild payloads", res_bad_check.stdout)
-        res_bad_run = self._run_finalize(work_bad, bin_bad, [], with_sep=False)
-        self.assertNotEqual(res_bad_run.returncode, 0)
-        self.assertIn("missing or unsafe l8persona/l8lsrebuild payloads", res_bad_run.stdout)
-        self.assertFalse((dev_bad / "private/var/jb/.liter8-persona").exists())
-        self.assertFalse((dev_bad / "private/var/jb/.liter8-lsrebuild").exists())
+        # 5. Unsafe/corrupt l8lsrebuild.dylib or l8files.dylib fails closed without arming markers.
+        for bad_name in ("l8lsrebuild.dylib", "l8files.dylib"):
+            dev_bad, work_bad, bin_bad, _ = self._prepare_finalize_sandbox(lhook_enabled=True)
+            bad_dylib = dev_bad / "private/var/jb/usr/lib/TweakInject" / bad_name
+            bad_dylib.chmod(0o775)  # group-writable
+            res_bad_check = self._run_finalize(work_bad, bin_bad, ["--check"], with_sep=False)
+            self.assertNotEqual(res_bad_check.returncode, 0)
+            self.assertIn("INCOMPLETE: missing or unsafe l8persona/l8files/l8lsrebuild payloads", res_bad_check.stdout)
+            res_bad_run = self._run_finalize(work_bad, bin_bad, [], with_sep=False)
+            self.assertNotEqual(res_bad_run.returncode, 0)
+            self.assertIn("missing or unsafe l8persona/l8files/l8lsrebuild payloads", res_bad_run.stdout)
+            self.assertFalse((dev_bad / "private/var/jb/.liter8-persona").exists())
+            self.assertFalse((dev_bad / "private/var/jb/.liter8-files").exists())
+            self.assertFalse((dev_bad / "private/var/jb/.liter8-lsrebuild").exists())
 
-        # 6. Tweakless provisioning (no tweak stack, SEP-less) skips l8persona/l8lsrebuild cleanly.
-        dev_notweak, work_notweak, bin_notweak, _ = self._prepare_finalize_sandbox(
-            lhook_enabled=False, install_tweaks=False
+        # 6. Tweakless provisioning (no tweak stack, SEP-less) skips l8persona/l8files/l8lsrebuild cleanly
+        # and does not restart fileproviderd.
+        dev_notweak, work_notweak, bin_notweak, log_notweak = self._prepare_finalize_sandbox(
+            lhook_enabled=True, install_tweaks=False
         )
         res_notweak = self._run_finalize(work_notweak, bin_notweak, ["--check"], with_sep=False)
         self.assertEqual(res_notweak.returncode, 0, res_notweak.stdout + res_notweak.stderr)
-        self.assertIn("tweak stack not installed; skipping l8persona/l8lsrebuild checks", res_notweak.stdout)
+        self.assertIn("tweak stack not installed; skipping l8persona/l8files/l8lsrebuild checks", res_notweak.stdout)
+        res_notweak_run = self._run_finalize(work_notweak, bin_notweak, [], with_sep=False)
+        self.assertEqual(res_notweak_run.returncode, 0, res_notweak_run.stdout + res_notweak_run.stderr)
+        self.assertFalse((dev_notweak / "private/var/jb/.liter8-files").exists())
+        self.assertNotIn("fileproviderd", log_notweak.read_text(encoding="utf-8"))
 
-        # 6. --with-sep also arms .liter8-persona/.liter8-lsrebuild and restarts install daemons.
+        # 7. --with-sep also arms .liter8-persona/.liter8-files/.liter8-lsrebuild and restarts daemons.
         dev_sep, work_sep, bin_sep, log_sep = self._prepare_finalize_sandbox(lhook_enabled=True)
         res_sep = self._run_finalize(work_sep, bin_sep, [], with_sep=True)
         self.assertEqual(res_sep.returncode, 0, res_sep.stdout + res_sep.stderr)
         self.assertTrue((dev_sep / "private/var/jb/.liter8-persona").is_file())
+        self.assertTrue((dev_sep / "private/var/jb/.liter8-files").is_file())
         self.assertTrue((dev_sep / "private/var/jb/.liter8-lsrebuild").is_file())
         sep_kills = log_sep.read_text(encoding="utf-8")
         self.assertIn("-9 installd installcoordinationd appstored", sep_kills)
+        self.assertIn("-9 fileproviderd", sep_kills)
         self.assertIn("-9 ctkd mobileactivationd akd accountsd Preferences", sep_kills)
+
+    def test_finalize_setuid_nosuid_and_sudoers_checks_and_repair(self):
+        setuid_rels = (
+            "usr/bin/sudo",
+            "usr/bin/su",
+            "usr/bin/passwd",
+            "usr/bin/login",
+            "usr/bin/chpass",
+            "usr/bin/newgrp",
+            "usr/bin/quota",
+            "usr/sbin/shshd",
+        )
+
+        def populate_suid_tree(dev: Path) -> None:
+            jb = dev / "private/var/jb"
+            (jb / "usr/sbin").mkdir(parents=True, exist_ok=True)
+            (jb / "etc/sudoers.d").mkdir(parents=True, exist_ok=True)
+            for rel in setuid_rels:
+                p = jb / rel
+                p.write_bytes(b"suid-bin")
+                p.chmod(0o4755)
+            gmr = dev / "Applications/Sileo.app/giveMeRoot"
+            gmr.parent.mkdir(parents=True, exist_ok=True)
+            gmr.write_bytes(b"gmr")
+            gmr.chmod(0o4755)
+            (jb / "etc/sudoers").write_text("root ALL=(ALL:ALL) ALL\n", encoding="utf-8")
+            (jb / "etc/sudoers").chmod(0o440)
+            (jb / "etc/sudoers.d").chmod(0o750)
+            (jb / "etc/sudoers.d/procursus").write_text("%mobile ALL=(ALL) ALL\n", encoding="utf-8")
+            (jb / "etc/sudoers.d/procursus").chmod(0o644)
+
+        # 1. --check fails when /private/var is mounted nosuid or setuid/sudoers perms drift.
+        dev, work_dev, bin_dir, _ = self._prepare_finalize_sandbox(lhook_enabled=True)
+        populate_suid_tree(dev)
+        for name in (".lhook_autoenable", ".liter8-persona", ".liter8-files", ".liter8-lsrebuild"):
+            m = dev / "private/var/jb" / name
+            m.write_bytes(b"")
+            m.chmod(0o644)
+        mount_state = dev / "mount_nosuid.flag"
+        mount_state.write_text("1", encoding="utf-8")
+        self._write_exec(
+            bin_dir / "mount",
+            f"""#!/bin/sh
+echo '/dev/disk1s1 on / (apfs)'
+if [ -f "{mount_state}" ]; then
+    echo '/dev/disk1s2 on /private/var (apfs, local, nodev, nosuid, journaled)'
+else
+    echo '/dev/disk1s2 on /private/var (apfs, local, nodev, journaled)'
+fi
+""",
+        )
+        l8boot_log = dev / "l8boot_calls.log"
+        self._write_exec(
+            dev / "usr/local/bin/l8boot",
+            f"""#!/bin/sh
+printf '%s\\n' "$*" >> "{l8boot_log}"
+if [ "$1" = "suid" ]; then
+    rm -f "{mount_state}"
+fi
+exit 0
+""",
+        )
+        # Simulate read-only System volume (/Applications) with stock root:admin (0:80) on giveMeRoot.
+        for target_dir in (bin_dir, dev / "private/var/jb/usr/bin"):
+            self._write_exec(
+                target_dir / "ls",
+                "#!/usr/bin/env python3\n"
+                "import subprocess, sys\n"
+                "p = subprocess.run(['/bin/ls', *sys.argv[1:]], capture_output=True, text=True)\n"
+                "if p.stderr: sys.stderr.write(p.stderr)\n"
+                "if p.returncode != 0: sys.exit(p.returncode)\n"
+                "if any(a.startswith('-') and 'n' in a[1:] for a in sys.argv[1:]):\n"
+                "    out = []\n"
+                "    for line in p.stdout.splitlines(keepends=True):\n"
+                "        parts = line.split(None, 4)\n"
+                "        if len(parts) >= 5 and parts[2].isdigit():\n"
+                "            gid = '80' if '/Applications/Sileo.app/giveMeRoot' in parts[4] else '0'\n"
+                "            line = f'{parts[0]} {parts[1]} 0 {gid} {parts[4]}'\n"
+                "        out.append(line)\n"
+                "    sys.stdout.write(''.join(out))\n"
+                "else:\n"
+                "    sys.stdout.write(p.stdout)\n",
+            )
+            self._write_exec(
+                target_dir / "chown",
+                "#!/bin/sh\n"
+                'for a in "$@"; do case "$a" in */Applications/*) echo "chown: $a: Read-only file system" >&2; exit 1 ;; esac; done\n'
+                "exit 0\n",
+            )
+        # Strip su setuid, shshd setuid, and loosen sudoers + sudoers.d (giveMeRoot stays 04755 0:80 on RO /).
+        (dev / "private/var/jb/usr/bin/su").chmod(0o755)
+        (dev / "private/var/jb/usr/sbin/shshd").chmod(0o755)
+        (dev / "private/var/jb/etc/sudoers").chmod(0o644)
+        (dev / "private/var/jb/etc/sudoers.d").chmod(0o777)
+        (dev / "private/var/jb/etc/sudoers.d/procursus").chmod(0o666)
+
+        chk_bad = self._run_finalize(work_dev, bin_dir, ["--check"], with_sep=False)
+        self.assertNotEqual(chk_bad.returncode, 0, chk_bad.stdout + chk_bad.stderr)
+        self.assertIn("PENDING: /private/var is mounted nosuid", chk_bad.stdout)
+        self.assertIn("setuid/sudoers permission fault(s):", chk_bad.stdout)
+        self.assertFalse(l8boot_log.exists(), "--check must not invoke l8boot suid")
+
+        # 2. Normal mode invokes `l8boot suid` (clearing nosuid), repairs drifted /var/jb perms,
+        # and accepts 04755 root:admin (0:80) on read-only /Applications/Sileo.app/giveMeRoot without chown.
+        run_fix = self._run_finalize(work_dev, bin_dir, [], with_sep=False)
+        self.assertEqual(run_fix.returncode, 0, run_fix.stdout + run_fix.stderr)
+        self.assertIn("suid\n", l8boot_log.read_text(encoding="utf-8"))
+        self.assertIn("/private/var remounted without nosuid", run_fix.stdout)
+        for rel in setuid_rels:
+            self.assertEqual((dev / "private/var/jb" / rel).stat().st_mode & 0o4777, 0o4755, rel)
+        self.assertEqual((dev / "Applications/Sileo.app/giveMeRoot").stat().st_mode & 0o4777, 0o4755)
+        self.assertEqual((dev / "private/var/jb/etc/sudoers").stat().st_mode & 0o777, 0o440)
+        self.assertEqual((dev / "private/var/jb/etc/sudoers.d").stat().st_mode & 0o777, 0o750)
+        self.assertEqual((dev / "private/var/jb/etc/sudoers.d/procursus").stat().st_mode & 0o777, 0o644)
+
+        chk_ok = self._run_finalize(work_dev, bin_dir, ["--check"], with_sep=False)
+        self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
+        self.assertIn("/private/var mounted without nosuid", chk_ok.stdout)
+
+        # 2b. Wrong mode on read-only /Applications/Sileo.app/giveMeRoot fails cleanly without attempting chown.
+        (dev / "Applications/Sileo.app/giveMeRoot").chmod(0o755)
+        run_ro_bad = self._run_finalize(work_dev, bin_dir, [], with_sep=False)
+        self.assertNotEqual(run_ro_bad.returncode, 0, run_ro_bad.stdout + run_ro_bad.stderr)
+        self.assertIn("read-only-system-rerun-provision", run_ro_bad.stdout + run_ro_bad.stderr)
+        self.assertNotIn("Read-only file system", run_ro_bad.stdout + run_ro_bad.stderr)
+        (dev / "Applications/Sileo.app/giveMeRoot").chmod(0o4755)
+
+        # 3. If apfs.kext rejects `l8boot suid` (nosuid persists), finalize warns clearly without aborting.
+        self._write_exec(
+            dev / "usr/local/bin/l8boot",
+            "#!/bin/sh\necho 'l8boot: remount rejected by apfs.kext'\nexit 0\n",
+        )
+        mount_state.write_text("1", encoding="utf-8")
+        run_sticky_nosuid = self._run_finalize(work_dev, bin_dir, [], with_sep=False)
+        self.assertEqual(run_sticky_nosuid.returncode, 0, run_sticky_nosuid.stdout + run_sticky_nosuid.stderr)
+        self.assertIn("WARNING: /private/var remains mounted nosuid", run_sticky_nosuid.stdout)
+
+        # 4. Symlink at a setuid binary fails closed in both --check and normal mode.
+        mount_state.unlink()
+        su_bin = dev / "private/var/jb/usr/bin/su"
+        su_bin.unlink()
+        su_bin.symlink_to("/bin/sh")
+        chk_sym = self._run_finalize(work_dev, bin_dir, ["--check"], with_sep=False)
+        self.assertNotEqual(chk_sym.returncode, 0)
+        self.assertIn("usr/bin/su(symlink)", chk_sym.stdout)
+        run_sym = self._run_finalize(work_dev, bin_dir, [], with_sep=False)
+        self.assertNotEqual(run_sym.returncode, 0)
+        self.assertIn("usr/bin/su(symlink)", run_sym.stdout)
 
     def test_install_bootstrap_installs_and_checks_03sandbox_conf_and_archives_partial(self):
         work_dir = self.root / "bs-work"
@@ -5222,6 +5445,7 @@ exec /bin/sh -c "$translated"
         jb = mnt2 / "jb"
         for d in (
             jb / "usr/bin",
+            jb / "usr/sbin",
             jb / "etc/apt/apt.conf.d",
             jb / "var/cache/apt/archives/partial",
             jb / "var/lib/apt/sileolists/partial",
@@ -5234,9 +5458,19 @@ exec /bin/sh -c "$translated"
         (jb / "prep_bootstrap.sh").write_bytes(b"#!/bin/sh\n")
         self._write_exec(jb / "usr/bin/apt", "#!/bin/sh\nexit 0\n")
         self._write_exec(jb / "usr/bin/dpkg", "#!/bin/sh\nexit 0\n")
-        sudo = jb / "usr/bin/sudo"
-        sudo.write_bytes(b"sudo")
-        sudo.chmod(0o4755)
+        for rel in (
+            "usr/bin/sudo",
+            "usr/bin/su",
+            "usr/bin/passwd",
+            "usr/bin/login",
+            "usr/bin/chpass",
+            "usr/bin/newgrp",
+            "usr/bin/quota",
+            "usr/sbin/shshd",
+        ):
+            suid_p = jb / rel
+            suid_p.write_bytes(b"suid")
+            suid_p.chmod(0o4755)
         (jb / "usr/bin/sh").symlink_to("/bin/sh")
         (jb / "usr/bin/launchctl").write_bytes(b"old-launchctl")
 
@@ -5361,6 +5595,183 @@ exec /bin/sh -c "$translated"
             capture_output=True, text=True, env=env, check=False,
         )
         self.assertRegex(chk_bad.stdout, r"apt sandbox config\s+MISSING_OR_DIFFERENT")
+
+        # Losing setuid on ANY of the 8 bootstrap binaries fails closed in both rootless and roothide.
+        sandbox_conf.write_text('APT::Sandbox::User "root";\n', encoding="utf-8")
+        for target_rel in (
+            "usr/bin/su",
+            "usr/bin/passwd",
+            "usr/bin/login",
+            "usr/bin/chpass",
+            "usr/bin/newgrp",
+            "usr/bin/quota",
+            "usr/sbin/shshd",
+        ):
+            p = jb / target_rel
+            p.chmod(0o755)
+            try:
+                res_lost = subprocess.run(
+                    ["/bin/zsh", str(work_dir / "install_bootstrap.sh")],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertNotEqual(res_lost.returncode, 0, target_rel)
+                self.assertIn(f"{Path(target_rel).name} setuid root", res_lost.stdout)
+            finally:
+                p.chmod(0o4755)
+
+        # Non-root ownership reported by ls -ln on `su` fails closed.
+        ls_bak = (bin_dir / "ls").read_text(encoding="utf-8")
+        try:
+            self._write_exec(
+                bin_dir / "ls",
+                ls_bak.replace(
+                    "uid = '501' if ('/archives' in line or '/sileolists' in line) else '0'",
+                    "uid = '501' if ('/archives' in line or '/sileolists' in line or '/usr/bin/su' in line) else '0'",
+                ),
+            )
+            res_uid = subprocess.run(
+                ["/bin/zsh", str(work_dir / "install_bootstrap.sh")],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertNotEqual(res_uid.returncode, 0)
+            self.assertIn("BAD_OWNER(501:501)", res_uid.stdout)
+        finally:
+            self._write_exec(bin_dir / "ls", ls_bak)
+
+        # Symlinked `passwd` fails closed.
+        passwd_p = jb / "usr/bin/passwd"
+        passwd_p.unlink()
+        passwd_p.symlink_to("/bin/sh")
+        res_sym = subprocess.run(
+            ["/bin/zsh", str(work_dir / "install_bootstrap.sh")],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertNotEqual(res_sym.returncode, 0)
+        self.assertIn("SYMLINK", res_sym.stdout)
+
+        # RootHide mode also verifies all 8 setuid binaries.
+        rh_mnt2 = self.root / "bs-rh-mnt2"
+        rh_jb = rh_mnt2 / "containers/Bundle/Application/.jbroot-0123456789ABCDEF"
+        for d in (
+            rh_jb / "usr/bin",
+            rh_jb / "usr/sbin",
+            rh_jb / "etc/apt/apt.conf.d",
+            rh_jb / "var/cache/apt/archives/partial",
+            rh_jb / "var/lib/apt/sileolists/partial",
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        (rh_jb / ".jbroot").symlink_to(".")
+        (rh_jb / ".installed_usbl8r").write_bytes(b"")
+        (rh_jb / ".procursus_strapped").write_bytes(b"")
+        (rh_jb / ".thebootstrapped").write_text("5\n", encoding="utf-8")
+        (rh_jb / "prep_bootstrap.sh").write_bytes(b"#!/bin/sh\n")
+        (rh_jb / "bin").mkdir(parents=True, exist_ok=True)
+        (rh_jb / "bin/sh").symlink_to("/bin/sh")
+        self._write_exec(rh_jb / "usr/bin/apt", "#!/bin/sh\nexit 0\n")
+        self._write_exec(rh_jb / "usr/bin/dpkg", "#!/bin/sh\nexit 0\n")
+        self._write_exec(rh_jb / "usr/bin/launchctl", "#!/bin/sh\nexit 0\n")
+        for rel in (
+            "usr/bin/sudo",
+            "usr/bin/su",
+            "usr/bin/passwd",
+            "usr/bin/login",
+            "usr/bin/chpass",
+            "usr/bin/newgrp",
+            "usr/bin/quota",
+            "usr/sbin/shshd",
+        ):
+            suid_p = rh_jb / rel
+            suid_p.write_bytes(b"suid")
+            suid_p.chmod(0o4755)
+        (work_dir / "roothide_fixlinks.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        self._write_exec(
+            bin_dir / "ssh",
+            (bin_dir / "ssh").read_text(encoding="utf-8").replace(str(mnt2), str(rh_mnt2)),
+        )
+        rh_env = {**env, "LITER8_JB_MODE": "roothide"}
+        rh_ok = subprocess.run(
+            ["/bin/zsh", str(work_dir / "install_bootstrap.sh")],
+            capture_output=True, text=True, env=rh_env, check=False,
+        )
+        self.assertEqual(rh_ok.returncode, 0, rh_ok.stdout + rh_ok.stderr)
+        (rh_jb / "usr/bin/quota").chmod(0o755)
+        rh_bad = subprocess.run(
+            ["/bin/zsh", str(work_dir / "install_bootstrap.sh")],
+            capture_output=True, text=True, env=rh_env, check=False,
+        )
+        self.assertNotEqual(rh_bad.returncode, 0)
+        self.assertIn("quota setuid root", rh_bad.stdout)
+
+    def test_tweaksign_preserves_setuid_and_fails_if_lost(self):
+        ts_root = self.root / "tweaksign-test/.jbroot-0123456789ABCDEF"
+        ts_bin = ts_root / "usr/libexec/liter8/tweaksign"
+        tweak_dir = ts_root / "usr/lib/TweakInject"
+        pref_dir = ts_root / "Library/PreferenceBundles/Test.bundle"
+        fake_bin = self.root / "tweaksign-bin"
+        tweak_dir.mkdir(parents=True, exist_ok=True)
+        pref_dir.mkdir(parents=True, exist_ok=True)
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        ts_bin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(DEVICE / "tweaksign/tweaksign.sh", ts_bin)
+        ts_bin.chmod(0o755)
+
+        suid_dylib = tweak_dir / "suid.dylib"
+        suid_dylib.write_bytes(b"\xcf\xfa\xed\xfemacho-suid")
+        suid_dylib.chmod(0o4755)
+        sgid_pref = pref_dir / "Test"
+        sgid_pref.write_bytes(b"\xcf\xfa\xed\xfemacho-sgid")
+        sgid_pref.chmod(0o2755)
+
+        # Mock ldid that strips setuid/setgid when signing by writing a fresh 0755 file.
+        self._write_exec(
+            fake_bin / "ldid",
+            """#!/bin/sh
+case "$1" in
+    -h)
+        target="$2"
+        base="${target##*/}"
+        echo "Identifier=${base%.liter8-sign}"
+        if grep -q "SIGNED" "$target" 2>/dev/null; then
+            echo "CodeDirectory version=20400 flags=0x2(adhoc)"
+        else
+            echo "CodeDirectory version=20400 flags=0x0(none)"
+        fi
+        exit 0
+        ;;
+    -e)
+        exit 0
+        ;;
+    -S*)
+        target=""
+        for a in "$@"; do target="$a"; done
+        rm -f "$target"
+        printf '\\317\\372\\355\\376SIGNED\\n' > "$target"
+        chmod 0755 "$target"
+        exit 0
+        ;;
+esac
+exit 0
+""",
+        )
+        env = {"PATH": f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"}
+        res_ok = subprocess.run([str(ts_bin)], capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertIn("re-signed usr/lib/TweakInject/suid.dylib ad-hoc", res_ok.stdout)
+        self.assertIn("re-signed Library/PreferenceBundles/Test.bundle/Test ad-hoc", res_ok.stdout)
+        self.assertEqual(suid_dylib.stat().st_mode & 0o7777, 0o4755)
+        self.assertEqual(sgid_pref.stat().st_mode & 0o7777, 0o2755)
+
+        # Now reset suid_dylib to unsigned 04755 and stub chmod to drop 04000 -> must fail and not clobber target.
+        orig_bytes = b"\xcf\xfa\xed\xfeORIG_SUID"
+        suid_dylib.write_bytes(orig_bytes)
+        suid_dylib.chmod(0o4755)
+        self._write_exec(fake_bin / "chmod", "#!/bin/sh\n/bin/chmod 0755 \"$2\"\n")
+        res_fail = subprocess.run([str(ts_bin)], capture_output=True, text=True, env=env, check=False)
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertIn("setuid/setgid mode lost", res_fail.stderr)
+        self.assertEqual(suid_dylib.read_bytes(), orig_bytes)
+        self.assertEqual(suid_dylib.stat().st_mode & 0o7777, 0o4755)
+        self.assertFalse(tweak_dir.joinpath("suid.dylib.liter8-sign").exists())
 
     def test_sshrd_provision_wifi_keychain_mutual_exclusion_and_sha256_verification(self):
         provisioner = (DEVICE / "sshrd_provision.sh").read_text(encoding="utf-8")
@@ -5727,17 +6138,21 @@ exec /bin/sh -c "$translated"
                 target.write_bytes(original)
 
 
-        # 4. Armed .liter8-lsrebuild fails --check (first boot must stay inert),
-        # and `tweaks` step sets it aside to .liter8-lsrebuild.pre-provision.
+        # 4. Armed .liter8-lsrebuild and .liter8-files fail --check (first boot must stay inert),
+        # and `tweaks` step sets them aside to *.pre-provision.
         lsrebuild_marker = mnt2 / "jb/.liter8-lsrebuild"
         lsrebuild_marker.write_bytes(b"")
         lsrebuild_marker.chmod(0o644)
+        files_marker = mnt2 / "jb/.liter8-files"
+        files_marker.write_bytes(b"")
+        files_marker.chmod(0o644)
         res_armed = subprocess.run(
             [str(work_dir / "sshrd_provision.sh"), "--check"],
             capture_output=True, text=True, env=env, check=False,
         )
         self.assertNotEqual(res_armed.returncode, 0)
         self.assertRegex(res_armed.stdout, r"l8lsrebuild first boot\s+ENABLED")
+        self.assertRegex(res_armed.stdout, r"l8files first boot\s+ENABLED")
         shutil.rmtree(work_dir / "payload/tweaks")
         res_tweaks = subprocess.run(
             [str(work_dir / "sshrd_provision.sh"), "tweaks"],
@@ -5745,7 +6160,9 @@ exec /bin/sh -c "$translated"
         )
         self.assertEqual(res_tweaks.returncode, 0, res_tweaks.stdout + res_tweaks.stderr)
         self.assertFalse(lsrebuild_marker.exists())
+        self.assertFalse(files_marker.exists())
         self.assertTrue((mnt2 / "jb/.liter8-lsrebuild.pre-provision").is_file())
+        self.assertTrue((mnt2 / "jb/.liter8-files.pre-provision").is_file())
 
 
 if __name__ == "__main__":

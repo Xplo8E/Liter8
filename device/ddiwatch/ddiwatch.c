@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -110,9 +111,41 @@ static bool services_registered(void) {
     return services_registered_with(launchctl_path);
 }
 
+static int acquire_lockfile(const char *path) {
+    int lock = open(
+        path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644
+    );
+    if (lock < 0) return -1;
+    struct stat st;
+    if (fstat(lock, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(lock);
+        return -1;
+    }
+#ifndef LITER8_DDIWATCH_TEST
+    if (st.st_uid != 0) {
+        close(lock);
+        return -1;
+    }
+#else
+    if (st.st_uid != 0 && st.st_uid != geteuid()) {
+        close(lock);
+        return -1;
+    }
+#endif
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        close(lock);
+        return -1;
+    }
+    if (flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        close(lock);
+        return -1;
+    }
+    return lock;
+}
+
 int main(void) {
-    int lock = open(kLockPath, O_WRONLY | O_CREAT, 0644);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) return 0;
+    int lock = acquire_lockfile(kLockPath);
+    if (lock < 0) return 0;
 
     write_log("started", -1);
     bool image_ready = false;

@@ -253,9 +253,40 @@ static void refresh_target(struct watch_state *st) {
     }
 }
 
+static int acquire_lockfile(const char *path) {
+    int lock = open(
+        path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+    if (lock < 0) return -1;
+    struct stat st;
+    if (fstat(lock, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(lock);
+        return -1;
+    }
+#ifndef LITER8_PFWATCH_TEST
+    if (st.st_uid != 0) {
+        close(lock);
+        return -1;
+    }
+#else
+    if (st.st_uid != 0 && st.st_uid != geteuid()) {
+        close(lock);
+        return -1;
+    }
+#endif
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        close(lock);
+        return -1;
+    }
+    if (flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        close(lock);
+        return -1;
+    }
+    return lock;
+}
+
 int main(void) {
-    int lock = open(kWatchLock, O_WRONLY | O_CREAT, 0644);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) return 0;
+    int lock = acquire_lockfile(kWatchLock);
+    if (lock < 0) return 0;
 
     watch_logf("[pfwatch] pid %d started\n", getpid());
 

@@ -91,6 +91,14 @@ static const char *kHardDeny[] = {
     NULL
 };
 
+/* Setuid/setgid executables must never receive DYLD_INSERT_LIBRARIES, __LHOOK_ROOT,
+ * or sandbox bearer tokens, regardless of any tunable lhook.deny edits. */
+static const char *kSetuidDeny[] = {
+    "sudo", "su", "passwd", "login", "chpass",
+    "newgrp", "quota", "shshd", "giveMeRoot",
+    NULL
+};
+
 /* Conservative fallback for services unrelated to tweak loading. GSSCred traps in
  * os_log_set_client_type at launch when injected, and launchd relaunches it every
  * few seconds (measured on n104/24B5110a; denying it stopped the crashes). */
@@ -98,6 +106,7 @@ static const char *kDefaultDeny[] = {
     "diskarbitrationd", "syslogd", "usbmuxd",
     "mobile_obliterator", "restored_external", "aslmanager",
     "GSSCred", "logd_helper",
+    "fairplayd", "fairplayd.H2",
     NULL
 };
 
@@ -276,6 +285,7 @@ static int denied_at(const char *path, const char *jbroot) {
 
     /* Checked first and unconditionally, so no edit to any file can reach these. */
     if (name_in(kHardDeny, base)) return 1;
+    if (name_in(kSetuidDeny, base)) return 1;
 
     char deny_path[L8_JBROOT_SCRATCH_MAX];
     int from_file = -1;
@@ -603,6 +613,12 @@ static int spawn_common(int (*real)(pid_t *, const char *,
     int inject = session_on &&
                  !denied_at(path, jbroot) &&
                  any_payload_exists(jbroot);
+    if (inject && path) {
+        struct stat st;
+        if (stat(path, &st) == 0 && (st.st_mode & (S_ISUID | S_ISGID))) {
+            inject = 0;
+        }
+    }
 
     /* Early-boot fast path. During launchd's own startup Data is not mounted,
      * so inject is false and there is nothing of ours to strip. Do not allocate
@@ -741,6 +757,7 @@ int liter8_load_tweaks(void) {
     /* Remove Liter8's internal propagation variables and System insert paths from
      * environ before TweakLoader/tweaks or main() observe the child environment. */
     scrub_child_env(have_root ? jbroot : NULL);
+    if (issetugid()) return 0;
 
     /* Read first: the checks below are themselves reads of <jbroot>. Deciding
      * before consuming it cost injection in every profile that denies the

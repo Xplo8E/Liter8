@@ -1397,15 +1397,18 @@ if (( WITH_SEP )); then
 fi
 
 # Needed on BOTH --with-sep and SEP-less boots when the tweak stack is installed:
-# appstored/installcoordinationd/installd persona resolution (l8persona) and
+# appstored/installcoordinationd/installd persona resolution (l8persona),
+# Safari/Files/fileproviderd Personal persona & path fix (l8files), and
 # TrollStore Lite LaunchServices rebuild preservation (l8lsrebuild).
-say "install persona and LaunchServices rebuild shims"
-if ! sh_dev "$RPATH; [ -e '$JBROOT/usr/lib/TweakLoader.dylib' ] || [ -e '$JBROOT/usr/lib/TweakInject/l8persona.dylib' ] || [ -e '$JBROOT/usr/lib/TweakInject/l8lsrebuild.dylib' ]" < /dev/null >/dev/null 2>&1 && (( ! WITH_SEP )); then
-    skip "tweak stack not installed; skipping l8persona/l8lsrebuild checks"
+say "install persona, files, and LaunchServices rebuild shims"
+if ! sh_dev "$RPATH; [ -e '$JBROOT/usr/lib/TweakLoader.dylib' ] || [ -e '$JBROOT/usr/lib/TweakInject/l8persona.dylib' ] || [ -e '$JBROOT/usr/lib/TweakInject/l8files.dylib' ] || [ -e '$JBROOT/usr/lib/TweakInject/l8lsrebuild.dylib' ]" < /dev/null >/dev/null 2>&1 && (( ! WITH_SEP )); then
+    skip "tweak stack not installed; skipping l8persona/l8files/l8lsrebuild checks"
 else
     install_tweak_out=$(sh_dev "$RPATH
         for p in '$JBROOT/usr/lib/TweakInject/l8persona.dylib' \\
                  '$JBROOT/usr/lib/TweakInject/l8persona.plist' \\
+                 '$JBROOT/usr/lib/TweakInject/l8files.dylib' \\
+                 '$JBROOT/usr/lib/TweakInject/l8files.plist' \\
                  '$JBROOT/usr/lib/TweakInject/l8lsrebuild.dylib' \\
                  '$JBROOT/usr/lib/TweakInject/l8lsrebuild.plist'; do
             if [ -L \"\$p\" ] || [ ! -f \"\$p\" ] || [ ! -s \"\$p\" ]; then
@@ -1420,29 +1423,29 @@ else
 
     if ! print -r -- "$install_tweak_out" | grep -qx 'PAYLOAD_CHECK_OK'; then
         if (( CHECK_ONLY )); then
-            skip "INCOMPLETE: could not verify l8persona/l8lsrebuild payloads on device"
+            skip "INCOMPLETE: could not verify l8persona/l8files/l8lsrebuild payloads on device"
             FINALIZE_INCOMPLETE=1
         else
-            die "could not verify l8persona/l8lsrebuild payloads on device"
+            die "could not verify l8persona/l8files/l8lsrebuild payloads on device"
         fi
     else
         install_tweak_missing=$(print -r -- "$install_tweak_out" | sed -n 's/^FAULT://p' | tr '\n' ' ')
         if [[ -n "${install_tweak_missing// /}" ]]; then
             if (( CHECK_ONLY )); then
-                skip "INCOMPLETE: missing or unsafe l8persona/l8lsrebuild payloads: ${install_tweak_missing}"
+                skip "INCOMPLETE: missing or unsafe l8persona/l8files/l8lsrebuild payloads: ${install_tweak_missing}"
                 FINALIZE_INCOMPLETE=1
             else
-                die "missing or unsafe l8persona/l8lsrebuild payloads (${install_tweak_missing}); re-run fw provision"
+                die "missing or unsafe l8persona/l8files/l8lsrebuild payloads (${install_tweak_missing}); re-run fw provision"
             fi
         else
-            ok "l8persona and l8lsrebuild TweakInject payloads are present and root-owned"
+            ok "l8persona, l8files, and l8lsrebuild TweakInject payloads are present and root-owned"
         fi
     fi
 
     if [[ "$JB_MODE" == roothide ]]; then
-        INSTALL_MARKERS=("$JBROOT/.liter8-persona" "$JBROOT/.liter8-lsrebuild")
+        INSTALL_MARKERS=("$JBROOT/.liter8-persona" "$JBROOT/.liter8-files" "$JBROOT/.liter8-lsrebuild")
     else
-        INSTALL_MARKERS=("/private/var/jb/.liter8-persona" "/private/var/jb/.liter8-lsrebuild")
+        INSTALL_MARKERS=("/private/var/jb/.liter8-persona" "/private/var/jb/.liter8-files" "/private/var/jb/.liter8-lsrebuild")
     fi
     for TWEAK_MARKER in "${INSTALL_MARKERS[@]}"; do
         m_state=$(sh_dev "$RPATH
@@ -1574,6 +1577,171 @@ else
     fi
 fi
 
+say "setuid binaries and /private/var mount"
+cur_mounts=$(sh_dev '/sbin/mount' < /dev/null 2>/dev/null || true)
+var_mount_line=$(print -r -- "$cur_mounts" | grep -E ' on /private/var \(' | head -n 1 || true)
+if [[ -z "$var_mount_line" ]]; then
+    if (( CHECK_ONLY )); then
+        skip "INCOMPLETE: could not read /private/var mount flags from /sbin/mount"
+        FINALIZE_INCOMPLETE=1
+    else
+        skip "WARNING: could not read /private/var mount flags from /sbin/mount"
+    fi
+elif print -r -- "$var_mount_line" | grep -qE '[(, ]nosuid([, )]|$)'; then
+    if (( CHECK_ONLY )); then
+        skip "PENDING: /private/var is mounted nosuid ($var_mount_line); run without --check or '/usr/local/bin/l8boot suid'"
+        FINALIZE_INCOMPLETE=1
+    elif sh_dev '[ -x /usr/local/bin/l8boot ]' < /dev/null >/dev/null 2>&1; then
+        l8boot_suid_out=$(sh_dev '/usr/local/bin/l8boot suid 2>&1' < /dev/null || true)
+        [[ -n "$l8boot_suid_out" ]] && print -r -- "${l8boot_suid_out//$'\r'/}" | sed 's/^/        /'
+        after_mounts=$(sh_dev '/sbin/mount' < /dev/null 2>/dev/null || true)
+        after_var_line=$(print -r -- "$after_mounts" | grep -E ' on /private/var \(' | head -n 1 || true)
+        if [[ -n "$after_var_line" ]] && print -r -- "$after_var_line" | grep -qE '[(, ]nosuid([, )]|$)'; then
+            skip "WARNING: /private/var remains mounted nosuid after 'l8boot suid' (apfs.kext may reject remount on this build); continuing without aborting finalize"
+        else
+            ok "/private/var remounted without nosuid"
+        fi
+    else
+        skip "WARNING: /private/var is mounted nosuid, and /usr/local/bin/l8boot is missing or not executable; re-provision jbtools"
+    fi
+else
+    ok "/private/var mounted without nosuid"
+fi
+
+if [[ "$JB_MODE" == roothide ]]; then
+    SETUID_JBROOT="$JBROOT"
+    GIVEMEROOT_PATH="$JBROOT/Applications/Sileo.app/giveMeRoot"
+    RO_GIVEMEROOT=""
+else
+    SETUID_JBROOT="/private/var/jb"
+    GIVEMEROOT_PATH="/Applications/Sileo.app/giveMeRoot"
+    RO_GIVEMEROOT="$GIVEMEROOT_PATH"
+fi
+
+setuid_probe=$(sh_dev "$RPATH
+    REPAIR=$(( 1 - CHECK_ONLY ))
+    RO_GMR='$RO_GIVEMEROOT'
+    for p in '$SETUID_JBROOT/usr/bin/sudo' \\
+             '$SETUID_JBROOT/usr/bin/su' \\
+             '$SETUID_JBROOT/usr/bin/passwd' \\
+             '$SETUID_JBROOT/usr/bin/login' \\
+             '$SETUID_JBROOT/usr/bin/chpass' \\
+             '$SETUID_JBROOT/usr/bin/newgrp' \\
+             '$SETUID_JBROOT/usr/bin/quota' \\
+             '$SETUID_JBROOT/usr/sbin/shshd' \\
+             '$GIVEMEROOT_PATH'; do
+        if [ -L \"\$p\" ]; then
+            echo \"FAULT:\$p(symlink)\"
+            continue
+        fi
+        if [ ! -e \"\$p\" ]; then
+            echo \"ABSENT:\$p\"
+            continue
+        fi
+        if [ ! -f \"\$p\" ]; then
+            echo \"FAULT:\$p(not-regular)\"
+            continue
+        fi
+        set -- \$(ls -ln \"\$p\" 2>/dev/null) || { echo \"FAULT:\$p(stat-err)\"; continue; }
+        m=\${1%[.+@]}
+        if [ -n \"\$RO_GMR\" ] && [ \"\$p\" = \"\$RO_GMR\" ]; then
+            if [ \"\$m\" = '-rwsr-xr-x' ] && [ \"\$3\" = 0 ] && { [ \"\$4\" = 0 ] || [ \"\$4\" = 80 ]; }; then
+                echo \"OK:\$p\"
+            else
+                echo \"FAULT:\$p(\$m uid=\${3:-?}:\${4:-?},read-only-system-rerun-provision)\"
+            fi
+            continue
+        fi
+        if [ \"\$m\" = '-rwsr-xr-x' ] && [ \"\$3\" = 0 ] && [ \"\$4\" = 0 ]; then
+            echo \"OK:\$p\"
+        elif [ \"\$m\" = '-rwsr-xr-x' ] && [ \"\$3\" = 0 ] && [ \"\$REPAIR\" -eq 0 ]; then
+            echo \"OK:\$p\"
+        elif [ \"\$REPAIR\" -eq 1 ]; then
+            chown 0:0 \"\$p\" && chmod 4755 \"\$p\" || { echo \"FAULT:\$p(repair-failed)\"; continue; }
+            set -- \$(ls -ln \"\$p\" 2>/dev/null) || { echo \"FAULT:\$p(stat-err)\"; continue; }
+            m=\${1%[.+@]}
+            if [ \"\$m\" = '-rwsr-xr-x' ] && [ \"\$3\" = 0 ]; then
+                echo \"REPAIRED:\$p\"
+            else
+                echo \"FAULT:\$p(\$m uid=\${3:-?}:\${4:-?})\"
+            fi
+        else
+            echo \"FAULT:\$p(\$m uid=\${3:-?}:\${4:-?})\"
+        fi
+    done
+    for spec in 'f:0440:-r--r-----:$SETUID_JBROOT/etc/sudoers' \\
+                'd:0750:drwxr-x---:$SETUID_JBROOT/etc/sudoers.d' \\
+                'f:0644:-rw-r--r--:$SETUID_JBROOT/etc/sudoers.d/procursus'; do
+        kind=\${spec%%:*}; rest=\${spec#*:}
+        oct=\${rest%%:*}; rest=\${rest#*:}
+        want_m=\${rest%%:*}; p=\${rest#*:}
+        if [ -L \"\$p\" ]; then
+            echo \"FAULT:\$p(symlink)\"
+            continue
+        fi
+        if [ ! -e \"\$p\" ]; then
+            continue
+        fi
+        if [ \"\$kind\" = 'd' ] && [ ! -d \"\$p\" ]; then
+            echo \"FAULT:\$p(not-dir)\"
+            continue
+        elif [ \"\$kind\" = 'f' ] && [ ! -f \"\$p\" ]; then
+            echo \"FAULT:\$p(not-regular)\"
+            continue
+        fi
+        set -- \$(ls -ldn \"\$p\" 2>/dev/null) || { echo \"FAULT:\$p(stat-err)\"; continue; }
+        m=\${1%[.+@]}
+        if [ \"\$m\" = \"\$want_m\" ] && [ \"\$3\" = 0 ] && [ \"\$4\" = 0 ]; then
+            echo \"OK:\$p\"
+        elif [ \"\$m\" = \"\$want_m\" ] && [ \"\$3\" = 0 ] && [ \"\$REPAIR\" -eq 0 ]; then
+            echo \"OK:\$p\"
+        elif [ \"\$REPAIR\" -eq 1 ]; then
+            chown 0:0 \"\$p\" && chmod \"\$oct\" \"\$p\" || { echo \"FAULT:\$p(repair-failed)\"; continue; }
+            set -- \$(ls -ldn \"\$p\" 2>/dev/null) || { echo \"FAULT:\$p(stat-err)\"; continue; }
+            m=\${1%[.+@]}
+            if [ \"\$m\" = \"\$want_m\" ] && [ \"\$3\" = 0 ]; then
+                echo \"REPAIRED:\$p\"
+            else
+                echo \"FAULT:\$p(\$m uid=\${3:-?}:\${4:-?})\"
+            fi
+        else
+            echo \"FAULT:\$p(\$m uid=\${3:-?}:\${4:-?})\"
+        fi
+    done
+    echo SETUID_CHECK_DONE" < /dev/null 2>/dev/null | tr -d '\r') || true
+
+if ! print -r -- "$setuid_probe" | grep -qx 'SETUID_CHECK_DONE'; then
+    if (( CHECK_ONLY )); then
+        skip "INCOMPLETE: could not verify setuid binaries and sudoers permissions on device"
+        FINALIZE_INCOMPLETE=1
+    else
+        die "could not verify setuid binaries and sudoers permissions on device"
+    fi
+else
+    suid_faults=(${(f)"$(print -r -- "$setuid_probe" | sed -n 's/^FAULT://p')"})
+    suid_faults=(${suid_faults:#})
+    suid_repaired=(${(f)"$(print -r -- "$setuid_probe" | sed -n 's/^REPAIRED://p')"})
+    suid_repaired=(${suid_repaired:#})
+    suid_ok=(${(f)"$(print -r -- "$setuid_probe" | sed -n 's/^OK://p')"})
+    suid_ok=(${suid_ok:#})
+    if (( ${#suid_faults} )); then
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: setuid/sudoers permission fault(s): ${suid_faults[*]}"
+            FINALIZE_INCOMPLETE=1
+        else
+            die "setuid/sudoers verification or repair failed: ${suid_faults[*]}"
+        fi
+    else
+        if (( ${#suid_repaired} )); then
+            ok "repaired setuid/sudoers permissions (${#suid_repaired} repaired, ${#suid_ok} already ok)"
+        elif (( ${#suid_ok} )); then
+            ok "verified setuid binaries and sudoers permissions (${#suid_ok} ok; mobile elevates via sudo/sudo -s)"
+        else
+            skip "no setuid binaries or sudoers entries found to verify"
+        fi
+    fi
+fi
+
 say "automatic boot job"
 # Report each prerequisite independently. The old all-or-nothing expression
 # blamed the token and persona when only the persistent wallpaper watcher was
@@ -1642,18 +1810,28 @@ fi
 
 # Restart only after every persistent result has been verified. SpringBoard is
 # not responsible for SSH, so the remote command should return normally while
-# the UI restarts and rereads the rebuilt application database.
-say "SpringBoard restart"
-sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 SpringBoard" \
+# the UI restarts and rereads the rebuilt application database. Restart
+# iconservicesagent alongside SpringBoard so systemhook.dylib loads into it.
+say "SpringBoard and iconservicesagent restart"
+sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 SpringBoard && { '$JBROOT/usr/bin/killall' -9 iconservicesagent 2>/dev/null || true; }" \
     || die "could not restart SpringBoard"
-ok "SpringBoard restart requested"
+ok "SpringBoard and iconservicesagent restart requested"
 
-say "install and persona daemon restart"
+say "install, files, and persona daemon restart"
 if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^enabled'" < /dev/null >/dev/null 2>&1; then
     sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 installd installcoordinationd appstored 2>/dev/null || true" < /dev/null
     ok "restarted installd, installcoordinationd, and appstored under lhook"
+    if [[ "$JB_MODE" == roothide ]]; then
+        FILES_MARKER="$JBROOT/.liter8-files"
+    else
+        FILES_MARKER="/private/var/jb/.liter8-files"
+    fi
+    if sh_dev "$RPATH; m='$FILES_MARKER'; [ ! -L \"\$m\" ] && [ -f \"\$m\" ] && { set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}; case \"\$mode\" in ?????w*|????????w*) exit 1 ;; esac; [ \"\$3\" = 0 ]; }" < /dev/null >/dev/null 2>&1; then
+        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 fileproviderd 2>/dev/null || true" < /dev/null
+        ok "restarted fileproviderd under lhook"
+    fi
 else
-    skip "injection is disabled for this boot; installd, installcoordinationd, and appstored were not restarted"
+    skip "injection is disabled for this boot; installd, installcoordinationd, appstored, and fileproviderd were not restarted"
 fi
 
 if (( WITH_SEP )); then

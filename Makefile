@@ -85,6 +85,7 @@ integration: build test-host-files
 	bash device/localauthfix/build.sh --host-test-only
 	bash device/coreauthfix/build.sh --host-test-only
 	bash device/personafix/build.sh --host-test-only
+	bash device/filesfix/build.sh --host-test-only
 	bash device/lsrebuildfix/build.sh --host-test-only
 	python3 Tests/boot_artifacts_sep_tests.py
 	# The per-boot helper: SSH PATH links in a world-writable /tmp and the

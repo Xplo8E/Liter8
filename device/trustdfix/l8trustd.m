@@ -36,8 +36,8 @@
  *
  * Kill switch: remove the marker. It is checked on every gated call, so
  * deleting it returns trustd to stock behaviour without a restart. The
- * marker must be owned by root (or this process's own euid) with no group or
- * other write bits, the same trust model l8keychain uses for its master.
+ * marker must be a root-owned regular file (checked via lstat) with no group
+ * or other write bits, the same trust model l8keychain uses for its master.
  *
  * Self-test (no device, no injection): build.sh compiles this source with
  * -DLITER8_TRUSTD_TEST, which replaces os_variant_uses_ephemeral_storage
@@ -77,16 +77,24 @@ extern bool os_variant_uses_ephemeral_storage(const char *subsystem);
         (const void *)(unsigned long)&_replacee                                     \
     };
 
-/* Root-owned (or own-euid) with no group or other write bits, so a marker
- * another account can flip never enables the interposer. */
+/* Root-owned (or own-euid in host tests) regular file via lstat with no group
+ * or other write bits, so a symlink or marker another account can flip never
+ * enables the interposer. */
 static bool
 l8trustd_marker_enabled(void)
 {
     struct stat st;
-    if (stat(LITER8_TRUSTD_MARKER, &st) != 0)
+    if (lstat(LITER8_TRUSTD_MARKER, &st) != 0)
         return false;
+    if (!S_ISREG(st.st_mode))
+        return false;
+#ifdef LITER8_TRUSTD_TEST
     if (st.st_uid != 0 && st.st_uid != geteuid())
         return false;
+#else
+    if (st.st_uid != 0)
+        return false;
+#endif
     return (st.st_mode & 0022) == 0;
 }
 
@@ -180,7 +188,7 @@ main(void)
     expect("trustd without marker forwards",
            l8trustd_os_variant_uses_ephemeral_storage(security), true);
 
-    /* Unsafe marker modes must not enable the flip. */
+    /* Unsafe marker modes, directories, and symlinks must not enable the flip. */
     put_marker(0620);
     expect("group-writable marker refuses the flip",
            l8trustd_os_variant_uses_ephemeral_storage(security), true);
@@ -189,11 +197,34 @@ main(void)
            l8trustd_os_variant_uses_ephemeral_storage(security), true);
 
     unlink(LITER8_TRUSTD_MARKER);
+    mkdir(LITER8_TRUSTD_MARKER, 0700);
+    expect("directory marker refuses the flip",
+           l8trustd_os_variant_uses_ephemeral_storage(security), true);
+    rmdir(LITER8_TRUSTD_MARKER);
+
+    char sym_target[1024];
+    snprintf(sym_target, sizeof(sym_target), "%s.target", LITER8_TRUSTD_MARKER);
+    FILE *tf = fopen(sym_target, "w");
+    if (tf == NULL) {
+        perror("could not create test symlink target");
+        exit(1);
+    }
+    fclose(tf);
+    chmod(sym_target, 0600);
+    if (symlink(sym_target, LITER8_TRUSTD_MARKER) != 0) {
+        perror("could not create test symlink marker");
+        exit(1);
+    }
+    expect("symlink marker refuses the flip",
+           l8trustd_os_variant_uses_ephemeral_storage(security), true);
+    unlink(LITER8_TRUSTD_MARKER);
+    unlink(sym_target);
+
     if (failures) {
         printf("FAILED %d case(s)\n", failures);
         return 1;
     }
-    printf("PASS: scope guards (real answer, procname, subsystem, marker modes)\n");
+    printf("PASS: scope guards (real answer, procname, subsystem, marker modes/types)\n");
     return 0;
 }
 #endif

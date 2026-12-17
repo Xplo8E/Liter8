@@ -9,3 +9,6 @@ aslmanager
 # Traps in os_log_set_client_type at launch when injected (n104/24B5110a).
 GSSCred
 logd_helper
+# FairPlay DRM daemons use strict sandboxes; no tweaks target them.
+fairplayd
+fairplayd.H2

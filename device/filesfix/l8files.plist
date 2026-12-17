@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  ElleKit/Substrate filter. Personal persona fallback for FileProvider,
+	  LocalStorageFileProvider.appex, Files.app, Downloads.xpc, and MobileSafari
+	  on SEP-less / ephemeral-storage boots that skip UserManagement type 0
+	  personal persona initialization.
+	-->
+	<key>Filter</key>
+	<dict>
+		<key>Executables</key>
+		<array>
+			<string>fileproviderd</string>
+			<string>LocalStorageFileProvider</string>
+			<string>Files</string>
+			<string>Downloads</string>
+			<string>MobileSafari</string>
+		</array>
+	</dict>
+</dict>
+</plist>

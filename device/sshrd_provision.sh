@@ -1619,6 +1619,8 @@ $PAYLOAD_DIR/tweaks/TweakInject/l8localauth.dylib:$JBROOT/usr/lib/TweakInject/l8
 $PAYLOAD_DIR/tweaks/TweakInject/l8localauth.plist:$JBROOT/usr/lib/TweakInject/l8localauth.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8persona.dylib:$JBROOT/usr/lib/TweakInject/l8persona.dylib:0755:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8persona.plist:$JBROOT/usr/lib/TweakInject/l8persona.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8files.dylib:$JBROOT/usr/lib/TweakInject/l8files.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8files.plist:$JBROOT/usr/lib/TweakInject/l8files.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8lsrebuild.dylib:$JBROOT/usr/lib/TweakInject/l8lsrebuild.dylib:0755:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8lsrebuild.plist:$JBROOT/usr/lib/TweakInject/l8lsrebuild.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8icloud.dylib:$JBROOT/usr/lib/TweakInject/l8icloud.dylib:0755:-
@@ -1649,6 +1651,8 @@ payload/tweaks/TweakInject/l8localauth.dylib:/mnt2/jb/usr/lib/TweakInject/l8loca
 payload/tweaks/TweakInject/l8localauth.plist:/mnt2/jb/usr/lib/TweakInject/l8localauth.plist:0644:-
 payload/tweaks/TweakInject/l8persona.dylib:/mnt2/jb/usr/lib/TweakInject/l8persona.dylib:0755:-
 payload/tweaks/TweakInject/l8persona.plist:/mnt2/jb/usr/lib/TweakInject/l8persona.plist:0644:-
+payload/tweaks/TweakInject/l8files.dylib:/mnt2/jb/usr/lib/TweakInject/l8files.dylib:0755:-
+payload/tweaks/TweakInject/l8files.plist:/mnt2/jb/usr/lib/TweakInject/l8files.plist:0644:-
 payload/tweaks/TweakInject/l8lsrebuild.dylib:/mnt2/jb/usr/lib/TweakInject/l8lsrebuild.dylib:0755:-
 payload/tweaks/TweakInject/l8lsrebuild.plist:/mnt2/jb/usr/lib/TweakInject/l8lsrebuild.plist:0644:-
 payload/tweaks/TweakInject/l8icloud.dylib:/mnt2/jb/usr/lib/TweakInject/l8icloud.dylib:0755:-
@@ -1778,7 +1782,7 @@ echo CHECKED_OK') || { echo "could not read the tweak destinations"; return; }
 
 set_aside_tweak_markers() {
     must_dev "TWEAK_JBROOT='$TWEAK_JBROOT'; "'
-for m in .liter8-localauth .liter8-persona .liter8-lsrebuild .liter8-icloud .liter8-sep-ctkd .liter8-real-activate; do
+for m in .liter8-localauth .liter8-persona .liter8-files .liter8-lsrebuild .liter8-icloud .liter8-sep-ctkd .liter8-real-activate; do
     if [ -e "$TWEAK_JBROOT/$m" ] || [ -L "$TWEAK_JBROOT/$m" ]; then
         mv -f "$TWEAK_JBROOT/$m" "$TWEAK_JBROOT/$m.pre-provision"
     fi
@@ -3255,6 +3259,7 @@ fi
 # aside and why finding one here is a genuine anomaly.
 note "l8localauth first boot" "$(tweak_marker "$V_JBROOT/.liter8-localauth")"
 note "l8persona first boot" "$(tweak_marker "$V_JBROOT/.liter8-persona")"
+note "l8files first boot" "$(tweak_marker "$V_JBROOT/.liter8-files")"
 note "l8lsrebuild first boot" "$(tweak_marker "$V_JBROOT/.liter8-lsrebuild")"
 note "l8icloud/l8cdp first boot" "$(tweak_marker "$V_JBROOT/.liter8-icloud")"
 note "l8ctkd first boot" "$(tweak_marker "$V_JBROOT/.liter8-sep-ctkd")"

@@ -110,6 +110,48 @@ is_macho() {
     return 1
 }
 
+# Return 4-digit octal mode (e.g. 0755, 4755, 2755, 6755) for a regular file
+# via `ls -ln` (portable across Darwin and Procursus without stat -f/-c drift).
+file_mode_octal() {
+    _fmo_line=$(ls -ln "$1" 2>/dev/null) || return 1
+    set -- $_fmo_line
+    _fmo_m=${1%[.+@]}
+    case "$_fmo_m" in
+        -?????????) ;;
+        *) return 1 ;;
+    esac
+    _fmo_r=${_fmo_m#?}
+    _fmo_u_part=${_fmo_r%??????}
+    _fmo_rest=${_fmo_r#???}
+    _fmo_g_part=${_fmo_rest%???}
+    _fmo_o_part=${_fmo_rest#???}
+    _fmo_sp=0 _fmo_u=0 _fmo_g=0 _fmo_o=0
+    case "$_fmo_u_part" in r*) _fmo_u=$((_fmo_u + 4)) ;; esac
+    case "$_fmo_u_part" in ?w*) _fmo_u=$((_fmo_u + 2)) ;; esac
+    case "$_fmo_u_part" in
+        ??x) _fmo_u=$((_fmo_u + 1)) ;;
+        ??s) _fmo_u=$((_fmo_u + 1)); _fmo_sp=$((_fmo_sp + 4)) ;;
+        ??S) _fmo_sp=$((_fmo_sp + 4)) ;;
+    esac
+    case "$_fmo_g_part" in r*) _fmo_g=$((_fmo_g + 4)) ;; esac
+    case "$_fmo_g_part" in ?w*) _fmo_g=$((_fmo_g + 2)) ;; esac
+    case "$_fmo_g_part" in
+        ??x) _fmo_g=$((_fmo_g + 1)) ;;
+        ??s) _fmo_g=$((_fmo_g + 1)); _fmo_sp=$((_fmo_sp + 2)) ;;
+        ??S) _fmo_sp=$((_fmo_sp + 2)) ;;
+    esac
+    case "$_fmo_o_part" in r*) _fmo_o=$((_fmo_o + 4)) ;; esac
+    case "$_fmo_o_part" in ?w*) _fmo_o=$((_fmo_o + 2)) ;; esac
+    case "$_fmo_o_part" in
+        ??x) _fmo_o=$((_fmo_o + 1)) ;;
+        ??t) _fmo_o=$((_fmo_o + 1)); _fmo_sp=$((_fmo_sp + 1)) ;;
+        ??T) _fmo_sp=$((_fmo_sp + 1)) ;;
+    esac
+    printf '%d%d%d%d\n' "$_fmo_sp" "$_fmo_u" "$_fmo_g" "$_fmo_o"
+}
+
+SUGID_LOST=0
+
 process_macho() {
     target=$1
     label=$2
@@ -121,6 +163,15 @@ process_macho() {
         echo "$label"
         return 0
     fi
+    orig_mode=$(file_mode_octal "$target") || {
+        echo "liter8 tweaksign: could not inspect mode of $label" >&2
+        return 0
+    }
+    is_suid=0
+    is_sgid=0
+    case "$orig_mode" in [4567]???) is_suid=1 ;; esac
+    case "$orig_mode" in [2367]???) is_sgid=1 ;; esac
+
     # Signed as a copy and renamed into place, so a process loading the tweak
     # at this moment sees either the old file or the finished one.
     tmp="$target.liter8-sign"
@@ -148,31 +199,60 @@ process_macho() {
         rm -f "$tmp"
         return 0
     fi
-    mv -f "$tmp" "$target" && echo "liter8 tweaksign: re-signed $label ad-hoc"
+    if [ "$is_suid" = 1 ] || [ "$is_sgid" = 1 ]; then
+        chmod "$orig_mode" "$tmp" 2>/dev/null || true
+        tmp_mode=$(file_mode_octal "$tmp" || true)
+        if [ "$tmp_mode" != "$orig_mode" ] \
+            || { [ "$is_suid" = 1 ] && [ ! -u "$tmp" ]; } \
+            || { [ "$is_sgid" = 1 ] && [ ! -g "$tmp" ]; }; then
+            echo "liter8 tweaksign: setuid/setgid mode lost on $label (expected $orig_mode, got ${tmp_mode:-unknown}), left as it was" >&2
+            rm -f "$tmp"
+            SUGID_LOST=1
+            return 1
+        fi
+    fi
+    if mv -f "$tmp" "$target"; then
+        if [ "$is_suid" = 1 ] || [ "$is_sgid" = 1 ]; then
+            final_mode=$(file_mode_octal "$target" || true)
+            if [ "$final_mode" != "$orig_mode" ] \
+                || { [ "$is_suid" = 1 ] && [ ! -u "$target" ]; } \
+                || { [ "$is_sgid" = 1 ] && [ ! -g "$target" ]; }; then
+                echo "liter8 tweaksign: setuid/setgid mode lost after install on $label (expected $orig_mode, got ${final_mode:-unknown})" >&2
+                SUGID_LOST=1
+                return 1
+            fi
+        fi
+        echo "liter8 tweaksign: re-signed $label ad-hoc"
+    fi
 }
 
 for dylib in "$DIR"/*.dylib; do
     if [ "$ROOTHIDE_MODE" = 1 ]; then
-        process_macho "$dylib" "usr/lib/TweakInject/${dylib##*/}"
+        process_macho "$dylib" "usr/lib/TweakInject/${dylib##*/}" || SUGID_LOST=1
     else
-        process_macho "$dylib" "${dylib##*/}"
+        process_macho "$dylib" "${dylib##*/}" || SUGID_LOST=1
     fi
 done
 
 if [ "$ROOTHIDE_MODE" = 1 ]; then
     for dylib in "$JBROOT/usr/lib/ellekit"/*.dylib; do
-        process_macho "$dylib" "usr/lib/ellekit/${dylib##*/}"
+        process_macho "$dylib" "usr/lib/ellekit/${dylib##*/}" || SUGID_LOST=1
     done
 
-    process_macho "$JBROOT/usr/lib/libellekit.dylib" "usr/lib/libellekit.dylib"
+    process_macho "$JBROOT/usr/lib/libellekit.dylib" "usr/lib/libellekit.dylib" || SUGID_LOST=1
 
     if [ -d "$JBROOT/Library/PreferenceBundles" ] && [ ! -L "$JBROOT/Library/PreferenceBundles" ]; then
         find "$JBROOT/Library/PreferenceBundles" -type f \
-            ! -name '*.liter8-sign' ! -name '*.liter8-sign.xml' | while IFS= read -r bundle_file; do
-            is_macho "$bundle_file" || continue
-            process_macho "$bundle_file" "${bundle_file#"$JBROOT"/}"
-        done
+            ! -name '*.liter8-sign' ! -name '*.liter8-sign.xml' | {
+            sub_lost=0
+            while IFS= read -r bundle_file; do
+                is_macho "$bundle_file" || continue
+                process_macho "$bundle_file" "${bundle_file#"$JBROOT"/}" || sub_lost=1
+            done
+            exit "$sub_lost"
+        } || SUGID_LOST=1
     fi
 fi
 
+[ "$SUGID_LOST" = 0 ] || exit 1
 exit 0

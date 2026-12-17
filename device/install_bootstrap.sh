@@ -163,6 +163,29 @@ apt_partial_state() {
         [ \"\$3\" = 501 ] && [ \"\$4\" = 501 ] && echo '501:501 0755' || echo \"BAD_OWNER(\${3}:\${4} \${1%[.+@]})\"" 2>/dev/null | tr -d '\r'
 }
 
+SETUID_BINS=(
+    usr/bin/sudo
+    usr/bin/su
+    usr/bin/passwd
+    usr/bin/login
+    usr/bin/chpass
+    usr/bin/newgrp
+    usr/bin/quota
+    usr/sbin/shshd
+)
+
+setuid_bin_state() {
+    local rel=$1 p="$DEV_JB/$1"
+    sshdev "p='$p'
+if [ -L \"\$p\" ]; then echo SYMLINK; exit 0; fi
+if [ ! -f \"\$p\" ]; then echo MISSING; exit 0; fi
+set -- \$(ls -ln \"\$p\" 2>/dev/null) || { echo STAT_ERR; exit 0; }
+m=\${1%[.+@]}
+[ \"\$m\" = '-rwsr-xr-x' ] || { echo \"BAD_MODE(\$m)\"; exit 0; }
+[ \"\$3\" = 0 ] && [ \"\$4\" = 0 ] && [ -O \"\$p\" ] || { echo \"BAD_OWNER(\${3:-unknown}:\${4:-unknown})\"; exit 0; }
+echo ok" 2>/dev/null | tr -d ' \r'
+}
+
 validate_mnt2_probe() {
     python3 -c '
 import re, sys
@@ -543,6 +566,16 @@ if (( CHECK_ONLY )); then
         printf "  %-24s %s\n" "apt partial state" "$(apt_partial_state)"
         sileo_owner=$(sshdev "ls -ldn '$DEV_JB/var/lib/apt/sileolists' 2>/dev/null" | awk '{print $3}')
         printf "  %-24s %s\n" "Sileo lists owner" "${sileo_owner:-ABSENT}"
+        bad_suid=()
+        for rel in "${SETUID_BINS[@]}"; do
+            suid_st=$(setuid_bin_state "$rel")
+            [[ "$suid_st" == "ok" ]] || bad_suid+=("${rel##*/}:${suid_st:-empty}")
+        done
+        if (( ${#bad_suid} == 0 )); then
+            printf "  %-24s %s\n" "setuid binaries (8)" "ok (04755 root:wheel)"
+        else
+            printf "  %-24s %s\n" "setuid binaries (8)" "FAULT (${bad_suid[*]})"
+        fi
     fi
     for p in "$DEV_TGZ" "$DEV_STAGE"; do
         sshdev "[ -e '$p' ]" 2>/dev/null && printf "  %-24s leftover from a previous run\n" "$p"
@@ -821,12 +854,20 @@ fi
 chk ".procursus_strapped present" "[ -f '$DEV_JB/.procursus_strapped' ] && echo yes || echo no" "yes"
 chk "Sileo private marker present" "[ -f '$DEV_JB/.installed_usbl8r' ] && echo yes || echo no"   "yes"
 chk "prep_bootstrap.sh present"   "[ -f '$DEV_JB/prep_bootstrap.sh' ] && echo yes || echo no"   "yes"
-chk "sudo is setuid root"         "ls -l '$DEV_JB/usr/bin/sudo' | cut -c1-10"                   "-rwsr-xr-x"
-# -O is true when the file is owned by the effective uid, and we are root. Deliberately
+# -O is true when the file is owned by the effective uid (uid 0 on SSHRD). Deliberately
 # not `ls -l | awk '{print $3}'`: the ramdisk HAS NO awk, so that silently returns empty
 # and reports a false failure on a perfectly good install. Every other awk in these
 # scripts runs on the Mac against ssh output, not inside the remote command.
-chk "sudo owned by root"          "[ -O '$DEV_JB/usr/bin/sudo' ] && echo root || echo notroot"  "root"
+# Check all 8 bootstrap setuid binaries across both rootless and roothide modes.
+for rel in "${SETUID_BINS[@]}"; do
+    suid_got=$(setuid_bin_state "$rel")
+    if [[ "$suid_got" == "ok" ]]; then
+        printf "  OK    %-42s %s\n" "${rel##*/} setuid root (04755 root:wheel)" "$suid_got"
+    else
+        printf "  FAIL  %-42s got '%s', want 'ok'\n" "${rel##*/} setuid root (04755 root:wheel)" "${suid_got:-empty}"
+        fail=1
+    fi
+done
 if [[ "$JB_MODE" == "roothide" ]]; then
     chk "symlinks preserved (sh)"     "{ [ -L '$DEV_JB/bin/sh' ] || [ -L '$DEV_JB/usr/bin/sh' ]; } && echo yes || echo no" "yes"
 else
