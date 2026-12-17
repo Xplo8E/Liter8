@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from liter8_workflow import (
     HOMEBREW_BINARY_DIRECTORIES,
@@ -34,6 +34,25 @@ L8REBOOT_WRAPPER = "/var/jb/usr/bin/l8reboot"
 JBBOOT_LOG_PATH = "/var/mobile/jbboot.log"
 JBBOOT_START_LINE = "=== jbboot start ==="
 AUTOENABLE_MARKER = "/var/jb/.lhook_autoenable"
+
+VALID_JB_MODES = frozenset({"rootless", "roothide"})
+ROOTHIDE_APPS_DIR = "/private/var/containers/Bundle/Application"
+ROOTHIDE_REQUIRED_UID = "0"
+JBROOT_NAME_RE = re.compile(r"^\.jbroot-([0-9A-F]{16})$")
+ROOTHIDE_PROBE_COMMAND = (
+    "if [ -e /var/jb ] || [ -L /var/jb ]; then echo CONFLICT:/var/jb; exit 0; fi; "
+    "if [ -e /private/var/jb ] || [ -L /private/var/jb ]; then echo CONFLICT:/private/var/jb; exit 0; fi; "
+    f"if [ ! -d {ROOTHIDE_APPS_DIR} ] || [ -L {ROOTHIDE_APPS_DIR} ]; then "
+    "echo NO_APPS_DIR; exit 0; fi; "
+    f"for p in {ROOTHIDE_APPS_DIR}/.jbroot-*; do "
+    "[ -e \"$p\" ] || [ -L \"$p\" ] || continue; "
+    "if [ -L \"$p\" ]; then echo \"SYMLINK:$p\"; "
+    "elif [ -d \"$p\" ]; then "
+    "ls_out=$(/bin/ls -ldn \"$p\" 2>/dev/null) || { echo \"STAT_ERR:$p\"; continue; }; "
+    "set -- $ls_out; echo \"DIR:${3:-}:$p\"; "
+    "else echo \"OTHER:$p\"; fi; "
+    "done"
+)
 
 # Dropbear's configured root password; never print or include in errors/logs.
 _DROPBEAR_PASSWORD = "alpine"
@@ -300,8 +319,132 @@ def _count_jbboot_starts(call_ssh: Callable[[str], SshResult]) -> int:
     return count
 
 
-def _has_autoenable_marker(call_ssh: Callable[[str], SshResult]) -> bool:
-    result = call_ssh(f"test -f {AUTOENABLE_MARKER}")
+def validate_jb_mode(jb_mode: str | None = None) -> str:
+    """Validate and return the requested jailbreak layout mode ('rootless' or 'roothide')."""
+    if jb_mode is None:
+        if "LITER8_JB_MODE" not in os.environ:
+            return "rootless"
+        raw = os.environ["LITER8_JB_MODE"]
+    else:
+        raw = jb_mode
+    if raw not in VALID_JB_MODES:
+        raise WorkflowError(
+            f"unsupported LITER8_JB_MODE={raw!r}; expected 'rootless' or 'roothide'"
+        )
+    return raw
+
+
+def jbrand_checksum(value: int) -> int:
+    """Compute the upstream libroothide 8-bit XOR checksum of bytes 1..7."""
+    return (
+        (value >> 8)
+        ^ (value >> 16)
+        ^ (value >> 24)
+        ^ (value >> 32)
+        ^ (value >> 40)
+        ^ (value >> 48)
+        ^ (value >> 56)
+    ) & 0xFF
+
+
+def is_valid_jbrand(value: int) -> bool:
+    """Return True iff value is a non-zero 64-bit jbrand passing the XOR checksum."""
+    if value <= 0 or value > 0xFFFFFFFFFFFFFFFF:
+        return False
+    return (value & 0xFF) == jbrand_checksum(value)
+
+
+def is_valid_jbroot_name(name: str) -> bool:
+    """Return True iff name is '.jbroot-<16-UPPERCASE-HEX>' with valid jbrand checksum."""
+    match = JBROOT_NAME_RE.fullmatch(name)
+    if match is None:
+        return False
+    return is_valid_jbrand(int(match.group(1), 16))
+
+
+def resolve_roothide_jbroot(call_ssh: Callable[[str], SshResult]) -> str:
+    """Discover and verify the unique RootHide .jbroot-<16HEX> directory over SSH."""
+    result = call_ssh(ROOTHIDE_PROBE_COMMAND)
+    if result.returncode != 0:
+        detail = _decode_error_detail(result)
+        suffix = f": {detail}" if detail else ""
+        raise WorkflowError(
+            f"failed to probe RootHide jbroot over SSH (exit {result.returncode}){suffix}"
+        )
+    text = result.stdout.decode("utf-8", errors="replace")
+    candidates: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            continue
+        if line.startswith("CONFLICT:"):
+            conflict_path = line.split(":", 1)[1]
+            raise WorkflowError(
+                f"RootHide mode refuses mixed rootless state: {conflict_path} exists on device"
+            )
+        if line == "NO_APPS_DIR":
+            raise WorkflowError(
+                f"RootHide applications directory is missing or invalid: {ROOTHIDE_APPS_DIR}"
+            )
+        if line.startswith("SYMLINK:"):
+            symlink_path = line.split(":", 1)[1]
+            raise WorkflowError(
+                f"RootHide jbroot must not be a symbolic link: {symlink_path}"
+            )
+        if line.startswith("OTHER:"):
+            other_path = line.split(":", 1)[1]
+            raise WorkflowError(
+                f"RootHide jbroot entry is not a directory: {other_path}"
+            )
+        if line.startswith("STAT_ERR:"):
+            err_path = line.split(":", 1)[1]
+            raise WorkflowError(
+                f"failed to inspect RootHide jbroot entry: {err_path}"
+            )
+        if line.startswith("DIR:"):
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                raise WorkflowError(
+                    f"unexpected RootHide probe output: {_scrub_secret(line)!r}"
+                )
+            _, uid, entry_path = parts
+            posix_path = PurePosixPath(entry_path)
+            if posix_path.parent.as_posix() != ROOTHIDE_APPS_DIR:
+                raise WorkflowError(
+                    f"RootHide jbroot escaped {ROOTHIDE_APPS_DIR}: {entry_path}"
+                )
+            if not is_valid_jbroot_name(posix_path.name):
+                raise WorkflowError(
+                    "invalid RootHide jbroot directory name "
+                    f"(expected .jbroot-<16-UPPERCASE-HEX> with valid XOR checksum): {posix_path.name}"
+                )
+            if uid != ROOTHIDE_REQUIRED_UID:
+                raise WorkflowError(
+                    f"RootHide jbroot directory is not root-owned (uid={uid!r}): {entry_path}"
+                )
+            candidates.append(entry_path)
+            continue
+        raise WorkflowError(
+            f"unexpected RootHide probe output: {_scrub_secret(line)!r}"
+        )
+
+    if not candidates:
+        raise WorkflowError(
+            f"no valid RootHide .jbroot-<16HEX> directory found under {ROOTHIDE_APPS_DIR}"
+        )
+    if len(candidates) > 1:
+        raise WorkflowError(
+            f"multiple RootHide .jbroot-<16HEX> directories found under {ROOTHIDE_APPS_DIR}: "
+            f"{', '.join(candidates)}"
+        )
+    return candidates[0]
+
+
+def _has_autoenable_marker(
+    call_ssh: Callable[[str], SshResult],
+    marker_path: str = AUTOENABLE_MARKER,
+) -> bool:
+    result = call_ssh(f"test -f {marker_path}")
     if result.returncode == 0:
         return True
     if result.returncode == 1:
@@ -309,7 +452,7 @@ def _has_autoenable_marker(call_ssh: Callable[[str], SshResult]) -> bool:
     detail = _decode_error_detail(result)
     suffix = f": {detail}" if detail else ""
     raise WorkflowError(
-        f"failed to check {AUTOENABLE_MARKER} (exit {result.returncode}){suffix}"
+        f"failed to check {marker_path} (exit {result.returncode}){suffix}"
     )
 
 
@@ -325,12 +468,14 @@ def userspace_reboot(
     timeout: float = DEFAULT_POLL_TIMEOUT,
     sleep_fn: Callable[[float], None] | None = None,
     monotonic_fn: Callable[[], float] | None = None,
+    jb_mode: str | None = None,
 ) -> None:
     """Verify readiness and (unless `check_only`) trigger + verify an on-device userspace reboot."""
     if poll_interval <= 0:
         raise ValueError(f"poll_interval must be positive, got {poll_interval}")
     if timeout < 0:
         raise ValueError(f"timeout must be non-negative, got {timeout}")
+    mode = validate_jb_mode(jb_mode)
 
     target_host = host or os.environ.get("LITER8_SSH_HOST") or "localhost"
     target_port = port or os.environ.get("LITER8_SSH_PORT") or "2222"
@@ -369,6 +514,15 @@ def userspace_reboot(
             phase="before userspace reboot",
         )
 
+        if mode == "roothide":
+            jbroot = resolve_roothide_jbroot(call_ssh)
+            l8reboot_wrapper = f"{jbroot}/usr/bin/l8reboot"
+            autoenable_marker = f"{jbroot}/.lhook_autoenable"
+        else:
+            jbroot = None
+            l8reboot_wrapper = L8REBOOT_WRAPPER
+            autoenable_marker = AUTOENABLE_MARKER
+
         # Preflight 1: /usr/local/bin/l8reboot exists and is executable.
         bin_check = call_ssh(f"test -x {L8REBOOT_BIN}")
         if bin_check.returncode != 0:
@@ -382,11 +536,11 @@ def userspace_reboot(
         # Preflight 3: read back /usr/local/bin/l8reboot and verify SHA-256 on the host.
         actual_sha256 = _verify_l8reboot_binary(call_ssh, expected_sha256)
 
-        # Preflight 4: /var/jb/usr/bin/l8reboot exists and is executable.
-        wrapper_check = call_ssh(f"test -x {L8REBOOT_WRAPPER}")
+        # Preflight 4: <jbroot>/usr/bin/l8reboot exists and is executable.
+        wrapper_check = call_ssh(f"test -x {l8reboot_wrapper}")
         if wrapper_check.returncode != 0:
             raise WorkflowError(
-                f"{L8REBOOT_WRAPPER} is missing or not executable on device (run fw finalize first)"
+                f"{l8reboot_wrapper} is missing or not executable on device (run fw finalize first)"
             )
 
         # Preflight 5: /usr/local/bin/l8reboot status exits 0 with first line JAILBROKEN.
@@ -394,11 +548,13 @@ def userspace_reboot(
 
         if check_only:
             print(f"[+] normal-boot SSH verified on root@{target_host}:{target_port}", flush=True)
+            if jbroot is not None:
+                print(f"[+] RootHide jbroot verified: {jbroot}", flush=True)
             print(
                 f"[+] {L8REBOOT_BIN} present, executable, and matches pinned SHA-256 ({actual_sha256})",
                 flush=True,
             )
-            print(f"[+] {L8REBOOT_WRAPPER} present and executable", flush=True)
+            print(f"[+] {l8reboot_wrapper} present and executable", flush=True)
             print(f"[+] {L8REBOOT_BIN} status: {' | '.join(status_lines)}", flush=True)
             print(
                 "[=] --check verifies userspace-reboot readiness only and does NOT prove "
@@ -408,7 +564,7 @@ def userspace_reboot(
             return
 
         pre_jbboot_count = _count_jbboot_starts(call_ssh)
-        pre_autoenable = _has_autoenable_marker(call_ssh)
+        pre_autoenable = _has_autoenable_marker(call_ssh, autoenable_marker)
 
         print(f"[*] triggering userspace reboot via {L8REBOOT_BIN}", flush=True)
         try:
@@ -506,9 +662,17 @@ def userspace_reboot(
 
             break
 
-        post_autoenable = _has_autoenable_marker(call_ssh)
+        if mode == "roothide":
+            post_jbroot = resolve_roothide_jbroot(call_ssh)
+            if post_jbroot != jbroot:
+                raise WorkflowError(
+                    f"RootHide jbroot changed across userspace reboot: {jbroot} -> {post_jbroot}"
+                )
+        post_autoenable = _has_autoenable_marker(call_ssh, autoenable_marker)
 
         print(f"[+] normal-boot SSH returned on root@{target_host}:{target_port}", flush=True)
+        if jbroot is not None:
+            print(f"[+] RootHide jbroot verified: {jbroot}", flush=True)
         print(f"[+] {L8REBOOT_BIN} status: {' | '.join(post_status_lines)}", flush=True)
         print(
             f"[+] {JBBOOT_LOG_PATH} start count incremented: {pre_jbboot_count} -> {post_jbboot_count}",
@@ -517,13 +681,13 @@ def userspace_reboot(
         print("[+] pfwatch is running", flush=True)
         if post_autoenable:
             print(
-                f"[+] {AUTOENABLE_MARKER} is present (l8boot will re-enable tweak injection "
+                f"[+] {autoenable_marker} is present (l8boot will re-enable tweak injection "
                 "after SpringBoard settles)",
                 flush=True,
             )
         else:
             print(
-                f"[=] {AUTOENABLE_MARKER} is absent (pre-reboot="
+                f"[=] {autoenable_marker} is absent (pre-reboot="
                 f"{'present' if pre_autoenable else 'absent'}); "
                 "tweak injection stays off until `lhookctl enable`",
                 flush=True,
@@ -537,9 +701,10 @@ def main() -> None:
     action = os.environ.get("LITER8_FW_ACTION")
     if action != "userspace-reboot":
         raise WorkflowError(f"unexpected userspace reboot action: {action!r}")
+    jb_mode = validate_jb_mode()
     check_only = os.environ.get("LITER8_CHECK_ONLY") == "1"
     context = Context.load()
-    userspace_reboot(context, check_only=check_only)
+    userspace_reboot(context, check_only=check_only, jb_mode=jb_mode)
 
 
 if __name__ == "__main__":
