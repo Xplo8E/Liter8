@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  ElleKit/Substrate filter. Scoped strictly to Preferences so no other
+	  system daemon, launch process, or third-party app is ever injected.
+	-->
+	<key>Filter</key>
+	<dict>
+		<key>Executables</key>
+		<array>
+			<string>Preferences</string>
+		</array>
+	</dict>
+</dict>
+</plist>
