@@ -249,70 +249,77 @@ IPSW_SRC=/deliberately/wrong-tree LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8
 REAL_TICKET="$TEST_ROOT/real-ticket.im4m"
 printf 'IM4M-stub' > "$REAL_TICKET"
 
-assert_handoff() {
-    /usr/bin/python3 - "$WORK_DIR/stub-handoff.json" "$WORK_DIR/context.json" "$@" <<'PY'
+assert_handoff_in() {
+    local target_work_dir="$1"
+    shift
+    /usr/bin/python3 - "$target_work_dir" "$target_work_dir/stub-handoff.json" "$target_work_dir/context.json" "$@" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-handoff = json.loads(Path(sys.argv[1]).read_text())
-context = json.loads(Path(sys.argv[2]).read_text())
-mode = sys.argv[3]
+work_dir = Path(sys.argv[1]).resolve()
+handoff = json.loads(Path(sys.argv[2]).read_text())
+context = json.loads(Path(sys.argv[3]).read_text())
+mode = sys.argv[4]
 
 if mode == "get-boot-default":
-    expected_ticket = Path(sys.argv[4]).resolve()
+    assert handoff["with_sep"] == "0"
+    expected_ticket = Path(sys.argv[5]).resolve()
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "0"
-    assert handoff["with_sep"] == "0"
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
 elif mode == "get-boot-with-sep":
-    expected_ticket = Path(sys.argv[4]).resolve()
+    expected_ticket = Path(sys.argv[5]).resolve()
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "1"
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
-elif mode in ("provision-default", "provision-with-sep", "finalize-default", "finalize-with-sep"):
-    want_action = "provision" if mode.startswith("provision-") else "finalize"
-    want_sep = "1" if mode.endswith("-with-sep") else "0"
-    assert handoff["action"] == want_action
-    assert handoff["with_sep"] == want_sep
 elif mode == "get-boot-fresh":
+    assert handoff["with_sep"] == "0"
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "1"
-    assert handoff["with_sep"] == "0"
     assert handoff["has_ap_ticket"] is False
     assert isinstance(context["bootArguments"]["normal"], str)
     assert context["bootArguments"]["normal"]
     assert "serial=3" not in context["bootArguments"]["normal"]
 elif mode == "boot-default":
+    assert handoff["with_sep"] == "0"
     assert handoff["action"] == "boot"
     assert handoff["fresh_ticket"] == "0"
-    assert handoff["with_sep"] == "0"
     assert handoff["has_ap_ticket"] is False
     assert handoff["serial"] == "0"
 elif mode == "boot-fresh-serial":
+    assert handoff["with_sep"] == "0"
     assert handoff["action"] == "boot"
     assert handoff["fresh_ticket"] == "1"
-    assert handoff["with_sep"] == "0"
     assert handoff["serial"] == "1"
     assert handoff["has_ap_ticket"] is False
     assert "serial=3" in context["bootArguments"]["normal"]
     assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
 elif mode == "boot-fresh-no-serial":
+    assert handoff["with_sep"] == "0"
     assert handoff["action"] == "boot"
     assert handoff["fresh_ticket"] == "1"
-    assert handoff["with_sep"] == "0"
     assert handoff["serial"] == "0"
     assert handoff["has_ap_ticket"] is False
     assert "serial=3" not in context["bootArguments"]["normal"]
     assert handoff["boot_arguments_normal"] == context["bootArguments"]["normal"]
+elif mode in ("provision-default", "provision-with-sep", "finalize-default", "finalize-with-sep"):
+    want_action = "provision" if mode.startswith("provision-") else "finalize"
+    want_sep = "1" if mode.endswith("-with-sep") else "0"
+    assert handoff["action"] == want_action
+    assert handoff["with_sep"] == want_sep
 elif mode == "userspace-reboot-default":
+    expected_src = (work_dir / "iPhone12,1_27.0_24A5390f_Restore").resolve()
     assert handoff["action"] == "userspace-reboot"
     assert handoff["check_only"] is None
+    assert Path(handoff["ipsw_src"]).resolve() == expected_src
+    assert Path(context["sourceRoot"]).resolve() == expected_src
+    assert context["profileID"] == "iphone12,1-n104ap-24A5390f"
     assert handoff["has_ap_ticket"] is False
     assert handoff["fresh_ticket"] == "0"
     assert handoff["has_launchd_sha"] is False
@@ -320,8 +327,43 @@ elif mode == "userspace-reboot-default":
     assert handoff["has_launchd_cache_daemons"] is False
     assert handoff["has_setup_methods"] is False
 elif mode == "userspace-reboot-check":
+    expected_src = (work_dir / "iPhone12,1_27.0_24A5390f_Restore").resolve()
     assert handoff["action"] == "userspace-reboot"
     assert handoff["check_only"] == "1"
+    assert Path(handoff["ipsw_src"]).resolve() == expected_src
+    assert Path(context["sourceRoot"]).resolve() == expected_src
+    assert context["profileID"] == "iphone12,1-n104ap-24A5390f"
+    assert handoff["has_ap_ticket"] is False
+    assert handoff["fresh_ticket"] == "0"
+    assert handoff["has_launchd_sha"] is False
+    assert handoff["has_launchd_cache_sha"] is False
+    assert handoff["has_launchd_cache_daemons"] is False
+    assert handoff["has_setup_methods"] is False
+elif mode in ("userspace-reboot-d331pap-default", "userspace-reboot-d331pap-check"):
+    expected_src = (work_dir / "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore").resolve()
+    assert handoff["action"] == "userspace-reboot"
+    if mode == "userspace-reboot-d331pap-default":
+        assert handoff["check_only"] is None
+    else:
+        assert handoff["check_only"] == "1"
+    assert handoff["experimental_workflow"] == "1"
+    assert Path(handoff["ipsw_src"]).resolve() == expected_src
+    assert Path(context["sourceRoot"]).resolve() == expected_src
+    assert context["profileID"] == "iphone11,6-d331pap-22H390"
+    assert context["productVersion"] == "18.7.12"
+    assert context["build"] == "22H390"
+    assert context["productType"] == "iPhone11,6"
+    assert context["deviceClass"] == "d331pap"
+    assert context["components"]["iBSS"] == "Firmware/dfu/iBSS.d331p.RELEASE.im4p"
+    assert context["tss"]["deviceClass"] == "d331pap"
+    assert context["tss"]["boardID"] == 0x1A
+    assert context["tss"]["chipID"] == 0x8020
+    assert context["bootPlan"]["preservesIM4PCompression"] is True
+    assert context["bootPlan"]["normalBootUsesStaticTrustCache"] is True
+    assert context["bootPlan"]["optionalPassthroughFirmware"] == [
+        "Ap,SecurePageTableMonitor",
+        "PMP",
+    ]
     assert handoff["has_ap_ticket"] is False
     assert handoff["fresh_ticket"] == "0"
     assert handoff["has_launchd_sha"] is False
@@ -331,6 +373,10 @@ elif mode == "userspace-reboot-check":
 else:
     raise AssertionError(f"unknown mode: {mode}")
 PY
+}
+
+assert_handoff() {
+    assert_handoff_in "$WORK_DIR" "$@"
 }
 
 # 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1 and LITER8_WITH_SEP=1 and passes --ticket.
@@ -532,3 +578,65 @@ grep -q 'is experimental; rerun with --experimental' "$TEST_ROOT/userspace-reboo
 test ! -e "$D431_WORK_DIR/stub-handoff.json"
 
 echo "fw workflow integration: passed"
+
+# 15. Multi-board 22H390 (d331ap + d331pap): fw userspace-reboot without --board
+#     fails closed before launching Python (ambiguity with --experimental;
+#     experimental gate without --experimental).
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
+if "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" --experimental \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/userspace-reboot-d331-ambiguous.log" 2>&1; then
+    echo "fw userspace-reboot unexpectedly accepted multi-board 22H390 without --board" >&2
+    exit 1
+fi
+grep -q 'several boards' "$TEST_ROOT/userspace-reboot-d331-ambiguous.log"
+grep -q 'd331ap, d331pap' "$TEST_ROOT/userspace-reboot-d331-ambiguous.log"
+grep -q -- '--board' "$TEST_ROOT/userspace-reboot-d331-ambiguous.log"
+test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
+test ! -e "$D331_DUAL_WORK_DIR/context.json"
+
+if "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/userspace-reboot-d331-no-board-no-exp.log" 2>&1; then
+    echo "fw userspace-reboot unexpectedly accepted 22H390 without --board or --experimental" >&2
+    exit 1
+fi
+grep -q 'is experimental; rerun with --experimental' "$TEST_ROOT/userspace-reboot-d331-no-board-no-exp.log"
+test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
+test ! -e "$D331_DUAL_WORK_DIR/context.json"
+
+# 16. fw userspace-reboot --board d331pap WITHOUT --experimental is refused before Python,
+#     even if LITER8_EXPERIMENTAL_WORKFLOW=1 is inherited from the caller environment.
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
+if LITER8_EXPERIMENTAL_WORKFLOW=1 \
+    "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/userspace-reboot-d331pap-no-exp.log" 2>&1; then
+    echo "fw userspace-reboot --board d331pap unexpectedly accepted without --experimental" >&2
+    exit 1
+fi
+grep -q 'firmware profile iphone11,6-d331pap-22H390 is experimental; rerun with --experimental' \
+    "$TEST_ROOT/userspace-reboot-d331pap-no-exp.log"
+test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
+test ! -e "$D331_DUAL_WORK_DIR/context.json"
+
+# 17. fw userspace-reboot --board d331pap --experimental dispatches to
+#     device_userspace_reboot.py with LITER8_FW_ACTION=userspace-reboot,
+#     LITER8_CHECK_ONLY unset, and context pointing to iphone11,6-d331pap-22H390.
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
+LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+    "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" userspace-reboot-d331pap-default
+
+# 18. fw userspace-reboot --board d331pap --experimental --check dispatches with
+#     LITER8_CHECK_ONLY=1 and context pointing to iphone11,6-d331pap-22H390.
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
+"$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental --check \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" userspace-reboot-d331pap-check
+
+echo "fw workflow integration: passed"
+
