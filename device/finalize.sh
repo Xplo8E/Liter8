@@ -305,6 +305,12 @@ if [[ "$JB_MODE" == roothide ]]; then
         sh_dev "$RPATH; dpkg-query -W -f='\${Status}\n' ${(q)1} 2>/dev/null" < /dev/null | tr -d '\r'
     }
 
+    rh_pkg_installed() {
+        local st
+        st=$(rh_pkg_status "$1")
+        [[ "$st" == "install ok installed" || "$st" == "hold ok installed" ]]
+    }
+
     rh_pkg_version() {
         sh_dev "$RPATH; dpkg-query -W -f='\${Version}\n' ${(q)1} 2>/dev/null" < /dev/null | tr -d '\r'
     }
@@ -638,7 +644,7 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             skip "PENDING: ellekit $ELLEKIT_VER is not installed"
             FINALIZE_INCOMPLETE=1
         fi
-        if [[ "$(rh_pkg_status org.coolstar.sileo)" == "install ok installed" ]]; then
+        if rh_pkg_installed org.coolstar.sileo; then
             if rh_verify_sileo_app; then
                 ok "org.coolstar.sileo installed, held, sanitized, and verified in $JBROOT/Applications/Sileo.app"
             else
@@ -725,13 +731,13 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
         fi
 
         SILEO_INSTALLED_NOW=0
-        if [[ "$(rh_pkg_status org.coolstar.sileo)" != "install ok installed" ]]; then
+        if ! rh_pkg_installed org.coolstar.sileo; then
             SILEO_DEB=$(rh_locate_deb "sileo-roothide.deb") \
                 || die "payload-roothide/sileo-roothide.deb is missing"
             rh_stage_deb "$SILEO_DEB" "$SILEO_SHA" "/var/root/sileo-roothide.deb"
             sh_dev "$RPATH; dpkg -i /var/root/sileo-roothide.deb 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
-            [[ "$(rh_pkg_status org.coolstar.sileo)" == "install ok installed" ]] \
-                || die "org.coolstar.sileo did not reach install ok installed"
+            rh_pkg_installed org.coolstar.sileo \
+                || die "org.coolstar.sileo did not reach installed state"
             SILEO_INSTALLED_NOW=1
             ok "installed sileo-roothide.deb"
         else
@@ -872,7 +878,7 @@ PY
         rh_bin=${rest#*:}
         if [[ -f "payload-roothide/$rh_deb_name" && -d "payload-roothide/$rh_bundle" ]]; then
             if (( CHECK_ONLY )); then
-                if [[ "$(rh_pkg_status "$rh_pkg")" == "install ok installed" ]] &&
+                if rh_pkg_installed "$rh_pkg" &&
                    sh_dev "$RPATH; [ -d '$JBROOT/Applications/$rh_bundle' ] && [ -L '$JBROOT/Applications/$rh_bundle/.jbroot' ]" < /dev/null >/dev/null 2>&1; then
                     ok "$rh_pkg installed and verified at $JBROOT/Applications/$rh_bundle"
                 else
@@ -880,11 +886,11 @@ PY
                     FINALIZE_INCOMPLETE=1
                 fi
             else
-                if [[ "$(rh_pkg_status "$rh_pkg")" != "install ok installed" ]]; then
+                if ! rh_pkg_installed "$rh_pkg"; then
                     rh_stage_deb "payload-roothide/$rh_deb_name" "$rh_sha" "/var/root/$rh_deb_name"
                     sh_dev "$RPATH; dpkg -i '/var/root/$rh_deb_name' 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
-                    [[ "$(rh_pkg_status "$rh_pkg")" == "install ok installed" ]] \
-                        || die "$rh_pkg did not reach install ok installed"
+                    rh_pkg_installed "$rh_pkg" \
+                        || die "$rh_pkg did not reach installed state"
                 fi
                 sh_dev "$RPATH; apt-mark hold '$rh_pkg'" < /dev/null >/dev/null \
                     || die "could not hold $rh_pkg in apt"
@@ -1938,10 +1944,13 @@ say "automatic boot job"
 # Report each prerequisite independently. The old all-or-nothing expression
 # blamed the token and persona when only the persistent wallpaper watcher was
 # absent, which hid the actual RC failure during first device validation.
+boot_log_grep="/var/mobile/jbboot.log"
+[[ "$JB_MODE" == roothide ]] && boot_log_grep="/rootfs/var/mobile/jbboot.log"
 boot_job=$(sh_dev "$RPATH
     log=/var/mobile/jbboot.log
-    [ -s \"\$log\" ] && grep -q 'persona 99 created' \"\$log\" && echo PERSONA_OK
-    [ -s \"\$log\" ] && grep -q 'icon read token ready' \"\$log\" &&
+    log_grep=$boot_log_grep
+    [ -s \"\$log\" ] && grep -q 'persona 99 created' \"\$log_grep\" && echo PERSONA_OK
+    [ -s \"\$log\" ] && grep -q 'icon read token ready' \"\$log_grep\" &&
         [ -s /private/var/tmp/sbext.token ] && echo TOKEN_OK
     /bin/ps aux | grep -q '[p]fwatch' && echo WATCHER_OK" \
     2>/dev/null | tr -d '\r')
