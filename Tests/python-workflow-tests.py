@@ -276,9 +276,12 @@ class FakeSigner:
         self.events.append(("nonce", nonce))
         return nonce
 
-    def read_device_identity(self, _irecovery):
+    def read_device_identity(self, _irecovery, *, wait_seconds=0.0):
         nonce = self._next_nonce()
         return {"ap_nonce": nonce, "sep_nonce": self.sep_nonce, "ecid": 1234}
+
+    # Mirrors fresh_ticket.QUERY_WAIT_SECONDS, which device_boot passes in.
+    QUERY_WAIT_SECONDS = 20.0
 
     def read_sep_nonce(self, _irecovery):
         return self.sep_nonce
@@ -4658,6 +4661,47 @@ class FreshTicketTests(unittest.TestCase):
         self.assertEqual(posted[0]["ApECID"], self.ECID)
         self.assertEqual(posted[0]["ApNonce"], bytes.fromhex(self.NONCE))
         self.assertEqual(posted[0]["SepNonce"], bytes.fromhex(self.SEP_NONCE))
+
+    def test_a_device_still_enumerating_is_queried_again(self):
+        # boot-rd sends the raw iBSS and queries three seconds later; the
+        # phone can come back as recovery after that, so a non-zero status
+        # must not end the boot.
+        descriptor = (
+            f"NONC: {self.NONCE}\n"
+            f"SNON: {self.SEP_NONCE}\n"
+            f"ECID: {self.ECID}\n"
+        )
+        attempts = [
+            subprocess.CompletedProcess([], 255, "", ""),
+            subprocess.CompletedProcess([], 255, "", ""),
+            subprocess.CompletedProcess([], 0, descriptor, ""),
+        ]
+        with (
+            patch("fresh_ticket.subprocess.run", side_effect=attempts) as run,
+            patch("fresh_ticket.time.sleep"),
+        ):
+            identity = fresh_ticket.read_device_identity(
+                "/custom/irecovery", wait_seconds=fresh_ticket.QUERY_WAIT_SECONDS
+            )
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(identity["ap_nonce"], self.NONCE)
+        self.assertEqual(identity["sep_nonce"], self.SEP_NONCE)
+        self.assertEqual(identity["ecid"], self.ECID)
+
+    def test_a_missing_device_still_fails_after_the_wait(self):
+        with (
+            patch(
+                "fresh_ticket.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 255, "", ""),
+            ) as run,
+            patch("fresh_ticket.time.sleep"),
+            patch("fresh_ticket.time.monotonic", side_effect=[0.0, 0.0, 30.0]),
+            self.assertRaises(WorkflowError),
+        ):
+            fresh_ticket.read_device_identity(
+                "/custom/irecovery", wait_seconds=fresh_ticket.QUERY_WAIT_SECONDS
+            )
+        self.assertEqual(run.call_count, 2)
 
     def test_integer_wire_identity_keys_are_parsed_from_hex_strings(self):
         # Real Apple BuildManifest.plist files (including 22H390) encode

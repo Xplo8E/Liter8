@@ -94,17 +94,33 @@ class DeviceIdentity(TypedDict):
     ecid: int
 
 
-def _query(irecovery: str) -> dict[str, str]:
+# A device handed a raw iBSS, or a fresh iBEC, re-enumerates as recovery some
+# seconds later, so a non-zero status there is "not yet" rather than "no
+# device". `boot-rd` sends the iBSS and queries three seconds later, which is
+# too early on a device that takes longer to come back. Only the boot path asks
+# for this wait; every other read still fails immediately.
+QUERY_WAIT_SECONDS = 20.0
+QUERY_INTERVAL_SECONDS = 0.5
+
+
+def _query(irecovery: str, wait_seconds: float = 0.0) -> dict[str, str]:
     """Read the recovery-mode descriptor tags without echoing any of them."""
-    try:
-        result = subprocess.run(
-            [irecovery, "-q"], capture_output=True, text=True, timeout=30
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise WorkflowError(f"could not query the device: {error}") from error
-    if result.returncode:
-        # `-q` also prints the serial number and ECID; never reproduce it.
-        raise WorkflowError(f"device query exited with status {result.returncode}")
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            result = subprocess.run(
+                [irecovery, "-q"], capture_output=True, text=True, timeout=30
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise WorkflowError(f"could not query the device: {error}") from error
+        if not result.returncode:
+            break
+        if time.monotonic() >= deadline:
+            # `-q` also prints the serial number and ECID; never reproduce it.
+            raise WorkflowError(
+                f"device query exited with status {result.returncode}"
+            )
+        time.sleep(QUERY_INTERVAL_SECONDS)
     fields: dict[str, str] = {}
     for line in result.stdout.splitlines():
         name, separator, value = line.partition(":")
@@ -155,13 +171,14 @@ def _ecid(fields: dict[str, str]) -> int:
     return ecid
 
 
-def read_device_identity(irecovery: str) -> DeviceIdentity:
+def read_device_identity(irecovery: str, wait_seconds: float = 0.0) -> DeviceIdentity:
     """Read every value a ticket needs from ONE `irecovery -q` output.
 
     Preferred over the three single-value readers below, which each query the
-    device again.
+    device again. `wait_seconds` is for a call made right after a raw iBSS or
+    iBEC upload, when the phone has not finished re-enumerating yet.
     """
-    fields = _query(irecovery)
+    fields = _query(irecovery, wait_seconds)
     nonce = _nonce(fields, "NONC", "APNonce")
     if nonce is None:
         raise WorkflowError("device reported no APNonce; the NONC tag was absent or N/A")

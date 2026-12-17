@@ -439,7 +439,9 @@ def _mint_and_sign(
         raise WorkflowError(f"Ramdisk boot manifest is unreadable: {error}") from error
     # One enumeration for the nonce, the SEP nonce and the ECID: three separate
     # `irecovery -q` calls could describe three different device states.
-    identity = signer.read_device_identity(irecovery)
+    identity = signer.read_device_identity(
+        irecovery, wait_seconds=signer.QUERY_WAIT_SECONDS
+    )
     ap_nonce = identity["ap_nonce"]
     print(
         "[*] signing for the device nonce the phone now presents "
