@@ -4854,5 +4854,21 @@ class FreshTicketTests(unittest.TestCase):
             fresh_ticket.assert_ticket_nonce(self.im4m(None), self.NONCE)
 
 
+def _load_userspace_reboot_test_base():
+    import importlib.util
+
+    path = Path(__file__).resolve().with_name("userspace-reboot-tests.py")
+    spec = importlib.util.spec_from_file_location("_userspace_reboot_tests", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.UserspaceRebootTests
+
+
+class UserspaceRebootTests(_load_userspace_reboot_test_base()):
+    """Mocked-SSH workflow tests for scripts/device_userspace_reboot.py."""
+
+
 if __name__ == "__main__":
     unittest.main()
