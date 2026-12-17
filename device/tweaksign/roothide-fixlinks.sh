@@ -160,7 +160,7 @@ is_macho_or_dylib() {
 
 # Pass 1: Validate symlinks against traversal/rootless leaks and normalize internal absolute links.
 find -H "$JBROOT" \
-    \( -path "$JBROOT/var" -o -path "$JBROOT/usr/share/man" -o -path "$JBROOT/usr/share/doc" -o -path "$JBROOT/usr/share/locale" -o -path "$JBROOT/usr/include" \) -prune \
+    \( -path "$JBROOT/rootfs" -o -path "$JBROOT/dev" -o -path "$JBROOT/System" -o -path "$JBROOT/private" -o -path "$JBROOT/var" -o -path "$JBROOT/usr/share/man" -o -path "$JBROOT/usr/share/doc" -o -path "$JBROOT/usr/share/locale" -o -path "$JBROOT/usr/include" \) -prune \
     -o -type l -print | {
     err=0
     while IFS= read -r link; do
@@ -287,7 +287,7 @@ for d in bin sbin usr/bin usr/sbin usr/lib usr/lib/ellekit usr/lib/TweakInject u
 done
 
 find -H "$JBROOT" \
-    \( -path "$JBROOT/var" -o -path "$JBROOT/usr/share" -o -path "$JBROOT/usr/include" \) -prune \
+    \( -path "$JBROOT/rootfs" -o -path "$JBROOT/dev" -o -path "$JBROOT/System" -o -path "$JBROOT/private" -o -path "$JBROOT/var" -o -path "$JBROOT/usr/share" -o -path "$JBROOT/usr/include" \) -prune \
     -o -type f \
     ! -name '*.plist' ! -name '*.strings' ! -name '*.png' ! -name '*.txt' \
     ! -name '*.md' ! -name '*.h' ! -name '*.json' ! -name '*.nib' ! -name '*.car' \
