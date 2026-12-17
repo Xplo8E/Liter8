@@ -63,6 +63,9 @@
 #ifndef L8BOOT_LOCALAUTH_MARKER
 #define L8BOOT_LOCALAUTH_MARKER "/private/var/jb/.liter8-localauth"
 #endif
+#ifndef L8BOOT_PERSONA_MARKER
+#define L8BOOT_PERSONA_MARKER "/private/var/jb/.liter8-persona"
+#endif
 #ifndef L8BOOT_SB_NAME
 #define L8BOOT_SB_NAME "SpringBoard"
 #endif
@@ -221,6 +224,9 @@ static void restart_opted_in_daemons(void) {
         { L8BOOT_ICLOUD_MARKER,    "akd" },
         { L8BOOT_ICLOUD_MARKER,    "accountsd" },
         { L8BOOT_LOCALAUTH_MARKER, "coreauthd" },
+        { L8BOOT_PERSONA_MARKER,   "installd" },
+        { L8BOOT_PERSONA_MARKER,   "installcoordinationd" },
+        { L8BOOT_PERSONA_MARKER,   "appstored" },
     };
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
         if (!trusted_marker(targets[i].marker)) continue;

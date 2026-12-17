@@ -51,6 +51,8 @@ device/launchdhook/lhookctl
 device/localauthfix/l8localauth.dylib
 # Built by device/personafix/build.sh, reproduced from source each run.
 device/personafix/l8persona.dylib
+# Built by device/lsrebuildfix/build.sh, reproduced from source each run.
+device/lsrebuildfix/l8lsrebuild.dylib
 # Built by device/trustdfix/build.sh, reproduced from source each run.
 device/trustdfix/l8trustd.dylib
 # Built by device/{icloudfix,cdpfix,sepctkd,realactfix}/build.sh, reproduced from source each run.

@@ -292,7 +292,7 @@ for d in /var/jb/usr/lib /var/jb/usr/lib/TweakInject /var/jb/usr/lib/ellekit /va
     if [ -L "$d" ]; then echo "unsafe directory $d is a symlink"; continue; fi
     [ -d "$d" ] || { echo "unsafe directory $d is absent"; continue; }
     set -- $(ls -ldn "$d")
-    case "${1%[.+]}" in
+    case "${1%[.+@]}" in
         ?????w*)    echo "unsafe directory $d is group writable ($1)" ;;
         ????????w*) echo "unsafe directory $d is other writable ($1)" ;;
     esac
@@ -329,7 +329,7 @@ ek_mode_complaints() {
         member=${entry#*:}
         got=$(sh_dev "$RPATH; ls -ln ${(q)member} 2>/dev/null" < /dev/null | tr -d '\r')
         [[ -n "$got" ]] || { print -r -- "absent $member"; continue; }
-        [[ "${${got%% *}%[.+]}" == "$want" && "${${(z)got}[3]}" == 0 ]] \
+        [[ "${${got%% *}%[.+@]}" == "$want" && "${${(z)got}[3]}" == 0 ]] \
             || print -r -- "mode/owner $member is ${${(z)got}[1]} uid ${${(z)got}[3]}, expected $want uid 0"
     done
 }
@@ -490,8 +490,8 @@ ts_installed() {
     local got
     got=$(sh_dev "$RPATH
         [ -f $TS_SCRIPT ] && [ ! -L $TS_SCRIPT ] && [ -f $TS_CFG ] && [ ! -L $TS_CFG ] || exit 1
-        set -- \$(ls -ln $TS_SCRIPT); [ \"\${1%[.+]}\" = -rwxr-xr-x ] && [ \"\$3\" = 0 ] || exit 1
-        set -- \$(ls -ln $TS_CFG); [ \"\${1%[.+]}\" = -rw-r--r-- ] && [ \"\$3\" = 0 ] || exit 1
+        set -- \$(ls -ln $TS_SCRIPT); [ \"\${1%[.+@]}\" = -rwxr-xr-x ] && [ \"\$3\" = 0 ] || exit 1
+        set -- \$(ls -ln $TS_CFG); [ \"\${1%[.+@]}\" = -rw-r--r-- ] && [ \"\$3\" = 0 ] || exit 1
         sha256sum $TS_SCRIPT $TS_CFG" < /dev/null 2>/dev/null) || return 1
     [[ "$got" == *"$TS_SCRIPT_SHA"* && "$got" == *"$TS_CFG_SHA"* ]]
 }
@@ -622,7 +622,7 @@ auto_state=$(sh_dev "$RPATH
     if [ -L $AUTO_MARKER ]; then echo BAD
     elif [ ! -e $AUTO_MARKER ]; then echo ABSENT
     else
-        set -- \$(ls -ln $AUTO_MARKER); m=\${1%[.+]}
+        set -- \$(ls -ln $AUTO_MARKER); m=\${1%[.+@]}
         case \"\$m\" in -*) ;; *) echo BAD; exit 0 ;; esac
         case \"\$m\" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
         [ \"\$3\" = 0 ] && echo OK || echo BAD
@@ -676,7 +676,7 @@ if (( WITH_SEP )); then
                 echo "FAULT:$p(not-exec)"
                 continue
             fi
-            set -- $(ls -ln "$p"); m=${1%[.+]}
+            set -- $(ls -ln "$p"); m=${1%[.+@]}
             case "$m" in ?????w*|????????w*) echo "FAULT:$p(writable)"; continue ;; esac
             [ "$3" = 0 ] || echo "FAULT:$p(uid=$3)"
         done
@@ -710,7 +710,7 @@ if (( WITH_SEP )); then
         elif [ ! -e "$p" ]; then echo ABSENT
         elif [ ! -f "$p" ] || [ ! -s "$p" ]; then echo BAD
         else
-            set -- $(ls -ln "$p"); m=${1%[.+]}
+            set -- $(ls -ln "$p"); m=${1%[.+@]}
             case "$m" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
             [ "$3" = 0 ] && echo OK || echo BAD
         fi' < /dev/null 2>/dev/null | tr -d '\r') || true
@@ -738,7 +738,7 @@ if (( WITH_SEP )); then
             if [ -L \"\$m\" ]; then echo BAD
             elif [ ! -e \"\$m\" ]; then echo ABSENT
             else
-                set -- \$(ls -ln \"\$m\"); mode=\${1%[.+]}
+                set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}
                 case \"\$mode\" in -*) ;; *) echo BAD; exit 0 ;; esac
                 case \"\$mode\" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
                 [ \"\$3\" = 0 ] && echo OK || echo BAD
@@ -767,6 +767,84 @@ if (( WITH_SEP )); then
             || die "could not enable lhook for this boot; cannot activate --with-sep shims"
         ok "injection session flag active for this boot"
     fi
+fi
+
+# Needed on BOTH --with-sep and SEP-less boots when the tweak stack is installed:
+# appstored/installcoordinationd/installd persona resolution (l8persona) and
+# TrollStore Lite LaunchServices rebuild preservation (l8lsrebuild).
+say "install persona and LaunchServices rebuild shims"
+if ! sh_dev "$RPATH; [ -e /var/jb/usr/lib/TweakLoader.dylib ] || [ -e /var/jb/usr/lib/TweakInject/l8persona.dylib ] || [ -e /var/jb/usr/lib/TweakInject/l8lsrebuild.dylib ]" < /dev/null >/dev/null 2>&1 && (( ! WITH_SEP )); then
+    skip "tweak stack not installed; skipping l8persona/l8lsrebuild checks"
+else
+    install_tweak_out=$(sh_dev "$RPATH"'
+        for p in /var/jb/usr/lib/TweakInject/l8persona.dylib \
+                 /var/jb/usr/lib/TweakInject/l8persona.plist \
+                 /var/jb/usr/lib/TweakInject/l8lsrebuild.dylib \
+                 /var/jb/usr/lib/TweakInject/l8lsrebuild.plist; do
+            if [ -L "$p" ] || [ ! -f "$p" ] || [ ! -s "$p" ]; then
+                echo "FAULT:$p"
+                continue
+            fi
+            set -- $(ls -ln "$p"); m=${1%[.+@]}
+            case "$m" in ?????w*|????????w*) echo "FAULT:$p(writable)"; continue ;; esac
+            [ "$3" = 0 ] || echo "FAULT:$p(uid=$3)"
+        done
+        echo PAYLOAD_CHECK_OK' < /dev/null 2>/dev/null | tr -d '\r') || true
+
+    if ! print -r -- "$install_tweak_out" | grep -qx 'PAYLOAD_CHECK_OK'; then
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: could not verify l8persona/l8lsrebuild payloads on device"
+            FINALIZE_INCOMPLETE=1
+        else
+            die "could not verify l8persona/l8lsrebuild payloads on device"
+        fi
+    else
+        install_tweak_missing=$(print -r -- "$install_tweak_out" | sed -n 's/^FAULT://p' | tr '\n' ' ')
+        if [[ -n "${install_tweak_missing// /}" ]]; then
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: missing or unsafe l8persona/l8lsrebuild payloads: ${install_tweak_missing}"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "missing or unsafe l8persona/l8lsrebuild payloads (${install_tweak_missing}); re-run fw provision"
+            fi
+        else
+            ok "l8persona and l8lsrebuild TweakInject payloads are present and root-owned"
+        fi
+    fi
+
+    for TWEAK_MARKER in /private/var/jb/.liter8-persona \
+                        /private/var/jb/.liter8-lsrebuild; do
+        m_state=$(sh_dev "$RPATH
+            m='$TWEAK_MARKER'
+            if [ -L \"\$m\" ]; then echo BAD
+            elif [ ! -e \"\$m\" ]; then echo ABSENT
+            else
+                set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}
+                case \"\$mode\" in -*) ;; *) echo BAD; exit 0 ;; esac
+                case \"\$mode\" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
+                [ \"\$3\" = 0 ] && echo OK || echo BAD
+            fi" < /dev/null 2>/dev/null | tr -d '\r') || true
+        if [[ "$m_state" == "OK" ]]; then
+            ok "$TWEAK_MARKER is armed"
+        elif [[ "$m_state" != "ABSENT" && "$m_state" != "BAD" ]]; then
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: could not inspect $TWEAK_MARKER"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "could not inspect $TWEAK_MARKER"
+            fi
+        elif (( CHECK_ONLY )); then
+            skip "INCOMPLETE: $TWEAK_MARKER is $m_state"
+            FINALIZE_INCOMPLETE=1
+        else
+            sh_dev "$RPATH
+                m='$TWEAK_MARKER'
+                if [ -d \"\$m\" ]; then echo 'marker path is a directory' >&2; exit 1; fi
+                rm -f \"\$m\" && : > \"\$m\" && chown 0:0 \"\$m\" && chmod 0644 \"\$m\"" < /dev/null \
+                || die "could not create $TWEAK_MARKER"
+            ok "armed $TWEAK_MARKER"
+        fi
+    done
 fi
 
 say "apt bootstrap dependencies"
@@ -880,6 +958,14 @@ say "SpringBoard restart"
 sh_dev "$RPATH; /var/jb/usr/bin/killall -9 SpringBoard" \
     || die "could not restart SpringBoard"
 ok "SpringBoard restart requested"
+
+say "install and persona daemon restart"
+if sh_dev "$RPATH; /var/jb/usr/bin/lhookctl status 2>/dev/null | grep -q '^enabled'" < /dev/null >/dev/null 2>&1; then
+    sh_dev "$RPATH; /var/jb/usr/bin/killall -9 installd installcoordinationd appstored 2>/dev/null || true" < /dev/null
+    ok "restarted installd, installcoordinationd, and appstored under lhook"
+else
+    skip "injection is disabled for this boot; installd, installcoordinationd, and appstored were not restarted"
+fi
 
 if (( WITH_SEP )); then
     say "SEP and iCloud daemon restart (--with-sep)"

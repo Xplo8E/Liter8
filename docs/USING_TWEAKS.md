@@ -25,31 +25,55 @@ it was refused is still unknown. `fw finalize` installs a dpkg hook that re-sign
 TweakInject dylibs ad-hoc after every install anyway, so repo tweaks work as-is.
 Your own Theos builds can do the same with `<TweakName>_CODESIGN_FLAGS = -S -Cadhoc`.
 
-Two of the shipped tweaks sit dormant until their marker exists:
+Three of the shipped tweaks are gated by root-owned marker files under
+`/private/var/jb` (`fw finalize` arms `.liter8-persona` and `.liter8-lsrebuild`
+automatically; `.liter8-localauth` remains opt-in):
 
 ```sh
 # domestic software passcode (and SEP-less ACM -3 -> -5 translation when unset)
 ssh -p 2222 root@localhost \
-  'touch /var/jb/.liter8-localauth && chmod 644 /var/jb/.liter8-localauth'
+  'touch /private/var/jb/.liter8-localauth && chmod 644 /private/var/jb/.liter8-localauth'
 
-# app installs
+# app installs, App Store downloads, and SpringBoard Remove App (armed by fw finalize)
 ssh -p 2222 root@localhost \
-  'touch /var/jb/.liter8-persona && chmod 644 /var/jb/.liter8-persona'
+  'touch /private/var/jb/.liter8-persona && chmod 644 /private/var/jb/.liter8-persona'
+
+# TrollStore Lite Rebuild Icon Cache preservation for /var/jb/Applications (armed by fw finalize)
+ssh -p 2222 root@localhost \
+  'touch /private/var/jb/.liter8-lsrebuild && chmod 644 /private/var/jb/.liter8-lsrebuild'
 ```
 
 - `.liter8-localauth` arms `l8localauth.dylib` (scoped strictly to `SpringBoard`,
   `Preferences`, and `coreauthd`): enables native Settings Turn Passcode On,
   Change Passcode, Turn Passcode Off, and Lock Screen passcode unlock backed by
   a PBKDF2-HMAC-SHA256 verifier at
-  `/var/mobile/Library/Preferences/com.liter8.passcode.db` (`0600`), while
+  `/private/var/jb/var/mobile/Library/Preferences/com.liter8.passcode.db`
+  (`0600`, with legacy fallback from
+  `/var/mobile/Library/Preferences/com.liter8.passcode.db`), while
   translating SEP-less ACM `-3` to `-5` when no domestic passcode is set. This
   is a userspace software lock (not hardware SEP / APFS Data Protection).
   Emergency unlock over SSH never requires the passcode or a reboot: run
   `rm /private/var/jb/.liter8-localauth` and swipe up.
-- `.liter8-persona` lets app installs resolve a persona
+- `.liter8-persona` arms `l8persona.dylib` (scoped to `installd`,
+  `installcoordinationd`, and `appstored`, which links
+  `InstalledContentLibrary.framework` and resolves personas in-process): lets
+  app installs, App Store downloads, and SpringBoard app removal fall back to
+  the primary container persona when no personal persona exists (both SEP-less
+  and `--with-sep` boots, where `/private/var/keybags/persona.kb` contains only
+  System and Default personas). `fw finalize` verifies `l8persona.{dylib,plist}`,
+  arms `/private/var/jb/.liter8-persona` (`0644 root:wheel`), and restarts
+  `installd`, `installcoordinationd`, and `appstored` when injection is enabled;
+  `l8boot` restarts those early-boot daemons on subsequent boots once
+  `.lhook_enabled` is published.
+- `.liter8-lsrebuild` arms `l8lsrebuild.dylib` (scoped to `trollstorehelper`
+  and `TrollStoreLite`): hooks LaunchServices database rebuilds via
+  `method_setImplementation` and synchronously re-registers non-colliding
+  `/var/jb/Applications/*.app` bundles via `/var/jb/usr/bin/uicache -p` while
+  skipping any bundle ID present in `/Applications` (so System
+  `/Applications/Sileo.app` is never shadowed).
 
-Both must be root-owned and not group or world writable, or the tweak ignores them.
-Remove the file to turn either off.
+All three must be root-owned and not group or world writable, or the tweak ignores them.
+Remove the file to turn any of them off.
 
 Three things to remember:
 

@@ -107,7 +107,7 @@ static const char *kHardDeny[] = {
 static const char *kDefaultDeny[] = {
     "diskarbitrationd", "syslogd", "usbmuxd",
     "mobile_obliterator", "restored_external", "aslmanager",
-    "GSSCred",
+    "GSSCred", "logd_helper",
     NULL
 };
 
@@ -250,6 +250,11 @@ static int write_to(const char *path, const char *message, int length) {
  * Tried FIRST, and the shared path is still attempted afterwards, so a daemon keeps
  * logging where the daemon log has always been while an app finally gets a voice. */
 static int try_write_marker(const char *message, int length) {
+    /* Non-PID-1 marker writes require kDebugFile so sandboxed app extensions
+     * do not spam dmesg with file-write-data denials or create multi-UID logs
+     * during normal operation. PID 1 proof-of-load remains unconditional. */
+    if (getpid() != 1 && !file_exists(kDebugFile)) return 0;
+
     int wrote = 0;
 
     const char *tmpdir = getenv("TMPDIR");
@@ -511,10 +516,13 @@ int liter8_load_tweaks(void) {
 __attribute__((constructor))
 static void lhook_init(void) {
     (void)liter8_load_tweaks();
+    pid_t pid = getpid();
+    int debug = file_exists(kDebugFile);
+    if (pid != 1 && !debug) return;
     char message[64];
     int length = build_message(message, (int)sizeof(message));
-    if (file_exists(kDebugFile)) write_console(message, length);
-    if (try_write_marker(message, length) || getpid() != 1) return;
+    if (debug) write_console(message, length);
+    if (try_write_marker(message, length) || pid != 1) return;
     pthread_t thread;
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return;

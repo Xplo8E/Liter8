@@ -3,7 +3,7 @@
  * for hardware SEPOS ctkd keybag persistence on --with-sep boots.
  *
  * Usage:
- *   l8sepbag [path]   (default: /private/var/jb/etc/l8sepbag.kb)
+ *   l8sepbag [-h|--help] [path]   (default: /private/var/jb/etc/l8sepbag.kb)
  *
  * Behavior:
  *   - If the bag already exists as a trusted regular file, loads and unlocks it
@@ -56,9 +56,35 @@ static int verify_bag_bytes(const void *buf, int len,
     return 0;
 }
 
+static void print_usage(FILE *stream, const char *prog)
+{
+    const char *name = (prog != NULL && prog[0] != '\0') ? prog : "l8sepbag";
+    fprintf(stream, "usage: %s [-h|--help] [path]\n"
+                    "  default path: %s\n",
+            name, DEFAULT_BAG_PATH);
+}
+
 int main(int argc, char **argv)
 {
-    const char *path = (argc > 1 && argv[1][0] != '\0') ? argv[1] : DEFAULT_BAG_PATH;
+    if (argc > 2) {
+        print_usage(stderr, argv[0]);
+        return 2;
+    }
+
+    const char *path = DEFAULT_BAG_PATH;
+    if (argc == 2) {
+        if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
+            print_usage(stdout, argv[0]);
+            return 0;
+        }
+        if (argv[1][0] == '-' || argv[1][0] == '\0') {
+            fprintf(stderr, "[!] invalid argument: %s\n",
+                    argv[1][0] == '\0' ? "(empty)" : argv[1]);
+            print_usage(stderr, argv[0]);
+            return 2;
+        }
+        path = argv[1];
+    }
 
     void *aks = dlopen(
         "/System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore",

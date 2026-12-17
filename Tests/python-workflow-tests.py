@@ -4870,5 +4870,871 @@ class UserspaceRebootTests(_load_userspace_reboot_test_base()):
     """Mocked-SSH workflow tests for scripts/device_userspace_reboot.py."""
 
 
+class BugfixProvisionAndFinalizeTests(unittest.TestCase):
+    """Regression and behavioral tests for l8lsrebuild, l8persona, 03sandbox.conf,
+    wifi/keychain isolation, jbtools/dylib SHA-256 checks, and ls -ln [.+@] handling."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="l8-bugfix-wf-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_l8lsrebuild_wired_into_fetch_provision_and_finalize(self):
+        fetcher = (DEVICE / "fetch_payloads.sh").read_text(encoding="utf-8")
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text(encoding="utf-8")
+        finalizer = (DEVICE / "finalize.sh").read_text(encoding="utf-8")
+
+        self.assertIn("( cd lsrebuildfix && ./build.sh )", fetcher)
+        self.assertIn("lsrebuildfix/l8lsrebuild", fetcher)
+        self.assertIn("$OUT/tweaks/TweakInject/l8lsrebuild.dylib", fetcher)
+
+        tweak_set = provisioner.split('TWEAK_SET="', 1)[1].split('"', 1)[0]
+        self.assertIn(
+            "payload/tweaks/TweakInject/l8lsrebuild.dylib:/mnt2/jb/usr/lib/TweakInject/l8lsrebuild.dylib:0755:-",
+            tweak_set,
+        )
+        self.assertIn(
+            "payload/tweaks/TweakInject/l8lsrebuild.plist:/mnt2/jb/usr/lib/TweakInject/l8lsrebuild.plist:0644:-",
+            tweak_set,
+        )
+        self.assertIn("payload/tweaks/TweakInject/l8lsrebuild.dylib", provisioner)
+        markers_fn = re.search(
+            r"^set_aside_tweak_markers\(\) \{\n(.*?)^\}", provisioner, re.M | re.S
+        )
+        self.assertIsNotNone(markers_fn)
+        assert markers_fn is not None
+        self.assertIn(".liter8-lsrebuild", markers_fn.group(1))
+        self.assertIn(
+            'note "l8lsrebuild first boot" "$(tweak_marker /mnt2/jb/.liter8-lsrebuild)"',
+            provisioner,
+        )
+
+        # In finalize.sh, l8persona + l8lsrebuild checks/arming and daemon restart
+        # must live outside `if (( WITH_SEP ))` so both SEP and SEP-less boots get them.
+        sep_block = finalizer.split("if (( WITH_SEP )); then", 1)[1].split("\nfi\n", 1)[0]
+        self.assertNotIn("l8lsrebuild", sep_block)
+        self.assertNotIn(".liter8-persona", sep_block)
+        self.assertNotIn(".liter8-lsrebuild", sep_block)
+        self.assertIn("/var/jb/usr/lib/TweakInject/l8persona.dylib", finalizer)
+        self.assertIn("/var/jb/usr/lib/TweakInject/l8persona.plist", finalizer)
+        self.assertIn("/var/jb/usr/lib/TweakInject/l8lsrebuild.dylib", finalizer)
+        self.assertIn("/var/jb/usr/lib/TweakInject/l8lsrebuild.plist", finalizer)
+        self.assertIn("/private/var/jb/.liter8-persona", finalizer)
+        self.assertIn("/private/var/jb/.liter8-lsrebuild", finalizer)
+        self.assertIn("killall -9 installd installcoordinationd appstored 2>/dev/null || true", finalizer)
+
+    def test_no_missing_at_suffix_in_ls_ln_stripping(self):
+        for rel in ("finalize.sh", "sshrd_provision.sh", "install_bootstrap.sh"):
+            text = (DEVICE / rel).read_text(encoding="utf-8")
+            classes = re.findall(r"\[[^\[\]]*\.\+[^\[\]]*\]", text)
+            self.assertTrue(classes, f"expected [.+@] pattern in {rel}")
+            for item in classes:
+                self.assertEqual(
+                    item,
+                    "[.+@]",
+                    f"stale ls -ln suffix class {item!r} in {rel}; expected '[.+@]'",
+                )
+        for shell in ("/bin/sh", "/bin/zsh"):
+            for mode in ("-rw-r--r--", "-rw-r--r--@", "-rw-r--r--.", "-rw-r--r--+"):
+                res = subprocess.run(
+                    [shell, "-c", f'm="{mode}"; printf "%s" "${{m%[.+@]}}"'],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(res.stdout, "-rw-r--r--", f"{shell} failed for {mode}")
+
+    @staticmethod
+    def _write_exec(path: Path, body: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def _prepare_finalize_sandbox(
+        self, *, lhook_enabled: bool = True, xattr_at: bool = False, install_tweaks: bool = True
+    ):
+        base = Path(tempfile.mkdtemp(dir=self.root))
+        dev = base / "finalize-dev"
+        bin_dir = base / "finalize-bin"
+        work_dev = base / "finalize-scripts"
+        log_file = base / "finalize-cmds.log"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        work_dev.mkdir(parents=True, exist_ok=True)
+        log_file.write_text("", encoding="utf-8")
+
+        for d in (
+            dev / "private/var/jb/usr/lib/TweakInject",
+            dev / "private/var/jb/usr/bin",
+            dev / "private/var/jb/bin",
+            dev / "private/var/jb/etc",
+            dev / "private/var/jb/usr/libexec/liter8",
+            dev / "private/var/jb/etc/dpkg/dpkg.cfg.d",
+            dev / "private/var/dropbear",
+            dev / "private/var/mobile",
+            dev / "private/var/tmp",
+            dev / "usr/local/bin",
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Copy finalize.sh and its local resource dependencies.
+        shutil.copy2(DEVICE / "finalize.sh", work_dev / "finalize.sh")
+        (work_dev / "finalize.sh").chmod(0o755)
+        shutil.copy2(DEVICE / "ellekit.pin", work_dev / "ellekit.pin")
+        shutil.copytree(DEVICE / "tweaksign", work_dev / "tweaksign")
+        (work_dev / "reboot").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(DEVICE / "reboot/l8reboot-wrapper.sh", work_dev / "reboot/l8reboot-wrapper.sh")
+        self._write_exec(work_dev / "setup_shell.sh", "#!/bin/sh\nexit 0\n")
+        self._write_exec(work_dev / "askpass-sshpass", '#!/bin/sh\nshift 2\nexec "$@"\n')
+
+        # Populate required device state.
+        for key in ("rsa", "ecdsa", "dss"):
+            (dev / f"private/var/dropbear/dropbear_{key}_host_key").write_bytes(b"hostkey")
+        self._write_exec(dev / "private/var/jb/bin/sh", "#!/bin/sh\nexec /bin/sh \"$@\"\n")
+        self._write_exec(dev / "private/var/jb/usr/bin/zsh", "#!/bin/sh\nexit 0\n")
+        (dev / "private/var/jb/etc/pwd.db").write_bytes(b"pwd")
+        (dev / "private/var/jb/etc/spwd.db").write_bytes(b"spwd")
+        (dev / "private/var/jb/etc/master.passwd").write_text(
+            "root:*:0:0::0:0:root:/var/root:/var/jb/usr/bin/zsh\n"
+            "mobile:*:501:501::0:0:mobile:/var/mobile:/var/jb/usr/bin/zsh\n",
+            encoding="utf-8",
+        )
+        (dev / "private/var/jb/.liter8-system-apps-registered").write_bytes(b"")
+        (dev / "private/var/mobile/jbboot.log").write_text(
+            "persona 99 created\nicon read token ready\n", encoding="utf-8"
+        )
+        (dev / "private/var/tmp/sbext.token").write_bytes(b"tok")
+        self._write_exec(dev / "usr/local/bin/l8boot", "#!/bin/sh\nexit 0\n")
+        self._write_exec(
+            dev / "private/var/jb/usr/bin/lhookctl",
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            f"  status) echo \"{'enabled' if lhook_enabled else 'disabled'} for this boot\" ;;\n"
+            "  enable) exit 0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n",
+        )
+        self._write_exec(
+            dev / "private/var/jb/usr/bin/l8sepbag",
+            "#!/bin/sh\nmkdir -p \"$(dirname \"$1\")\"; printf 'bag' > \"$1\"; exit 0\n",
+        )
+
+        # Install tweaksign hook + l8reboot wrapper to pre-installed valid state.
+        ts_dst = dev / "private/var/jb/usr/libexec/liter8/tweaksign"
+        ts_dst.write_bytes((DEVICE / "tweaksign/tweaksign.sh").read_bytes())
+        ts_dst.chmod(0o755)
+        cfg_dst = dev / "private/var/jb/etc/dpkg/dpkg.cfg.d/liter8-tweaksign"
+        cfg_dst.write_bytes((DEVICE / "tweaksign/liter8-tweaksign.cfg").read_bytes())
+        cfg_dst.chmod(0o644)
+        l8r_dst = dev / "private/var/jb/usr/bin/l8reboot"
+        l8r_dst.write_bytes((DEVICE / "reboot/l8reboot-wrapper.sh").read_bytes())
+        l8r_dst.chmod(0o755)
+
+        # Install l8persona, l8lsrebuild, and --with-sep TweakInject files.
+        if install_tweaks:
+            for name in (
+                "l8persona.dylib",
+                "l8persona.plist",
+                "l8lsrebuild.dylib",
+                "l8lsrebuild.plist",
+                "l8ctkd.dylib",
+                "l8ctkd.plist",
+                "l8act.dylib",
+                "l8act.plist",
+                "l8icloud.dylib",
+                "l8icloud.plist",
+                "l8cdp.dylib",
+                "l8cdp.plist",
+            ):
+                p = dev / "private/var/jb/usr/lib/TweakInject" / name
+                p.write_bytes(f"payload:{name}".encode())
+                p.chmod(0o755 if name.endswith(".dylib") else 0o644)
+        self._write_exec(dev / "private/var/jb/usr/bin/l8sepbag", "#!/bin/sh\nprintf 'bag' > \"$1\"\n")
+
+        # Fake host/device utilities (also placed in /var/jb/usr/bin so $RPATH picks them up).
+        jb_bin = dev / "private/var/jb/usr/bin"
+        self._write_exec(bin_dir / "mount", "#!/bin/sh\necho '/dev/disk1s1 on / (apfs)'\n")
+        self._write_exec(bin_dir / "ps", "#!/bin/sh\necho 'root 42 0.0 0.1 /usr/local/bin/pfwatch'\n")
+        for target_dir in (bin_dir, jb_bin):
+            self._write_exec(target_dir / "sha256sum", '#!/bin/sh\nexec /usr/bin/shasum -a 256 "$@"\n')
+            self._write_exec(target_dir / "chown", "#!/bin/sh\nexit 0\n")
+            self._write_exec(target_dir / "apt-get", "#!/bin/sh\nexit 0\n")
+            self._write_exec(target_dir / "dpkg-query", "#!/bin/sh\nexit 1\n")
+        self._write_exec(
+            jb_bin / "killall",
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log_file}"\nexit 0\n',
+        )
+        at_char = "@" if xattr_at else ""
+        ls_script = (
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            "p = subprocess.run(['/bin/ls', *sys.argv[1:]], capture_output=True, text=True)\n"
+            "if p.stderr: sys.stderr.write(p.stderr)\n"
+            "if p.returncode != 0: sys.exit(p.returncode)\n"
+            "if any(a.startswith('-') and 'n' in a[1:] for a in sys.argv[1:]):\n"
+            "    out = []\n"
+            "    for line in p.stdout.splitlines(keepends=True):\n"
+            "        parts = line.split(None, 4)\n"
+            "        if len(parts) >= 5 and parts[2].isdigit():\n"
+            f"            mode = parts[0].rstrip('.+@') + {at_char!r}\n"
+            "            line = f'{mode} {parts[1]} 0 0 {parts[4]}'\n"
+            "        out.append(line)\n"
+            "    sys.stdout.write(''.join(out))\n"
+            "else:\n"
+            "    sys.stdout.write(p.stdout)\n"
+        )
+        self._write_exec(bin_dir / "ls", ls_script)
+        self._write_exec(jb_bin / "ls", ls_script)
+
+        # Fast POSIX-sh ssh shim rewriting device paths to `dev`.
+        self._write_exec(
+            bin_dir / "ssh",
+            """#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o|-p) shift 2 ;;
+        *) break ;;
+    esac
+done
+shift
+cmd="$*"
+translated=$(printf '%s' "$cmd" | /usr/bin/sed \\
+    -e "s#:/var/jb/usr/bin/zsh#__KEEP_MASTER_ZSH__#g" \\
+    -e "s#/private/var/#__PVAR__#g" \\
+    -e "s#/var/jb/#__VJB__/#g" \\
+    -e "s#/var/jb#__VJB__#g" \\
+    -e "s#__VJB__#__DEV__/private/var/jb#g" \\
+    -e "s#__PVAR__#__DEV__/private/var/#g" \\
+    -e "s#/var/mobile/#__DEV__/private/var/mobile/#g" \\
+    -e "s#__KEEP_MASTER_ZSH__#:/var/jb/usr/bin/zsh#g" \\
+    -e "s#/usr/local/bin/l8boot#__DEV__/usr/local/bin/l8boot#g" \\
+    -e "s#/sbin/mount#__BIN__/mount#g" \\
+    -e "s#/bin/ps#__BIN__/ps#g" \\
+    -e "s#chown 0:0#__BIN__/chown 0:0#g")
+PATH="__BIN__:__DEV__/private/var/jb/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+exec /bin/sh -c "$translated"
+""".replace("__DEV__", str(dev)).replace("__BIN__", str(bin_dir)),
+        )
+        return dev, work_dev, bin_dir, log_file
+
+    def _run_finalize(self, work_dev: Path, bin_dir: Path, args: list[str], *, with_sep: bool = False):
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root),
+            "LITER8_WITH_SEP": "1" if with_sep else "0",
+        }
+        return subprocess.run(
+            ["/bin/zsh", str(work_dev / "finalize.sh"), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    def test_finalize_persona_lsrebuild_checks_arming_and_daemon_restart_behavior(self):
+        # 1. SEP-less --check fails INCOMPLETE when .liter8-persona / .liter8-lsrebuild are absent.
+        dev, work_dev, bin_dir, log_file = self._prepare_finalize_sandbox(lhook_enabled=True)
+        res = self._run_finalize(work_dev, bin_dir, ["--check"], with_sep=False)
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("INCOMPLETE: /private/var/jb/.liter8-persona is ABSENT", res.stdout)
+        self.assertIn("INCOMPLETE: /private/var/jb/.liter8-lsrebuild is ABSENT", res.stdout)
+
+        # 2. Normal SEP-less finalize arms both markers (0644) and restarts installd/installcoordinationd/appstored.
+        res = self._run_finalize(work_dev, bin_dir, [], with_sep=False)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for marker_name in (".liter8-persona", ".liter8-lsrebuild"):
+            marker = dev / "private/var/jb" / marker_name
+            self.assertTrue(marker.is_file() and not marker.is_symlink(), marker_name)
+            self.assertEqual(marker.stat().st_mode & 0o777, 0o644)
+        kills = log_file.read_text(encoding="utf-8")
+        self.assertIn("-9 installd installcoordinationd appstored", kills)
+
+        # 3. Repeat --check with '@' xattr suffixes in ls -ln passes completely.
+        dev_at, work_dev_at, bin_dir_at, _ = self._prepare_finalize_sandbox(lhook_enabled=True, xattr_at=True)
+        # Pre-arm markers and autoenable to verify clean --check pass under '@' suffixes.
+        for name in (".lhook_autoenable", ".liter8-persona", ".liter8-lsrebuild"):
+            p = dev_at / "private/var/jb" / name
+            p.write_bytes(b"")
+            p.chmod(0o644)
+        res_at = self._run_finalize(work_dev_at, bin_dir_at, ["--check"], with_sep=False)
+        self.assertEqual(res_at.returncode, 0, res_at.stdout + res_at.stderr)
+        self.assertIn("post-boot finalization is complete", res_at.stdout)
+
+        # 4. Disabled injection does NOT restart installd/installcoordinationd/appstored.
+        dev_off, work_off, bin_off, log_off = self._prepare_finalize_sandbox(lhook_enabled=False)
+        res_off = self._run_finalize(work_off, bin_off, [], with_sep=False)
+        self.assertEqual(res_off.returncode, 0, res_off.stdout + res_off.stderr)
+        self.assertIn("injection is disabled for this boot", res_off.stdout)
+        self.assertNotIn("installd installcoordinationd appstored", log_off.read_text(encoding="utf-8"))
+
+        # 5. Unsafe/corrupt l8lsrebuild.dylib fails closed without arming markers.
+        dev_bad, work_bad, bin_bad, _ = self._prepare_finalize_sandbox(lhook_enabled=True)
+        bad_dylib = dev_bad / "private/var/jb/usr/lib/TweakInject/l8lsrebuild.dylib"
+        bad_dylib.chmod(0o775)  # group-writable
+        res_bad_check = self._run_finalize(work_bad, bin_bad, ["--check"], with_sep=False)
+        self.assertNotEqual(res_bad_check.returncode, 0)
+        self.assertIn("INCOMPLETE: missing or unsafe l8persona/l8lsrebuild payloads", res_bad_check.stdout)
+        res_bad_run = self._run_finalize(work_bad, bin_bad, [], with_sep=False)
+        self.assertNotEqual(res_bad_run.returncode, 0)
+        self.assertIn("missing or unsafe l8persona/l8lsrebuild payloads", res_bad_run.stdout)
+        self.assertFalse((dev_bad / "private/var/jb/.liter8-persona").exists())
+        self.assertFalse((dev_bad / "private/var/jb/.liter8-lsrebuild").exists())
+
+        # 6. Tweakless provisioning (no tweak stack, SEP-less) skips l8persona/l8lsrebuild cleanly.
+        dev_notweak, work_notweak, bin_notweak, _ = self._prepare_finalize_sandbox(
+            lhook_enabled=False, install_tweaks=False
+        )
+        res_notweak = self._run_finalize(work_notweak, bin_notweak, ["--check"], with_sep=False)
+        self.assertEqual(res_notweak.returncode, 0, res_notweak.stdout + res_notweak.stderr)
+        self.assertIn("tweak stack not installed; skipping l8persona/l8lsrebuild checks", res_notweak.stdout)
+
+        # 6. --with-sep also arms .liter8-persona/.liter8-lsrebuild and restarts install daemons.
+        dev_sep, work_sep, bin_sep, log_sep = self._prepare_finalize_sandbox(lhook_enabled=True)
+        res_sep = self._run_finalize(work_sep, bin_sep, [], with_sep=True)
+        self.assertEqual(res_sep.returncode, 0, res_sep.stdout + res_sep.stderr)
+        self.assertTrue((dev_sep / "private/var/jb/.liter8-persona").is_file())
+        self.assertTrue((dev_sep / "private/var/jb/.liter8-lsrebuild").is_file())
+        sep_kills = log_sep.read_text(encoding="utf-8")
+        self.assertIn("-9 installd installcoordinationd appstored", sep_kills)
+        self.assertIn("-9 ctkd mobileactivationd akd accountsd Preferences", sep_kills)
+
+    def test_install_bootstrap_installs_and_checks_03sandbox_conf_and_archives_partial(self):
+        work_dir = self.root / "bs-work"
+        bin_dir = self.root / "bs-bin"
+        mnt2 = self.root / "bs-mnt2"
+        chown_log = self.root / "bs-chown.log"
+        chown_log.write_text("", encoding="utf-8")
+        work_dir.mkdir()
+        bin_dir.mkdir()
+        jb = mnt2 / "jb"
+        for d in (
+            jb / "usr/bin",
+            jb / "etc/apt/apt.conf.d",
+            jb / "var/cache/apt/archives/partial",
+            jb / "var/lib/apt/sileolists/partial",
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        # Simulate pre-existing tightened 0700 partial directory before repair.
+        (jb / "var/cache/apt/archives/partial").chmod(0o700)
+        (jb / ".installed_usbl8r").write_bytes(b"")
+        (jb / ".procursus_strapped").write_bytes(b"")
+        (jb / "prep_bootstrap.sh").write_bytes(b"#!/bin/sh\n")
+        self._write_exec(jb / "usr/bin/apt", "#!/bin/sh\nexit 0\n")
+        self._write_exec(jb / "usr/bin/dpkg", "#!/bin/sh\nexit 0\n")
+        sudo = jb / "usr/bin/sudo"
+        sudo.write_bytes(b"sudo")
+        sudo.chmod(0o4755)
+        (jb / "usr/bin/sh").symlink_to("/bin/sh")
+        (jb / "usr/bin/launchctl").write_bytes(b"old-launchctl")
+
+        for fname in ("install_bootstrap.sh", "bootstrap_1900.tar.zst"):
+            shutil.copy2(DEVICE / fname, work_dir / fname)
+        (work_dir / "install_bootstrap.sh").chmod(0o755)
+        (work_dir / "launchctl").mkdir()
+        shutil.copy2(DEVICE / "launchctl/launchctl", work_dir / "launchctl/launchctl")
+        self._write_exec(work_dir / "askpass-sshpass", '#!/bin/sh\nshift 2\nexec "$@"\n')
+        self._write_exec(bin_dir / "zstd", "#!/bin/sh\nexit 0\n")
+        self._write_exec(bin_dir / "mount", "#!/bin/sh\necho 'md0 on / (hfs)'\necho '/dev/disk1s2 on /mnt2 (apfs)'\n")
+        self._write_exec(bin_dir / "mount_apfs", "#!/bin/sh\nexit 0\n")
+        self._write_exec(bin_dir / "sync", "#!/bin/sh\nexit 0\n")
+        self._write_exec(
+            bin_dir / "chown",
+            f"""#!/bin/sh
+owner="$1"; shift
+printf '%s %s\\n' "$owner" "$*" >> "{chown_log}"
+exit 0
+""",
+        )
+        # stat -f %u returns 501 for apt cache / sileolists, 0 otherwise; -f %g returns 501 for partial.
+        self._write_exec(
+            bin_dir / "stat",
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "fmt = sys.argv[2]\n"
+            "path = sys.argv[3]\n"
+            "if fmt == '%z':\n"
+            "    print(os.path.getsize(path))\n"
+            "elif fmt == '%u':\n"
+            "    print(501 if ('/archives' in path or '/sileolists' in path) else 0)\n"
+            "elif fmt == '%g':\n"
+            "    print(501 if ('/archives' in path or '/sileolists' in path) else 0)\n"
+            "else:\n"
+            "    sys.exit(1)\n",
+        )
+        # Fake ls -ldn returns 501:501 for archives/partial and 0:0 for everything else;
+        # `ls -l sudo` returns -rwsr-xr-x.
+        self._write_exec(
+            bin_dir / "ls",
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            "p = subprocess.run(['/bin/ls', *sys.argv[1:]], capture_output=True, text=True)\n"
+            "if p.returncode != 0: sys.exit(p.returncode)\n"
+            "if any(a.startswith('-') and 'n' in a[1:] for a in sys.argv[1:]):\n"
+            "    out = []\n"
+            "    for line in p.stdout.splitlines(keepends=True):\n"
+            "        parts = line.split(None, 4)\n"
+            "        if len(parts) >= 5 and parts[2].isdigit():\n"
+            "            uid = '501' if ('/archives' in line or '/sileolists' in line) else '0'\n"
+            "            line = f'{parts[0]} {parts[1]} {uid} {uid} {parts[4]}'\n"
+            "        out.append(line)\n"
+            "    sys.stdout.write(''.join(out))\n"
+            "else:\n"
+            "    sys.stdout.write(p.stdout)\n",
+        )
+        self._write_exec(
+            bin_dir / "ssh",
+            """#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o|-p) shift 2 ;;
+        *) break ;;
+    esac
+done
+shift
+cmd="$*"
+translated=$(printf '%s' "$cmd" | /usr/bin/sed \\
+    -e "s# on /mnt# on __KEEP_MNT__#g" \\
+    -e "s#/mnt2/#__MNT2__/#g" \\
+    -e "s#/mnt2#__MNT2__#g" \\
+    -e "s#__KEEP_MNT__#/mnt#g" \\
+    -e "s#/sbin/mount_apfs#__BIN__/mount_apfs#g" \\
+    -e "s#/sbin/mount#__BIN__/mount#g" \\
+    -e "s#/usr/sbin/chown#__BIN__/chown#g")
+PATH="__BIN__:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+exec /bin/sh -c "$translated"
+""".replace("__MNT2__", str(mnt2)).replace("__BIN__", str(bin_dir)),
+        )
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(self.root), "TMPDIR": str(self.root)}
+
+        # Before install, --check reports MISSING_OR_DIFFERENT for 03sandbox.conf and BAD_MODE for partial.
+        chk_before = subprocess.run(
+            ["/bin/zsh", str(work_dir / "install_bootstrap.sh"), "--check"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(chk_before.returncode, 0, chk_before.stdout + chk_before.stderr)
+        self.assertIn("apt sandbox config", chk_before.stdout)
+        self.assertIn("MISSING_OR_DIFFERENT", chk_before.stdout)
+        self.assertIn("BAD_MODE(drwx------)", chk_before.stdout)
+
+        # Resume install creates 03sandbox.conf (0644, 0:0) and resets archives/partial to 501:501 0755.
+        inst = subprocess.run(
+            ["/bin/zsh", str(work_dir / "install_bootstrap.sh")],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(inst.returncode, 0, inst.stdout + inst.stderr)
+        sandbox_conf = jb / "etc/apt/apt.conf.d/03sandbox.conf"
+        self.assertTrue(sandbox_conf.is_file() and not sandbox_conf.is_symlink())
+        self.assertEqual(sandbox_conf.read_text(encoding="utf-8"), 'APT::Sandbox::User "root";\n')
+        self.assertEqual(sandbox_conf.stat().st_mode & 0o777, 0o644)
+        self.assertEqual((jb / "var/cache/apt/archives/partial").stat().st_mode & 0o777, 0o755)
+        chown_entries = chown_log.read_text(encoding="utf-8")
+        self.assertIn("0:0", chown_entries)
+        self.assertIn("501:501", chown_entries)
+
+        # --check now reports exact and 501:501 0755.
+        chk_after = subprocess.run(
+            ["/bin/zsh", str(work_dir / "install_bootstrap.sh"), "--check"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(chk_after.returncode, 0, chk_after.stdout + chk_after.stderr)
+        self.assertRegex(chk_after.stdout, r"apt sandbox config\s+exact")
+        self.assertRegex(chk_after.stdout, r"apt partial state\s+501:501 0755")
+
+        # Tampered 03sandbox.conf content -> MISSING_OR_DIFFERENT in --check.
+        sandbox_conf.write_text('APT::Sandbox::User "_apt";\n', encoding="utf-8")
+        chk_bad = subprocess.run(
+            ["/bin/zsh", str(work_dir / "install_bootstrap.sh"), "--check"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertRegex(chk_bad.stdout, r"apt sandbox config\s+MISSING_OR_DIFFERENT")
+
+    def test_sshrd_provision_wifi_keychain_mutual_exclusion_and_sha256_verification(self):
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text(encoding="utf-8")
+        self.assertIn('verify_system_dylib "l8keychain dylib" payload/l8keychain.dylib', provisioner)
+        self.assertIn('verify_system_dylib "l8trustd dylib" payload/l8trustd.dylib', provisioner)
+        self.assertIn('verify_jbtool_sha "jbboot.sh System"', provisioner)
+        self.assertIn('verify_jbtool_sha "personaalloc System"', provisioner)
+        self.assertIn('verify_jbtool_sha "pfwatch System"', provisioner)
+        self.assertIn('verify_jbtool_sha "pfruntimeprobe"', provisioner)
+
+        work_dir = self.root / "prov-work"
+        bin_dir = self.root / "prov-bin"
+        tools_dir = self.root / "tools"
+        mnt1 = self.root / "prov-mnt1"
+        mnt2 = self.root / "prov-mnt2"
+        mnt6 = self.root / "prov-mnt6"
+        for d in (
+            work_dir / "payload/tweaks/TweakInject",
+            work_dir / "boot",
+            work_dir / "spawnprobe",
+            work_dir / "photoforce",
+            work_dir / "ddiwatch",
+            work_dir / "boothelper",
+            work_dir / "reboot",
+            work_dir / "launchdhook",
+            bin_dir,
+            tools_dir,
+            mnt1 / "Applications/Sileo.app",
+            mnt1 / "Applications/Setup.app",
+            mnt1 / "bin",
+            mnt1 / "sbin",
+            mnt1 / "usr/lib/TweakInject",
+            mnt1 / "usr/libexec",
+            mnt1 / "usr/local/bin",
+            mnt1 / "usr/sbin",
+            mnt1 / "private/etc",
+            mnt1 / "System/Library/Frameworks/LocalAuthentication.framework/Support",
+            mnt1 / "System/Library/Frameworks/CryptoTokenKit.framework",
+            mnt1 / "System/Library/Frameworks/CoreTelephony.framework/Support",
+            mnt1 / "System/Library/xpc",
+            mnt2 / "jb/usr/bin",
+            mnt2 / "jb/usr/lib/TweakInject",
+            mnt2 / "jb/usr/lib/ellekit",
+            mnt2 / "jb/usr/share/doc/ellekit",
+            mnt2 / "jb/etc",
+            mnt2 / "root/Library/Lockdown",
+            mnt2 / "root/.liter8",
+            mnt2 / "Keychains",
+            mnt2 / "db/com.apple.xpc.launchd",
+            mnt6,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        for name in (
+            "sshrd_provision.sh",
+            "apfs_role.py",
+            "patch_launchd_cache.py",
+            "add_jbboot.py",
+            "add_ddi_services.py",
+            "patch_watchdogd_job.py",
+            "ellekit.pin",
+        ):
+            shutil.copy2(DEVICE / name, work_dir / name)
+        (work_dir / "sshrd_provision.sh").chmod(0o755)
+        self._write_exec(work_dir / "askpass-sshpass", '#!/bin/sh\nshift 2\nexec "$@"\n')
+        self._write_exec(work_dir / "patch_setup.py", "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        self._write_exec(
+            work_dir / "userland_fixups.py",
+            "#!/usr/bin/env python3\nimport shutil, sys\n"
+            "if len(sys.argv) >= 6 and sys.argv[1] == 'binary':\n"
+            "    shutil.copyfile(sys.argv[3], sys.argv[4])\n"
+            "    open(sys.argv[5], 'w').write('[]\\n')\n"
+            "sys.exit(0)\n",
+        )
+        self._write_exec(work_dir / "launchdhook/verify_diff.py", "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        shutil.copy2(DEVICE / "launchdhook/patch_launchd.py", work_dir / "launchdhook/patch_launchd.py")
+        (work_dir / "launchdhook/lhook.deny").write_text("launchd\n", encoding="utf-8")
+
+        self._write_exec(
+            tools_dir / "ldid_macosx_arm64",
+            """#!/bin/sh
+ident=""
+ents=""
+target=""
+for a in "$@"; do
+    case "$a" in
+        -v) echo "Link Identity Editor"; exit 1 ;;
+        -e) exit 0 ;;
+        -I*) ident="${a#-I}" ;;
+        -S*) ents="${a#-S}" ;;
+        -C*) ;;
+        *) target="$a" ;;
+    esac
+done
+if [ -n "$target" ] && [ -f "$target" ]; then
+    args="-f -s -"
+    if [ -n "$ident" ]; then args="$args -i $ident"; fi
+    if [ -n "$ents" ] && [ -s "$ents" ]; then
+        exec /usr/bin/codesign $args --entitlements "$ents" "$target" >/dev/null 2>&1
+    fi
+    exec /usr/bin/codesign $args "$target" >/dev/null 2>&1
+fi
+exit 0
+""",
+        )
+        self._write_exec(tools_dir / "gtar", "#!/bin/sh\necho 'tar (GNU tar) 1.35'\n")
+        self._write_exec(bin_dir / "gtar", "#!/bin/sh\necho 'tar (GNU tar) 1.35'\n")
+        self._write_exec(bin_dir / "timeout", '#!/bin/sh\nshift; exec "$@"\n')
+        self._write_exec(bin_dir / "codesign", '#!/bin/sh\necho "Identifier=com.apple.purplebuddy"\necho "flags=0x2(adhoc)"\nexit 0\n')
+        self._write_exec(bin_dir / "lipo", "#!/bin/sh\necho 'arm64 arm64e'\n")
+        self._write_exec(bin_dir / "sync", "#!/bin/sh\nexit 0\n")
+        self._write_exec(bin_dir / "chown", "#!/bin/sh\nexit 0\n")
+        self._write_exec(bin_dir / "mount_apfs", "#!/bin/sh\nexit 0\n")
+        self._write_exec(
+            bin_dir / "mount",
+            "#!/bin/sh\necho 'md0 on / (hfs, local, read-only)'\n"
+            "echo '/dev/disk1s1 on /mnt1 (apfs, local)'\n"
+            "echo '/dev/disk1s2 on /mnt2 (apfs, local)'\n"
+            "echo '/dev/disk1s6 on /mnt6 (apfs, local, read-only)'\n",
+        )
+        self._write_exec(
+            bin_dir / "ioreg",
+            "#!/bin/sh\ncat <<'EOF'\n"
+            '+-o System@1 <class AppleAPFSVolume, id 0x1>\n  "Role" = ("System")\n  "BSD Name" = "disk1s1"\n'
+            '+-o Data@2 <class AppleAPFSVolume, id 0x2>\n  "Role" = ("Data")\n  "BSD Name" = "disk1s2"\n'
+            '+-o Preboot@6 <class AppleAPFSVolume, id 0x6>\n  "Role" = ("Preboot")\n  "BSD Name" = "disk1s6"\n'
+            "EOF\n",
+        )
+        self._write_exec(
+            bin_dir / "ls",
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            "p = subprocess.run(['/bin/ls', *sys.argv[1:]], capture_output=True, text=True)\n"
+            "if p.stderr: sys.stderr.write(p.stderr)\n"
+            "if p.returncode != 0: sys.exit(p.returncode)\n"
+            "if any(a.startswith('-') and 'n' in a[1:] for a in sys.argv[1:]):\n"
+            "    out = []\n"
+            "    for line in p.stdout.splitlines(keepends=True):\n"
+            "        parts = line.split(None, 4)\n"
+            "        if len(parts) >= 5 and parts[2].isdigit():\n"
+            "            line = f'{parts[0]} {parts[1]} 0 0 {parts[4]}'\n"
+            "        out.append(line)\n"
+            "    sys.stdout.write(''.join(out))\n"
+            "else:\n"
+            "    sys.stdout.write(p.stdout)\n",
+        )
+        self._write_exec(
+            bin_dir / "ssh",
+            """#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o|-p) shift 2 ;;
+        *) break ;;
+    esac
+done
+shift
+cmd="$*"
+translated=$(printf '%s' "$cmd" | /usr/bin/sed \\
+    -e "s# on /mnt# on __KEEP_MNT__#g" \\
+    -e "s#/mnt1/#__MNT1__/#g" -e "s#/mnt1#__MNT1__#g" \\
+    -e "s#/mnt2/#__MNT2__/#g" -e "s#/mnt2#__MNT2__#g" \\
+    -e "s#/mnt6/#__MNT6__/#g" -e "s#/mnt6#__MNT6__#g" \\
+    -e "s#__KEEP_MNT__#/mnt#g" \\
+    -e "s#/sbin/mount_apfs#__BIN__/mount_apfs#g" \\
+    -e "s#/sbin/mount#__BIN__/mount#g" \\
+    -e "s#/usr/sbin/ioreg#__BIN__/ioreg#g" \\
+    -e "s#/usr/sbin/chown#__BIN__/chown#g")
+PATH="__BIN__:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+exec /bin/sh -c "$translated"
+""".replace("__MNT1__", str(mnt1)).replace("__MNT2__", str(mnt2)).replace("__MNT6__", str(mnt6)).replace("__BIN__", str(bin_dir)),
+        )
+
+        # Populate valid device state + host payloads so verify passes.
+        for app in ("Camera", "MobileSafari", "Calculator", "Maps", "Photos"):
+            (mnt1 / f"Applications/{app}.app").mkdir(parents=True, exist_ok=True)
+        gmr = mnt1 / "Applications/Sileo.app/giveMeRoot"
+        gmr.write_bytes(b"gmr")
+        gmr.chmod(0o4755)
+        (mnt2 / "jb/.installed_usbl8r").write_bytes(b"")
+        (mnt1 / "Applications/Setup.app/Setup").write_bytes(b"setup")
+        (mnt1 / "Applications/Setup.app/Setup.orig").write_bytes(b"setup")
+        self._write_exec(mnt1 / "bin/sh", "#!/bin/sh\n")
+        for d_path in (
+            mnt1 / "System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd",
+            mnt1 / "usr/libexec/mobileactivationd",
+            mnt1 / "System/Library/Frameworks/CryptoTokenKit.framework/ctkd",
+            mnt1 / "usr/libexec/lockdownd",
+            mnt1 / "usr/libexec/remotepairingdeviced",
+            mnt1 / "usr/sbin/wifid",
+            mnt1 / "System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+        ):
+            d_path.write_bytes(b"daemon")
+            d_path.with_name(d_path.name + ".orig").write_bytes(b"daemon")
+        for dylib in (
+            "l8pair.dylib",
+            "l8remotepairing.dylib",
+            "l8coreauth.dylib",
+            "l8fdr.dylib",
+            "l8keychain.dylib",
+            "l8trustd.dylib",
+        ):
+            blob = f"dylib:{dylib}".encode()
+            (work_dir / "payload" / dylib).write_bytes(blob)
+            (mnt1 / "usr/lib" / dylib).write_bytes(blob)
+        (work_dir / "payload/l8wifi.dylib").write_bytes(b"dylib:l8wifi.dylib")
+        for m in (
+            mnt1 / "usr/lib/.liter8-fdr-sik-bypass",
+            mnt1 / "usr/lib/.liter8-remotepairing-fallback",
+            mnt1 / "usr/lib/.liter8-keychain",
+            mnt1 / "usr/lib/.liter8-trustd",
+            mnt2 / "root/Library/Lockdown/.liter8-pairing-fallback",
+        ):
+            m.write_bytes(b"")
+            m.chmod(0o600)
+        (mnt2 / "root/Library/Lockdown/liter8_pairing_key.der").write_bytes(b"der")
+        sec_ent = self.root / "sec_ents.plist"
+        sec_ent.write_text('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>\n', encoding="utf-8")
+        sec_bin = mnt1 / "usr/libexec/securityd"
+        subprocess.run(
+            ["xcrun", "clang", "-x", "c", "-", "-arch", "arm64", "-Wl,-headerpad,0x400", "-o", str(sec_bin)],
+            input="int main(void){return 0;}\n",
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["/usr/bin/codesign", "-f", "-s", "-", "-i", "com.apple.securityd", "--entitlements", str(sec_ent), str(sec_bin)],
+            capture_output=True,
+            check=True,
+        )
+        shutil.copy2(sec_bin, sec_bin.with_name("securityd.orig"))
+        subprocess.run(
+            ["python3", str(work_dir / "launchdhook/patch_launchd.py"), str(sec_bin.with_name("securityd.orig")),
+             "-o", str(sec_bin), "--path", "/usr/lib/l8keychain.dylib", "--apply"],
+            capture_output=True,
+            check=True,
+        )
+        subprocess.run(
+            ["/usr/bin/codesign", "-f", "-s", "-", "-i", "com.apple.securityd", "--entitlements", str(sec_ent), str(sec_bin)],
+            capture_output=True,
+            check=True,
+        )
+        (mnt1 / "usr/libexec/trustd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8trustd.dylib\x00"
+        )
+        (mnt1 / "private/etc/passwd").write_text("_securityd:*:0:0::/var/empty:/usr/bin/false\n", encoding="utf-8")
+        master = mnt2 / "Keychains/l8keychain.master"
+        master.write_bytes(b"k" * 32)
+        master.chmod(0o600)
+        (mnt2 / "db/com.apple.xpc.launchd/disabled.plist").write_bytes(b"disabled")
+        (work_dir / "t8030_apticket.der").write_bytes(b"ticket")
+        (mnt1 / "private/etc/resolv.conf").write_text("nameserver 1.1.1.1\n", encoding="utf-8")
+
+        for rel, dev_p in (
+            ("boot/jbboot.sh", mnt1 / "usr/local/bin/jbboot.sh"),
+            ("spawnprobe/personaalloc", mnt1 / "usr/local/bin/personaalloc"),
+            ("photoforce/pfwatch", mnt1 / "usr/local/bin/pfwatch"),
+            ("photoforce/pfruntimeprobe", mnt2 / "jb/usr/bin/pfruntimeprobe"),
+            ("ddiwatch/ddiwatch", mnt1 / "usr/local/bin/ddiwatch"),
+            ("boothelper/l8boot", mnt1 / "usr/local/bin/l8boot"),
+            ("reboot/l8reboot", mnt1 / "usr/local/bin/l8reboot"),
+            ("payload/uicache", mnt2 / "jb/usr/bin/uicache"),
+        ):
+            blob = f"tool:{rel}".encode()
+            self._write_exec(work_dir / rel, blob.decode())
+            self._write_exec(dev_p, blob.decode())
+        pin = mnt2 / "root/.liter8/l8reboot.sha256"
+        pin.parent.chmod(0o700)
+        pin.write_text(hashlib.sha256(b"tool:reboot/l8reboot").hexdigest() + "\n", encoding="utf-8")
+        pin.chmod(0o600)
+
+        launchd_orig = b"stock-launchd"
+        launchd_hooked = b"hooked-launchd"
+        (work_dir / "payload/launchd.orig").write_bytes(launchd_orig)
+        (work_dir / "payload/launchd.hooked").write_bytes(launchd_hooked)
+        self._write_exec(mnt1 / "sbin/launchd", "hooked-launchd")
+        self._write_exec(mnt1 / "sbin/launchd.bak", "stock-launchd")
+        for name, dp in (
+            ("lhook.dylib", mnt1 / "usr/lib/lhook"),
+            ("systemhook.dylib", mnt1 / "usr/lib/systemhook.dylib"),
+            ("sbextissue", mnt1 / "usr/local/bin/sbextissue"),
+            ("lhookctl", mnt2 / "jb/usr/bin/lhookctl"),
+        ):
+            self._write_exec(work_dir / "payload" / name, f"bin:{name}")
+            self._write_exec(dp, f"bin:{name}")
+        (mnt2 / "jb/etc/lhook.deny").write_text("launchd\n", encoding="utf-8")
+
+        from add_ddi_services import CACHE_KEY as DDI_KEY, DDI_SERVICES_JOB
+        from add_jbboot import CACHE_KEY as JB_KEY, JBBOOT_JOB
+        from patch_launchd_cache import CACHE_KEY as DB_KEY, DROPBEAR_JOB
+
+        cache_doc = {
+            "LaunchDaemons": {
+                "/System/Library/LaunchDaemons/com.apple.watchdogd.plist": {
+                    "Label": "com.apple.watchdogd",
+                    "ProgramArguments": ["/usr/libexec/watchdogd"],
+                    "MachServices": {
+                        "com.apple.watchdogd.optin.registration": True,
+                    },
+                },
+                DB_KEY: dict(DROPBEAR_JOB),
+                JB_KEY: dict(JBBOOT_JOB),
+                DDI_KEY: dict(DDI_SERVICES_JOB),
+            }
+        }
+        (mnt1 / "System/Library/xpc/launchd.plist").write_bytes(plistlib.dumps(cache_doc, fmt=plistlib.FMT_BINARY))
+
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root),
+            "LITER8_SELF": "/usr/bin/true",
+            "LITER8_LAUNCHD_SHA": hashlib.sha256(launchd_orig).hexdigest(),
+            "LITER8_LAUNCHD_CACHE_SHA": "0" * 64,
+            "LITER8_LAUNCHD_CACHE_DAEMONS": "1",
+            "LITER8_SETUP_METHODS": "5",
+        }
+
+        # 1. Selective `wifi` when .liter8-keychain exists skips cleanly and writes no wifi files.
+        res_wifi = subprocess.run(
+            [str(work_dir / "sshrd_provision.sh"), "wifi"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(res_wifi.returncode, 0, res_wifi.stdout + res_wifi.stderr)
+        self.assertIn("refusing to install l8wifi while /mnt1/usr/lib/.liter8-keychain is present", res_wifi.stdout)
+        self.assertFalse((mnt1 / "usr/lib/l8wifi.dylib").exists())
+        self.assertFalse((mnt1 / "usr/lib/.liter8-wifi-credentials").exists())
+
+        # 2. Selective `keychain` (without `wifi`) unconditionally retires stale l8wifi artifacts.
+        (mnt1 / "usr/lib/l8wifi.dylib").write_bytes(b"stale-wifi")
+        (mnt1 / "usr/lib/.liter8-wifi-credentials").write_bytes(b"")
+        (mnt1 / "usr/sbin/wifid").write_bytes(b"patched-wifid")
+        (mnt1 / "usr/sbin/wifid.orig").write_bytes(b"stock-wifid")
+        res_kc = subprocess.run(
+            [str(work_dir / "sshrd_provision.sh"), "keychain"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(res_kc.returncode, 0, res_kc.stdout + res_kc.stderr)
+        self.assertIn("l8wifi fallback retired", res_kc.stdout)
+        self.assertFalse((mnt1 / "usr/lib/l8wifi.dylib").exists())
+        self.assertFalse((mnt1 / "usr/lib/.liter8-wifi-credentials").exists())
+        self.assertEqual((mnt1 / "usr/sbin/wifid").read_bytes(), b"stock-wifid")
+
+        # 3. SHA-256 verification fails on tampering of any of the 6 binaries/scripts.
+        targets = [
+            ("l8keychain dylib", mnt1 / "usr/lib/l8keychain.dylib"),
+            ("l8trustd dylib", mnt1 / "usr/lib/l8trustd.dylib"),
+            ("jbboot.sh System", mnt1 / "usr/local/bin/jbboot.sh"),
+            ("personaalloc System", mnt1 / "usr/local/bin/personaalloc"),
+            ("pfwatch System", mnt1 / "usr/local/bin/pfwatch"),
+            ("pfruntimeprobe", mnt2 / "jb/usr/bin/pfruntimeprobe"),
+        ]
+        for label, target in targets:
+            original = target.read_bytes()
+            try:
+                target.write_bytes(b"tampered")
+                res_chk = subprocess.run(
+                    [str(work_dir / "sshrd_provision.sh"), "--check"],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertNotEqual(res_chk.returncode, 0, f"expected fail for {label}")
+                self.assertRegex(res_chk.stdout, rf"{re.escape(label)}\s+MISMATCH")
+            finally:
+                target.write_bytes(original)
+
+
+        # 4. Armed .liter8-lsrebuild fails --check (first boot must stay inert),
+        # and `tweaks` step sets it aside to .liter8-lsrebuild.pre-provision.
+        lsrebuild_marker = mnt2 / "jb/.liter8-lsrebuild"
+        lsrebuild_marker.write_bytes(b"")
+        lsrebuild_marker.chmod(0o644)
+        res_armed = subprocess.run(
+            [str(work_dir / "sshrd_provision.sh"), "--check"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertNotEqual(res_armed.returncode, 0)
+        self.assertRegex(res_armed.stdout, r"l8lsrebuild first boot\s+ENABLED")
+        shutil.rmtree(work_dir / "payload/tweaks")
+        res_tweaks = subprocess.run(
+            [str(work_dir / "sshrd_provision.sh"), "tweaks"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(res_tweaks.returncode, 0, res_tweaks.stdout + res_tweaks.stderr)
+        self.assertFalse(lsrebuild_marker.exists())
+        self.assertTrue((mnt2 / "jb/.liter8-lsrebuild.pre-provision").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

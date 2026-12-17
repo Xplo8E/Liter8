@@ -24,10 +24,24 @@ _Static_assert(offsetof(l8_passcode_record_t, lockout_until_epoch) == 24, "locko
 _Static_assert(offsetof(l8_passcode_record_t, salt) == 32, "salt offset");
 _Static_assert(offsetof(l8_passcode_record_t, verifier) == 64, "verifier offset");
 
-#define L8_PC_DEFAULT_PATH "/var/mobile/Library/Preferences/com.liter8.passcode.db"
+#define L8_PC_DEFAULT_PATH "/private/var/jb/var/mobile/Library/Preferences/com.liter8.passcode.db"
+#define L8_PC_LEGACY_PATH "/var/mobile/Library/Preferences/com.liter8.passcode.db"
 #define L8_PC_FREE_ATTEMPTS 4u
 
 static pthread_mutex_t gStoreMutex = PTHREAD_MUTEX_INITIALIZER;
+
+#ifdef LITER8_LOCALAUTH_TEST
+extern const char *l8_progname(void);
+#endif
+
+static bool l8_is_coreauthd_runtime(void) {
+#ifdef LITER8_LOCALAUTH_TEST
+    const char *prog = l8_progname();
+#else
+    const char *prog = getprogname();
+#endif
+    return prog != NULL && strcmp(prog, "coreauthd") == 0;
+}
 
 static const char *l8_store_path(void) {
 #ifdef LITER8_LOCALAUTH_TEST
@@ -37,6 +51,26 @@ static const char *l8_store_path(void) {
     }
 #endif
     return L8_PC_DEFAULT_PATH;
+}
+
+static const char *l8_legacy_store_path(void) {
+    /* coreauthd runs under temporary-sandbox with read access only to
+     * /private/var/jb; never attempt the legacy path there so absent DBs
+     * return L8_PC_NOT_SET cleanly with zero sandbox denials. */
+    if (l8_is_coreauthd_runtime()) {
+        return NULL;
+    }
+#ifdef LITER8_LOCALAUTH_TEST
+    const char *legacy_env = getenv("L8_PASSCODE_LEGACY_PATH");
+    if (legacy_env != NULL && legacy_env[0] != '\0') {
+        return legacy_env;
+    }
+    const char *env = getenv("L8_PASSCODE_STORE_PATH");
+    if (env != NULL && env[0] != '\0') {
+        return NULL;
+    }
+#endif
+    return L8_PC_LEGACY_PATH;
 }
 
 static uint32_t l8_backoff_for_attempts(uint32_t failed_attempts) {
@@ -139,18 +173,146 @@ static int l8_store_read_locked(const char *path, l8_passcode_record_t *out_rec)
     return L8_PC_OK;
 }
 
+static bool l8_path_under_var_mobile(const char *dir) {
+    if (dir == NULL) return false;
+    if (strstr(dir, "/var/mobile/") != NULL) return true;
+    size_t len = strlen(dir);
+    const char suffix[] = "/var/mobile";
+    size_t suffix_len = sizeof(suffix) - 1;
+    return len >= suffix_len &&
+           strcmp(dir + (len - suffix_len), suffix) == 0;
+}
+
+static int l8_store_ensure_parent_dirs_locked(const char *path) {
+    if (path == NULL || path[0] == '\0') return L8_PC_ERR;
+    const char *last_slash = strrchr(path, '/');
+    if (last_slash == NULL || last_slash == path) {
+        return L8_PC_OK;
+    }
+    size_t dir_len = (size_t)(last_slash - path);
+    if (dir_len >= PATH_MAX) {
+        return L8_PC_ERR;
+    }
+    char cur[PATH_MAX];
+    memcpy(cur, path, dir_len);
+    cur[dir_len] = '\0';
+
+    char *p = cur;
+    if (*p == '/') {
+        p++;
+    }
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        while (*p != '\0' && *p != '/') p++;
+        char saved = *p;
+        *p = '\0';
+
+        struct stat st;
+        if (lstat(cur, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) {
+                /* Never traverse symlinks at or beneath var/mobile; allow
+                 * pre-existing system ancestor symlinks such as /var or /tmp. */
+                if (l8_path_under_var_mobile(cur)) {
+                    return L8_PC_ERR;
+                }
+                struct stat target_st;
+                if (stat(cur, &target_st) != 0 || !S_ISDIR(target_st.st_mode)) {
+                    return L8_PC_ERR;
+                }
+            } else if (!S_ISDIR(st.st_mode)) {
+                return L8_PC_ERR;
+            }
+        } else {
+            if (errno != ENOENT) {
+                return L8_PC_ERR;
+            }
+            bool created = false;
+            if (mkdir(cur, 0755) == 0) {
+                created = true;
+            } else if (errno != EEXIST) {
+                return L8_PC_ERR;
+            }
+            int dfd = open(cur, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dfd < 0) {
+                return L8_PC_ERR;
+            }
+            if (created) {
+                if (fchmod(dfd, 0755) != 0) {
+                    close(dfd);
+                    return L8_PC_ERR;
+                }
+#ifndef LITER8_LOCALAUTH_TEST
+                if (geteuid() == 0 && l8_path_under_var_mobile(cur)) {
+                    if (fchown(dfd, 501, 501) != 0 || fchmod(dfd, 0755) != 0) {
+                        close(dfd);
+                        return L8_PC_ERR;
+                    }
+                }
+#endif
+            }
+            close(dfd);
+        }
+
+        *p = saved;
+        if (*p == '/') {
+            p++;
+        }
+    }
+    return L8_PC_OK;
+}
+
 static int l8_store_write_atomic_locked(const char *path, const l8_passcode_record_t *rec) {
     if (path == NULL || path[0] == '\0' || rec == NULL) return L8_PC_ERR;
+
+    size_t path_len = strlen(path);
+    if (path_len == 0 || path_len > PATH_MAX - 64) {
+        return L8_PC_ERR;
+    }
+
+    const char *slash = strrchr(path, '/');
+    char dir[PATH_MAX];
+    bool has_dir = false;
+    if (slash != NULL && slash > path) {
+        size_t dir_len = (size_t)(slash - path);
+        if (dir_len >= sizeof(dir)) {
+            return L8_PC_ERR;
+        }
+        memcpy(dir, path, dir_len);
+        dir[dir_len] = '\0';
+        has_dir = true;
+    } else if (slash == path) {
+        strcpy(dir, "/");
+        has_dir = true;
+    }
+
+    if (has_dir) {
+        struct stat parent_st;
+        if (lstat(dir, &parent_st) == 0) {
+            if (S_ISLNK(parent_st.st_mode)) {
+                if (l8_path_under_var_mobile(dir)) {
+                    return L8_PC_ERR;
+                }
+                struct stat target_st;
+                if (stat(dir, &target_st) != 0 || !S_ISDIR(target_st.st_mode)) {
+                    return L8_PC_ERR;
+                }
+            } else if (!S_ISDIR(parent_st.st_mode)) {
+                return L8_PC_ERR;
+            }
+        } else if (errno == ENOENT) {
+            if (l8_store_ensure_parent_dirs_locked(path) != L8_PC_OK) {
+                return L8_PC_ERR;
+            }
+        } else {
+            return L8_PC_ERR;
+        }
+    }
 
     /* Refuse to replace a non-regular file (such as an attacker-planted symlink
      * or directory) at the target path. */
     struct stat existing_st;
     if (lstat(path, &existing_st) == 0 && !S_ISREG(existing_st.st_mode)) {
-        return L8_PC_ERR;
-    }
-
-    size_t path_len = strlen(path);
-    if (path_len == 0 || path_len > PATH_MAX - 64) {
         return L8_PC_ERR;
     }
 
@@ -176,20 +338,11 @@ static int l8_store_write_atomic_locked(const char *path, const l8_passcode_reco
     /* If root writes the DB on device while the parent directory is owned by
      * mobile (uid 501), preserve uid 501 so SpringBoard and Preferences can
      * still update failed_attempts and read the 0600 file. */
-    if (geteuid() == 0) {
-        const char *slash = strrchr(path, '/');
-        if (slash != NULL && slash > path) {
-            size_t dir_len = (size_t)(slash - path);
-            if (dir_len < PATH_MAX) {
-                char dir[PATH_MAX];
-                memcpy(dir, path, dir_len);
-                dir[dir_len] = '\0';
-                struct stat dir_st;
-                if (stat(dir, &dir_st) == 0 && dir_st.st_uid == 501) {
-                    (void)fchown(fd, 501, dir_st.st_gid);
-                    (void)fchmod(fd, 0600);
-                }
-            }
+    if (geteuid() == 0 && has_dir) {
+        struct stat dir_st;
+        if (stat(dir, &dir_st) == 0 && dir_st.st_uid == 501) {
+            (void)fchown(fd, 501, dir_st.st_gid);
+            (void)fchmod(fd, 0600);
         }
     }
 #endif
@@ -224,6 +377,23 @@ out:
     return rc;
 }
 
+static int l8_store_read_with_fallback_locked(l8_passcode_record_t *out_rec,
+                                              bool *out_from_legacy) {
+    const char *primary = l8_store_path();
+    const char *legacy = l8_legacy_store_path();
+    if (out_from_legacy != NULL) *out_from_legacy = false;
+
+    int rc = l8_store_read_locked(primary, out_rec);
+    if (rc == L8_PC_NOT_SET && legacy != NULL &&
+        (primary == NULL || strcmp(legacy, primary) != 0)) {
+        rc = l8_store_read_locked(legacy, out_rec);
+        if (rc == L8_PC_OK && out_from_legacy != NULL) {
+            *out_from_legacy = true;
+        }
+    }
+    return rc;
+}
+
 bool l8_passcode_store_is_set(void) {
     return l8_passcode_store_get_meta(NULL, NULL, NULL, NULL) == L8_PC_OK;
 }
@@ -232,7 +402,7 @@ int l8_passcode_store_get_meta(uint32_t *out_type, uint32_t *out_len,
                                uint32_t *out_failed, int64_t *out_lockout_until) {
     l8_passcode_record_t rec;
     pthread_mutex_lock(&gStoreMutex);
-    int rc = l8_store_read_locked(l8_store_path(), &rec);
+    int rc = l8_store_read_with_fallback_locked(&rec, NULL);
     pthread_mutex_unlock(&gStoreMutex);
     if (rc == L8_PC_OK) {
         if (out_type != NULL) *out_type = rec.passcode_type;
@@ -285,9 +455,11 @@ int l8_passcode_store_verify(const char *passcode, size_t len, int64_t now_epoch
     if (len == 0 || len > L8_PC_MAX_LEN) return L8_PC_ERR;
 
     pthread_mutex_lock(&gStoreMutex);
-    const char *path = l8_store_path();
+    const char *primary = l8_store_path();
+    const char *legacy = l8_legacy_store_path();
     l8_passcode_record_t rec;
-    int rc = l8_store_read_locked(path, &rec);
+    bool from_legacy = false;
+    int rc = l8_store_read_with_fallback_locked(&rec, &from_legacy);
     if (rc != L8_PC_OK) {
         pthread_mutex_unlock(&gStoreMutex);
         memset_s(&rec, sizeof(rec), 0, sizeof(rec));
@@ -320,12 +492,23 @@ int l8_passcode_store_verify(const char *passcode, size_t len, int64_t now_epoch
     memset_s(derived, sizeof(derived), 0, sizeof(derived));
 
     if (match) {
-        if (rec.failed_attempts != 0 || rec.lockout_until_epoch != 0) {
+        bool counters_dirty = (rec.failed_attempts != 0 || rec.lockout_until_epoch != 0);
+        if (counters_dirty) {
             rec.failed_attempts = 0;
             rec.lockout_until_epoch = 0;
+        }
+        if (from_legacy) {
+            /* Migrate legacy record into /private/var/jb so sandboxed coreauthd
+             * can read it; fall back to resetting counters in legacy if needed. */
+            if (l8_store_write_atomic_locked(primary, &rec) == L8_PC_OK) {
+                if (legacy != NULL) (void)unlink(legacy);
+            } else if (counters_dirty && legacy != NULL) {
+                (void)l8_store_write_atomic_locked(legacy, &rec);
+            }
+        } else if (counters_dirty) {
             /* Best-effort reset on valid match: a read-only/sandboxed verifier
              * must not reject a valid passcode if counter reset cannot write. */
-            (void)l8_store_write_atomic_locked(path, &rec);
+            (void)l8_store_write_atomic_locked(primary, &rec);
         }
         pthread_mutex_unlock(&gStoreMutex);
         memset_s(&rec, sizeof(rec), 0, sizeof(rec));
@@ -349,7 +532,15 @@ int l8_passcode_store_verify(const char *passcode, size_t len, int64_t now_epoch
         *out_remaining_backoff = backoff;
     }
 
-    if (l8_store_write_atomic_locked(path, &rec) != L8_PC_OK) {
+    if (from_legacy) {
+        if (l8_store_write_atomic_locked(primary, &rec) == L8_PC_OK) {
+            if (legacy != NULL) (void)unlink(legacy);
+        } else if (legacy == NULL || l8_store_write_atomic_locked(legacy, &rec) != L8_PC_OK) {
+            pthread_mutex_unlock(&gStoreMutex);
+            memset_s(&rec, sizeof(rec), 0, sizeof(rec));
+            return L8_PC_ERR;
+        }
+    } else if (l8_store_write_atomic_locked(primary, &rec) != L8_PC_OK) {
         pthread_mutex_unlock(&gStoreMutex);
         memset_s(&rec, sizeof(rec), 0, sizeof(rec));
         return L8_PC_ERR;
@@ -363,11 +554,18 @@ int l8_passcode_store_verify(const char *passcode, size_t len, int64_t now_epoch
 int l8_passcode_store_clear(void) {
     pthread_mutex_lock(&gStoreMutex);
     const char *path = l8_store_path();
+    const char *legacy = l8_legacy_store_path();
     int rc = L8_PC_OK;
     if (path == NULL || path[0] == '\0') {
         rc = L8_PC_ERR;
     } else if (unlink(path) != 0 && errno != ENOENT) {
         rc = L8_PC_ERR;
+    }
+    if (legacy != NULL && legacy[0] != '\0' &&
+        (path == NULL || strcmp(legacy, path) != 0)) {
+        if (unlink(legacy) != 0 && errno != ENOENT) {
+            rc = L8_PC_ERR;
+        }
     }
     pthread_mutex_unlock(&gStoreMutex);
     return rc;

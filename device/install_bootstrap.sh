@@ -71,6 +71,11 @@ Acquire::AllowInsecureRepositories "true";
 Acquire::AllowDowngradeToInsecureRepositories "true";
 APT::Get::AllowUnauthenticated "true";'
 
+# Rootless Procursus has no _apt sandbox account and runs apt as root, so
+# without APT::Sandbox::User "root"; apt either fails sandbox drop or tightens
+# archives/partial away from mobile (501).
+APT_SANDBOX_CONFIG='APT::Sandbox::User "root";'
+
 # Insurance on a physical link, not a workaround for a known fault: the
 # password-prompt race that used to make this look flaky was sshpass, and
 # askpass-sshpass fixed it (measured 0 failures in 70 connections, and a full
@@ -121,6 +126,25 @@ trust_state() {
     local got
     got=$(sshdev "/bin/cat '$DEV_JB/etc/apt/apt.conf.d/99-sileo-unsigned-repos'" 2>/dev/null)
     [[ "$got" == "$APT_TRUST_CONFIG" ]] && print "exact" || print "MISSING_OR_DIFFERENT"
+}
+
+sandbox_state() {
+    local meta got
+    meta=$(sshdev "[ -f '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf' ] && [ ! -L '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf' ] || exit 1
+        set -- \$(ls -ln '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf')
+        case \"\${1%[.+@]}\" in -rw-r--r--) ;; *) exit 1 ;; esac
+        [ \"\$3\" = 0 ] && [ \"\$4\" = 0 ] || exit 1
+        echo OK" 2>/dev/null | tr -d '\r')
+    [[ "$meta" == "OK" ]] || { print "MISSING_OR_DIFFERENT"; return; }
+    got=$(sshdev "/bin/cat '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf'" 2>/dev/null | tr -d '\r')
+    [[ "$got" == "$APT_SANDBOX_CONFIG" ]] && print "exact" || print "MISSING_OR_DIFFERENT"
+}
+
+apt_partial_state() {
+    sshdev "[ -d '$DEV_JB/var/cache/apt/archives/partial' ] && [ ! -L '$DEV_JB/var/cache/apt/archives/partial' ] || { echo ABSENT; exit 0; }
+        set -- \$(ls -ldn '$DEV_JB/var/cache/apt/archives/partial')
+        case \"\${1%[.+@]}\" in drwxr-xr-x) ;; *) echo \"BAD_MODE(\${1%[.+@]}) \${3}:\${4}\"; exit 0 ;; esac
+        [ \"\$3\" = 501 ] && [ \"\$4\" = 501 ] && echo '501:501 0755' || echo \"BAD_OWNER(\${3}:\${4} \${1%[.+@]})\"" 2>/dev/null | tr -d '\r'
 }
 
 # ---------------------------------------------------------------- preflight
@@ -184,6 +208,8 @@ if (( CHECK_ONLY )); then
     printf "  %-24s %s\n" ".installed_usbl8r" \
         "$(sshdev "[ -f '$DEV_JB/.installed_usbl8r' ] && echo present || echo ABSENT" 2>/dev/null)"
     printf "  %-24s %s\n" "repo trust config" "$(trust_state)"
+    printf "  %-24s %s\n" "apt sandbox config" "$(sandbox_state)"
+    printf "  %-24s %s\n" "apt partial state" "$(apt_partial_state)"
     printf "  %-24s %s\n" "Sileo lists owner" \
         "$(sshdev "stat -f %u '$DEV_JB/var/lib/apt/sileolists'" 2>/dev/null || print ABSENT)"
     for p in "$DEV_TGZ" "$DEV_STAGE"; do
@@ -314,8 +340,10 @@ sshdev "/usr/sbin/chown 0:0 '$DEV_JB/usr/bin/launchctl.new' && \
 print "[*] making the apt archive dir writable by mobile (Sileo fetches as mobile)"
 sshdev "/bin/mkdir -p '$DEV_JB/var/cache/apt/archives/partial' && \
         /usr/sbin/chown 501:501 '$DEV_JB/var/cache/apt/archives' \
-                                '$DEV_JB/var/cache/apt/archives/partial'" \
-    || print -u2 "[!] chown of the apt archive dir failed; Sileo installs will fail until it is fixed"
+                                '$DEV_JB/var/cache/apt/archives/partial' && \
+        /bin/chmod 0755 '$DEV_JB/var/cache/apt/archives' \
+                        '$DEV_JB/var/cache/apt/archives/partial'" \
+    || print -u2 "[!] chown/chmod of the apt archive dir failed; Sileo installs will fail until it is fixed"
 
 print "[*] making Sileo's repository lists writable by mobile"
 sshdev "/bin/mkdir -p '$DEV_JB/var/lib/apt/sileolists/partial' && \
@@ -346,6 +374,18 @@ sshdev_send "$TRUST_FILE" "/bin/cat > '$DEV_JB/etc/apt/apt.conf.d/99-sileo-unsig
     || { rm -f "$TRUST_FILE"; print -u2 "[!] could not write 99-sileo-unsigned-repos"; exit 1; }
 rm -f "$TRUST_FILE"
 
+print "[*] configuring apt sandbox user (03sandbox.conf)"
+SANDBOX_FILE=$(mktemp) || exit 1
+print -r -- "$APT_SANDBOX_CONFIG" > "$SANDBOX_FILE"
+sshdev "/bin/rm -f '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new'" >/dev/null 2>&1 || true
+sshdev_send "$SANDBOX_FILE" "/bin/cat > '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new'" \
+    || { rm -f "$SANDBOX_FILE"; print -u2 "[!] could not write 03sandbox.conf"; exit 1; }
+rm -f "$SANDBOX_FILE"
+sshdev "/usr/sbin/chown 0:0 '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new' && \
+        /bin/chmod 0644 '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new' && \
+        /bin/mv -f '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new' '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf'" \
+    || { print -u2 "[!] could not install 03sandbox.conf"; exit 1; }
+
 # ---------------------------------------------------------------- verify
 print "\n[*] verifying on the device\n"
 fail=0
@@ -375,6 +415,8 @@ chk "apt present"                 "[ -x '$DEV_JB/usr/bin/apt' ] && echo yes || e
 # numeric id anyway, and -O only ever tests against the effective uid, which is root.
 chk "apt archives uid 501 (mobile)" "stat -f %u '$DEV_JB/var/cache/apt/archives'"                "501"
 chk "apt partial uid 501 (mobile)"  "stat -f %u '$DEV_JB/var/cache/apt/archives/partial'"        "501"
+chk "apt partial gid 501 (mobile)"  "stat -f %g '$DEV_JB/var/cache/apt/archives/partial'"        "501"
+chk "apt partial mode 0755"         "ls -ld '$DEV_JB/var/cache/apt/archives/partial' | cut -c1-10" "drwxr-xr-x"
 chk "Sileo lists uid 501 (mobile)" "stat -f %u '$DEV_JB/var/lib/apt/sileolists'"                  "501"
 chk "Sileo partial uid 501 (mobile)" "stat -f %u '$DEV_JB/var/lib/apt/sileolists/partial'"         "501"
 trust_got=$(trust_state)
@@ -382,6 +424,13 @@ if [[ "$trust_got" == "exact" ]]; then
     printf "  OK    %-42s %s\n" "repo trust config exact" "$trust_got"
 else
     printf "  FAIL  %-42s %s\n" "repo trust config exact" "$trust_got"
+    fail=1
+fi
+sandbox_got=$(sandbox_state)
+if [[ "$sandbox_got" == "exact" ]]; then
+    printf "  OK    %-42s %s\n" "apt sandbox config exact" "$sandbox_got"
+else
+    printf "  FAIL  %-42s %s\n" "apt sandbox config exact" "$sandbox_got"
     fail=1
 fi
 chk "staging cleaned up"          "[ -e '$DEV_STAGE' ] && echo left || echo clean"              "clean"

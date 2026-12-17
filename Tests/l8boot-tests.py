@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
     real_act_marker = jb / ".liter8-real-activate"
     icloud_marker = jb / ".liter8-icloud"
     localauth_marker = jb / ".liter8-localauth"
+    persona_marker = jb / ".liter8-persona"
     binary = work / "l8boot"
     defines = {
         "L8BOOT_TMP": str(tmp), "L8BOOT_USR_BIN": usr_bin, "L8BOOT_USR_SBIN": usr_sbin,
@@ -34,6 +35,7 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
         "L8BOOT_REAL_ACT_MARKER": str(real_act_marker),
         "L8BOOT_ICLOUD_MARKER": str(icloud_marker),
         "L8BOOT_LOCALAUTH_MARKER": str(localauth_marker),
+        "L8BOOT_PERSONA_MARKER": str(persona_marker),
         # pid 1 has been up far longer than the settle time, and must never be
         # killed, so the restart is compiled out here.
         "L8BOOT_SB_NAME": "launchd",
@@ -130,13 +132,16 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
         assert f"would restart {daemon}" in out, f"missing {daemon} restart in: {out}"
     assert "coreauthd" not in out, f"coreauthd must not restart without .liter8-localauth: {out}"
 
-    # Trusted .liter8-localauth restarts coreauthd alongside the existing opt-in daemons.
+    # Trusted .liter8-localauth restarts coreauthd alongside the existing opt-in daemons,
+    # without restarting persona daemons while .liter8-persona is absent.
     flag.unlink()
     localauth_marker.write_text("")
     localauth_marker.chmod(0o644)
     out = run("auto").stdout
     for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd", "coreauthd"):
         assert f"would restart {daemon}" in out, f"missing {daemon} restart in: {out}"
+    for daemon in ("installd", "installcoordinationd", "appstored"):
+        assert daemon not in out, f"{daemon} must not restart without .liter8-persona: {out}"
 
     # Trusted .liter8-localauth alone restarts only coreauthd.
     flag.unlink()
@@ -145,8 +150,61 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
     icloud_marker.unlink()
     out = run("auto").stdout
     assert "would restart coreauthd" in out, f"missing coreauthd restart in: {out}"
-    for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd"):
+    for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd",
+                   "installd", "installcoordinationd", "appstored"):
         assert daemon not in out, f"unexpected {daemon} restart in: {out}"
 
+    # Reject malformed/symlink/writable .liter8-persona markers.
+    localauth_marker.unlink()
+    flag.unlink()
+    persona_marker.write_text("")
+    persona_marker.chmod(0o666)
+    out = run("auto").stdout
+    assert "injection enabled for this boot" in out, out
+    assert "would restart" not in out, f"world-writable .liter8-persona must be rejected: {out}"
+
+    flag.unlink()
+    persona_marker.chmod(0o620)
+    out = run("auto").stdout
+    assert "would restart" not in out, f"group-writable .liter8-persona must be rejected: {out}"
+
+    flag.unlink()
+    persona_marker.unlink()
+    persona_marker.mkdir()
+    out = run("auto").stdout
+    assert "would restart" not in out, f"directory .liter8-persona must be rejected: {out}"
+    persona_marker.rmdir()
+
+    flag.unlink()
+    persona_marker.symlink_to(target_file)
+    out = run("auto").stdout
+    assert "would restart" not in out, f"symlink .liter8-persona must be rejected: {out}"
+    persona_marker.unlink()
+
+    # Trusted .liter8-persona alone restarts only installd, installcoordinationd, and appstored.
+    flag.unlink()
+    persona_marker.write_text("")
+    persona_marker.chmod(0o644)
+    out = run("auto").stdout
+    for daemon in ("installd", "installcoordinationd", "appstored"):
+        assert f"would restart {daemon}" in out, f"missing {daemon} restart in: {out}"
+    for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd", "coreauthd"):
+        assert daemon not in out, f"unexpected {daemon} restart in: {out}"
+
+    # Combined: all opt-in markers armed restarts every opted-in daemon.
+    flag.unlink()
+    sep_ctkd_marker.write_text("")
+    sep_ctkd_marker.chmod(0o644)
+    real_act_marker.write_text("")
+    real_act_marker.chmod(0o644)
+    icloud_marker.write_text("")
+    icloud_marker.chmod(0o644)
+    localauth_marker.write_text("")
+    localauth_marker.chmod(0o644)
+    out = run("auto").stdout
+    for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd",
+                   "coreauthd", "installd", "installcoordinationd", "appstored"):
+        assert f"would restart {daemon}" in out, f"missing {daemon} restart in: {out}"
+
     print("PASS: PATH links fresh, idempotent and replacing planted entries; "
-          "auto-enable and opt-in SEP/iCloud/localauth daemon restarts require well-formed markers")
+          "auto-enable and opt-in SEP/iCloud/localauth/persona daemon restarts require well-formed markers")

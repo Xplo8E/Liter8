@@ -2049,8 +2049,12 @@ static BOOL l8_swap_test_hook(id self, SEL _cmd) {
 }
 
 static void test_pbkdf2_store(void) {
-    const char *storePath = l8_passcode_store_is_set() ? NULL : getenv("L8_PASSCODE_STORE_PATH");
-    check("store path env set for test", storePath != NULL && storePath[0] != '\0');
+    const char *envStorePath = l8_passcode_store_is_set() ? NULL : getenv("L8_PASSCODE_STORE_PATH");
+    check("store path env set for test", envStorePath != NULL && envStorePath[0] != '\0');
+    char storePath[1024] = {0};
+    if (envStorePath != NULL) {
+        snprintf(storePath, sizeof(storePath), "%s", envStorePath);
+    }
     l8_passcode_store_clear();
 
     check("store initially unset", !l8_passcode_store_is_set());
@@ -2180,6 +2184,172 @@ static void test_pbkdf2_store(void) {
     check("world-writable 0602 store rejected", !l8_passcode_store_is_set());
 
     check("store clear removes file", l8_passcode_store_clear() == L8_PC_OK && !l8_passcode_store_is_set());
+
+    /* Nested parent directory creation under var/mobile/Library/Preferences */
+    char sandboxDir[1024] = {0};
+    const char *lastSlash = strrchr(storePath, '/');
+    if (lastSlash != NULL && lastSlash > storePath) {
+        size_t slen = (size_t)(lastSlash - storePath);
+        if (slen < sizeof(sandboxDir)) {
+            memcpy(sandboxDir, storePath, slen);
+            sandboxDir[slen] = '\0';
+        }
+    }
+    check("sandbox dir extracted for nested store tests", sandboxDir[0] != '\0');
+
+    char nestedDb[1200];
+    snprintf(nestedDb, sizeof(nestedDb),
+             "%s/nested/var/mobile/Library/Preferences/com.liter8.passcode.db", sandboxDir);
+    unsetenv("L8_PASSCODE_LEGACY_PATH");
+    setenv("L8_PASSCODE_STORE_PATH", nestedDb, 1);
+    check("set creates nested var/mobile/Library/Preferences dirs",
+          l8_passcode_store_set("654321", 6, L8_PC_TYPE_SIMPLE_6, 6) == L8_PC_OK &&
+          l8_passcode_store_verify("654321", 6, 3000, &rem) == L8_PC_OK);
+
+    const char *subDirs[] = {
+        "nested",
+        "nested/var",
+        "nested/var/mobile",
+        "nested/var/mobile/Library",
+        "nested/var/mobile/Library/Preferences",
+    };
+    for (size_t i = 0; i < sizeof(subDirs) / sizeof(subDirs[0]); i++) {
+        char dpath[1200];
+        snprintf(dpath, sizeof(dpath), "%s/%s", sandboxDir, subDirs[i]);
+        check("created parent dir is 0755 directory",
+              lstat(dpath, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0755);
+    }
+    check("nested DB file is 0600 regular file",
+          lstat(nestedDb, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    check("nested clear removes DB", l8_passcode_store_clear() == L8_PC_OK && !l8_passcode_store_is_set());
+
+    /* Fail closed when a parent component is a regular file or var/mobile symlink */
+    char blockedFile[1200], blockedDb[1280];
+    snprintf(blockedFile, sizeof(blockedFile), "%s/blocked_parent", sandboxDir);
+    create_regular_file(blockedFile, 0600, "x", 1);
+    snprintf(blockedDb, sizeof(blockedDb),
+             "%s/var/mobile/Library/Preferences/com.liter8.passcode.db", blockedFile);
+    setenv("L8_PASSCODE_STORE_PATH", blockedDb, 1);
+    check("set fails closed when parent component is a file",
+          l8_passcode_store_set("654321", 6, L8_PC_TYPE_SIMPLE_6, 6) == L8_PC_ERR);
+
+    char symRoot[1200], symVar[1220], symMobile[1240], symLib[1260], symDb[1320];
+    snprintf(symRoot, sizeof(symRoot), "%s/sym_parent", sandboxDir);
+    snprintf(symVar, sizeof(symVar), "%s/var", symRoot);
+    snprintf(symMobile, sizeof(symMobile), "%s/mobile", symVar);
+    snprintf(symLib, sizeof(symLib), "%s/Library", symMobile);
+    mkdir(symRoot, 0755);
+    mkdir(symVar, 0755);
+    mkdir(symMobile, 0755);
+    check("parent symlink setup", symlink(sandboxDir, symLib) == 0);
+    snprintf(symDb, sizeof(symDb), "%s/Preferences/com.liter8.passcode.db", symLib);
+    setenv("L8_PASSCODE_STORE_PATH", symDb, 1);
+    check("set rejects symlink under var/mobile",
+          l8_passcode_store_set("654321", 6, L8_PC_TYPE_SIMPLE_6, 6) == L8_PC_ERR);
+    unlink(symLib);
+
+    /* Legacy fallback, coreauthd sandbox-skip, migration, shadowing, and dual-unlink clear */
+    char migDir[1200], migPrimary[1280], migLegacy[1280];
+    snprintf(migDir, sizeof(migDir), "%s/mig", sandboxDir);
+    mkdir(migDir, 0755);
+    snprintf(migPrimary, sizeof(migPrimary),
+             "%s/primary/var/mobile/Library/Preferences/com.liter8.passcode.db", migDir);
+    snprintf(migLegacy, sizeof(migLegacy), "%s/legacy.passcode.db", migDir);
+
+    setenv("L8_PASSCODE_STORE_PATH", migLegacy, 1);
+    unsetenv("L8_PASSCODE_LEGACY_PATH");
+    check("seed legacy DB",
+          l8_passcode_store_set("2468", 4, L8_PC_TYPE_SIMPLE_4, 4) == L8_PC_OK);
+
+    setenv("L8_PASSCODE_STORE_PATH", migPrimary, 1);
+    setenv("L8_PASSCODE_LEGACY_PATH", migLegacy, 1);
+
+    l8_set_test_progname("coreauthd");
+    check("coreauthd skips legacy fallback when primary absent",
+          !l8_passcode_store_is_set() &&
+          l8_passcode_store_get_meta(&ptype, &plen, &failed, &lockout) == L8_PC_NOT_SET &&
+          l8_passcode_store_verify("2468", 4, 3000, &rem) == L8_PC_NOT_SET);
+
+    l8_set_test_progname("SpringBoard");
+    check("SpringBoard reads legacy fallback when primary absent",
+          l8_passcode_store_is_set() &&
+          l8_passcode_store_get_meta(&ptype, &plen, &failed, &lockout) == L8_PC_OK &&
+          ptype == L8_PC_TYPE_SIMPLE_4 && plen == 4 && failed == 0);
+
+    check("wrong verify migrates legacy DB to primary and unlinks legacy",
+          l8_passcode_store_verify("0000", 4, 3000, &rem) == L8_PC_WRONG &&
+          lstat(migPrimary, &st) == 0 &&
+          (lstat(migLegacy, &st) != 0 && errno == ENOENT));
+
+    l8_set_test_progname("coreauthd");
+    check("coreauthd observes migrated DB with failed_attempts == 1",
+          l8_passcode_store_is_set() &&
+          l8_passcode_store_get_meta(&ptype, &plen, &failed, &lockout) == L8_PC_OK &&
+          failed == 1);
+    l8_set_test_progname("SpringBoard");
+    check("valid verify on migrated DB resets failed_attempts",
+          l8_passcode_store_verify("2468", 4, 3000, &rem) == L8_PC_OK &&
+          l8_passcode_store_get_meta(&ptype, &plen, &failed, &lockout) == L8_PC_OK &&
+          failed == 0);
+    l8_passcode_store_clear();
+
+    if (geteuid() != 0) {
+        char roDir[1240], roPrimary[1280];
+        snprintf(roDir, sizeof(roDir), "%s/ro_dir", migDir);
+        mkdir(roDir, 0755);
+        snprintf(roPrimary, sizeof(roPrimary), "%s/com.liter8.passcode.db", roDir);
+
+        setenv("L8_PASSCODE_STORE_PATH", migLegacy, 1);
+        unsetenv("L8_PASSCODE_LEGACY_PATH");
+        check("re-seed legacy DB for read-only primary writeback test",
+              l8_passcode_store_set("2468", 4, L8_PC_TYPE_SIMPLE_4, 4) == L8_PC_OK);
+
+        chmod(roDir, 0555);
+        setenv("L8_PASSCODE_STORE_PATH", roPrimary, 1);
+        setenv("L8_PASSCODE_LEGACY_PATH", migLegacy, 1);
+        check("wrong verify falls back to legacy writeback when primary dir unwritable",
+              l8_passcode_store_verify("0000", 4, 3000, &rem) == L8_PC_WRONG &&
+              lstat(migLegacy, &st) == 0 &&
+              l8_passcode_store_get_meta(&ptype, &plen, &failed, &lockout) == L8_PC_OK &&
+              failed == 1);
+
+        chmod(roDir, 0755);
+        check("valid verify migrates and resets legacy once primary dir writable",
+              l8_passcode_store_verify("2468", 4, 3000, &rem) == L8_PC_OK &&
+              lstat(roPrimary, &st) == 0 &&
+              (lstat(migLegacy, &st) != 0 && errno == ENOENT) &&
+              l8_passcode_store_get_meta(&ptype, &plen, &failed, &lockout) == L8_PC_OK &&
+              failed == 0);
+        l8_passcode_store_clear();
+    }
+
+    /* Shadowing and dual-unlink clear */
+    setenv("L8_PASSCODE_STORE_PATH", migLegacy, 1);
+    unsetenv("L8_PASSCODE_LEGACY_PATH");
+    check("create legacy for shadow test",
+          l8_passcode_store_set("222222", 6, L8_PC_TYPE_SIMPLE_6, 6) == L8_PC_OK);
+    setenv("L8_PASSCODE_STORE_PATH", migPrimary, 1);
+    setenv("L8_PASSCODE_LEGACY_PATH", migLegacy, 1);
+    check("create primary for shadow test",
+          l8_passcode_store_set("111111", 6, L8_PC_TYPE_SIMPLE_6, 6) == L8_PC_OK);
+    check("primary shadows legacy on verify",
+          l8_passcode_store_verify("111111", 6, 3000, &rem) == L8_PC_OK &&
+          l8_passcode_store_verify("222222", 6, 3000, &rem) == L8_PC_WRONG);
+
+    create_regular_file(migPrimary, 0600, disk, 95);
+    check("corrupt primary fails closed without falling back to valid legacy",
+          !l8_passcode_store_is_set() &&
+          l8_passcode_store_get_meta(&ptype, &plen, &failed, &lockout) == L8_PC_ERR);
+
+    check("clear unlinks both primary and legacy",
+          l8_passcode_store_clear() == L8_PC_OK &&
+          lstat(migPrimary, &st) != 0 && errno == ENOENT &&
+          lstat(migLegacy, &st) != 0 && errno == ENOENT &&
+          !l8_passcode_store_is_set());
+
+    l8_set_test_progname(NULL);
+    unsetenv("L8_PASSCODE_LEGACY_PATH");
+    setenv("L8_PASSCODE_STORE_PATH", storePath, 1);
 }
 
 static void test_dormancy_and_core(void) {

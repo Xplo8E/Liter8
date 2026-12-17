@@ -78,10 +78,14 @@ integration: build test-host-files
 	bash device/cdpfix/build-host-test.sh
 	bash device/sepctkd/build-host-test.sh
 	bash device/realactfix/build-host-test.sh
-	# Domestic software passcode (LITER8_LOCALAUTH_TEST) and coreauthd ratchet
-	# state crash guard (LITER8_COREAUTH_TEST) host self-tests.
+	# Domestic software passcode (LITER8_LOCALAUTH_TEST), coreauthd ratchet
+	# state crash guard (LITER8_COREAUTH_TEST), persona fallback
+	# (LITER8_PERSONA_TEST), and LaunchServices rebuild preservation
+	# (LITER8_LSREBUILD_TEST) host self-tests.
 	bash device/localauthfix/build.sh --host-test-only
 	bash device/coreauthfix/build.sh --host-test-only
+	bash device/personafix/build.sh --host-test-only
+	bash device/lsrebuildfix/build.sh --host-test-only
 	python3 Tests/boot_artifacts_sep_tests.py
 	# The per-boot helper: SSH PATH links in a world-writable /tmp and the
 	# lhook auto-enable opt-in, compiled for the host with redirected paths.

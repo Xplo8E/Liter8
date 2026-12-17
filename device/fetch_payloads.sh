@@ -504,12 +504,13 @@ if [ "$EK_FETCHED" = 1 ]; then
     # made them ElleKit tweaks never gave them a build or deployment path.
     ( cd localauthfix && ./build.sh ) || die "l8localauth build failed"
     ( cd personafix && ./build.sh ) || die "l8persona build failed"
+    ( cd lsrebuildfix && ./build.sh ) || die "l8lsrebuild build failed"
     ( cd icloudfix && ./build.sh ) || die "l8icloud build failed"
     ( cd cdpfix && ./build.sh ) || die "l8cdp build failed"
     ( cd sepctkd && ./build.sh ) || die "l8ctkd build failed"
     ( cd realactfix && ./build.sh ) || die "l8act build failed"
     for tweak in localauthfix/l8localauth personafix/l8persona \
-                 icloudfix/l8icloud cdpfix/l8cdp \
+                 lsrebuildfix/l8lsrebuild icloudfix/l8icloud cdpfix/l8cdp \
                  sepctkd/l8ctkd realactfix/l8act; do
         name=$(basename "$tweak")
         cp "$tweak.dylib" "$STAGE/TweakInject/$name.dylib"
@@ -845,6 +846,7 @@ for p in "$OUT/Sileo.app/Sileo" "$OUT/Sileo.app/giveMeRoot" \
          "$OUT/tweaks/libinjector.dylib" "$OUT/tweaks/ellekit.deb" \
          "$OUT/tweaks/TweakInject/l8localauth.dylib" \
          "$OUT/tweaks/TweakInject/l8persona.dylib" \
+         "$OUT/tweaks/TweakInject/l8lsrebuild.dylib" \
          "$OUT/tweaks/TweakInject/l8icloud.dylib" \
          "$OUT/tweaks/TweakInject/l8cdp.dylib" \
          "$OUT/tweaks/TweakInject/l8ctkd.dylib" \

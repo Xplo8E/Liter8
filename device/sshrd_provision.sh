@@ -781,10 +781,22 @@ if wants wifi && [ "$CHECK_ONLY" = 0 ]; then
         say "AirPort credential fallback (retired: superseded by the keychain)"
         retire_wifi_library
     else
-        say "AirPort credential fallback"
-        deploy_wifi_library
-        deploy_userland_daemon wifid
-        enable_wifi_credentials
+        keychain_present=$(sh_dev "if [ -e /mnt1/usr/lib/.liter8-keychain ]; then echo yes; else echo no; fi" | tr -d ' \r')
+        case "$keychain_present" in
+            yes)
+                say "AirPort credential fallback (skipped: /mnt1/usr/lib/.liter8-keychain is present)"
+                skip "refusing to install l8wifi while /mnt1/usr/lib/.liter8-keychain is present on /mnt1 (software system keychain owns AirPort credentials)"
+                ;;
+            no)
+                say "AirPort credential fallback"
+                deploy_wifi_library
+                deploy_userland_daemon wifid
+                enable_wifi_credentials
+                ;;
+            *)
+                die "could not check whether /mnt1/usr/lib/.liter8-keychain is present"
+                ;;
+        esac
     fi
 fi
 
@@ -955,6 +967,12 @@ if wants keychain && [ "$CHECK_ONLY" = 0 ]; then
     patch_securityd_for_keychain
     create_keychain_master
     create_keychain_marker
+    wifi_artifacts=$(sh_dev "if [ -e /mnt1/usr/lib/l8wifi.dylib ] || [ -e /mnt1/usr/lib/.liter8-wifi-credentials ] || [ -e /mnt1/usr/sbin/wifid.orig ]; then echo yes; else echo no; fi" | tr -d ' \r')
+    case "$wifi_artifacts" in
+        yes) retire_wifi_library ;;
+        no)  ;;
+        *)   die "could not check for existing l8wifi artifacts on /mnt1" ;;
+    esac
 fi
 
 # ------------------------------------------------------------ trust store
@@ -1351,6 +1369,8 @@ payload/tweaks/TweakInject/l8localauth.dylib:/mnt2/jb/usr/lib/TweakInject/l8loca
 payload/tweaks/TweakInject/l8localauth.plist:/mnt2/jb/usr/lib/TweakInject/l8localauth.plist:0644:-
 payload/tweaks/TweakInject/l8persona.dylib:/mnt2/jb/usr/lib/TweakInject/l8persona.dylib:0755:-
 payload/tweaks/TweakInject/l8persona.plist:/mnt2/jb/usr/lib/TweakInject/l8persona.plist:0644:-
+payload/tweaks/TweakInject/l8lsrebuild.dylib:/mnt2/jb/usr/lib/TweakInject/l8lsrebuild.dylib:0755:-
+payload/tweaks/TweakInject/l8lsrebuild.plist:/mnt2/jb/usr/lib/TweakInject/l8lsrebuild.plist:0644:-
 payload/tweaks/TweakInject/l8icloud.dylib:/mnt2/jb/usr/lib/TweakInject/l8icloud.dylib:0755:-
 payload/tweaks/TweakInject/l8icloud.plist:/mnt2/jb/usr/lib/TweakInject/l8icloud.plist:0644:-
 payload/tweaks/TweakInject/l8cdp.dylib:/mnt2/jb/usr/lib/TweakInject/l8cdp.dylib:0755:-
@@ -1521,7 +1541,7 @@ echo CHECKED_OK') || { echo "could not read the tweak destinations"; return; }
 # installed while leaving a tweak live for the next boot.
 set_aside_tweak_markers() {
     must_dev '
-for m in .liter8-localauth .liter8-persona .liter8-icloud .liter8-sep-ctkd .liter8-real-activate; do
+for m in .liter8-localauth .liter8-persona .liter8-lsrebuild .liter8-icloud .liter8-sep-ctkd .liter8-real-activate; do
     if [ -e "/mnt2/jb/$m" ]; then
         mv -f "/mnt2/jb/$m" "/mnt2/jb/$m.pre-provision"
     fi
@@ -1553,6 +1573,7 @@ elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
     for binary in payload/tweaks/libinjector.dylib payload/tweaks/MobileSafety.dylib \
                   payload/tweaks/TweakInject/l8localauth.dylib \
                   payload/tweaks/TweakInject/l8persona.dylib \
+                  payload/tweaks/TweakInject/l8lsrebuild.dylib \
                   payload/tweaks/TweakInject/l8icloud.dylib \
                   payload/tweaks/TweakInject/l8cdp.dylib \
                   payload/tweaks/TweakInject/l8ctkd.dylib \
@@ -1775,6 +1796,40 @@ echo DONE_OK
 fi
 
 # ----------------------------------------------------------------- jbtools
+deploy_jbtool_verified() {
+    J_LOCAL=$1
+    J_DEVICE=$2
+    J_LABEL=$3
+    J_SIGN=${4:-1}
+    J_TAG=$(printf '%s' "$J_DEVICE" | tr '/' '_')
+    J_STAGED=$J_DEVICE.usbl8r-new
+    if [ "$J_SIGN" = 1 ]; then
+        codesign -v "$J_LOCAL" || die "$J_LOCAL signature verification failed"
+    fi
+    J_WANT=$(shasum -a 256 "$J_LOCAL" | awk '{print $1}')
+    must_dev "rm -f '$J_STAGED' && echo DONE_OK" "could not clear staged $J_LABEL"
+    put "$J_LOCAL" "$J_STAGED"
+    sh_dev "/bin/cat '$J_STAGED'" > "payload/.work/staged.$J_TAG" \
+        || die "could not read back staged $J_LABEL"
+    [ "$(shasum -a 256 "payload/.work/staged.$J_TAG" | awk '{print $1}')" = "$J_WANT" ] \
+        || die "staged $J_LABEL hash mismatch; original is still active"
+    if [ "$J_SIGN" = 1 ]; then
+        codesign -v "payload/.work/staged.$J_TAG" \
+            || die "staged $J_LABEL signature verification failed; original is still active"
+    fi
+    must_dev "chmod 0755 '$J_STAGED' && mv -f '$J_STAGED' '$J_DEVICE' && echo DONE_OK" \
+        "could not activate $J_LABEL"
+    sh_dev "/bin/cat '$J_DEVICE'" > "payload/.work/readback.$J_TAG" \
+        || die "could not read back $J_LABEL"
+    [ "$(shasum -a 256 "payload/.work/readback.$J_TAG" | awk '{print $1}')" = "$J_WANT" ] \
+        || die "$J_LABEL readback hash mismatch"
+    if [ "$J_SIGN" = 1 ]; then
+        codesign -v "payload/.work/readback.$J_TAG" \
+            || die "$J_LABEL readback signature verification failed"
+    fi
+    ok "$J_LABEL ($J_WANT)"
+}
+
 if wants jbtools && [ "$CHECK_ONLY" = 0 ]; then
     say "per-boot tools into System /usr/local and /var/jb"
     mkdir -p payload/.work
@@ -1783,29 +1838,17 @@ if wants jbtools && [ "$CHECK_ONLY" = 0 ]; then
         [ -f "$required" ] || die "$required absent; run ./fetch_payloads.sh helpers"
     done
     sh_dev "mkdir -p /mnt1/usr/local/bin /mnt2/jb/bin /mnt2/jb/usr/bin" >/dev/null
-    put boot/jbboot.sh /mnt1/usr/local/bin/jbboot.sh
-    sh_dev 'chmod 755 /mnt1/usr/local/bin/jbboot.sh'
-    put boot/jbboot.sh /mnt2/jb/bin/jbboot.sh
-    sh_dev 'chmod 755 /mnt2/jb/bin/jbboot.sh'
-    ok "jbboot.sh"
+    deploy_jbtool_verified boot/jbboot.sh /mnt1/usr/local/bin/jbboot.sh "jbboot.sh (System)" 0
+    deploy_jbtool_verified boot/jbboot.sh /mnt2/jb/bin/jbboot.sh "jbboot.sh (Data)" 0
     for b in spawnprobe/personaalloc photodiag/photodiag spawnprobe/personaprobe; do
         [ -f "$b" ] || continue
         n=$(basename "$b")
-        put "$b" "/mnt2/jb/usr/bin/$n"
-        sh_dev "chmod 755 /mnt2/jb/usr/bin/$n"
-        ok "$n"
+        deploy_jbtool_verified "$b" "/mnt2/jb/usr/bin/$n" "$n (Data)" 1
     done
-    put spawnprobe/personaalloc /mnt1/usr/local/bin/personaalloc
-    sh_dev 'chmod 755 /mnt1/usr/local/bin/personaalloc'
-    ok "personaalloc (System copy)"
-    put photoforce/pfwatch /mnt1/usr/local/bin/pfwatch
-    sh_dev 'chmod 755 /mnt1/usr/local/bin/pfwatch'
-    put photoforce/pfwatch /mnt2/jb/usr/bin/pfwatch
-    sh_dev 'chmod 755 /mnt2/jb/usr/bin/pfwatch'
-    ok "pfwatch"
-    put photoforce/pfruntimeprobe /mnt2/jb/usr/bin/pfruntimeprobe
-    sh_dev 'chmod 755 /mnt2/jb/usr/bin/pfruntimeprobe'
-    ok "pfruntimeprobe"
+    deploy_jbtool_verified spawnprobe/personaalloc /mnt1/usr/local/bin/personaalloc "personaalloc (System)" 1
+    deploy_jbtool_verified photoforce/pfwatch /mnt1/usr/local/bin/pfwatch "pfwatch (System)" 1
+    deploy_jbtool_verified photoforce/pfwatch /mnt2/jb/usr/bin/pfwatch "pfwatch (Data)" 1
+    deploy_jbtool_verified photoforce/pfruntimeprobe /mnt2/jb/usr/bin/pfruntimeprobe "pfruntimeprobe" 1
     ddiwatch_sha=$(shasum -a 256 ddiwatch/ddiwatch | awk '{print $1}')
     put ddiwatch/ddiwatch /mnt1/usr/local/bin/ddiwatch.usbl8r-new
     put ddiwatch/ddiwatch /mnt2/jb/usr/bin/ddiwatch.usbl8r-new
@@ -2183,10 +2226,10 @@ tweak_entry_fault() {
     # mode-000 loader returns the right bytes while dlopen from every ordinary
     # process fails. Compared symbolically because `ls -ln` is what this ramdisk
     # can be relied on to produce; see marker_state above for why not stat(1).
-    # GNU ls appends '.' or '+' for an ACL, so a trailing one is dropped.
+    # GNU ls appends '.', '+' or '@' for ACLs/xattrs, so a trailing one is dropped.
     tf_ls=$(sh_dev "ls -ln '$tweak_dst'" | tr -d '\r')
     tf_mode=$(printf '%s\n' "$tf_ls" | awk '{print $1}')
-    tf_mode=${tf_mode%[.+]}
+    tf_mode=${tf_mode%[.+@]}
     tf_uid=$(printf '%s\n' "$tf_ls" | awk '{print $3}')
     [ "$tf_uid" = 0 ] || { echo "owner uid $tf_uid, not root"; return; }
 
@@ -2408,10 +2451,7 @@ case "$W_RETIRED" in
         note "AirPort credential marker" "$(required_marker /mnt1/usr/lib/.liter8-wifi-credentials)"
         ;;
 esac
-# These three must run ON the device: /mnt1 and /mnt2 are ramdisk mounts, not
-# host paths, and a host-side `test` here has reported MISSING for files that
-# exist ever since this script carried its macOS legs.
-note "l8keychain dylib" "$(sh_dev '[ -f /mnt1/usr/lib/l8keychain.dylib ] && echo present || echo MISSING' | tr -d '\r')"
+verify_system_dylib "l8keychain dylib" payload/l8keychain.dylib /mnt1/usr/lib/l8keychain.dylib
 note "l8keychain enable marker" "$(required_marker /mnt1/usr/lib/.liter8-keychain)"
 sh_dev 'cat /mnt1/usr/libexec/securityd' > payload/.work/verify.securityd 2>/dev/null || true
 # The string alone is not proof: what keeps securityd startable when the shim
@@ -2468,7 +2508,7 @@ note "pairing fallback key" "$(sh_dev '[ -s /mnt2/root/Library/Lockdown/liter8_p
 # Without the interposer every certificate profile install rolls back with
 # "unable to initialize trust store for user domain" (-26276), so a MISSING
 # here means profile installs are broken on this device, not a convenience.
-note "l8trustd dylib" "$(sh_dev '[ -f /mnt1/usr/lib/l8trustd.dylib ] && echo present || echo MISSING' | tr -d '\r')"
+verify_system_dylib "l8trustd dylib" payload/l8trustd.dylib /mnt1/usr/lib/l8trustd.dylib
 note "l8trustd enable marker" "$(required_marker /mnt1/usr/lib/.liter8-trustd)"
 sh_dev 'cat /mnt1/usr/libexec/trustd' > payload/.work/verify.trustd 2>/dev/null || true
 TRUSTD_STATE=$(python3 - payload/.work/verify.trustd <<'PY' 2>&1
@@ -2545,9 +2585,31 @@ fi
 note "local APTicket" "$ticket_state"
 note "resolv.conf bytes"  "$(sh_dev '[ -s /mnt1/private/etc/resolv.conf ] && wc -c < /mnt1/private/etc/resolv.conf || echo MISSING' | tr -d ' \r')"
 note "System applications" "$(sh_dev 'for a in Camera MobileSafari Calculator Maps Photos; do [ -d "/mnt1/Applications/$a.app" ] || { echo MISSING; exit; }; done; echo OK' | tr -d '\r')"
-note "jbboot.sh System"   "$(sh_dev '[ -x /mnt1/usr/local/bin/jbboot.sh ] && echo present || echo ABSENT' | tr -d '\r')"
-note "personaalloc System" "$(sh_dev '[ -x /mnt1/usr/local/bin/personaalloc ] && echo present || echo ABSENT' | tr -d '\r')"
-note "pfwatch System"     "$(sh_dev '[ -x /mnt1/usr/local/bin/pfwatch ] && echo present || echo ABSENT' | tr -d '\r')"
+verify_jbtool_sha() {
+    V_LABEL=$1
+    V_LOCAL=$2
+    V_DEVICE=$3
+    V_SIGN=${4:-1}
+    V_TAG=$(printf '%s' "$V_LOCAL" | tr '/.' '__')
+    V_READBACK=payload/.work/verify.$V_TAG
+    if [ -f "$V_LOCAL" ]; then
+        V_WANT=$(shasum -a 256 "$V_LOCAL" | awk '{print $1}')
+        sh_dev "/bin/cat '$V_DEVICE'" > "$V_READBACK" 2>/dev/null || true
+        if [ -s "$V_READBACK" ] && \
+           [ "$(shasum -a 256 "$V_READBACK" | awk '{print $1}')" = "$V_WANT" ] && \
+           sh_dev "[ -x '$V_DEVICE' ]" >/dev/null 2>&1 && \
+           { [ "$V_SIGN" = 0 ] || codesign -v "$V_READBACK" >/dev/null 2>&1; }; then
+            note "$V_LABEL" "OK"
+        else
+            note "$V_LABEL" "MISMATCH"
+        fi
+    else
+        note "$V_LABEL" "$(sh_dev "[ -x '$V_DEVICE' ] && echo present || echo ABSENT" | tr -d '\r')"
+    fi
+}
+verify_jbtool_sha "jbboot.sh System" boot/jbboot.sh /mnt1/usr/local/bin/jbboot.sh 0
+verify_jbtool_sha "personaalloc System" spawnprobe/personaalloc /mnt1/usr/local/bin/personaalloc 1
+verify_jbtool_sha "pfwatch System" photoforce/pfwatch /mnt1/usr/local/bin/pfwatch 1
 if [ -f ddiwatch/ddiwatch ]; then
     expected_ddiwatch=$(shasum -a 256 ddiwatch/ddiwatch | awk '{print $1}')
     sh_dev '/bin/cat /mnt1/usr/local/bin/ddiwatch' \
@@ -2647,7 +2709,7 @@ fi
 note "l8reboot System" "$l8reboot_state"
 note "l8reboot pin" "$l8reboot_pin_state"
 note "sbextissue System"  "$(sh_dev '[ -x /mnt1/usr/local/bin/sbextissue ] && echo present || echo ABSENT' | tr -d '\r')"
-note "pfruntimeprobe"     "$(sh_dev '[ -x /mnt2/jb/usr/bin/pfruntimeprobe ] && echo present || echo ABSENT' | tr -d '\r')"
+verify_jbtool_sha "pfruntimeprobe" photoforce/pfruntimeprobe /mnt2/jb/usr/bin/pfruntimeprobe 1
 
 if [ -f payload/uicache ]; then
     expected_uicache=$(shasum -a 256 payload/uicache | awk '{print $1}')
@@ -2835,6 +2897,7 @@ fi
 # aside and why finding one here is a genuine anomaly.
 note "l8localauth first boot" "$(tweak_marker /mnt2/jb/.liter8-localauth)"
 note "l8persona first boot" "$(tweak_marker /mnt2/jb/.liter8-persona)"
+note "l8lsrebuild first boot" "$(tweak_marker /mnt2/jb/.liter8-lsrebuild)"
 note "l8icloud/l8cdp first boot" "$(tweak_marker /mnt2/jb/.liter8-icloud)"
 note "l8ctkd first boot" "$(tweak_marker /mnt2/jb/.liter8-sep-ctkd)"
 note "l8act first boot" "$(tweak_marker /mnt2/jb/.liter8-real-activate)"

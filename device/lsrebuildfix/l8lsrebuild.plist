@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  ElleKit/Substrate filter. Scoped strictly to trollstorehelper and
+	  TrollStoreLite so unrelated apps/daemons are never injected. Stays
+	  100% dormant unless /private/var/jb/.liter8-lsrebuild exists as a
+	  root-owned regular file not writable by group or others.
+	-->
+	<key>Filter</key>
+	<dict>
+		<key>Executables</key>
+		<array>
+			<string>trollstorehelper</string>
+			<string>TrollStoreLite</string>
+		</array>
+	</dict>
+</dict>
+</plist>

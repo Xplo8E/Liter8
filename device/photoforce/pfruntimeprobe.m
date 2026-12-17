@@ -218,7 +218,82 @@ static int apply_remote_mutation(task_t task, mach_vm_address_t object,
     return 0;
 }
 
+static int inspect_and_repair_task(task_t task, NSDictionary *local_values,
+                                   uintptr_t once_address,
+                                   uintptr_t slot_address,
+                                   const char *option) {
+    uint64_t remote_once = 0;
+    uint64_t remote_object = 0;
+    kern_return_t kr = read_remote(task, once_address, &remote_once,
+                                   sizeof(remote_once));
+    printf("read once -> %d (%s), value=0x%016llx\n",
+           kr, mach_error_string(kr), remote_once);
+    if (kr != KERN_SUCCESS) return 1;
+
+    kr = read_remote(task, slot_address, &remote_object,
+                     sizeof(remote_object));
+    printf("read slot -> %d (%s), value=0x%016llx\n",
+           kr, mach_error_string(kr), remote_object);
+    if (kr != KERN_SUCCESS || remote_object == 0) return 1;
+
+    // malloc_size above is 0x40 for this __NSDictionaryI. Do not read beyond it:
+    // adjacent heap contents are unrelated and can differ between processes.
+    uint8_t local_bytes[0x40] = {0};
+    uint8_t remote_bytes[0x40] = {0};
+    memcpy(local_bytes, (__bridge const void *)local_values, sizeof(local_bytes));
+    kr = read_remote(task, remote_object, remote_bytes, sizeof(remote_bytes));
+    printf("read object -> %d (%s)\n", kr, mach_error_string(kr));
+    if (kr != KERN_SUCCESS) return 1;
+
+    dump_words("local object", local_bytes, sizeof(local_bytes));
+    dump_words("remote object", remote_bytes, sizeof(remote_bytes));
+
+    NSNumber *supports = nil;
+    NSError *error = nil;
+    NSURL *mobile = [NSURL fileURLWithPath:@"/var/mobile" isDirectory:YES];
+    BOOL got = [mobile getResourceValue:&supports
+                                 forKey:NSURLVolumeSupportsFileProtectionKey
+                                  error:&error];
+    printf("/var/mobile volumeSupportsFileProtection got=%d value=%s error=%s\n",
+           got, supports.description.UTF8String ?: "(nil)",
+           error.description.UTF8String ?: "(nil)");
+
+    if (option != NULL) {
+        BOOL selftest_only = strcmp(option, "--local-selftest") == 0;
+        BOOL apply = strcmp(option, "--apply") == 0;
+        BOOL ensure = strcmp(option, "--ensure") == 0;
+        if (!selftest_only && !apply && !ensure) {
+            fprintf(stderr, "unknown option: %s\n", option);
+            return 2;
+        }
+
+        if (ensure) {
+            const uint64_t repaired[7] = {
+                0x0400000000000001ULL,
+                0,
+                0,
+                0,
+                0,
+                (uintptr_t)NSURLIsReadableKey,
+                (uintptr_t)[NSNumber numberWithBool:YES],
+            };
+            if (memcmp(&((const uint64_t *)remote_bytes)[1], repaired,
+                       sizeof(repaired)) == 0) {
+                printf("remote mutation: already repaired\n");
+                return 0;
+            }
+        }
+
+        int selftest = run_local_mutation_selftest();
+        if (selftest != 0 || selftest_only) return selftest;
+        return apply_remote_mutation(task, remote_object,
+                                     (const uint64_t *)remote_bytes);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    int rc = 1;
     @autoreleasepool {
         if (argc < 2 || argc > 3) {
             fprintf(stderr, "usage: %s <PosterBoard-pid> [--local-selftest|--apply|--ensure]\n", argv[0]);
@@ -278,73 +353,13 @@ int main(int argc, char **argv) {
         task_t task = MACH_PORT_NULL;
         kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
         printf("task_for_pid -> %d (%s), port=0x%x\n", kr, mach_error_string(kr), task);
-        if (kr != KERN_SUCCESS || task == MACH_PORT_NULL || task == MACH_PORT_DEAD) return 1;
-
-        uint64_t remote_once = 0;
-        uint64_t remote_object = 0;
-        kr = read_remote(task, once_address, &remote_once, sizeof(remote_once));
-        printf("read once -> %d (%s), value=0x%016llx\n",
-               kr, mach_error_string(kr), remote_once);
-        if (kr != KERN_SUCCESS) return 1;
-
-        kr = read_remote(task, slot_address, &remote_object, sizeof(remote_object));
-        printf("read slot -> %d (%s), value=0x%016llx\n",
-               kr, mach_error_string(kr), remote_object);
-        if (kr != KERN_SUCCESS || remote_object == 0) return 1;
-
-        // malloc_size above is 0x40 for this __NSDictionaryI. Do not read beyond it:
-        // adjacent heap contents are unrelated and can differ between processes.
-        uint8_t local_bytes[0x40] = {0};
-        uint8_t remote_bytes[0x40] = {0};
-        memcpy(local_bytes, (__bridge const void *)local_values, sizeof(local_bytes));
-        kr = read_remote(task, remote_object, remote_bytes, sizeof(remote_bytes));
-        printf("read object -> %d (%s)\n", kr, mach_error_string(kr));
-        if (kr != KERN_SUCCESS) return 1;
-
-        dump_words("local object", local_bytes, sizeof(local_bytes));
-        dump_words("remote object", remote_bytes, sizeof(remote_bytes));
-
-        NSNumber *supports = nil;
-        NSError *error = nil;
-        NSURL *mobile = [NSURL fileURLWithPath:@"/var/mobile" isDirectory:YES];
-        BOOL got = [mobile getResourceValue:&supports
-                                     forKey:NSURLVolumeSupportsFileProtectionKey
-                                      error:&error];
-        printf("/var/mobile volumeSupportsFileProtection got=%d value=%s error=%s\n",
-               got, supports.description.UTF8String ?: "(nil)",
-               error.description.UTF8String ?: "(nil)");
-
-        if (argc == 3) {
-            BOOL selftest_only = strcmp(argv[2], "--local-selftest") == 0;
-            BOOL apply = strcmp(argv[2], "--apply") == 0;
-            BOOL ensure = strcmp(argv[2], "--ensure") == 0;
-            if (!selftest_only && !apply && !ensure) {
-                fprintf(stderr, "unknown option: %s\n", argv[2]);
-                return 2;
-            }
-
-            if (ensure) {
-                const uint64_t repaired[7] = {
-                    0x0400000000000001ULL,
-                    0,
-                    0,
-                    0,
-                    0,
-                    (uintptr_t)NSURLIsReadableKey,
-                    (uintptr_t)[NSNumber numberWithBool:YES],
-                };
-                if (memcmp(&((const uint64_t *)remote_bytes)[1], repaired,
-                           sizeof(repaired)) == 0) {
-                    printf("remote mutation: already repaired\n");
-                    return 0;
-                }
-            }
-
-            int selftest = run_local_mutation_selftest();
-            if (selftest != 0 || selftest_only) return selftest;
-            return apply_remote_mutation(task, remote_object,
-                                         (const uint64_t *)remote_bytes);
+        if (kr == KERN_SUCCESS && task != MACH_PORT_NULL && task != MACH_PORT_DEAD) {
+            rc = inspect_and_repair_task(task, local_values, once_address,
+                                         slot_address, argc == 3 ? argv[2] : NULL);
+        }
+        if (task != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), task);
         }
     }
-    return 0;
+    return rc;
 }
