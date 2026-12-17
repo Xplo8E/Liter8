@@ -209,6 +209,16 @@ print -r -- ""; print -r -- "== read-only commands still work =="
 expect_ok "profiles"                      profiles
 expect_ok "fw actions"                    fw actions
 expect_contains "fw actions lists userspace-reboot" "userspace-reboot" fw actions
+expect_contains "fw actions lists roothide" "roothide" fw actions
+expect_help "fw --help lists roothide" "roothide" fw --help
+expect_help "fw roothide --help lists subcommands" "rerandomize" fw roothide --help
+expect_ok "fw roothide status --help" fw roothide status --help
+expect_ok "fw roothide blacklist --help" fw roothide blacklist --help
+expect_ok "fw roothide varclean --check --help" fw roothide varclean --check --help
+expect_ok "fw roothide rerandomize --check --help" fw roothide rerandomize --check --help
+expect_fail "fw roothide rerandomize rejects --check --reboot" fw roothide rerandomize --check --reboot
+expect_fail "fw roothide blacklist rejects invalid action" fw roothide blacklist bogus
+expect_fail "fw roothide blacklist rejects invalid mode" fw roothide blacklist mode invalid
 if have "$KC"; then
 expect_ok "inspect segments"              inspect "$KC" segments
 expect_ok "inspect strings"               inspect "$KC" strings vm_fault_enter_prepare

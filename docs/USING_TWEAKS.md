@@ -111,22 +111,34 @@ works without exporting PATH. Dropbear's fixed PATH names `/tmp/bin` and
 
 When provisioned with `--jb-mode roothide`:
 
-- **Dynamic `<jbroot>` and zero `/var/jb` or `/tmp/bin` links:** Everything lives
+- **Dynamic `<jbroot>`, dual-container AppGroup `/var`, and zero `/var/jb` or `/tmp/bin` links:** Everything lives
   under `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>`
-  (including `<jbroot>/Applications/Sileo.app` and `<jbroot>/usr/lib/TweakInject/`).
-  Neither `/var/jb` nor `/tmp/bin` symlinks are created. Interactive SSH shells
-  resolve `<jbroot>` into `PATH`; non-interactive SSH commands should use
-  `tools/sshdev '<cmd>'` or explicit `<jbroot>` paths.
-- **Per-app blacklist (`lhookctl blacklist`):** PID 1 `lhook` excludes apps
-  listed in `<jbroot>/etc/roothide.blacklist` (matched by `CFBundleIdentifier`,
-  `<Name>.app`, or exact executable path) and strips injection variables and
-  Seatbelt tokens from denied/blacklisted spawns:
+  (with writable `/var` bridged to the matching-`jbrand` AppGroup container
+  `/private/var/mobile/Containers/Shared/AppGroup/.jbroot-<16-UPPERCASE-HEX>/var`,
+  and `<jbroot>/Applications/Sileo.app` and `<jbroot>/usr/lib/TweakInject/` inside
+  `<jbroot>`). Neither `/var/jb` nor `/tmp/bin` symlinks are created. Interactive
+  SSH shells resolve `<jbroot>` into `PATH`; non-interactive SSH commands should
+  use `tools/sshdev '<cmd>'` or explicit `<jbroot>` paths.
+- **Per-app blacklist / whitelist (`lhookctl blacklist` & `RootHideConfig.plist`):** PID 1 `lhook` excludes apps
+  via `<jbroot>/var/mobile/Library/RootHide/RootHideConfig.plist` (`blacklist`,
+  `whitelist`, or `off`) and `<jbroot>/etc/roothide.blacklist` (matched by
+  `CFBundleIdentifier`, `<Name>.app`, or exact executable path), strips injection
+  variables and Seatbelt tokens from denied/blacklisted spawns, and honors
+  `_SafeMode=1` / `_MSSafeMode=1` / `<jbroot>/.safe_mode`:
   ```sh
+  lhookctl blacklist mode [blacklist|whitelist|off]
   lhookctl blacklist list
   lhookctl blacklist add com.example.app
   lhookctl blacklist check com.example.app
   lhookctl blacklist remove com.example.app
   ```
+- **Daemon hiding hooks, `libroot.dylib`, & host management (`fw roothide`):**
+  Pure-ObjC, PPL-safe `l8roothidehooks.dylib` (targeting only `SpringBoard` and
+  `lsd`, gated per-call by `<jbroot>/.liter8-roothide-hooks`) redirects snapshot
+  paths and hides jailbreak apps/URL schemes from blacklisted apps.
+  `<jbroot>/usr/lib/libroot.dylib` exposes `libroot_*` symbols without `jbserver`.
+  On-device `/usr/local/bin/l8roothide` and host `liter8 fw roothide` expose
+  `status`, `blacklist`, `varclean [--check]`, and atomic `rerandomize [--check] [--reboot]`.
 - **A13 TXM vs A12 `22H390` PPL hooking limit:** A13 / iOS 27 (`n104ap` TXM
   `boot-permissive`) supports ObjC hooks, `__DATA,__interpose`, and
   `MSHookFunction` / `%hookf`. A12 / iOS 18.7.12 (`22H390`, `ios18_7_12-22H390-d331`)
@@ -134,20 +146,22 @@ When provisioned with `--jb-mode roothide`:
   (`MSHookFunction`, `%hookf`, `DobbyHook`) faults (`CODESIGNING / Invalid Page`)
   under PPL; deploy only ObjC hooks (`%hook`, `MSHookMessageEx`,
   `method_setImplementation`) or `__DATA,__interpose` on `22H390`.
-- **dpkg hooks & `Sileo.app`:** `roothide-fixlinks` and `tweaksign` run after
+- **dpkg hooks & apps:** `roothide-fixlinks` and `tweaksign` run after
   package installs to maintain `@loader_path/.jbroot` symlinks and re-sign
   `usr/lib/TweakInject`, `usr/lib/ellekit`, `usr/lib/libellekit.dylib`, and
-  `Library/PreferenceBundles` (`flags=0x0 -> 0x2`). `Sileo.app` is installed
-  and pinned via `apt-mark hold org.coolstar.sileo` inside `<jbroot>/Applications/Sileo.app`.
+  `Library/PreferenceBundles` (`flags=0x0 -> 0x2`). `Sileo.app` (and optional
+  pinned `RootHide.app` / `Patcher.app`) are installed, sanitized (`flags=0x2`,
+  `get-task-allow` stripped), and held via `apt-mark hold` inside
+  `<jbroot>/Applications/`.
 - **Debugger:** `fw setup-debugger --jb-mode roothide` installs and re-signs
   `debugserver-16` from RootHide APT into `<jbroot>/usr/bin/debugserver-16` and
   skips TrollStore Lite.
-- **Markers & emergency SSH recovery:** `.lhook_autoenable`, `.liter8-localauth`,
-  `.liter8-persona`, and `.liter8-lsrebuild` move to `<jbroot>/` (and the
-  domestic passcode verifier moves to
-  `<jbroot>/var/mobile/Library/Preferences/com.liter8.passcode.db`). To recover
-  over SSH without rebooting or knowing a domestic passcode:
+- **Markers & emergency SSH recovery:** `.lhook_autoenable`,
+  `.liter8-roothide-hooks`, `.liter8-localauth`, `.liter8-persona`, and
+  `.liter8-lsrebuild` move to `<jbroot>/` (and the domestic passcode verifier
+  moves to `<jbroot>/var/mobile/Library/Preferences/com.liter8.passcode.db`). To
+  recover over SSH without rebooting or knowing a domestic passcode:
   ```sh
   tools/sshdev 'lhookctl disable && killall SpringBoard'
-  ssh -p 2222 root@localhost 'rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-localauth'
+  ssh -p 2222 root@localhost 'rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-roothide-hooks /private/var/containers/Bundle/Application/.jbroot-*/.liter8-localauth'
   ```

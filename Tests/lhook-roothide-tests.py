@@ -1125,12 +1125,214 @@ def test_ios_sdk_build(work: pathlib.Path) -> None:
     print("iPhoneOS SDK launchdhook build.sh (arm64+arm64e, flags=0x2, no ent, __interpose, pure C) ok")
 
 
+def test_phase2_rhcfg_grants_safemode_roothideinit(work: pathlib.Path) -> None:
+    """Exercise RootHideConfig.plist (XML + bplist00), whitelist mode,
+    3rd AppGroup RW Seatbelt grant, _SafeMode/.safe_mode, and canonical
+    roothideinit.dylib preload ordering before TweakLoader.dylib."""
+    apps_dir = work / "p2_apps"
+    ag_dir = work / "p2_appgroup"
+    var_jb = work / "p2_var/jb"
+    jbroot = apps_dir / TEST_JBROOT_NAME
+    sec = ag_dir / TEST_JBROOT_NAME
+    (jbroot / "etc").mkdir(parents=True)
+    (jbroot / "usr/lib").mkdir(parents=True)
+    (jbroot / "var/mobile/Library/RootHide").mkdir(parents=True)
+    sec.mkdir(parents=True)
+    var_jb.parent.mkdir(parents=True)
+
+    # Create XML & bplist app bundles
+    bank_app = apps_dir / TEST_UUID_1 / "BankP2.app"
+    bank_exe = create_app_bundle(bank_app, "BankP2", make_xml_plist("com.example.p2bank"))
+    clean_app = apps_dir / TEST_UUID_2 / "CleanP2.app"
+    clean_exe = create_app_bundle(clean_app, "CleanP2", make_xml_plist("com.example.p2clean"))
+    sileo_app = apps_dir / TEST_UUID_3 / "SileoP2.app"
+    sileo_exe = create_app_bundle(sileo_app, "SileoP2", make_xml_plist("org.coolstar.SileoStore"))
+
+    # Build lhookctl and test blacklist mode + RootHideConfig.plist sync
+    ctl_bin = work / "lhookctl_p2"
+    ctl_flags = [
+        "-std=c99", "-Wall", "-Wextra", "-Werror",
+        "-I", str(LAUNCHDHOOK_DIR), "-I", str(COMMON_DIR),
+        "-DL8_JBROOT_SKIP_UID_CHECK",
+        f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+        f"-DL8_JBROOT_APPGROUP_DIR={c_str(str(ag_dir))}",
+        f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+        f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+    ]
+    run_checked(["xcrun", "clang", *ctl_flags, str(LAUNCHDHOOK_DIR / "lhookctl.c"), "-o", str(ctl_bin)])
+
+    # Default mode is blacklist; status prints appgroup dual-container + blacklist summary
+    assert run_checked([str(ctl_bin), "blacklist", "mode"]).stdout.strip() == "blacklist"
+    st = run_checked([str(ctl_bin), "status"]).stdout
+    assert "appgroup:" in st and TEST_JBROOT_NAME in st and "blacklist: mode=blacklist" in st, st
+
+    # Adding bundle ID syncs into RootHideConfig.plist
+    run_checked([str(ctl_bin), "blacklist", "add", "com.example.p2bank"])
+    cfg_path = jbroot / "var/mobile/Library/RootHide/RootHideConfig.plist"
+    assert cfg_path.is_file()
+    cfg = plistlib.loads(cfg_path.read_bytes())
+    assert cfg["appconfig"].get("com.example.p2bank") is True, cfg
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(bank_exe)]).returncode == 0
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(clean_exe)]).returncode == 1
+
+    # Switch to whitelist mode: unlisted non-Apple app is auto-blacklisted,
+    # builtin exempt Sileo is NOT blacklisted, explicit false allows app!
+    assert run_checked([str(ctl_bin), "blacklist", "mode", "whitelist"]).stdout.strip() == "whitelist"
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(clean_exe)]).returncode == 0
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(sileo_exe)]).returncode == 1
+    run_checked([str(ctl_bin), "blacklist", "remove", "com.example.p2clean"])
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(clean_exe)]).returncode == 1
+
+    # Also test binary plist (FMT_BINARY) RootHideConfig.plist parsing!
+    bplist_cfg = {
+        "blacklistDisabled": False,
+        "settings": {"whitelistMode": False},
+        "appconfig": {"com.example.p2clean": True, "com.example.p2bank": False},
+    }
+    cfg_path.write_bytes(plistlib.dumps(bplist_cfg, fmt=plistlib.FMT_BINARY))
+    (jbroot / "etc/roothide.blacklist").unlink()
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(clean_exe)]).returncode == 0
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(bank_exe)]).returncode == 1
+
+    # blacklistDisabled=True disables RootHideConfig.plist enforcement
+    assert run_checked([str(ctl_bin), "blacklist", "mode", "off"]).stdout.strip() == "off"
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(clean_exe)]).returncode == 1
+
+    # Build tiny real dylibs for roothideinit.dylib & TweakLoader.dylib to prove
+    # canonical preload order and _SafeMode / .safe_mode suppression + 3rd RW grant!
+    order_log = work / "dlopen_order.log"
+    rh_init_c = work / "rh_init.c"
+    rh_init_c.write_text(
+        '#include <stdio.h>\n'
+        f'__attribute__((constructor)) static void c(void) {{\n'
+        f'    FILE *f = fopen({c_str(str(order_log))}, "a");\n'
+        '    if (f) { fputs("roothideinit\\n", f); fclose(f); }\n'
+        '}\n'
+    )
+    loader_c = work / "loader.c"
+    loader_c.write_text(
+        '#include <stdio.h>\n'
+        f'__attribute__((constructor)) static void c(void) {{\n'
+        f'    FILE *f = fopen({c_str(str(order_log))}, "a");\n'
+        '    if (f) { fputs("TweakLoader\\n", f); fclose(f); }\n'
+        '}\n'
+    )
+    run_checked(["xcrun", "clang", "-dynamiclib", str(rh_init_c), "-o", str(jbroot / "usr/lib/roothideinit.dylib")])
+    run_checked(["xcrun", "clang", "-dynamiclib", str(loader_c), "-o", str(jbroot / "usr/lib/TweakLoader.dylib")])
+
+    mock_self = work / "p2_lhook"
+    mock_icons = work / "p2_systemhook.dylib"
+    mock_self.write_bytes(b"")
+    mock_icons.write_bytes(b"")
+
+    p2_driver = work / "p2_lhook_driver.c"
+    p2_driver.write_text(r"""
+#define LHOOK_NO_CONSTRUCTOR 1
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lhook.c"
+
+static int find_pref(char *const env[], const char *prefix) {
+    size_t n = strlen(prefix);
+    for (int i = 0; env && env[i]; i++) {
+        if (strncmp(env[i], prefix, n) == 0) return i;
+    }
+    return -1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    char enable[L8_JBROOT_SCRATCH_MAX];
+    l8_jbroot_join(enable, sizeof(enable), TEST_JBROOT_PATH, ".lhook_enabled");
+    if (lhook_session_write_at(enable) != 0) return 3;
+
+    if (strcmp(argv[1], "rw_grant") == 0) {
+        char *clean_env[] = { "PATH=/usr/bin", NULL };
+        struct child_env inj = {0};
+        if (make_child_env(clean_env, 1, TEST_JBROOT_PATH, &inj) != 0) return 4;
+        int rw_idx = find_pref(inj.values, "LITER8_SANDBOX_DATA_RW_TOKEN=");
+        if (rw_idx < 0 || !strchr(inj.values[rw_idx], ';')) {
+            fprintf(stderr, "missing RW grant token\n");
+            return 5;
+        }
+        free_child_env(&inj);
+
+        /* Rootless must NOT mint LITER8_SANDBOX_DATA_RW_TOKEN */
+        struct child_env rl = {0};
+        if (make_child_env(clean_env, 1, TEST_VAR_JB_PATH, &rl) != 0) return 6;
+        if (find_pref(rl.values, "LITER8_SANDBOX_DATA_RW_TOKEN=") != -1) {
+            fprintf(stderr, "unexpected RW grant token in rootless mode\n");
+            return 7;
+        }
+        free_child_env(&rl);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "safemode_env") == 0) {
+        setenv("_SafeMode", "1", 1);
+        setenv("__LHOOK_ROOT", TEST_JBROOT_PATH, 1);
+        int rc = liter8_load_tweaks();
+        if (rc != 0) return 10;
+        if (getenv("_SafeMode") != NULL) return 11;
+        return 0;
+    }
+
+    if (strcmp(argv[1], "load_order") == 0) {
+        setenv("__LHOOK_ROOT", TEST_JBROOT_PATH, 1);
+        int rc = liter8_load_tweaks();
+        return (rc == 1) ? 0 : 20;
+    }
+
+    return 2;
+}
+""")
+    p2_bin = work / "p2_lhook_driver"
+    p2_flags = [
+        "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        "-I", str(LAUNCHDHOOK_DIR), "-I", str(COMMON_DIR),
+        "-DL8_JBROOT_SKIP_UID_CHECK",
+        f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+        f"-DL8_JBROOT_APPGROUP_DIR={c_str(str(ag_dir))}",
+        f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+        f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+        f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+        f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+        f"-DTEST_JBROOT_PATH={c_str(str(jbroot))}",
+        f"-DTEST_VAR_JB_PATH={c_str(str(var_jb))}",
+    ]
+    run_checked(["xcrun", "clang", *p2_flags, str(p2_driver), "-o", str(p2_bin)])
+
+    # Create rootless TweakLoader dummy so rootless branch exercises grant loop
+    (var_jb / "usr/lib").mkdir(parents=True)
+    (var_jb / "usr/lib/TweakLoader.dylib").write_bytes(b"")
+    run_checked([str(p2_bin), "rw_grant"])
+    shutil.rmtree(var_jb)
+
+    # _SafeMode=1 suppresses TweakLoader & roothideinit and strips _SafeMode
+    run_checked([str(p2_bin), "safemode_env"])
+    assert not order_log.exists(), "safe mode must not dlopen TweakLoader"
+
+    # .safe_mode file suppresses loading
+    (jbroot / ".safe_mode").write_text("")
+    assert subprocess.run([str(p2_bin), "load_order"]).returncode != 0
+    assert not order_log.exists(), ".safe_mode file must suppress TweakLoader"
+    (jbroot / ".safe_mode").unlink()
+
+    # Normal load: roothideinit.dylib MUST be dlopened BEFORE TweakLoader.dylib!
+    run_checked([str(p2_bin), "load_order"])
+    loaded = order_log.read_text().splitlines()
+    assert loaded == ["roothideinit", "TweakLoader"], f"unexpected dlopen order: {loaded}"
+    print("Phase 2 RootHideConfig.plist + RW grant + SafeMode + roothideinit ok")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="l8-lhook-roothide-") as work_str:
         work = pathlib.Path(work_str).resolve()
         test_blacklist_and_session(work)
         test_lhookctl_roothide(work)
         test_lhook_c_host(work)
+        test_phase2_rhcfg_grants_safemode_roothideinit(work)
         test_sbext_and_systemhook_icon(work)
         test_ios_sdk_build(work)
     print("PASS: all lhook RootHide tests and iPhoneOS SDK checks passed")

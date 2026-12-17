@@ -309,9 +309,22 @@ Key behavioral differences from rootless mode:
   skips creating `/tmp/bin` and `/tmp/usr/bin` symlinks (and unlinks stale ones);
   interactive root shells discover `<jbroot>` dynamically in `PATH`, while
   non-interactive commands use `tools/sshdev '<cmd>'` or explicit `<jbroot>`
-  paths. `Sileo.app` is installed inside `<jbroot>/Applications/Sileo.app` and
-  held via `apt-mark hold org.coolstar.sileo` (registered via
-  `uicache -p "$JBROOT/Applications/Sileo.app"` alongside guarded `uicache -a`).
+  `Sileo.app` (and optional host-sanitized `RootHide.app` / `Patcher.app`) are
+  installed inside `<jbroot>/Applications/` and held via `apt-mark hold`
+  (registered via `uicache -p "$JBROOT/Applications/<App>.app"` alongside
+  guarded `uicache -a`). `install_bootstrap.sh` splits `<jbroot>/var` into the
+  matching AppGroup secondary container
+  `/private/var/mobile/Containers/Shared/AppGroup/.jbroot-<16HEX>/var`.
+- **Runtime hooks, `libroot`, & `l8roothide`:** `lhook.c` preloads canonical
+  `<jbroot>/usr/lib/roothideinit.dylib` before `TweakLoader.dylib`, mints the
+  3rd `com.apple.app-sandbox.read-write` Seatbelt grant for AppGroup `/var`,
+  honors `_SafeMode`/`.safe_mode`, redirects `CFFIXED_USER_HOME` for jbroot
+  binaries, and parses both `etc/roothide.blacklist` and upstream
+  `RootHideConfig.plist` (incl. `whitelistMode`). `device/roothidehooks/`
+  provides marker-gated, pure-ObjC PPL-safe `SpringBoard` + `lsd` hiding hooks
+  (`.liter8-roothide-hooks`); `device/libroot/` provides `libroot.dylib`; and
+  `device/roothide/` builds `/usr/local/bin/l8roothide` (`status`, `varclean`,
+  `rerandomize`), mirrored on the host by `liter8 fw roothide`.
 - **`@loader_path/.jbroot` symlinks & signing:** `roothide_fixlinks.py` and the
   on-device `roothide-fixlinks.sh` dpkg post-invoke hook maintain relative
   symlinks and `.jbroot` links without kernel R/W `dyldhook`, and `tweaksign.sh`

@@ -767,6 +767,154 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             ok "roothide-fixlinks and host flags=0x2 ElleKit verification complete"
         fi
     fi
+
+    # Optional RootHide ecosystem apps (RootHide Manager + Patcher) — installed
+    # when host-staged in payload-roothide/, overlaid with sanitized 8-entitlement
+    # flags=0x2 bundles, held in apt, and registered via uicache -p.
+    rh_overlay_optional_app() {
+        local app_name="$1" bin_name="$2" src_dir="payload-roothide/$1" app_tar ents
+        [[ -d "$src_dir" && ! -L "$src_dir" && -f "$src_dir/$bin_name" ]] || return 1
+        codesign -v "$src_dir/$bin_name" >/dev/null 2>&1 \
+            || die "$src_dir/$bin_name has an invalid signature"
+        codesign -dv "$src_dir/$bin_name" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+            || die "$src_dir/$bin_name is not ad-hoc signed"
+        if [[ -n "$LDID_HOST" ]]; then
+            ents=$("$LDID_HOST" -e "$src_dir/$bin_name" 2>/dev/null || true)
+            ! print -r -- "$ents" | grep -q 'get-task-allow' \
+                || die "$src_dir/$bin_name unexpectedly contains get-task-allow"
+        fi
+        app_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-app.XXXXXX.tar.gz")
+        python3 - "$app_tar" "payload-roothide" "$app_name" <<'PY' || { rm -f "$app_tar"; die "failed to archive sanitized $app_name"; }
+import os, stat, sys, tarfile
+
+out_tar, payload_dir, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
+src_root = os.path.join(payload_dir, bundle)
+
+def add_tree(tf, host_path, arcname):
+    st = os.lstat(host_path)
+    info = tarfile.TarInfo(name=arcname)
+    info.uid = 0
+    info.gid = 80
+    info.uname = "root"
+    info.gname = "admin"
+    info.mtime = int(st.st_mtime)
+    if stat.S_ISLNK(st.st_mode):
+        info.type = tarfile.SYMTYPE
+        info.linkname = os.readlink(host_path)
+        info.mode = 0o777
+        tf.addfile(info)
+    elif stat.S_ISDIR(st.st_mode):
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        tf.addfile(info)
+        for name in sorted(os.listdir(host_path)):
+            if name.startswith("._"):
+                continue
+            if arcname == bundle and name == ".jbroot":
+                continue
+            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
+    elif stat.S_ISREG(st.st_mode):
+        info.type = tarfile.REGTYPE
+        info.size = st.st_size
+        info.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+        with open(host_path, "rb") as f:
+            tf.addfile(info, f)
+
+with tarfile.open(out_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+    add_tree(tf, src_root, bundle)
+    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
+    jb_link.type = tarfile.SYMTYPE
+    jb_link.linkname = "../../.jbroot"
+    jb_link.mode = 0o777
+    jb_link.uid = 0
+    jb_link.gid = 80
+    jb_link.uname = "root"
+    jb_link.gname = "admin"
+    tf.addfile(jb_link)
+PY
+        sh_dev "$RPATH
+            if [ -L '$JBROOT/Applications' ]; then exit 1; fi
+            mkdir -p '$JBROOT/Applications' &&
+            rm -rf '$JBROOT/Applications/.app-stage' &&
+            mkdir -p '$JBROOT/Applications/.app-stage'" < /dev/null \
+            || { rm -f "$app_tar"; die "could not stage $app_name"; }
+        sh_dev "$RPATH; umask 022; cd '$JBROOT/Applications/.app-stage' && tar xzf - --numeric-owner" < "$app_tar" \
+            || { rm -f "$app_tar"; die "failed to extract sanitized $app_name"; }
+        rm -f "$app_tar"
+        sh_dev "$RPATH
+            S='$JBROOT/Applications/.app-stage/$app_name'
+            B='$JBROOT/Applications/$app_name'
+            [ -d \"\$S\" ] && [ ! -L \"\$S\" ] && [ -L \"\$S/.jbroot\" ] || exit 1
+            rm -rf '$JBROOT/Applications/.$app_name.prev'
+            if [ -e \"\$B\" ] || [ -L \"\$B\" ]; then
+                mv -f \"\$B\" '$JBROOT/Applications/.$app_name.prev' || exit 1
+            fi
+            mv -f \"\$S\" \"\$B\" || exit 1
+            rm -rf '$JBROOT/Applications/.$app_name.prev' '$JBROOT/Applications/.app-stage'" < /dev/null \
+            || die "could not activate sanitized $app_name"
+    }
+
+    RH_MGR_SHA="51c2b92260921908bd281bc06285196a2ae73e4d51258fe5f2db10dd5d21dca7"
+    RH_PAT_SHA="40b9aaddd4bd3a294337cc7694c57dbd3496714c3871c6c1c4646c72abc1ee86"
+    for rh_app_spec in \
+        "com.roothide.manager:roothideapp.deb:$RH_MGR_SHA:RootHide.app:RootHide" \
+        "com.roothide.patcher:roothide-patcher.deb:$RH_PAT_SHA:Patcher.app:Patcher"; do
+        rh_pkg=${rh_app_spec%%:*}; rest=${rh_app_spec#*:}
+        rh_deb_name=${rest%%:*}; rest=${rest#*:}
+        rh_sha=${rest%%:*}; rest=${rest#*:}
+        rh_bundle=${rest%%:*}
+        rh_bin=${rest#*:}
+        if [[ -f "payload-roothide/$rh_deb_name" && -d "payload-roothide/$rh_bundle" ]]; then
+            if (( CHECK_ONLY )); then
+                if [[ "$(rh_pkg_status "$rh_pkg")" == "install ok installed" ]] &&
+                   sh_dev "$RPATH; [ -d '$JBROOT/Applications/$rh_bundle' ] && [ -L '$JBROOT/Applications/$rh_bundle/.jbroot' ]" < /dev/null >/dev/null 2>&1; then
+                    ok "$rh_pkg installed and verified at $JBROOT/Applications/$rh_bundle"
+                else
+                    skip "PENDING: optional $rh_pkg is staged on host but not installed on device"
+                    FINALIZE_INCOMPLETE=1
+                fi
+            else
+                if [[ "$(rh_pkg_status "$rh_pkg")" != "install ok installed" ]]; then
+                    rh_stage_deb "payload-roothide/$rh_deb_name" "$rh_sha" "/var/root/$rh_deb_name"
+                    sh_dev "$RPATH; dpkg -i '/var/root/$rh_deb_name' 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+                    [[ "$(rh_pkg_status "$rh_pkg")" == "install ok installed" ]] \
+                        || die "$rh_pkg did not reach install ok installed"
+                fi
+                sh_dev "$RPATH; apt-mark hold '$rh_pkg'" < /dev/null >/dev/null \
+                    || die "could not hold $rh_pkg in apt"
+                rh_overlay_optional_app "$rh_bundle" "$rh_bin"
+                sh_dev "$RPATH; mkdir -p '$JBROOT/var/mobile/Library/RootHide' && chown 501:501 '$JBROOT/var/mobile/Library/RootHide' && chmod 0755 '$JBROOT/var/mobile/Library/RootHide'" < /dev/null >/dev/null 2>&1 || true
+                sh_dev "$RPATH; '$JBROOT/usr/bin/uicache' -p '$JBROOT/Applications/$rh_bundle'" < /dev/null >/dev/null 2>&1 || true
+                ok "$rh_pkg installed, overlaid (flags=0x2, 8 ents), held, and registered"
+            fi
+        fi
+    done
+
+    # Pure-ObjC, PPL-safe RootHide daemon hiding hooks (SpringBoard + lsd).
+    # Armed only when l8roothidehooks.dylib is present on the device.
+    if sh_dev "$RPATH; [ -f '$JBROOT/usr/lib/TweakInject/l8roothidehooks.dylib' ] && [ -f '$JBROOT/usr/lib/TweakInject/l8roothidehooks.plist' ]" < /dev/null >/dev/null 2>&1; then
+        RH_HOOKS_MARKER="$JBROOT/.liter8-roothide-hooks"
+        rh_hooks_state=$(sh_dev "$RPATH
+            m='$RH_HOOKS_MARKER'
+            if [ -L \"\$m\" ]; then echo BAD
+            elif [ ! -e \"\$m\" ]; then echo ABSENT
+            else
+                set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}
+                case \"\$mode\" in -*) ;; *) echo BAD; exit 0 ;; esac
+                case \"\$mode\" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
+                [ \"\$3\" = 0 ] && echo OK || echo BAD
+            fi" < /dev/null 2>/dev/null | tr -d '\r') || true
+        if [[ "$rh_hooks_state" == "OK" ]]; then
+            ok "$RH_HOOKS_MARKER is armed (SpringBoard + lsd hiding hooks active)"
+        elif (( CHECK_ONLY )); then
+            skip "PENDING: $RH_HOOKS_MARKER is ${rh_hooks_state:-ABSENT}"
+            FINALIZE_INCOMPLETE=1
+        else
+            sh_dev "$RPATH; rm -f '$RH_HOOKS_MARKER' && : > '$RH_HOOKS_MARKER' && chown 0:0 '$RH_HOOKS_MARKER' && chmod 0644 '$RH_HOOKS_MARKER'" < /dev/null \
+                || die "could not create $RH_HOOKS_MARKER"
+            ok "armed $RH_HOOKS_MARKER (SpringBoard + lsd pure-ObjC hiding hooks)"
+        fi
+    fi
 else
 say "ElleKit package"
 # Version and digest come from device/ellekit.pin, the same file fetch_payloads.sh
@@ -1652,6 +1800,10 @@ say "install and persona daemon restart"
 if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^enabled'" < /dev/null >/dev/null 2>&1; then
     sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 installd installcoordinationd appstored 2>/dev/null || true" < /dev/null
     ok "restarted installd, installcoordinationd, and appstored under lhook"
+    if [[ "$JB_MODE" == roothide ]] && sh_dev "$RPATH; [ -f '$JBROOT/.liter8-roothide-hooks' ]" < /dev/null >/dev/null 2>&1; then
+        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 lsd 2>/dev/null || true" < /dev/null
+        ok "restarted lsd under lhook (l8roothidehooks armed)"
+    fi
 else
     skip "injection is disabled for this boot; installd, installcoordinationd, and appstored were not restarted"
 fi

@@ -63,6 +63,10 @@ device/sepctkd/l8sepbag
 device/realactfix/l8act.dylib
 # Built by device/rebootui/build.sh, reproduced from source each run.
 device/rebootui/l8rebootui.dylib
+# Built by device/{roothidehooks,libroot,roothide}/build.sh, reproduced from source each run.
+device/roothidehooks/l8roothidehooks.dylib
+device/libroot/libroot.dylib
+device/roothide/l8roothide
 # Host-built/downloaded device payloads; always reproduced by fetch_payloads.sh.
 device/payload/
 .run-ios272b4/

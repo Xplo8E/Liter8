@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  ElleKit/Substrate filter. Scoped strictly to SpringBoard and lsd so no
+	  other system daemon or third-party app is loaded with daemon hiding hooks.
+	-->
+	<key>Filter</key>
+	<dict>
+		<key>Executables</key>
+		<array>
+			<string>SpringBoard</string>
+			<string>lsd</string>
+		</array>
+	</dict>
+</dict>
+</plist>

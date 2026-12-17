@@ -38,6 +38,10 @@
 #define L8_JBROOT_APPS_DIR    "/private/var/containers/Bundle/Application"
 #endif
 
+#ifndef L8_JBROOT_APPGROUP_DIR
+#define L8_JBROOT_APPGROUP_DIR "/private/var/mobile/Containers/Shared/AppGroup"
+#endif
+
 #ifdef PATH_MAX
 #define L8_JBROOT_SCRATCH_MAX PATH_MAX
 #else
@@ -325,6 +329,154 @@ static inline int l8_jbroot_discover(char *out_buf, size_t out_size, int *out_is
 
     errno = ENOENT;
     return -1;
+}
+
+/* Extract the validated ".jbroot-<16-UPPERCASE-HEX>" basename from a RootHide
+ * root path. Returns 0 on success, -1 (EINVAL/ENAMETOOLONG) for rootless or
+ * invalid paths.
+ */
+static inline int l8_jbroot_basename(const char *jbroot, char *out_buf, size_t out_size) {
+    if (!jbroot || jbroot[0] == '\0' || !out_buf || out_size == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    int is_rh = 0;
+    if (!l8_jbroot_is_valid_path(jbroot, &is_rh) || !is_rh) {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *slash = strrchr(jbroot, '/');
+    const char *base = slash ? slash + 1 : jbroot;
+    if (!l8_jbroot_is_valid_name(base, NULL)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return l8_jbroot_copy_out(out_buf, out_size, base, L8_JBROOT_NAME_LEN);
+}
+
+/* Compute the matching secondary AppGroup data container path
+ * (<L8_JBROOT_APPGROUP_DIR>/.jbroot-<16HEX>) without touching the filesystem.
+ * Returns 0 on success, -1 for rootless/invalid roots or buffer overflow.
+ */
+static inline int l8_jbroot_secondary_path(const char *jbroot, char *out_buf, size_t out_size) {
+    char base[L8_JBROOT_NAME_LEN + 1];
+    if (l8_jbroot_basename(jbroot, base, sizeof(base)) != 0) {
+        return -1;
+    }
+    size_t ag_len = l8_jbroot_trimmed_len(L8_JBROOT_APPGROUP_DIR);
+    if (ag_len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t need_slash = (ag_len == 1 && L8_JBROOT_APPGROUP_DIR[0] == '/') ? 0u : 1u;
+    size_t total = ag_len + need_slash + L8_JBROOT_NAME_LEN;
+    if (total >= out_size) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(out_buf, L8_JBROOT_APPGROUP_DIR, ag_len);
+    if (need_slash) {
+        out_buf[ag_len] = '/';
+    }
+    memcpy(out_buf + ag_len + need_slash, base, L8_JBROOT_NAME_LEN + 1);
+    return 0;
+}
+
+/* Discover and validate the matching secondary AppGroup container for a
+ * RootHide root. Fails closed (EEXIST) if a foreign or duplicate .jbroot-*
+ * entry exists in L8_JBROOT_APPGROUP_DIR, or if the matching entry is a
+ * symlink, non-directory, or non-root-owned. Returns ENOENT when no secondary
+ * AppGroup .jbroot-* exists (single-container backward compatibility).
+ */
+static inline int l8_jbroot_discover_secondary(const char *jbroot, char *out_buf, size_t out_size) {
+    if (!out_buf || out_size == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    char expected_name[L8_JBROOT_NAME_LEN + 1];
+    if (l8_jbroot_basename(jbroot, expected_name, sizeof(expected_name)) != 0) {
+        return -1;
+    }
+
+    DIR *dir = opendir(L8_JBROOT_APPGROUP_DIR);
+    if (!dir) {
+        return -1;
+    }
+
+    size_t ag_len = l8_jbroot_trimmed_len(L8_JBROOT_APPGROUP_DIR);
+    size_t need_slash = (ag_len == 1 && L8_JBROOT_APPGROUP_DIR[0] == '/') ? 0u : 1u;
+    char candidate[L8_JBROOT_SCRATCH_MAX];
+    char matched_path[L8_JBROOT_SCRATCH_MAX];
+    size_t matched_len = 0;
+    int found_match = 0;
+
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) {
+                int saved = errno;
+                closedir(dir);
+                errno = saved;
+                return -1;
+            }
+            break;
+        }
+        if (strncmp(ent->d_name, L8_JBROOT_PREFIX, L8_JBROOT_PREFIX_LEN) != 0) {
+            continue;
+        }
+
+        size_t name_len = strlen(ent->d_name);
+        size_t cand_len = ag_len + need_slash + name_len;
+        if (cand_len >= sizeof(candidate)) {
+            closedir(dir);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(candidate, L8_JBROOT_APPGROUP_DIR, ag_len);
+        if (need_slash) {
+            candidate[ag_len] = '/';
+        }
+        memcpy(candidate + ag_len + need_slash, ent->d_name, name_len + 1);
+
+        struct stat st_ag;
+        if (lstat(candidate, &st_ag) != 0) {
+            continue;
+        }
+
+        if (strcmp(ent->d_name, expected_name) != 0) {
+            /* Foreign or malformed .jbroot-* in AppGroup container -> fail closed. */
+            if (l8_jbroot_is_valid_name(ent->d_name, NULL)) {
+                closedir(dir);
+                errno = EEXIST;
+                return -1;
+            }
+            continue;
+        }
+
+        if (!S_ISDIR(st_ag.st_mode)) {
+            closedir(dir);
+            errno = EEXIST;
+            return -1;
+        }
+#ifndef L8_JBROOT_SKIP_UID_CHECK
+        if (st_ag.st_uid != 0) {
+            closedir(dir);
+            errno = EACCES;
+            return -1;
+        }
+#endif
+        found_match = 1;
+        memcpy(matched_path, candidate, cand_len + 1);
+        matched_len = cand_len;
+    }
+    closedir(dir);
+
+    if (!found_match) {
+        errno = ENOENT;
+        return -1;
+    }
+    return l8_jbroot_copy_out(out_buf, out_size, matched_path, matched_len);
 }
 
 /* Derive and validate the jailbreak root from an address inside a loaded DSO

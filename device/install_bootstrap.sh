@@ -66,6 +66,9 @@ DEV_TGZ=/mnt2/_bootstrap.tar.gz     # transferred archive, removed on success
 DEV_STAGE=/mnt2/_bsstage            # unpack target, removed on success
 DEV_JB=/mnt2/jb                     # final location == /var/jb on the device
 DEV_APPS=/mnt2/containers/Bundle/Application
+DEV_APPGROUP=/mnt2/mobile/Containers/Shared/AppGroup
+DEV_SECONDARY=""
+DEV_VAR=/mnt2/jb/var
 
 # Allow the device's ECDSA key and AES-CTR cipher without dropping SSH defaults.
 COMMON=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
@@ -157,8 +160,8 @@ sandbox_state() {
 }
 
 apt_partial_state() {
-    sshdev "[ -d '$DEV_JB/var/cache/apt/archives/partial' ] && [ ! -L '$DEV_JB/var/cache/apt/archives/partial' ] || { echo ABSENT; exit 0; }
-        set -- \$(ls -ldn '$DEV_JB/var/cache/apt/archives/partial')
+    sshdev "[ -d '$DEV_VAR/cache/apt/archives/partial' ] && [ ! -L '$DEV_VAR/cache/apt/archives/partial' ] || { echo ABSENT; exit 0; }
+        set -- \$(ls -ldn '$DEV_VAR/cache/apt/archives/partial')
         case \"\${1%[.+@]}\" in drwxr-xr-x) ;; *) echo \"BAD_MODE(\${1%[.+@]}) \${3}:\${4}\"; exit 0 ;; esac
         [ \"\$3\" = 501 ] && [ \"\$4\" = 501 ] && echo '501:501 0755' || echo \"BAD_OWNER(\${3}:\${4} \${1%[.+@]})\"" 2>/dev/null | tr -d '\r'
 }
@@ -183,6 +186,7 @@ def valid_name(name: str) -> bool:
 mode = sys.argv[1]
 raw = sys.stdin.read()
 candidates = []
+ag_candidates = []
 for raw_line in raw.splitlines():
     line = raw_line.rstrip("\r")
     if not line:
@@ -197,7 +201,12 @@ for raw_line in raw.splitlines():
             path = line.split(":", 1)[1]
             raise SystemExit(f"[!] invalid RootHide applications directory: {path}")
         continue
-    if line == "NO_APPS_DIR":
+    if line.startswith(("AG_SYMLINK:", "AG_NOT_DIR:")):
+        if mode == "roothide":
+            path = line.split(":", 1)[1]
+            raise SystemExit(f"[!] invalid RootHide AppGroup directory: {path}")
+        continue
+    if line in ("NO_APPS_DIR", "NO_AG_DIR"):
         continue
     if line.startswith("SYMLINK:"):
         if mode == "roothide":
@@ -213,6 +222,37 @@ for raw_line in raw.splitlines():
         if mode == "roothide":
             path = line.split(":", 1)[1]
             raise SystemExit(f"[!] failed to inspect RootHide jbroot entry: {path}")
+        continue
+    if line.startswith("AG_SYMLINK_ENTRY:"):
+        if mode == "roothide":
+            path = line.split(":", 1)[1]
+            raise SystemExit(f"[!] RootHide AppGroup .jbroot must not be a symlink: {path}")
+        continue
+    if line.startswith("AG_OTHER:"):
+        if mode == "roothide":
+            path = line.split(":", 1)[1]
+            raise SystemExit(f"[!] RootHide AppGroup .jbroot entry is not a directory: {path}")
+        continue
+    if line.startswith("AG_STAT_ERR:"):
+        if mode == "roothide":
+            path = line.split(":", 1)[1]
+            raise SystemExit(f"[!] failed to inspect RootHide AppGroup .jbroot entry: {path}")
+        continue
+    if line.startswith("AG_DIR:"):
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            raise SystemExit(f"[!] unexpected device probe output: {line!r}")
+        _, uid, entry_path = parts
+        base = entry_path.rsplit("/", 1)[-1]
+        if mode == "rootless":
+            if valid_name(base):
+                raise SystemExit(f"[!] RootHide AppGroup jbroot detected at {entry_path}; refusing rootless mode")
+            continue
+        if not valid_name(base):
+            raise SystemExit(f"[!] invalid RootHide AppGroup jbroot directory name: {base}")
+        if uid != "0":
+            raise SystemExit(f"[!] RootHide AppGroup jbroot directory is not root-owned (uid={uid}): {entry_path}")
+        ag_candidates.append(entry_path)
         continue
     if line.startswith("DIR:"):
         parts = line.split(":", 2)
@@ -236,9 +276,96 @@ if mode == "roothide":
     if len(candidates) > 1:
         joined = ", ".join(candidates)
         raise SystemExit(f"[!] multiple RootHide .jbroot-* directories exist: {joined}")
+    if len(ag_candidates) > 1:
+        joined = ", ".join(ag_candidates)
+        raise SystemExit(f"[!] multiple RootHide AppGroup .jbroot-* directories exist: {joined}")
+    if ag_candidates:
+        if not candidates:
+            raise SystemExit(f"[!] orphaned RootHide AppGroup container exists without primary jbroot: {ag_candidates[0]}")
+        prim_base = candidates[0].rsplit("/", 1)[-1]
+        ag_base = ag_candidates[0].rsplit("/", 1)[-1]
+        if prim_base != ag_base:
+            raise SystemExit(f"[!] RootHide primary ({prim_base}) and AppGroup ({ag_base}) jbrand mismatch")
     if len(candidates) == 1:
         print(candidates[0])
 ' "$1"
+}
+
+stage_dual_container_links() {
+    local jb_dir=$1 sec_dir=$2 jb_name=$3
+    local links_tgz
+    links_tgz=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-dual-links.XXXXXX.tar.gz") || return 1
+    python3 - "$links_tgz" "$jb_name" <<'PY' || { rm -f "$links_tgz"; return 1; }
+import sys, tarfile
+
+out_tgz, jb_name = sys.argv[1], sys.argv[2]
+prim_ios = f"/private/var/containers/Bundle/Application/{jb_name}"
+sec_ios = f"/private/var/mobile/Containers/Shared/AppGroup/{jb_name}"
+
+entries = [
+    ("primary/private/var", f"{sec_ios}/var"),
+    ("primary/var", "private/var"),
+    ("primary/tmp", "var/tmp"),
+    ("secondary/.jbroot", prim_ios),
+]
+
+with tarfile.open(out_tgz, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+    for arcname, target in entries:
+        ti = tarfile.TarInfo(name=arcname)
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = target
+        ti.mode = 0o777
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = "root"
+        ti.gname = "wheel"
+        tf.addfile(ti)
+PY
+    sshdev_send "$links_tgz" "/bin/rm -rf /mnt2/_l8duallinks && /bin/mkdir -p /mnt2/_l8duallinks && cd /mnt2/_l8duallinks && /usr/bin/tar xzf -" \
+        || { rm -f "$links_tgz"; return 1; }
+    rm -f "$links_tgz"
+    sshdev "/bin/mkdir -p '$jb_dir/private' && /usr/sbin/chown 0:0 '$jb_dir/private' && /bin/chmod 0755 '$jb_dir/private' && \
+            /bin/rm -rf '$jb_dir/private/var' '$jb_dir/var' '$jb_dir/tmp' '$sec_dir/.jbroot' && \
+            /bin/mv /mnt2/_l8duallinks/primary/private/var '$jb_dir/private/var' && \
+            /bin/mv /mnt2/_l8duallinks/primary/var '$jb_dir/var' && \
+            /bin/mv /mnt2/_l8duallinks/primary/tmp '$jb_dir/tmp' && \
+            /bin/mv /mnt2/_l8duallinks/secondary/.jbroot '$sec_dir/.jbroot' && \
+            /bin/rm -rf /mnt2/_l8duallinks"
+}
+
+setup_roothide_dual_container() {
+    local jb_dir=$1 sec_dir=$2 jb_name=$3
+    print "[*] configuring upstream dual-container AppGroup /var split ($sec_dir)"
+    sshdev "if [ -L '$DEV_APPGROUP' ]; then exit 1; fi; \
+            if [ ! -e '$DEV_APPGROUP' ]; then \
+                /bin/mkdir -p '$DEV_APPGROUP' && \
+                /usr/sbin/chown 501:501 '$DEV_APPGROUP' && \
+                /bin/chmod 0755 '$DEV_APPGROUP' || exit 1; \
+            elif [ ! -d '$DEV_APPGROUP' ]; then exit 1; fi; \
+            if [ -L '$sec_dir' ]; then exit 1; fi; \
+            if [ ! -e '$sec_dir' ]; then \
+                /bin/mkdir -p '$sec_dir' || exit 1; \
+            elif [ ! -d '$sec_dir' ]; then exit 1; fi; \
+            /usr/sbin/chown 0:0 '$sec_dir' && /bin/chmod 0755 '$sec_dir' || exit 1; \
+            if [ -d '$jb_dir/var' ] && [ ! -L '$jb_dir/var' ]; then \
+                if [ -e '$sec_dir/var' ] || [ -L '$sec_dir/var' ]; then exit 1; fi; \
+                /bin/mv '$jb_dir/var' '$sec_dir/var' || exit 1; \
+            elif [ ! -d '$sec_dir/var' ] || [ -L '$sec_dir/var' ]; then \
+                exit 1; \
+            fi; \
+            if [ -d '$jb_dir/tmp' ] && [ ! -L '$jb_dir/tmp' ]; then \
+                /bin/rm -rf '$sec_dir/var/tmp' && /bin/mv '$jb_dir/tmp' '$sec_dir/var/tmp' || exit 1; \
+            elif [ ! -d '$sec_dir/var/tmp' ]; then \
+                /bin/mkdir -p '$sec_dir/var/tmp' && /bin/chmod 1777 '$sec_dir/var/tmp' || exit 1; \
+            fi; \
+            printf '5' > '$sec_dir/.thebootstrapped' && \
+            /usr/sbin/chown 0:0 '$sec_dir/.thebootstrapped' && \
+            /bin/chmod 0644 '$sec_dir/.thebootstrapped' && \
+            /bin/mkdir -p '$sec_dir/var/mobile/Library/Preferences' '$sec_dir/var/mobile/Library/RootHide' && \
+            /usr/sbin/chown 501:501 '$sec_dir/var/mobile/Library/Preferences' '$sec_dir/var/mobile/Library/RootHide' && \
+            /bin/chmod 0755 '$sec_dir/var/mobile/Library/Preferences' '$sec_dir/var/mobile/Library/RootHide'" \
+        || return 1
+    stage_dual_container_links "$jb_dir" "$sec_dir" "$jb_name"
 }
 
 generate_jbroot_name() {
@@ -502,6 +629,25 @@ elif [ -e /mnt2/containers/Bundle/Application ]; then
     echo "APPS_NOT_DIR:/mnt2/containers/Bundle/Application"
 else
     echo "NO_APPS_DIR"
+fi
+if [ -d /mnt2/mobile/Containers/Shared/AppGroup ] && [ ! -L /mnt2/mobile/Containers/Shared/AppGroup ]; then
+    for p in /mnt2/mobile/Containers/Shared/AppGroup/.jbroot-*; do
+        [ -e "$p" ] || [ -L "$p" ] || continue
+        if [ -L "$p" ]; then echo "AG_SYMLINK_ENTRY:$p"
+        elif [ -d "$p" ]; then
+            ls_out=$(ls -ldn "$p" 2>/dev/null) || { echo "AG_STAT_ERR:$p"; continue; }
+            set -- $ls_out
+            echo "AG_DIR:${3:-}:$p"
+        else
+            echo "AG_OTHER:$p"
+        fi
+    done
+elif [ -L /mnt2/mobile/Containers/Shared/AppGroup ]; then
+    echo "AG_SYMLINK:/mnt2/mobile/Containers/Shared/AppGroup"
+elif [ -e /mnt2/mobile/Containers/Shared/AppGroup ]; then
+    echo "AG_NOT_DIR:/mnt2/mobile/Containers/Shared/AppGroup"
+else
+    echo "NO_AG_DIR"
 fi'
 
 PROBE_RAW=$(sshdev "$MNT2_PROBE_CMD" 2>/dev/null) || {
@@ -511,8 +657,18 @@ PROBE_RAW=$(sshdev "$MNT2_PROBE_CMD" 2>/dev/null) || {
 
 if [[ "$JB_MODE" == "roothide" ]]; then
     DEV_JB=$(print -r -- "$PROBE_RAW" | validate_mnt2_probe roothide) || exit 1
+    if [[ -n "$DEV_JB" ]]; then
+        JBROOT_NAME=${DEV_JB##*/}
+        DEV_SECONDARY="$DEV_APPGROUP/$JBROOT_NAME"
+        if sshdev "[ -d '$DEV_SECONDARY/var' ] && [ ! -L '$DEV_SECONDARY/var' ]" 2>/dev/null; then
+            DEV_VAR="$DEV_SECONDARY/var"
+        else
+            DEV_VAR="$DEV_JB/var"
+        fi
+    fi
 else
     print -r -- "$PROBE_RAW" | validate_mnt2_probe rootless >/dev/null || exit 1
+    DEV_VAR="$DEV_JB/var"
 fi
 
 # ---------------------------------------------------------------- state report
@@ -537,11 +693,13 @@ if (( CHECK_ONLY )); then
                 "$(sshdev "[ -f '$DEV_JB/.thebootstrapped' ] && cat '$DEV_JB/.thebootstrapped' || echo ABSENT" 2>/dev/null)"
             printf "  %-24s %s\n" ".jbroot link" \
                 "$(sshdev "[ -L '$DEV_JB/.jbroot' ] && echo present || echo ABSENT" 2>/dev/null)"
+            printf "  %-24s %s\n" "AppGroup /var split" \
+                "$(sshdev "[ -d '$DEV_SECONDARY/var' ] && [ ! -L '$DEV_SECONDARY/var' ] && [ -L '$DEV_JB/private/var' ] && echo dual-container || echo single-container" 2>/dev/null)"
         fi
         printf "  %-24s %s\n" "repo trust config" "$(trust_state)"
         printf "  %-24s %s\n" "apt sandbox config" "$(sandbox_state)"
         printf "  %-24s %s\n" "apt partial state" "$(apt_partial_state)"
-        sileo_owner=$(sshdev "ls -ldn '$DEV_JB/var/lib/apt/sileolists' 2>/dev/null" | awk '{print $3}')
+        sileo_owner=$(sshdev "ls -ldn '$DEV_VAR/lib/apt/sileolists' 2>/dev/null" | awk '{print $3}')
         printf "  %-24s %s\n" "Sileo lists owner" "${sileo_owner:-ABSENT}"
     fi
     for p in "$DEV_TGZ" "$DEV_STAGE"; do
@@ -626,6 +784,8 @@ if (( ! RESUME )); then
 
         JBROOT_NAME=$(generate_jbroot_name) || { print -u2 "[!] failed to generate .jbroot name"; exit 1; }
         DEV_JB="$DEV_APPS/$JBROOT_NAME"
+        DEV_SECONDARY="$DEV_APPGROUP/$JBROOT_NAME"
+        DEV_VAR="$DEV_SECONDARY/var"
 
         print "[*] moving into place: $DEV_STAGE -> $DEV_JB"
         sshdev "if [ -L '$DEV_APPS' ]; then exit 1; fi; \
@@ -639,6 +799,9 @@ if (( ! RESUME )); then
                 /bin/chmod 0755 '$DEV_STAGE' && \
                 /bin/mv '$DEV_STAGE' '$DEV_JB'" \
             || { print -u2 "[!] move to $DEV_JB failed"; exit 1; }
+
+        setup_roothide_dual_container "$DEV_JB" "$DEV_SECONDARY" "$JBROOT_NAME" \
+            || { print -u2 "[!] failed to set up dual-container AppGroup /var split"; exit 1; }
     else
         # ------------------------------------------------------------- prepare
         mkdir -p "$STAGE" || exit 1
@@ -687,12 +850,17 @@ if (( ! RESUME )); then
     fi
 fi
 
-# Ensure RootHide markers on resume as well (only if verified bootstrap).
+# Ensure RootHide markers and dual-container AppGroup split on resume as well (only if verified bootstrap).
 if [[ "$JB_MODE" == "roothide" && "$RESUME" -eq 1 ]]; then
+    JBROOT_NAME=${DEV_JB##*/}
+    DEV_SECONDARY="$DEV_APPGROUP/$JBROOT_NAME"
     sshdev "[ -f '$DEV_JB/.thebootstrapped' ] || printf '5' > '$DEV_JB/.thebootstrapped'; \
             /usr/sbin/chown 0:0 '$DEV_JB/.thebootstrapped' && \
             /bin/chmod 0644 '$DEV_JB/.thebootstrapped'" \
         || { print -u2 "[!] failed to ensure .thebootstrapped"; exit 1; }
+    setup_roothide_dual_container "$DEV_JB" "$DEV_SECONDARY" "$JBROOT_NAME" \
+        || { print -u2 "[!] failed to verify/migrate dual-container AppGroup /var split"; exit 1; }
+    DEV_VAR="$DEV_SECONDARY/var"
 fi
 
 # Outside the branch on purpose. A run that died between transfer and move
@@ -755,19 +923,19 @@ fi
 # name would not resolve. Root keeps write access regardless of owner, so CLI apt is
 # unaffected, and this survives later root apt runs (verified on 24A5390f).
 print "[*] making the apt archive dir writable by mobile (Sileo fetches as mobile)"
-sshdev "/bin/mkdir -p '$DEV_JB/var/cache/apt/archives/partial' && \
-        /usr/sbin/chown 501:501 '$DEV_JB/var/cache/apt/archives' \
-                                '$DEV_JB/var/cache/apt/archives/partial' && \
-        /bin/chmod 0755 '$DEV_JB/var/cache/apt/archives' \
-                        '$DEV_JB/var/cache/apt/archives/partial'" \
+sshdev "/bin/mkdir -p '$DEV_VAR/cache/apt/archives/partial' && \
+        /usr/sbin/chown 501:501 '$DEV_VAR/cache/apt/archives' \
+                                '$DEV_VAR/cache/apt/archives/partial' && \
+        /bin/chmod 0755 '$DEV_VAR/cache/apt/archives' \
+                        '$DEV_VAR/cache/apt/archives/partial'" \
     || print -u2 "[!] chown/chmod of the apt archive dir failed; Sileo installs will fail until it is fixed"
 
 print "[*] making Sileo's repository lists writable by mobile"
-sshdev "/bin/mkdir -p '$DEV_JB/var/lib/apt/sileolists/partial' && \
-        /usr/sbin/chown 501:501 '$DEV_JB/var/lib/apt/sileolists' \
-                                '$DEV_JB/var/lib/apt/sileolists/partial' && \
-        /bin/chmod 0755 '$DEV_JB/var/lib/apt/sileolists' \
-                        '$DEV_JB/var/lib/apt/sileolists/partial'" \
+sshdev "/bin/mkdir -p '$DEV_VAR/lib/apt/sileolists/partial' && \
+        /usr/sbin/chown 501:501 '$DEV_VAR/lib/apt/sileolists' \
+                                '$DEV_VAR/lib/apt/sileolists/partial' && \
+        /bin/chmod 0755 '$DEV_VAR/lib/apt/sileolists' \
+                        '$DEV_VAR/lib/apt/sileolists/partial'" \
     || { print -u2 "[!] could not prepare Sileo's repository lists"; exit 1; }
 
 # ---------------------------------------------------------------- repo trust
@@ -817,6 +985,9 @@ if [[ "$JB_MODE" == "roothide" ]]; then
     chk "jbroot real root-owned dir"  "[ -d '$DEV_JB' ] && [ ! -L '$DEV_JB' ] && [ -O '$DEV_JB' ] && echo ok || echo bad" "ok"
     chk ".jbroot -> . present"        "ls -ld '$DEV_JB/.jbroot' 2>/dev/null | grep -q ' -> \.\$' && echo yes || echo no" "yes"
     chk ".thebootstrapped == 5"       "[ -f '$DEV_JB/.thebootstrapped' ] && cat '$DEV_JB/.thebootstrapped' || echo no" "5"
+    chk "AppGroup secondary dir"      "[ -d '$DEV_SECONDARY/var' ] && [ ! -L '$DEV_SECONDARY' ] && [ -O '$DEV_SECONDARY' ] && echo ok || echo bad" "ok"
+    chk "dual-container var bridge"   "[ -L '$DEV_JB/private/var' ] && [ -L '$DEV_JB/var' ] && [ -L '$DEV_JB/tmp' ] && [ -L '$DEV_SECONDARY/.jbroot' ] && echo ok || echo bad" "ok"
+    chk "secondary .thebootstrapped"  "[ -f '$DEV_SECONDARY/.thebootstrapped' ] && cat '$DEV_SECONDARY/.thebootstrapped' || echo no" "5"
 fi
 chk ".procursus_strapped present" "[ -f '$DEV_JB/.procursus_strapped' ] && echo yes || echo no" "yes"
 chk "Sileo private marker present" "[ -f '$DEV_JB/.installed_usbl8r' ] && echo yes || echo no"   "yes"
@@ -849,8 +1020,8 @@ if [[ "$JB_MODE" == "roothide" ]]; then
         if [[ "$got" == "501" ]]; then printf "  OK    %-42s %s\n" "$desc" "$got"
         else printf "  FAIL  %-42s got '%s', want '501'\n" "$desc" "${got:-empty}"; fail=1; fi
     }
-    chk_uid "apt archives uid 501 (mobile)"  "$DEV_JB/var/cache/apt/archives"
-    chk_uid "apt partial uid 501 (mobile)"   "$DEV_JB/var/cache/apt/archives/partial"
+    chk_uid "apt archives uid 501 (mobile)"  "$DEV_VAR/cache/apt/archives"
+    chk_uid "apt partial uid 501 (mobile)"   "$DEV_VAR/cache/apt/archives/partial"
     partial_got=$(apt_partial_state)
     if [[ "$partial_got" == "501:501 0755" ]]; then
         printf "  OK    %-42s %s\n" "apt partial owner/mode" "$partial_got"
@@ -858,8 +1029,8 @@ if [[ "$JB_MODE" == "roothide" ]]; then
         printf "  FAIL  %-42s %s\n" "apt partial owner/mode" "$partial_got"
         fail=1
     fi
-    chk_uid "Sileo lists uid 501 (mobile)"   "$DEV_JB/var/lib/apt/sileolists"
-    chk_uid "Sileo partial uid 501 (mobile)" "$DEV_JB/var/lib/apt/sileolists/partial"
+    chk_uid "Sileo lists uid 501 (mobile)"   "$DEV_VAR/lib/apt/sileolists"
+    chk_uid "Sileo partial uid 501 (mobile)" "$DEV_VAR/lib/apt/sileolists/partial"
 else
     # stat -f %u, not ls: the ramdisk ships no passwd or group file, so ls would print the
     # numeric id anyway, and -O only ever tests against the effective uid, which is root.

@@ -21,6 +21,7 @@ enum FirmwareScriptRunner {
         "get-boot": "get_boot.py",
         "get-rd": "get_rd.py",
         "restore-cfw": "restore_cfw.py",
+        "roothide": "device_roothide.py",
         "provision": "device_provision.py",
         "setup-shell": "device_provision.py",
         "setup-debugger": "device_provision.py",
@@ -36,6 +37,7 @@ enum FirmwareScriptRunner {
         "setup-shell",
         "setup-debugger",
         "userspace-reboot",
+        "roothide",
     ]
 
     static var actionNames: [String] { scripts.keys.sorted() }

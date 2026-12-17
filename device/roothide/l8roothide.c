@@ -1,0 +1,696 @@
+/*
+ * l8roothide - System-volume RootHide status, varClean, and .jbroot-<16HEX>
+ * re-randomization helper (/usr/local/bin/l8roothide).
+ *
+ * Lives on the System volume intentionally so `l8roothide rerandomize` can
+ * atomically rename both the primary Bundle/Application/.jbroot-* directory
+ * and secondary AppGroup/.jbroot-* directory without renaming its own running
+ * executable image.
+ *
+ * Pure C99/POSIX, zero Foundation, zero jbserver.
+ */
+#include "../common/l8_jbroot.h"
+#include "../launchdhook/lhook_session.h"
+#include "../launchdhook/lhook_blacklist.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#ifndef L8_RH_VAR_ROOT
+#define L8_RH_VAR_ROOT "/private/var"
+#endif
+
+#ifndef L8_RH_TMP_DIR
+#define L8_RH_TMP_DIR "/private/var/tmp"
+#endif
+
+#ifndef L8_RH_IOS_APPS_PREFIX
+#define L8_RH_IOS_APPS_PREFIX "/private/var/containers/Bundle/Application"
+#endif
+
+#ifndef L8_RH_IOS_APPGROUP_PREFIX
+#define L8_RH_IOS_APPGROUP_PREFIX "/private/var/mobile/Containers/Shared/AppGroup"
+#endif
+
+#ifndef L8_RH_L8REBOOT_PATH
+#define L8_RH_L8REBOOT_PATH "/usr/local/bin/l8reboot"
+#endif
+
+static int usage(void) {
+    fputs("usage: l8roothide status\n"
+          "       l8roothide varclean [--check]\n"
+          "       l8roothide rerandomize [--check] [--name .jbroot-<16HEX>] [--reboot]\n",
+          stderr);
+    return 2;
+}
+
+static int path_exists_lstat(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+static int trusted_marker_at(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+#ifndef L8_JBROOT_SKIP_UID_CHECK
+    if (st.st_uid != 0) return 0;
+#endif
+    return (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
+/* ================================================================ status */
+
+static int cmd_status(void) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_rh = 0;
+    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_rh) != 0) {
+        fprintf(stderr, "l8roothide: cannot discover jailbreak root: %s\n", strerror(errno));
+        return 1;
+    }
+
+    printf("mode: %s\n", is_rh ? "roothide" : "rootless");
+    printf("jbroot: %s\n", jbroot);
+
+    if (is_rh) {
+        char sec[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_discover_secondary(jbroot, sec, sizeof(sec)) == 0) {
+            printf("appgroup: dual-container (%s)\n", sec);
+        } else if (errno == ENOENT) {
+            puts("appgroup: single-container");
+        } else {
+            printf("appgroup: conflict (%s)\n", strerror(errno));
+        }
+    }
+
+    char enable_path[L8_JBROOT_SCRATCH_MAX];
+    int sess_on = (l8_jbroot_join(enable_path, sizeof(enable_path), jbroot, ".lhook_enabled") == 0 &&
+                   lhook_session_enabled_at(enable_path));
+    printf("lhook_session: %s\n", sess_on ? "enabled" : "disabled");
+
+    char hooks_marker[L8_JBROOT_SCRATCH_MAX];
+    int hooks_on = (l8_jbroot_join(hooks_marker, sizeof(hooks_marker),
+                                   jbroot, ".liter8-roothide-hooks") == 0 &&
+                    trusted_marker_at(hooks_marker));
+    printf("roothide_hooks: %s\n", hooks_on ? "armed" : "off");
+
+    struct lhook_bl_summary sum;
+    if (lhook_get_blacklist_summary(jbroot, &sum) == 0) {
+        const char *bl_mode = sum.blacklist_disabled
+            ? "off"
+            : (sum.whitelist_mode ? "whitelist" : "blacklist");
+        printf("blacklist_mode: %s\n", bl_mode);
+        printf("blacklist_entries: file=%d plist=%s plist_blocked=%d plist_allowed=%d\n",
+               sum.text_count, sum.plist_present ? "present" : "absent",
+               sum.plist_blacklisted_count, sum.plist_allowed_count);
+    }
+
+    int leaks = 0;
+    if (is_rh) {
+        if (path_exists_lstat(L8_JBROOT_VAR_JB_PATH)) {
+            printf("leak: %s\n", L8_JBROOT_VAR_JB_PATH);
+            leaks++;
+        }
+        char tmp_bin[PATH_MAX];
+        char tmp_usr_bin[PATH_MAX];
+        if (l8_jbroot_join(tmp_bin, sizeof(tmp_bin), L8_RH_TMP_DIR, "bin") == 0 &&
+            path_exists_lstat(tmp_bin)) {
+            printf("leak: %s\n", tmp_bin);
+            leaks++;
+        }
+        if (l8_jbroot_join(tmp_usr_bin, sizeof(tmp_usr_bin), L8_RH_TMP_DIR, "usr/bin") == 0 &&
+            path_exists_lstat(tmp_usr_bin)) {
+            printf("leak: %s\n", tmp_usr_bin);
+            leaks++;
+        }
+    }
+    printf("leaks: %d\n", leaks);
+    return 0;
+}
+
+/* =============================================================== varclean */
+
+/* Protected Liter8 + Apple system paths that varClean must NEVER remove. */
+static int is_protected_entry(const char *rel_dir, const char *name) {
+    if (!name || name[0] == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return 1;
+    }
+    if (strncmp(name, ".jbroot-", 8u) == 0) {
+        return 1;
+    }
+    if (strcmp(rel_dir, "") == 0) {
+        /* Root of /var: protect dropbear + stock dirs unconditionally. */
+        if (strcmp(name, "dropbear") == 0) return 1;
+    }
+    if (strcmp(rel_dir, "mobile") == 0) {
+        if (strcmp(name, "jbboot.log") == 0 || strncmp(name, ".liter8-", 8u) == 0) return 1;
+    }
+    if (strcmp(rel_dir, "tmp") == 0) {
+        if (strncmp(name, "sbext.", 6u) == 0 || strcmp(name, "lhook.log") == 0) return 1;
+    }
+    return 0;
+}
+
+/* Safe recursive removal without following symlinks outside target directory. */
+static int remove_tree_nofollow(const char *path, int depth) {
+    if (depth > 32) {
+        errno = ELOOP;
+        return -1;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return unlink(path);
+    }
+    DIR *dir = opendir(path);
+    if (!dir) {
+        return -1;
+    }
+    int rc = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char child[PATH_MAX];
+        if (l8_jbroot_join(child, sizeof(child), path, ent->d_name) != 0) {
+            rc = -1;
+            continue;
+        }
+        if (remove_tree_nofollow(child, depth + 1) != 0) {
+            rc = -1;
+        }
+    }
+    closedir(dir);
+    if (rc != 0) return -1;
+    return rmdir(path);
+}
+
+struct varclean_rule {
+    const char *rel_dir;
+    const char *const *entries;
+};
+
+/* Explicit jailbreak-trace blacklist derived from upstream RootHideManagerApp
+ * VarCleanRules.json. Never wildcard-deletes unknown user or Apple data. */
+static const char *const kVC_Var[] = {
+    "jb", "stash", "alternatives", "apt", "bin", "dpkg", "etc",
+    "lib", "Lib", "libexec", "Library", "LIY", "Liy",
+    "master.passwd", "profile", "sbin", "sh", "share", "ssh",
+    "sudo_logsrvd.conf", "suid_profile", "usr",
+    "zlogin", "zlogout", "zprofile", "zshenv", "zshrc",
+    ".keep_symlinks", "QPEhelper", "testrebuild",
+    NULL,
+};
+static const char *const kVC_Bundle[] = { "dylib", "xina", NULL };
+static const char *const kVC_Root[] = { ".bash_history", ".config", ".local", NULL };
+static const char *const kVC_RootCaches[] = { "shshd", NULL };
+static const char *const kVC_RootHTTP[] = { "shshd", "FilzaHelper", NULL };
+static const char *const kVC_RootPrefs[] = {
+    "com.xina.jailbreak.plist", "com.xina.blacklist.plist", "ws.hbang.Terminal.plist", NULL,
+};
+static const char *const kVC_Mobile[] = {
+    "log.txt", ".ekenablelogging", ".eksafemode", "Serotonin.jp2", "zp.unject.plist", NULL,
+};
+static const char *const kVC_MobileSnapshots[] = {
+    "com.roothide.manager", "com.opa334.Dopamine.roothide", "com.opa334.Dopamine",
+    "com.tigisoftware.Filza", "com.xina.jailbreak", "org.coolstar.SileoStore",
+    "ru.domo.cocoatop64", "ws.hbang.Terminal", "xyz.willy.Zebra", "com.apple.Terminal",
+    NULL,
+};
+static const char *const kVC_MobileCaches[] = {
+    "ImageTables", "SentryCrash", "io.sentry", "com.hackemist.SDImageCache",
+    "com.opa334.Dopamine", "com.tigisoftware.Filza", "org.coolstar.SileoStore",
+    "ws.hbang.Terminal", "xyz.willy.Zebra", "Cephei", "com.apple.Terminal",
+    "GDFileManagerCache.sqlite", "GDFileManagerCache.sqlite-shm", "GDFileManagerCache.sqlite-wal",
+    NULL,
+};
+static const char *const kVC_MobileSavedState[] = {
+    "com.opa334.Dopamine.savedState", "com.tigisoftware.Filza.savedState",
+    "org.coolstar.SileoStore.savedState", "ws.hbang.Terminal.savedState",
+    "xyz.willy.Zebra.savedState", "ru.domo.cocoatop64.savedState",
+    "com.apple.Terminal.savedState", NULL,
+};
+static const char *const kVC_MobileWebKit[] = { "xyz.willy.Zebra", NULL };
+static const char *const kVC_MobileCookies[] = { "com.johncoates.Flex.binarycookies", NULL };
+static const char *const kVC_MobileHTTP[] = {
+    "com.opa334.Dopamine", "com.tigisoftware.Filza", "org.coolstar.SileoStore",
+    "ws.hbang.Terminal", "xyz.willy.Zebra", NULL,
+};
+static const char *const kVC_Tmp[] = {
+    "cydia.log", "dpkg.log", "ellekit.log", "substrate.log", NULL,
+};
+
+static const struct varclean_rule kVarCleanRules[] = {
+    { "",                                        kVC_Var },
+    { "containers/Bundle",                       kVC_Bundle },
+    { "root",                                    kVC_Root },
+    { "root/Library/Caches",                     kVC_RootCaches },
+    { "root/Library/HTTPStorages",               kVC_RootHTTP },
+    { "root/Library/Preferences",                kVC_RootPrefs },
+    { "mobile",                                  kVC_Mobile },
+    { "mobile/Library/SplashBoard/Snapshots",    kVC_MobileSnapshots },
+    { "mobile/Library/Caches",                   kVC_MobileCaches },
+    { "mobile/Library/Saved Application State",  kVC_MobileSavedState },
+    { "mobile/Library/WebKit",                   kVC_MobileWebKit },
+    { "mobile/Library/Cookies",                  kVC_MobileCookies },
+    { "mobile/Library/HTTPStorages",             kVC_MobileHTTP },
+    { "tmp",                                     kVC_Tmp },
+};
+
+static int cmd_varclean(int check_only) {
+    /* Refuse varclean in rootless mode so /var/jb is never destroyed by mistake. */
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_rh = 0;
+    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_rh) != 0) {
+        fprintf(stderr, "l8roothide varclean: cannot discover jailbreak root: %s\n", strerror(errno));
+        return 1;
+    }
+    if (!is_rh) {
+        fprintf(stderr, "l8roothide varclean: refusing to run in rootless mode (/var/jb active)\n");
+        return 1;
+    }
+
+    int found = 0;
+    int removed = 0;
+    int failed = 0;
+
+    for (size_t r = 0; r < sizeof(kVarCleanRules) / sizeof(kVarCleanRules[0]); r++) {
+        char base_dir[PATH_MAX];
+        if (kVarCleanRules[r].rel_dir[0] == '\0') {
+            if (l8_jbroot_copy_out(base_dir, sizeof(base_dir), L8_RH_VAR_ROOT, strlen(L8_RH_VAR_ROOT)) != 0) {
+                continue;
+            }
+        } else {
+            if (l8_jbroot_join(base_dir, sizeof(base_dir), L8_RH_VAR_ROOT, kVarCleanRules[r].rel_dir) != 0) {
+                continue;
+            }
+        }
+        struct stat dir_st;
+        if (lstat(base_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+            continue;
+        }
+
+        for (size_t i = 0; kVarCleanRules[r].entries[i] != NULL; i++) {
+            const char *name = kVarCleanRules[r].entries[i];
+            if (is_protected_entry(kVarCleanRules[r].rel_dir, name)) {
+                continue;
+            }
+            char target[PATH_MAX];
+            if (l8_jbroot_join(target, sizeof(target), base_dir, name) != 0) {
+                continue;
+            }
+            struct stat st;
+            if (lstat(target, &st) != 0) {
+                continue;
+            }
+            found++;
+            if (check_only) {
+                printf("TRACE: %s\n", target);
+            } else {
+                if (remove_tree_nofollow(target, 0) == 0) {
+                    printf("CLEANED: %s\n", target);
+                    removed++;
+                } else {
+                    fprintf(stderr, "l8roothide varclean: failed to remove %s: %s\n",
+                            target, strerror(errno));
+                    failed++;
+                }
+            }
+        }
+    }
+
+    if (check_only) {
+        printf("varclean check: %d trace(s) found\n", found);
+    } else {
+        printf("varclean: %d found, %d cleaned, %d failed\n", found, removed, failed);
+    }
+    return failed ? 1 : 0;
+}
+
+/* ============================================================ rerandomize */
+
+static void generate_new_jbroot_name(const char *avoid_name, char out[L8_JBROOT_NAME_LEN + 1]) {
+    for (;;) {
+        uint8_t b[8];
+        arc4random_buf(b, sizeof(b));
+        b[7] = (uint8_t)(b[0] ^ b[1] ^ b[2] ^ b[3] ^ b[4] ^ b[5] ^ b[6]);
+        uint64_t val = 0;
+        for (int i = 0; i < 8; i++) {
+            val = (val << 8) | (uint64_t)b[i];
+        }
+        if (val == 0 || !l8_jbrand_is_valid(val)) {
+            continue;
+        }
+        snprintf(out, L8_JBROOT_NAME_LEN + 1, ".jbroot-%016llX", (unsigned long long)val);
+        if (!avoid_name || strcmp(out, avoid_name) != 0) {
+            return;
+        }
+    }
+}
+
+static int atomic_replace_symlink(const char *link_path, const char *target) {
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.l8new.%d", link_path, (int)getpid());
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    unlink(tmp);
+    if (symlink(target, tmp) != 0) {
+        return -1;
+    }
+    if (rename(tmp, link_path) != 0) {
+        int saved = errno;
+        unlink(tmp);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+/* Atomically replace every occurrence of old_substr with new_substr in a
+ * bounded regular text file, preserving owner/mode. No-op if file absent. */
+static int rewrite_text_file_substr(const char *path, const char *old_sub, const char *new_sub) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > 256u * 1024u) {
+        return 0;
+    }
+    size_t len = 0;
+    char *raw = lhook_read_bounded_regular(path, 256u * 1024u, 0, 0, &st, &len);
+    if (!raw) return -1;
+
+    size_t old_len = strlen(old_sub);
+    size_t new_len = strlen(new_sub);
+    if (old_len == 0 || strstr(raw, old_sub) == NULL) {
+        free(raw);
+        return 0;
+    }
+
+    size_t matches = 0;
+    const char *p = raw;
+    while ((p = strstr(p, old_sub)) != NULL) {
+        matches++;
+        p += old_len;
+    }
+    size_t out_cap = len + matches * (new_len > old_len ? (new_len - old_len) : 0u) + 1u;
+    char *out = (char *)malloc(out_cap);
+    if (!out) {
+        free(raw);
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t out_len = 0;
+    const char *cur = raw;
+    while ((p = strstr(cur, old_sub)) != NULL) {
+        size_t chunk = (size_t)(p - cur);
+        memcpy(out + out_len, cur, chunk);
+        out_len += chunk;
+        memcpy(out + out_len, new_sub, new_len);
+        out_len += new_len;
+        cur = p + old_len;
+    }
+    size_t tail = strlen(cur);
+    memcpy(out + out_len, cur, tail);
+    out_len += tail;
+    out[out_len] = '\0';
+    free(raw);
+
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.l8rr.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
+        free(out);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        free(out);
+        return -1;
+    }
+    int ok = 1;
+    if (fchmod(fd, st.st_mode & 07777) != 0) ok = 0;
+    (void)fchown(fd, st.st_uid, st.st_gid);
+    size_t off = 0;
+    while (ok && off < out_len) {
+        ssize_t w = write(fd, out + off, out_len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+        } else if (w == 0) {
+            ok = 0;
+        } else {
+            off += (size_t)w;
+        }
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
+    free(out);
+    if (!ok || rename(tmp, path) != 0) {
+        int saved = errno;
+        unlink(tmp);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+#ifndef L8_RH_SKIP_SUBPROCESSES
+static int run_tool_sync(const char *exec_path, char *const argv[]) {
+    if (access(exec_path, X_OK) != 0) {
+        return 0;
+    }
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, exec_path, NULL, NULL, argv, environ);
+    if (rc != 0) {
+        return -1;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+#endif
+
+static int cmd_rerandomize(int check_only, const char *explicit_name, int do_reboot) {
+    char old_primary[L8_JBROOT_SCRATCH_MAX];
+    int is_rh = 0;
+    if (l8_jbroot_discover(old_primary, sizeof(old_primary), &is_rh) != 0) {
+        fprintf(stderr, "l8roothide rerandomize: cannot discover jailbreak root: %s\n", strerror(errno));
+        return 1;
+    }
+    if (!is_rh) {
+        fprintf(stderr, "l8roothide rerandomize: refusing in rootless mode (/var/jb active)\n");
+        return 1;
+    }
+
+    char old_name[L8_JBROOT_NAME_LEN + 1];
+    if (l8_jbroot_basename(old_primary, old_name, sizeof(old_name)) != 0) {
+        fprintf(stderr, "l8roothide rerandomize: invalid jbroot basename\n");
+        return 1;
+    }
+
+    char old_secondary[L8_JBROOT_SCRATCH_MAX];
+    int has_secondary = 0;
+    if (l8_jbroot_discover_secondary(old_primary, old_secondary, sizeof(old_secondary)) == 0) {
+        has_secondary = 1;
+    } else if (errno != ENOENT) {
+        fprintf(stderr, "l8roothide rerandomize: secondary AppGroup conflict (%s); refusing\n",
+                strerror(errno));
+        return 1;
+    }
+
+    char new_name[L8_JBROOT_NAME_LEN + 1];
+    if (explicit_name) {
+        if (!l8_jbroot_is_valid_name(explicit_name, NULL)) {
+            fprintf(stderr, "l8roothide rerandomize: invalid --name '%s'\n", explicit_name);
+            return 2;
+        }
+        if (strcmp(explicit_name, old_name) == 0) {
+            fprintf(stderr, "l8roothide rerandomize: --name matches current jbroot '%s'\n", old_name);
+            return 2;
+        }
+        memcpy(new_name, explicit_name, L8_JBROOT_NAME_LEN + 1);
+    } else {
+        generate_new_jbroot_name(old_name, new_name);
+    }
+
+    char new_primary[L8_JBROOT_SCRATCH_MAX];
+    char new_secondary[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(new_primary, sizeof(new_primary), L8_JBROOT_APPS_DIR, new_name) != 0) {
+        fprintf(stderr, "l8roothide rerandomize: new primary path too long\n");
+        return 1;
+    }
+    if (path_exists_lstat(new_primary)) {
+        fprintf(stderr, "l8roothide rerandomize: target already exists: %s\n", new_primary);
+        return 1;
+    }
+    if (has_secondary) {
+        if (l8_jbroot_join(new_secondary, sizeof(new_secondary), L8_JBROOT_APPGROUP_DIR, new_name) != 0) {
+            fprintf(stderr, "l8roothide rerandomize: new secondary path too long\n");
+            return 1;
+        }
+        if (path_exists_lstat(new_secondary)) {
+            fprintf(stderr, "l8roothide rerandomize: target secondary already exists: %s\n", new_secondary);
+            return 1;
+        }
+    }
+
+    if (check_only) {
+        printf("rerandomize check: OK (current=%s, layout=%s)\n",
+               old_name, has_secondary ? "dual-container" : "single-container");
+        return 0;
+    }
+
+    /* Step 1: Rename primary container */
+    if (rename(old_primary, new_primary) != 0) {
+        fprintf(stderr, "l8roothide rerandomize: rename primary failed: %s\n", strerror(errno));
+        return 1;
+    }
+
+    /* Step 2: Rename secondary container (rollback primary on failure) */
+    if (has_secondary) {
+        if (rename(old_secondary, new_secondary) != 0) {
+            int saved = errno;
+            (void)rename(new_primary, old_primary);
+            fprintf(stderr, "l8roothide rerandomize: rename secondary failed (%s); rolled back primary\n",
+                    strerror(saved));
+            return 1;
+        }
+
+        /* Step 3: Update dual-container bridge symlinks */
+        char prim_priv_var[PATH_MAX];
+        char sec_jblink[PATH_MAX];
+        char target_sec_var[PATH_MAX];
+        char target_prim_ios[PATH_MAX];
+        if (l8_jbroot_join(prim_priv_var, sizeof(prim_priv_var), new_primary, "private/var") == 0 &&
+            l8_jbroot_join(sec_jblink, sizeof(sec_jblink), new_secondary, ".jbroot") == 0 &&
+            snprintf(target_sec_var, sizeof(target_sec_var), "%s/%s/var",
+                     L8_RH_IOS_APPGROUP_PREFIX, new_name) < (int)sizeof(target_sec_var) &&
+            snprintf(target_prim_ios, sizeof(target_prim_ios), "%s/%s",
+                     L8_RH_IOS_APPS_PREFIX, new_name) < (int)sizeof(target_prim_ios)) {
+            if (atomic_replace_symlink(prim_priv_var, target_sec_var) != 0 ||
+                atomic_replace_symlink(sec_jblink, target_prim_ios) != 0) {
+                fprintf(stderr, "l8roothide rerandomize: failed updating dual-container symlinks: %s\n",
+                        strerror(errno));
+                return 1;
+            }
+        }
+    }
+
+    /* Step 4: Rewrite path references in dpkg post-invoke hooks and master.passwd */
+    static const char *const kRewriteFiles[] = {
+        "etc/dpkg/dpkg.cfg.d/liter8-roothide-fixlinks",
+        "etc/dpkg/dpkg.cfg.d/liter8-tweaksign",
+        "etc/master.passwd",
+    };
+    for (size_t i = 0; i < sizeof(kRewriteFiles) / sizeof(kRewriteFiles[0]); i++) {
+        char fpath[PATH_MAX];
+        if (l8_jbroot_join(fpath, sizeof(fpath), new_primary, kRewriteFiles[i]) == 0) {
+            if (rewrite_text_file_substr(fpath, old_name, new_name) != 0) {
+                fprintf(stderr, "l8roothide rerandomize: warning: could not rewrite %s: %s\n",
+                        fpath, strerror(errno));
+            }
+        }
+    }
+
+#ifndef L8_RH_SKIP_SUBPROCESSES
+    /* Step 5: Re-run roothide-fixlinks and re-register Data-volume RootHide apps */
+    char fixlinks[PATH_MAX];
+    if (l8_jbroot_join(fixlinks, sizeof(fixlinks), new_primary,
+                       "usr/libexec/liter8/roothide-fixlinks") == 0) {
+        char *fix_argv[] = { fixlinks, NULL };
+        (void)run_tool_sync(fixlinks, fix_argv);
+    }
+
+    char uicache[PATH_MAX];
+    if (l8_jbroot_join(uicache, sizeof(uicache), new_primary, "usr/bin/uicache") == 0 &&
+        access(uicache, X_OK) == 0) {
+        static const char *const kApps[] = {
+            "Applications/Sileo.app",
+            "Applications/RootHide.app",
+            "Applications/Patcher.app",
+        };
+        for (size_t i = 0; i < sizeof(kApps) / sizeof(kApps[0]); i++) {
+            char app_path[PATH_MAX];
+            if (l8_jbroot_join(app_path, sizeof(app_path), new_primary, kApps[i]) == 0 &&
+                path_exists_lstat(app_path)) {
+                char *ui_argv[] = { uicache, "-p", app_path, NULL };
+                (void)run_tool_sync(uicache, ui_argv);
+            }
+        }
+    }
+#endif
+
+    printf("rerandomized: %s -> %s\n", old_name, new_name);
+    if (!do_reboot) {
+        puts("next: run l8reboot (or liter8 fw userspace-reboot --jb-mode roothide) so PID 1 reloads the new jbroot");
+        return 0;
+    }
+
+#ifndef L8_RH_SKIP_SUBPROCESSES
+    fflush(stdout);
+    char *rb_argv[] = { (char *)L8_RH_L8REBOOT_PATH, NULL };
+    execv(L8_RH_L8REBOOT_PATH, rb_argv);
+    fprintf(stderr, "l8roothide rerandomize: failed to exec %s: %s\n",
+            L8_RH_L8REBOOT_PATH, strerror(errno));
+    return 1;
+#else
+    puts("reboot requested (skipped in host test build)");
+    return 0;
+#endif
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return usage();
+
+    if (strcmp(argv[1], "status") == 0) {
+        if (argc != 2) return usage();
+        return cmd_status();
+    }
+    if (strcmp(argv[1], "varclean") == 0) {
+        int check_only = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--check") == 0) check_only = 1;
+            else return usage();
+        }
+        return cmd_varclean(check_only);
+    }
+    if (strcmp(argv[1], "rerandomize") == 0) {
+        int check_only = 0;
+        int do_reboot = 0;
+        const char *explicit_name = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--check") == 0) {
+                check_only = 1;
+            } else if (strcmp(argv[i], "--reboot") == 0) {
+                do_reboot = 1;
+            } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+                explicit_name = argv[++i];
+            } else {
+                return usage();
+            }
+        }
+        if (check_only && do_reboot) {
+            fprintf(stderr, "l8roothide rerandomize: --check cannot be combined with --reboot\n");
+            return 2;
+        }
+        return cmd_rerandomize(check_only, explicit_name, do_reboot);
+    }
+    return usage();
+}

@@ -1631,6 +1631,9 @@ $PAYLOAD_DIR/tweaks/TweakInject/l8act.dylib:$JBROOT/usr/lib/TweakInject/l8act.dy
 $PAYLOAD_DIR/tweaks/TweakInject/l8act.plist:$JBROOT/usr/lib/TweakInject/l8act.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.dylib:$JBROOT/usr/lib/TweakInject/l8rebootui.dylib:0755:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.plist:$JBROOT/usr/lib/TweakInject/l8rebootui.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8roothidehooks.dylib:$JBROOT/usr/lib/TweakInject/l8roothidehooks.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8roothidehooks.plist:$JBROOT/usr/lib/TweakInject/l8roothidehooks.plist:0644:-
+$PAYLOAD_DIR/tweaks/libroot.dylib:$JBROOT/usr/lib/libroot.dylib:0755:-
 $PAYLOAD_DIR/tweaks/l8sepbag:$JBROOT/usr/bin/l8sepbag:0755:-
 "
     if [ -f "$PAYLOAD_DIR/tweaks/LICENSE" ]; then
@@ -2050,7 +2053,7 @@ deploy_jbtool_verified() {
 if wants jbtools && [ "$CHECK_ONLY" = 0 ]; then
     if [ "$JB_MODE" = roothide ]; then
         TOOLS_JBROOT=$JBROOT
-        REQUIRED_JBTOOLS="boot/jbboot.sh spawnprobe/personaalloc ddiwatch/ddiwatch boothelper/l8boot reboot/l8reboot photoforce/pfwatch photoforce/pfruntimeprobe"
+        REQUIRED_JBTOOLS="boot/jbboot.sh spawnprobe/personaalloc ddiwatch/ddiwatch boothelper/l8boot reboot/l8reboot roothide/l8roothide photoforce/pfwatch photoforce/pfruntimeprobe"
         say "per-boot tools into System /usr/local and $JBROOT_NAME"
     else
         TOOLS_JBROOT=/mnt2/jb
@@ -2105,6 +2108,10 @@ mv -f '$TOOLS_JBROOT/usr/bin/ddiwatch.usbl8r-new' '$TOOLS_JBROOT/usr/bin/ddiwatc
     codesign -v payload/.work/l8boot.readback \
         || die "l8boot readback signature verification failed"
     ok "l8boot ($l8boot_sha)"
+
+    if [ -f roothide/l8roothide ]; then
+        deploy_jbtool_verified roothide/l8roothide /mnt1/usr/local/bin/l8roothide "l8roothide (System)" 1
+    fi
 
     # Userspace reboot helper on System volume and its root-only SHA-256 pin on Data.
     [ -f reboot/l8reboot ] && [ ! -L reboot/l8reboot ] \

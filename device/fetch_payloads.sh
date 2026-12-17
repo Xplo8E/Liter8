@@ -91,6 +91,16 @@ if [ "$JB_MODE" = roothide ]; then
     LIBKRW0_DUMMY_URL="https://raw.githubusercontent.com/roothide/Bootstrap/main/libkrw0-dummy.deb"
     LIBKRW0_DUMMY_SHA=2e0054419a379ba3ca8d42f5769cbdcd1b85e5e753a73cf1204039472e0388b4
 
+    ROOTHIDE_MANAGER_VER="1.4.0"
+    ROOTHIDE_MANAGER_DEB="roothideapp.deb"
+    ROOTHIDE_MANAGER_URL="https://raw.githubusercontent.com/roothide/Dopamine-roothide/3.x/Application/Dopamine/Resources/roothideapp.deb"
+    ROOTHIDE_MANAGER_SHA=51c2b92260921908bd281bc06285196a2ae73e4d51258fe5f2db10dd5d21dca7
+
+    ROOTHIDE_PATCHER_VER="2.1.4-1+debug"
+    ROOTHIDE_PATCHER_DEB="com.roothide.patcher_2.1.4-1+debug_iphoneos-arm64e.deb"
+    ROOTHIDE_PATCHER_URL="https://roothide.github.io/debfiles/com.roothide.patcher_2.1.4-1+debug_iphoneos-arm64e.deb"
+    ROOTHIDE_PATCHER_SHA=40b9aaddd4bd3a294337cc7694c57dbd3496714c3871c6c1c4646c72abc1ee86
+
     . "$BASE/ellekit-roothide.pin"
 else
     SILEO_VER=2.5.1
@@ -161,7 +171,8 @@ fi
 
 deb_decompressor() {
     case "$1" in
-        *.xz)  echo "xz -dc" ;;
+        *.xz)   echo "xz -dc" ;;
+        *.lzma) echo "xz -dc --format=lzma" ;;
         *.zst)
             if ! command -v zstd >/dev/null 2>&1; then
                 printf '  [!] zstd required to unpack %s\n' "$1" >&2
@@ -180,7 +191,7 @@ deb_decompressor() {
 }
 
 deb_member_name() {
-    ar t "$1" | grep -E "^${2}\\.tar(\\.xz|\\.zst|\\.gz|\\.bz2)?$" | head -n 1
+    ar t "$1" | grep -E "^${2}\\.tar(\\.xz|\\.lzma|\\.zst|\\.gz|\\.bz2)?$" | head -n 1
 }
 
 extract_deb_member() {
@@ -405,6 +416,95 @@ if [ "$JB_MODE" = roothide ] && { wants sileo || wants libkrw0; }; then
         || die "unexpected package name in $LIBKRW0_DUMMY_DEB"
     cp "$deb" "$OUT/$LIBKRW0_DUMMY_DEB"
     ok "$LIBKRW0_DUMMY_DEB hash-verified and staged"
+fi
+
+if [ "$JB_MODE" = roothide ] && { wants sileo || wants roothide-apps; }; then
+    # Shared sanitized 8-entitlement profile (zero get-task-allow) for RootHide Manager & Patcher.
+    cat > "$WORK/roothide-app.ent" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>platform-application</key><true/>
+	<key>com.apple.private.security.no-sandbox</key><true/>
+	<key>com.apple.private.security.no-container</key><true/>
+	<key>com.apple.private.security.container-required</key><false/>
+	<key>com.apple.private.skip-library-validation</key><true/>
+	<key>com.apple.private.security.storage-exempt.heritable</key><true/>
+	<key>com.apple.private.persona-mgmt</key><true/>
+	<key>com.apple.private.spawn-subsystem-root</key><true/>
+</dict></plist>
+EOF
+
+    say "RootHide Manager $ROOTHIDE_MANAGER_VER (optional, jbserver-free)"
+    deb="$WORK/$ROOTHIDE_MANAGER_DEB"
+    if fetch_cached "$deb" "$ROOTHIDE_MANAGER_URL"; then
+        got=$(shasum -a 256 "$deb" | awk '{print $1}')
+        [ "$got" = "$ROOTHIDE_MANAGER_SHA" ] \
+            || die "$ROOTHIDE_MANAGER_DEB sha256 mismatch: got $got expected $ROOTHIDE_MANAGER_SHA"
+        rm -rf "$WORK/roothide-manager" && mkdir -p "$WORK/roothide-manager"
+        extract_deb_member "$deb" control "$WORK/roothide-manager" \
+            || die "could not extract control from $ROOTHIDE_MANAGER_DEB"
+        grep -q '^Package: com\.roothide\.manager$' "$WORK/roothide-manager/control" \
+            || die "unexpected package name in $ROOTHIDE_MANAGER_DEB"
+        grep -q "^Version: ${ROOTHIDE_MANAGER_VER}\$" "$WORK/roothide-manager/control" \
+            || die "unexpected version in $ROOTHIDE_MANAGER_DEB"
+        extract_deb_member "$deb" data "$WORK/roothide-manager" \
+            || die "could not extract data from $ROOTHIDE_MANAGER_DEB"
+        MGR_APP="$WORK/roothide-manager/Applications/RootHide.app"
+        [ -d "$MGR_APP" ] && [ -f "$MGR_APP/RootHide" ] \
+            || die "Applications/RootHide.app missing in $ROOTHIDE_MANAGER_DEB"
+        otool -L "$MGR_APP/RootHide" | grep -q '@loader_path/\.jbroot/usr/lib/libroothide\.dylib' \
+            || die "RootHide Manager does not link libroothide.dylib"
+        "$LDID" -Icom.roothide.manager -S"$WORK/roothide-app.ent" -Cadhoc "$MGR_APP/RootHide"
+        codesign --force --sign - --entitlements "$WORK/roothide-app.ent" "$MGR_APP"
+        codesign -v "$MGR_APP" || die "RootHide.app signature verification failed"
+        codesign -dv "$MGR_APP/RootHide" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+            || die "RootHide.app is not ad-hoc signed"
+        "$LDID" -e "$MGR_APP/RootHide" | grep -q 'get-task-allow' \
+            && die "RootHide.app unexpectedly retained get-task-allow"
+        rm -rf "$OUT/RootHide.app" && cp -R "$MGR_APP" "$OUT/RootHide.app"
+        cp "$deb" "$OUT/$ROOTHIDE_MANAGER_DEB"
+        ok "payload-roothide/RootHide.app and $ROOTHIDE_MANAGER_DEB staged (flags=0x2, 8 ents)"
+    else
+        skip "could not reach $ROOTHIDE_MANAGER_URL; skipping optional RootHide Manager"
+    fi
+
+    say "RootHide Patcher $ROOTHIDE_PATCHER_VER (optional, deb converter)"
+    deb="$WORK/$ROOTHIDE_PATCHER_DEB"
+    if fetch_cached "$deb" "$ROOTHIDE_PATCHER_URL"; then
+        got=$(shasum -a 256 "$deb" | awk '{print $1}')
+        [ "$got" = "$ROOTHIDE_PATCHER_SHA" ] \
+            || die "$ROOTHIDE_PATCHER_DEB sha256 mismatch: got $got expected $ROOTHIDE_PATCHER_SHA"
+        rm -rf "$WORK/roothide-patcher" && mkdir -p "$WORK/roothide-patcher"
+        extract_deb_member "$deb" control "$WORK/roothide-patcher" \
+            || die "could not extract control from $ROOTHIDE_PATCHER_DEB"
+        grep -q '^Package: com\.roothide\.patcher$' "$WORK/roothide-patcher/control" \
+            || die "unexpected package name in $ROOTHIDE_PATCHER_DEB"
+        grep -q "^Version: ${ROOTHIDE_PATCHER_VER}\$" "$WORK/roothide-patcher/control" \
+            || die "unexpected version in $ROOTHIDE_PATCHER_DEB"
+        extract_deb_member "$deb" data "$WORK/roothide-patcher" \
+            || die "could not extract data from $ROOTHIDE_PATCHER_DEB"
+        PAT_APP="$WORK/roothide-patcher/Applications/Patcher.app"
+        [ -d "$PAT_APP" ] && [ -f "$PAT_APP/Patcher" ] \
+            || die "Applications/Patcher.app missing in $ROOTHIDE_PATCHER_DEB"
+        otool -L "$PAT_APP/Patcher" | grep -q '@loader_path/\.jbroot/usr/lib/libroothide\.dylib' \
+            || die "Patcher binary does not link libroothide.dylib"
+        for sub_bin in "$PAT_APP"/install_name_tool "$PAT_APP"/otool "$PAT_APP"/strings; do
+            [ -f "$sub_bin" ] && "$LDID" -S -Cadhoc "$sub_bin"
+        done
+        "$LDID" -Icom.roothide.patcher -S"$WORK/roothide-app.ent" -Cadhoc "$PAT_APP/Patcher"
+        codesign --force --sign - --entitlements "$WORK/roothide-app.ent" "$PAT_APP"
+        codesign -v "$PAT_APP" || die "Patcher.app signature verification failed"
+        codesign -dv "$PAT_APP/Patcher" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+            || die "Patcher.app is not ad-hoc signed"
+        "$LDID" -e "$PAT_APP/Patcher" | grep -q 'get-task-allow' \
+            && die "Patcher.app unexpectedly retained get-task-allow"
+        rm -rf "$OUT/Patcher.app" && cp -R "$PAT_APP" "$OUT/Patcher.app"
+        cp "$deb" "$OUT/roothide-patcher.deb"
+        ok "payload-roothide/Patcher.app and roothide-patcher.deb staged (flags=0x2, 8 ents)"
+    else
+        skip "could not reach $ROOTHIDE_PATCHER_URL; skipping optional RootHide Patcher"
+    fi
 fi
 
 # --------------------------------------------------------------- injection
@@ -710,6 +810,25 @@ if [ "$EK_FETCHED" = 1 ]; then
     cp sepctkd/l8sepbag "$STAGE/l8sepbag"
     ok "l8sepbag helper staged"
 
+    if [ "$JB_MODE" = roothide ]; then
+        ( cd roothidehooks && ./build.sh ) || die "l8roothidehooks build failed"
+        cp roothidehooks/l8roothidehooks.dylib "$STAGE/TweakInject/l8roothidehooks.dylib"
+        cp roothidehooks/l8roothidehooks.plist "$STAGE/TweakInject/l8roothidehooks.plist"
+        plutil -lint "$STAGE/TweakInject/l8roothidehooks.plist" >/dev/null \
+            || die "l8roothidehooks.plist does not lint"
+        otool -D "$STAGE/TweakInject/l8roothidehooks.dylib" \
+            | grep -qx '@rpath/l8roothidehooks.dylib' \
+            || die "l8roothidehooks.dylib install name is not @rpath/l8roothidehooks.dylib"
+        ok "l8roothidehooks.dylib and SpringBoard/lsd filter plist staged"
+
+        ( cd libroot && ./build.sh ) || die "libroot build failed"
+        cp libroot/libroot.dylib "$STAGE/libroot.dylib"
+        otool -D "$STAGE/libroot.dylib" \
+            | grep -qx '@loader_path/.jbroot/usr/lib/libroot.dylib' \
+            || die "libroot.dylib install name is not @loader_path/.jbroot/usr/lib/libroot.dylib"
+        ok "libroot.dylib compatibility shim staged"
+    fi
+
     # Everything above passed, so the previous set can be replaced. It is moved
     # aside rather than deleted: `rm -rf` then `mv` still had a window where a
     # failed or interrupted publication left no set at all, which is the same
@@ -905,6 +1024,17 @@ if wants helpers; then
     else
         die "userspace reboot helper build failed"
     fi
+    if ( cd roothide && ./build.sh >/dev/null 2>&1 ); then
+        [ -f roothide/l8roothide ] \
+            || die "roothide/l8roothide missing after build"
+        codesign -dv roothide/l8roothide 2>&1 | grep -q 'flags=0x2(adhoc)' \
+            || die "roothide/l8roothide is not ad-hoc signed"
+        codesign -v roothide/l8roothide >/dev/null 2>&1 \
+            || die "roothide/l8roothide code-slot verification failed"
+        ok "RootHide management helper built (roothide/l8roothide)"
+    else
+        die "RootHide management helper build failed"
+    fi
 
     if [ "$JB_MODE" = roothide ]; then
         skip "skipping rootless uicache27 in roothide mode (keeping Procursus-roothide uikittools 2.1.8 uicache)"
@@ -1037,7 +1167,7 @@ fi
 say "summary"
 SUMMARY_LIST="$OUT/Sileo.app/Sileo $OUT/Sileo.app/giveMeRoot"
 if [ "$JB_MODE" = roothide ]; then
-    SUMMARY_LIST="$SUMMARY_LIST $OUT/sileo-roothide.deb $OUT/libkrw0-dummy.deb"
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/sileo-roothide.deb $OUT/libkrw0-dummy.deb $OUT/RootHide.app/RootHide $OUT/Patcher.app/Patcher"
 fi
 SUMMARY_LIST="$SUMMARY_LIST $OUT/launchd.orig $OUT/launchd.hooked $OUT/lhook.dylib \
     $OUT/systemhook.dylib $OUT/sbextissue $OUT/l8pair.dylib \
@@ -1048,7 +1178,7 @@ if [ "$JB_MODE" = rootless ]; then
 fi
 SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/libinjector.dylib"
 if [ "$JB_MODE" = roothide ]; then
-    SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/libellekit.dylib"
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/libellekit.dylib $OUT/tweaks/libroot.dylib $OUT/tweaks/TweakInject/l8roothidehooks.dylib"
 fi
 SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/ellekit.deb \
     $OUT/tweaks/TweakInject/l8localauth.dylib \
@@ -1062,7 +1192,7 @@ SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/ellekit.deb \
     $OUT/tweaks/l8sepbag \
     photodiag/photodiag spawnprobe/personaalloc appreg/appreg \
     photoforce/pfruntimeprobe photoforce/pfwatch ddiwatch/ddiwatch boothelper/l8boot \
-    reboot/l8reboot"
+    reboot/l8reboot roothide/l8roothide"
 if [ "$JB_MODE" = rootless ]; then
     SUMMARY_LIST="$SUMMARY_LIST $OUT/debugserver"
 fi

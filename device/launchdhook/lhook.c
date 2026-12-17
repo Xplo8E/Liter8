@@ -10,6 +10,7 @@
 #include <mach-o/dyld.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -58,11 +59,18 @@ static const char *kIcons = LHOOK_PAYLOAD_A;
  * variable each. Read lets a sandboxed process open <jbroot>; the
  * container profile checks mapping a dylib executable separately
  * (file-map-executable), so dlopen of TweakLoader and the tweaks also needs
- * the executable class, as other loaders issue for their root. */
+ * the executable class, as other loaders issue for their root. In RootHide
+ * mode a 3rd read-write grant covers the secondary AppGroup /var container
+ * (or <jbroot>/var in single-container layouts) so sandboxed apps and
+ * Preferences can persist tweak preferences and databases. */
 static const struct grant { const char *key; const char *cls; } kGrants[] = {
-    { "LITER8_SANDBOX_READ_TOKEN=", "com.apple.app-sandbox.read" },
-    { "LITER8_SANDBOX_EXEC_TOKEN=", "com.apple.sandbox.executable" },
+    { "LITER8_SANDBOX_READ_TOKEN=",    "com.apple.app-sandbox.read" },
+    { "LITER8_SANDBOX_EXEC_TOKEN=",    "com.apple.sandbox.executable" },
+    { "LITER8_SANDBOX_DATA_RW_TOKEN=", "com.apple.app-sandbox.read-write" },
 };
+#define GRANT_READ_IDX    0u
+#define GRANT_EXEC_IDX    1u
+#define GRANT_DATA_RW_IDX 2u
 #define GRANT_COUNT (sizeof(kGrants) / sizeof(kGrants[0]))
 typedef char *(*issue_file_fn)(const char *, const char *, uint32_t);
 typedef int64_t (*consume_fn)(const char *);
@@ -199,6 +207,40 @@ static int loader_path_for_root(const char *jbroot, char *out, size_t out_size) 
     }
     return l8_jbroot_join(out, out_size, jbroot, "/usr/lib/TweakLoader.dylib");
 #endif
+}
+
+static int roothideinit_path_for_root(const char *jbroot, char *out, size_t out_size) {
+#ifdef LHOOK_ROOTHIDEINIT_PATH
+    (void)jbroot;
+    return l8_jbroot_copy_out(out, out_size, LHOOK_ROOTHIDEINIT_PATH, strlen(LHOOK_ROOTHIDEINIT_PATH));
+#else
+    if (!jbroot || jbroot[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    return l8_jbroot_join(out, out_size, jbroot, "/usr/lib/roothideinit.dylib");
+#endif
+}
+
+static int resolve_roothide_rw_target(const char *jbroot, char *out, size_t out_size) {
+    if (!jbroot || jbroot[0] == '\0' || !out || out_size == 0) {
+        return -1;
+    }
+    if (l8_jbroot_discover_secondary(jbroot, out, out_size) == 0) {
+        return 0;
+    }
+    if (errno != ENOENT) {
+        /* Fail closed if AppGroup has a foreign/invalid .jbroot-* conflict. */
+        return -1;
+    }
+    /* Single-container backward-compatible fallback when <jbroot>/var is a real dir. */
+    char var_path[L8_JBROOT_SCRATCH_MAX];
+    struct stat st;
+    if (l8_jbroot_join(var_path, sizeof(var_path), jbroot, "var") == 0 &&
+        lstat(var_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return l8_jbroot_copy_out(out, out_size, var_path, strlen(var_path));
+    }
+    return -1;
 }
 
 /* Guard #3. With no payload present there is nothing to inject, and injecting kSelf alone
@@ -555,8 +597,21 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
         }
         pthread_mutex_unlock(&g_jbroot_mutex);
 
+        int is_rh = 0;
+        (void)l8_jbroot_is_valid_path(jbroot, &is_rh);
+        char rw_target[L8_JBROOT_SCRATCH_MAX];
+        int have_rw_target = is_rh &&
+                             (resolve_roothide_rw_target(jbroot, rw_target, sizeof(rw_target)) == 0);
+
         for (size_t g = 0; g < GRANT_COUNT; g++) {
-            char *fresh = issue ? issue(kGrants[g].cls, jbroot, 0) : NULL;
+            const char *grant_target = jbroot;
+            if (g == GRANT_DATA_RW_IDX) {
+                if (!is_rh) {
+                    continue;
+                }
+                grant_target = have_rw_target ? rw_target : NULL;
+            }
+            char *fresh = (issue && grant_target) ? issue(kGrants[g].cls, grant_target, 0) : NULL;
             const char *token = fresh ? fresh : (inherited[g] ? inherited[g] : saved_tokens[g]);
             if (token && *token &&
                 asprintf(&out->tokens[g], "%s%s", kGrants[g].key, token) < 0) {
@@ -672,6 +727,11 @@ static void scrub_child_env(const char *jbroot) {
         unsetenv(name);
     }
     unsetenv(L8_JBROOT_ENV_ROOT);
+    int is_rh_scrub = 0;
+    if (jbroot && jbroot[0] != '\0' && l8_jbroot_is_valid_path(jbroot, &is_rh_scrub) && is_rh_scrub) {
+        unsetenv("_SafeMode");
+        unsetenv("_MSSafeMode");
+    }
 
     const char *existing = getenv("DYLD_INSERT_LIBRARIES");
     if (!existing) return;
@@ -728,15 +788,77 @@ static int consume_grant(size_t g) {
     return -1;
 }
 
+static int env_flag_truthy(const char *name) {
+    const char *v = getenv(name);
+    return (v && v[0] != '\0' && strcmp(v, "0") != 0);
+}
+
+/* Mirror upstream roothider_main.c redirect_paths() for binaries executing from
+ * inside <jbroot> in RootHide mode: redirect CFFIXED_USER_HOME into <jbroot> so
+ * jailbreak CLI tools/apps never pollute stock /var/root or /var/mobile, and
+ * move a launchd-spawned cwd from "/" to <jbroot>. Never affects Apple system
+ * binaries or containerized App Store apps. */
+static void redirect_roothide_paths(const char *jbroot) {
+    if (!jbroot || jbroot[0] == '\0') return;
+
+    char exec_path[L8_JBROOT_SCRATCH_MAX];
+    uint32_t exec_sz = (uint32_t)sizeof(exec_path);
+    if (_NSGetExecutablePath(exec_path, &exec_sz) != 0) return;
+
+    char real_exe[PATH_MAX];
+    char real_root[PATH_MAX];
+    if (!realpath(exec_path, real_exe) || !realpath(jbroot, real_root)) return;
+
+    size_t rlen = l8_jbroot_trimmed_len(real_root);
+    if (strncmp(real_exe, real_root, rlen) != 0 || real_exe[rlen] != '/') {
+        return;
+    }
+
+    if (!issetugid()) {
+        const char *cffe = getenv("CFFIXED_USER_HOME");
+        static const char k_priv_data[] = "/private/var/mobile/Containers/Data/";
+        static const char k_var_data[]  = "/var/mobile/Containers/Data/";
+        int containerized = (cffe &&
+                             (strncmp(cffe, k_priv_data, sizeof(k_priv_data) - 1) == 0 ||
+                              strncmp(cffe, k_var_data, sizeof(k_var_data) - 1) == 0));
+        if (!containerized) {
+            const char *homedir = NULL;
+            struct passwd *pw = getpwuid(geteuid());
+            if (pw && pw->pw_dir && pw->pw_dir[0] == '/') {
+                homedir = pw->pw_dir;
+            }
+            if (!homedir) {
+                homedir = "/var/empty";
+            }
+            if (strncmp(homedir, jbroot, strlen(jbroot)) != 0 &&
+                strncmp(homedir, real_root, rlen) != 0) {
+                char newhome[PATH_MAX];
+                if (l8_jbroot_join(newhome, sizeof(newhome), jbroot, homedir) == 0) {
+                    setenv("CFFIXED_USER_HOME", newhome, 1);
+                }
+            }
+        }
+    }
+
+    if (getppid() == 1) {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd)) != NULL && strcmp(cwd, "/") == 0) {
+            (void)chdir(jbroot);
+        }
+    }
+}
+
 /* This entry point is also used by the standalone sandbox regression test.
  * A failure leaves the host running without tweaks; it never aborts launch. */
 int liter8_load_tweaks(void) {
     if (getpid() == 1) return 0;
 
+    int safe_mode_env = env_flag_truthy("_SafeMode") || env_flag_truthy("_MSSafeMode");
     save_child_tokens();
 
     char jbroot[L8_JBROOT_SCRATCH_MAX];
-    int have_root = (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0);
+    int is_roothide = 0;
+    int have_root = (lhook_get_jbroot(jbroot, sizeof(jbroot), &is_roothide) == 0);
 
     /* Remove Liter8's internal propagation variables and System insert paths from
      * environ before TweakLoader/tweaks or main() observe the child environment. */
@@ -748,8 +870,25 @@ int liter8_load_tweaks(void) {
      * iconservicesagent logged "deny(1) file-read-data /var/jb/.lhook_enabled"
      * and loaded nothing. The executable grant stays withheld until there is
      * something to dlopen, which was the point of gating at all. */
-    if (consume_grant(0) != 0) return -1;
+    if (consume_grant(GRANT_READ_IDX) != 0) return -1;
+    if (is_roothide) {
+        /* Secondary AppGroup /var read-write grant; non-fatal if absent/refused. */
+        (void)consume_grant(GRANT_DATA_RW_IDX);
+    }
     if (!have_root) return 0;
+
+    if (is_roothide) {
+        redirect_roothide_paths(jbroot);
+    }
+
+    if (safe_mode_env) {
+        return 0;
+    }
+    char safe_mode_path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(safe_mode_path, sizeof(safe_mode_path), jbroot, ".safe_mode") == 0 &&
+        file_exists(safe_mode_path)) {
+        return 0;
+    }
 
     char enable_path[L8_JBROOT_SCRATCH_MAX];
     if (l8_jbroot_join(enable_path, sizeof(enable_path), jbroot, ".lhook_enabled") != 0 ||
@@ -772,7 +911,24 @@ int liter8_load_tweaks(void) {
 
     /* Only matters to profiles that check file-map-executable, so a refusal is
      * logged and the load continues. */
-    (void)consume_grant(1);
+    (void)consume_grant(GRANT_EXEC_IDX);
+
+    /* CRITICAL for upstream RootHide: roothideinit.dylib's constructor uses
+     * dladdr() on itself and asserts is_jbroot_name(basename_r(jbroot)).
+     * Preloading it by its canonical .jbroot-<16HEX> path before TweakLoader
+     * prevents dyld from recording an unresolved @loader_path/.jbroot/ path
+     * and aborting the process. */
+    if (is_roothide) {
+        char rh_init[L8_JBROOT_SCRATCH_MAX];
+        if (roothideinit_path_for_root(jbroot, rh_init, sizeof(rh_init)) == 0 &&
+            file_exists(rh_init)) {
+            if (!dlopen(rh_init, RTLD_NOW | RTLD_GLOBAL)) {
+                os_log_error(OS_LOG_DEFAULT, "Liter8: roothideinit load failed pid=%d %{public}s",
+                             getpid(), dlerror());
+            }
+        }
+    }
+
     if (!dlopen(loader, RTLD_NOW | RTLD_GLOBAL)) {
         os_log_error(OS_LOG_DEFAULT, "Liter8: ElleKit load failed pid=%d %{public}s", getpid(), dlerror());
         return -2;

@@ -232,6 +232,7 @@ struct Firmware: ParsableCommand {
             SetupShell.self,
             SetupDebugger.self,
             UserspaceReboot.self,
+            RootHide.self,
         ]
     )
 
@@ -729,6 +730,148 @@ struct Firmware: ParsableCommand {
                 jbMode: jailbreakMode.jbMode,
                 environment: check.environment
             )
+        }
+    }
+
+    struct RootHide: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "roothide",
+            abstract: "Inspect and manage an active RootHide installation over normal-boot SSH.",
+            discussion: """
+            Manages an active RootHide device over normal-boot SSH (refuses SSHRD). \
+            Use `status` to inspect dual-container and leak state, `blacklist` to \
+            manage per-app hiding and RootHideConfig.plist policy, `varclean` to \
+            scan or clean stock-/var traces, and `rerandomize` to rotate \
+            .jbroot-<16HEX> without DFU. All on-device RootHide actions remain \
+            hardware-unverified.
+            """,
+            subcommands: [
+                Status.self,
+                Blacklist.self,
+                VarClean.self,
+                Rerandomize.self,
+            ]
+        )
+
+        struct Status: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Report active RootHide root, AppGroup layout, hooks, blacklist mode, and leaks."
+            )
+            @OptionGroup var common: FirmwareCommonOptions
+            @OptionGroup var prepared: FirmwarePreparedOptions
+
+            func run() throws {
+                try runPreparedFirmwareAction(
+                    "roothide", common: common, prepared: prepared,
+                    jbMode: .roothide,
+                    environment: ["LITER8_ROOTHIDE_SUBCMD": "status"]
+                )
+            }
+        }
+
+        struct Blacklist: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Manage RootHide blacklist entries and mode (list|add|remove|check|mode)."
+            )
+            @Argument(help: "Action: list, add, remove, check, or mode.")
+            var action: String
+
+            @Argument(help: "Bundle ID, .app name, path, or mode value (blacklist|whitelist|off).")
+            var value: String?
+
+            @OptionGroup var common: FirmwareCommonOptions
+            @OptionGroup var prepared: FirmwarePreparedOptions
+
+            func validate() throws {
+                let valid = Set(["list", "add", "remove", "check", "mode"])
+                guard valid.contains(action) else {
+                    throw ValidationError(
+                        "unsupported blacklist action '\(action)'; expected list, add, remove, check, or mode"
+                    )
+                }
+                if action == "list", value != nil {
+                    throw ValidationError("fw roothide blacklist list takes no value argument")
+                }
+                if Set(["add", "remove", "check"]).contains(action),
+                   (value == nil || value!.isEmpty) {
+                    throw ValidationError("fw roothide blacklist \(action) requires an entry argument")
+                }
+                if action == "mode", let mode = value,
+                   !Set(["blacklist", "whitelist", "off"]).contains(mode) {
+                    throw ValidationError(
+                        "unsupported blacklist mode '\(mode)'; expected blacklist, whitelist, or off"
+                    )
+                }
+            }
+
+            func run() throws {
+                var env = [
+                    "LITER8_ROOTHIDE_SUBCMD": "blacklist",
+                    "LITER8_ROOTHIDE_ARG1": action,
+                ]
+                if let value {
+                    env["LITER8_ROOTHIDE_ARG2"] = value
+                }
+                try runPreparedFirmwareAction(
+                    "roothide", common: common, prepared: prepared,
+                    jbMode: .roothide,
+                    environment: env
+                )
+            }
+        }
+
+        struct VarClean: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                commandName: "varclean",
+                abstract: "Scan (--check) or clean known jailbreak trace paths on /var."
+            )
+            @OptionGroup var common: FirmwareCommonOptions
+            @OptionGroup var prepared: FirmwarePreparedOptions
+            @OptionGroup var check: CheckOnlyOption
+
+            func run() throws {
+                var env = check.environment
+                env["LITER8_ROOTHIDE_SUBCMD"] = "varclean"
+                try runPreparedFirmwareAction(
+                    "roothide", common: common, prepared: prepared,
+                    jbMode: .roothide,
+                    environment: env
+                )
+            }
+        }
+
+        struct Rerandomize: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Rotate .jbroot-<16HEX> (primary + AppGroup) without DFU."
+            )
+            @Flag(
+                name: .customLong("reboot"),
+                help: "Trigger an on-device userspace reboot (l8reboot) immediately after rotating."
+            )
+            var reboot = false
+
+            @OptionGroup var common: FirmwareCommonOptions
+            @OptionGroup var prepared: FirmwarePreparedOptions
+            @OptionGroup var check: CheckOnlyOption
+
+            func validate() throws {
+                if check.checkOnly && reboot {
+                    throw ValidationError(
+                        "fw roothide rerandomize --check cannot be combined with --reboot"
+                    )
+                }
+            }
+
+            func run() throws {
+                var env = check.environment
+                env["LITER8_ROOTHIDE_SUBCMD"] = "rerandomize"
+                env["LITER8_ROOTHIDE_REBOOT"] = reboot ? "1" : "0"
+                try runPreparedFirmwareAction(
+                    "roothide", common: common, prepared: prepared,
+                    jbMode: .roothide,
+                    environment: env
+                )
+            }
         }
     }
 }

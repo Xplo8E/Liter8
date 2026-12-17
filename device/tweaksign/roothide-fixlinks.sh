@@ -208,7 +208,11 @@ find "$JBROOT" -type l | {
                         internal_rel=${target#"/var/containers/Bundle/Application/$JBROOT_NAME"/}
                         matched_internal=1
                         ;;
-                    /var/containers/Bundle/Application/.jbroot-*|/private/var/containers/Bundle/Application/.jbroot-*)
+                    "/private/var/mobile/Containers/Shared/AppGroup/$JBROOT_NAME"|"/private/var/mobile/Containers/Shared/AppGroup/$JBROOT_NAME"/*|"/var/mobile/Containers/Shared/AppGroup/$JBROOT_NAME"|"/var/mobile/Containers/Shared/AppGroup/$JBROOT_NAME"/*)
+                        # Upstream dual-container AppGroup bridge for matching jbrand; leave intact.
+                        continue
+                        ;;
+                    /var/containers/Bundle/Application/.jbroot-*|/private/var/containers/Bundle/Application/.jbroot-*|/var/mobile/Containers/Shared/AppGroup/.jbroot-*|/private/var/mobile/Containers/Shared/AppGroup/.jbroot-*)
                         echo "roothide-fixlinks: foreign .jbroot target at $link -> $target" >&2
                         err=1
                         continue
@@ -256,7 +260,7 @@ find "$JBROOT" -type l | {
 # Pass 2: Synthesize .jbroot links at root, known runtime dirs, and Mach-O/.dylib directories.
 ensure_jbroot_link "$JBROOT" "" || exit 1
 
-for d in bin sbin usr/bin usr/sbin usr/lib usr/lib/ellekit usr/lib/TweakInject usr/libexec Applications/Sileo.app; do
+for d in bin sbin usr/bin usr/sbin usr/lib usr/lib/ellekit usr/lib/TweakInject usr/libexec Applications/Sileo.app Applications/RootHide.app Applications/Patcher.app; do
     if [ -d "$JBROOT/$d" ] && [ ! -L "$JBROOT/$d" ]; then
         ensure_jbroot_link "$JBROOT/$d" "$d" || exit 1
     fi

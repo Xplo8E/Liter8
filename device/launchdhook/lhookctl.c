@@ -16,7 +16,8 @@
 
 static int usage(void) {
     fputs("usage: lhookctl enable|disable|status\n"
-          "       lhookctl blacklist <list|add|remove|check> [entry]\n", stderr);
+          "       lhookctl blacklist <list|add|remove|check> [entry]\n"
+          "       lhookctl blacklist mode [blacklist|whitelist|off]\n", stderr);
     return 2;
 }
 
@@ -140,6 +141,218 @@ static int read_blacklist_file(const char *bl_path, int strict_perms,
     return 0;
 }
 
+static int is_bundle_id_entry(const char *entry) {
+    if (!entry || entry[0] == '\0' || entry[0] == '/') return 0;
+    size_t len = strlen(entry);
+    if (len > 4u && memcmp(entry + len - 4u, ".app", 4u) == 0) return 0;
+    if (strchr(entry, '/') != NULL) return 0;
+    return strchr(entry, '.') != NULL;
+}
+
+static int ensure_dir_chain(const char *dir_path) {
+    char tmp[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_copy_out(tmp, sizeof(tmp), dir_path, strlen(dir_path)) != 0) {
+        return -1;
+    }
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return 0;
+}
+
+static int xml_append_escaped(char **buf, size_t *len, size_t *cap, const char *text) {
+    for (const char *p = text; *p; p++) {
+        const char *rep = NULL;
+        size_t rlen = 1u;
+        if (*p == '&') { rep = "&amp;"; rlen = 5u; }
+        else if (*p == '<') { rep = "&lt;"; rlen = 4u; }
+        else if (*p == '>') { rep = "&gt;"; rlen = 4u; }
+        if (*len + rlen + 1u > *cap) {
+            size_t new_cap = (*cap == 0) ? 1024u : (*cap * 2u);
+            while (new_cap < *len + rlen + 1u) new_cap *= 2u;
+            char *grown = (char *)realloc(*buf, new_cap);
+            if (!grown) return -1;
+            *buf = grown;
+            *cap = new_cap;
+        }
+        if (rep) {
+            memcpy(*buf + *len, rep, rlen);
+            *len += rlen;
+        } else {
+            (*buf)[(*len)++] = *p;
+        }
+    }
+    if (*buf) (*buf)[*len] = '\0';
+    return 0;
+}
+
+static int xml_append_lit(char **buf, size_t *len, size_t *cap, const char *lit) {
+    size_t rlen = strlen(lit);
+    if (*len + rlen + 1u > *cap) {
+        size_t new_cap = (*cap == 0) ? 1024u : (*cap * 2u);
+        while (new_cap < *len + rlen + 1u) new_cap *= 2u;
+        char *grown = (char *)realloc(*buf, new_cap);
+        if (!grown) return -1;
+        *buf = grown;
+        *cap = new_cap;
+    }
+    memcpy(*buf + *len, lit, rlen);
+    *len += rlen;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+static int write_rhcfg_plist(const char *jbroot, int disabled, int whitelist,
+                             const struct lhook_rhcfg_entry *entries, size_t count) {
+    char dir_path[L8_JBROOT_SCRATCH_MAX];
+    char cfg_path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(dir_path, sizeof(dir_path), jbroot, "var/mobile/Library/RootHide") != 0 ||
+        l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot, LHOOK_RHCONFIG_REL) != 0) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (ensure_dir_chain(dir_path) != 0) {
+        return -1;
+    }
+
+    char *xml = NULL;
+    size_t len = 0, cap = 0;
+    if (xml_append_lit(&xml, &len, &cap,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+            "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n"
+            "<dict>\n") != 0 ||
+        xml_append_lit(&xml, &len, &cap, "\t<key>blacklistDisabled</key>\n\t") != 0 ||
+        xml_append_lit(&xml, &len, &cap, disabled ? "<true/>\n" : "<false/>\n") != 0 ||
+        xml_append_lit(&xml, &len, &cap, "\t<key>settings</key>\n\t<dict>\n\t\t<key>whitelistMode</key>\n\t\t") != 0 ||
+        xml_append_lit(&xml, &len, &cap, whitelist ? "<true/>\n" : "<false/>\n") != 0 ||
+        xml_append_lit(&xml, &len, &cap, "\t</dict>\n\t<key>appconfig</key>\n\t<dict>\n") != 0) {
+        free(xml);
+        errno = ENOMEM;
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (xml_append_lit(&xml, &len, &cap, "\t\t<key>") != 0 ||
+            xml_append_escaped(&xml, &len, &cap, entries[i].bundle_id) != 0 ||
+            xml_append_lit(&xml, &len, &cap, "</key>\n\t\t") != 0 ||
+            xml_append_lit(&xml, &len, &cap, entries[i].blacklisted ? "<true/>\n" : "<false/>\n") != 0) {
+            free(xml);
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+
+    if (xml_append_lit(&xml, &len, &cap, "\t</dict>\n</dict>\n</plist>\n") != 0) {
+        free(xml);
+        errno = ENOMEM;
+        return -1;
+    }
+
+    int rc = write_atomic_0644(cfg_path, xml, len);
+    free(xml);
+    return rc;
+}
+
+static int load_rhcfg_copy(const char *jbroot, int *out_present,
+                           int *out_disabled, int *out_whitelist,
+                           struct lhook_rhcfg_entry **out_entries, size_t *out_count) {
+    *out_present = 0;
+    *out_disabled = 0;
+    *out_whitelist = 0;
+    *out_entries = NULL;
+    *out_count = 0;
+
+    char cfg_path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot, LHOOK_RHCONFIG_REL) != 0) {
+        return -1;
+    }
+    struct stat st;
+    if (lstat(cfg_path, &st) != 0) {
+        return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
+    }
+    size_t raw_len = 0;
+    char *raw = lhook_read_bounded_regular(cfg_path, LHOOK_RHCONFIG_MAX_BYTES, 0, 0, NULL, &raw_len);
+    if (!raw) {
+        return -1;
+    }
+    int rc;
+    if (raw_len >= 8u && memcmp(raw, "bplist00", 8u) == 0) {
+        rc = lhook_bplist_parse_rhcfg((const uint8_t *)raw, raw_len,
+                                      out_disabled, out_whitelist, out_entries, out_count);
+    } else {
+        rc = lhook_xml_parse_rhcfg(raw, raw_len, out_disabled, out_whitelist, out_entries, out_count);
+    }
+    free(raw);
+    if (rc != 0) return -1;
+    *out_present = 1;
+    return 0;
+}
+
+static void free_rhcfg_copy(struct lhook_rhcfg_entry *entries, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        free(entries[i].bundle_id);
+    }
+    free(entries);
+}
+
+static void sync_rhcfg_bundle_id_if_present(const char *jbroot, const char *bundle_id, int add) {
+    if (!is_bundle_id_entry(bundle_id)) return;
+    char dir_path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(dir_path, sizeof(dir_path), jbroot, "var/mobile/Library/RootHide") != 0) {
+        return;
+    }
+    struct stat st;
+    if (stat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return;
+    }
+    int present = 0, disabled = 0, whitelist = 0;
+    struct lhook_rhcfg_entry *entries = NULL;
+    size_t count = 0;
+    if (load_rhcfg_copy(jbroot, &present, &disabled, &whitelist, &entries, &count) != 0) {
+        return;
+    }
+    size_t cap = count;
+    if (add) {
+        if (lhook_rhcfg_append_entry(&entries, &count, &cap, bundle_id, 1u) == 0) {
+            (void)write_rhcfg_plist(jbroot, disabled, whitelist, entries, count);
+        }
+    } else if (present) {
+        int changed = 0;
+        if (whitelist) {
+            /* In whitelist mode, explicit false allows the app. */
+            if (lhook_rhcfg_append_entry(&entries, &count, &cap, bundle_id, 0u) == 0) {
+                changed = 1;
+            }
+        } else {
+            for (size_t i = 0; i < count; i++) {
+                if (strcmp(entries[i].bundle_id, bundle_id) == 0) {
+                    free(entries[i].bundle_id);
+                    memmove(&entries[i], &entries[i + 1],
+                            (count - i - 1) * sizeof(struct lhook_rhcfg_entry));
+                    count--;
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            (void)write_rhcfg_plist(jbroot, disabled, whitelist, entries, count);
+        }
+    }
+    free_rhcfg_copy(entries, count);
+}
+
 static int cmd_blacklist(int argc, char **argv) {
     if (argc < 3) return usage();
     const char *sub = argv[2];
@@ -154,6 +367,45 @@ static int cmd_blacklist(int argc, char **argv) {
         return 1;
     }
 
+    if (strcmp(sub, "mode") == 0) {
+        if (argc != 3 && argc != 4) return usage();
+        int present = 0, disabled = 0, whitelist = 0;
+        struct lhook_rhcfg_entry *entries = NULL;
+        size_t count = 0;
+        if (load_rhcfg_copy(jbroot, &present, &disabled, &whitelist, &entries, &count) != 0) {
+            perror("blacklist mode");
+            return 1;
+        }
+        if (argc == 3) {
+            const char *mode_str = disabled ? "off" : (whitelist ? "whitelist" : "blacklist");
+            printf("%s\n", mode_str);
+            free_rhcfg_copy(entries, count);
+            return 0;
+        }
+        const char *want = argv[3];
+        if (strcmp(want, "blacklist") == 0) {
+            disabled = 0;
+            whitelist = 0;
+        } else if (strcmp(want, "whitelist") == 0) {
+            disabled = 0;
+            whitelist = 1;
+        } else if (strcmp(want, "off") == 0) {
+            disabled = 1;
+            whitelist = 0;
+        } else {
+            free_rhcfg_copy(entries, count);
+            return usage();
+        }
+        int rc = write_rhcfg_plist(jbroot, disabled, whitelist, entries, count);
+        free_rhcfg_copy(entries, count);
+        if (rc != 0) {
+            perror("blacklist mode");
+            return 1;
+        }
+        printf("%s\n", want);
+        return 0;
+    }
+
     if (strcmp(sub, "list") == 0) {
         if (argc != 3) return usage();
         char *raw = NULL;
@@ -162,21 +414,63 @@ static int cmd_blacklist(int argc, char **argv) {
             perror("blacklist list");
             return 1;
         }
-        if (!raw) return 0;
 
-        const char *cur = raw;
-        const char *end = raw + len;
-        while (cur < end) {
-            const char *nl = (const char *)memchr(cur, '\n', (size_t)(end - cur));
-            const char *line_end = nl ? nl : end;
-            const char *s = NULL, *e = NULL;
-            trim_line_range(cur, line_end, &s, &e);
-            if (line_is_active_entry(s, e)) {
-                printf("%.*s\n", (int)(e - s), s);
+        char **printed = NULL;
+        size_t printed_count = 0;
+        size_t printed_cap = 0;
+
+        if (raw) {
+            const char *cur = raw;
+            const char *end = raw + len;
+            while (cur < end) {
+                const char *nl = (const char *)memchr(cur, '\n', (size_t)(end - cur));
+                const char *line_end = nl ? nl : end;
+                const char *s = NULL, *e = NULL;
+                trim_line_range(cur, line_end, &s, &e);
+                if (line_is_active_entry(s, e)) {
+                    size_t slen = (size_t)(e - s);
+                    printf("%.*s\n", (int)slen, s);
+                    if (printed_count == printed_cap) {
+                        size_t nc = printed_cap ? printed_cap * 2u : 16u;
+                        char **g = (char **)realloc(printed, nc * sizeof(char *));
+                        if (g) { printed = g; printed_cap = nc; }
+                    }
+                    if (printed_count < printed_cap) {
+                        char *copy = (char *)malloc(slen + 1u);
+                        if (copy) {
+                            memcpy(copy, s, slen);
+                            copy[slen] = '\0';
+                            printed[printed_count++] = copy;
+                        }
+                    }
+                }
+                cur = nl ? nl + 1 : end;
             }
-            cur = nl ? nl + 1 : end;
+            free(raw);
         }
-        free(raw);
+
+        int present = 0, disabled = 0, whitelist = 0;
+        struct lhook_rhcfg_entry *entries = NULL;
+        size_t count = 0;
+        if (load_rhcfg_copy(jbroot, &present, &disabled, &whitelist, &entries, &count) == 0 &&
+            present && !disabled) {
+            for (size_t i = 0; i < count; i++) {
+                if (!entries[i].blacklisted) continue;
+                int dup = 0;
+                for (size_t j = 0; j < printed_count; j++) {
+                    if (strcmp(printed[j], entries[i].bundle_id) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    printf("%s\n", entries[i].bundle_id);
+                }
+            }
+        }
+        free_rhcfg_copy(entries, count);
+        for (size_t j = 0; j < printed_count; j++) free(printed[j]);
+        free(printed);
         return 0;
     }
 
@@ -218,6 +512,9 @@ static int cmd_blacklist(int argc, char **argv) {
             free(raw);
         }
         if (!found && lhook_is_blacklisted(entry, jbroot)) {
+            found = 1;
+        }
+        if (!found && is_bundle_id_entry(entry) && lhook_is_bundle_id_blacklisted(entry, jbroot)) {
             found = 1;
         }
         return found ? 0 : 1;
@@ -287,6 +584,7 @@ static int cmd_blacklist(int argc, char **argv) {
             perror("blacklist add");
             return 1;
         }
+        sync_rhcfg_bundle_id_if_present(jbroot, entry, 1);
         return 0;
     }
 
@@ -297,7 +595,10 @@ static int cmd_blacklist(int argc, char **argv) {
             perror("blacklist remove");
             return 1;
         }
-        if (!raw) return 0;
+        if (!raw) {
+            sync_rhcfg_bundle_id_if_present(jbroot, entry, 0);
+            return 0;
+        }
 
         char *out = (char *)malloc(len + 1u);
         if (!out) {
@@ -326,6 +627,7 @@ static int cmd_blacklist(int argc, char **argv) {
         free(raw);
         if (!removed) {
             free(out);
+            sync_rhcfg_bundle_id_if_present(jbroot, entry, 0);
             return 0;
         }
         int rc = write_atomic_0644(bl_path, out, pos);
@@ -334,6 +636,7 @@ static int cmd_blacklist(int argc, char **argv) {
             perror("blacklist remove");
             return 1;
         }
+        sync_rhcfg_bundle_id_if_present(jbroot, entry, 0);
         return 0;
     }
 
@@ -377,6 +680,26 @@ int main(int argc, char **argv) {
                    on ? "enabled" : "disabled",
                    is_roothide ? "roothide" : "rootless",
                    jbroot);
+            if (is_roothide) {
+                char sec[L8_JBROOT_SCRATCH_MAX];
+                if (l8_jbroot_discover_secondary(jbroot, sec, sizeof(sec)) == 0) {
+                    printf("appgroup: %s\n", sec);
+                } else if (errno == ENOENT) {
+                    puts("appgroup: single-container");
+                } else {
+                    printf("appgroup: conflict (%s)\n", strerror(errno));
+                }
+                struct lhook_bl_summary sum;
+                if (lhook_get_blacklist_summary(jbroot, &sum) == 0) {
+                    const char *mode = sum.blacklist_disabled
+                        ? "off"
+                        : (sum.whitelist_mode ? "whitelist" : "blacklist");
+                    printf("blacklist: mode=%s file_entries=%d plist=%s plist_blocked=%d plist_allowed=%d\n",
+                           mode, sum.text_count,
+                           sum.plist_present ? "present" : "absent",
+                           sum.plist_blacklisted_count, sum.plist_allowed_count);
+                }
+            }
         } else {
             puts(on ? "enabled for this boot" : "disabled for this boot");
         }

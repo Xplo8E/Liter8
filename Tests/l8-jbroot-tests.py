@@ -410,6 +410,56 @@ static void test_join(void) {
           strcmp(small, "/var/jb/usr/bin") == 0);
 }
 
+static void test_secondary_appgroup(void) {
+    char base[64];
+    char sec[512];
+
+    check("basename extracts .jbroot-<16HEX>",
+          l8_jbroot_basename(L8_JBROOT_TEST_RH_ROOT, base, sizeof(base)) == 0 &&
+          strcmp(base, ".jbroot-A1B2C3D4E5F60710") == 0);
+    errno = 0;
+    check("basename rejects rootless /var/jb",
+          l8_jbroot_basename(L8_JBROOT_VAR_JB_PATH, base, sizeof(base)) == -1 && errno == EINVAL);
+
+    check("secondary_path computes matching AppGroup path",
+          l8_jbroot_secondary_path(L8_JBROOT_TEST_RH_ROOT, sec, sizeof(sec)) == 0 &&
+          strcmp(sec, L8_JBROOT_APPGROUP_DIR "/.jbroot-A1B2C3D4E5F60710") == 0);
+    errno = 0;
+    check("secondary_path rejects rootless path",
+          l8_jbroot_secondary_path(L8_JBROOT_VAR_JB_PATH, sec, sizeof(sec)) == -1 && errno == EINVAL);
+
+    /* Absent AppGroup dir -> ENOENT (single-container fallback) */
+    errno = 0;
+    check("discover_secondary absent dir -> ENOENT",
+          l8_jbroot_discover_secondary(L8_JBROOT_TEST_RH_ROOT, sec, sizeof(sec)) == -1 && errno == ENOENT);
+
+    mkdir(L8_JBROOT_APPGROUP_DIR, 0755);
+    errno = 0;
+    check("discover_secondary empty AppGroup -> ENOENT",
+          l8_jbroot_discover_secondary(L8_JBROOT_TEST_RH_ROOT, sec, sizeof(sec)) == -1 && errno == ENOENT);
+
+    /* Symlink secondary -> fails closed EEXIST */
+    symlink(L8_JBROOT_TEST_SYMLINK_TARGET, L8_JBROOT_APPGROUP_DIR "/.jbroot-A1B2C3D4E5F60710");
+    errno = 0;
+    check("discover_secondary rejects symlink with EEXIST",
+          l8_jbroot_discover_secondary(L8_JBROOT_TEST_RH_ROOT, sec, sizeof(sec)) == -1 && errno == EEXIST);
+    unlink(L8_JBROOT_APPGROUP_DIR "/.jbroot-A1B2C3D4E5F60710");
+
+    /* Real matching directory -> succeeds */
+    mkdir(L8_JBROOT_APPGROUP_DIR "/.jbroot-A1B2C3D4E5F60710", 0755);
+    check("discover_secondary finds matching AppGroup dir",
+          l8_jbroot_discover_secondary(L8_JBROOT_TEST_RH_ROOT, sec, sizeof(sec)) == 0 &&
+          strcmp(sec, L8_JBROOT_APPGROUP_DIR "/.jbroot-A1B2C3D4E5F60710") == 0);
+
+    /* Foreign valid .jbroot-* alongside matching -> fails closed EEXIST */
+    mkdir(L8_JBROOT_APPGROUP_DIR "/.jbroot-0000000000000101", 0755);
+    errno = 0;
+    check("discover_secondary fails closed on foreign .jbroot-*",
+          l8_jbroot_discover_secondary(L8_JBROOT_TEST_RH_ROOT, sec, sizeof(sec)) == -1 && errno == EEXIST);
+    rmdir(L8_JBROOT_APPGROUP_DIR "/.jbroot-0000000000000101");
+    rmdir(L8_JBROOT_APPGROUP_DIR "/.jbroot-A1B2C3D4E5F60710");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <unit|discover|dso>\n", argv[0]);
@@ -424,6 +474,8 @@ int main(int argc, char **argv) {
         test_discover();
     } else if (strcmp(argv[1], "dso") == 0) {
         test_from_dso();
+    } else if (strcmp(argv[1], "secondary") == 0) {
+        test_secondary_appgroup();
     } else {
         fprintf(stderr, "unknown mode: %s\n", argv[1]);
         return 2;
@@ -505,6 +557,7 @@ def main() -> None:
         work_raw = pathlib.Path(work_str)
         work = work_raw.resolve()
         apps_dir = work / "apps"
+        appgroup_dir = work / "appgroup"
         var_jb = work / "var" / "jb"
         symlink_target = work / "symlink-target"
 
@@ -531,6 +584,7 @@ def main() -> None:
             "-I", str(COMMON_DIR),
             "-DL8_JBROOT_SKIP_UID_CHECK",
             f'-DL8_JBROOT_APPS_DIR="{apps_dir}"',
+            f'-DL8_JBROOT_APPGROUP_DIR="{appgroup_dir}"',
             f'-DL8_JBROOT_VAR_JB_PATH="{var_jb}"',
             f'-DL8_JBROOT_TEST_SYMLINK_TARGET="{symlink_target}"',
             f'-DL8_JBROOT_TEST_RH_ROOT="{rh_valid_root}"',
@@ -551,6 +605,7 @@ def main() -> None:
         apps_dir.mkdir(parents=True)
         var_jb.parent.mkdir(parents=True)
         run_checked([str(harness_bin), "discover"])
+        run_checked([str(harness_bin), "secondary"])
 
         # Phase 3: Real dlopen() + dladdr() tests
         dylib_c = work / "test_dso.c"

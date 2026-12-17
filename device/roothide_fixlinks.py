@@ -32,6 +32,8 @@ KNOWN_RUNTIME_DIRS = (
     "usr/lib/TweakInject",
     "usr/libexec",
     "Applications/Sileo.app",
+    "Applications/RootHide.app",
+    "Applications/Patcher.app",
 )
 RUNTIME_DANGLING_ROOTS = (
     "bin",
@@ -110,6 +112,16 @@ def _classify_abs_target(
         return ("forbidden_varjb", None)
 
     if is_jbroot_name(jbroot_name):
+        # Upstream dual-container AppGroup bridge:
+        # <jbroot>/private/var -> /private/var/mobile/Containers/Shared/AppGroup/<SAME_JBROOT>/var
+        secondary_prefixes = (
+            f"/private/var/mobile/Containers/Shared/AppGroup/{jbroot_name}",
+            f"/var/mobile/Containers/Shared/AppGroup/{jbroot_name}",
+        )
+        for sprefix in secondary_prefixes:
+            if target == sprefix or target.startswith(sprefix + "/"):
+                return ("dual_container", None)
+
         self_prefixes = (
             root_real,
             abs_root,
@@ -127,6 +139,8 @@ def _classify_abs_target(
         (
             "/var/containers/Bundle/Application/.jbroot-",
             "/private/var/containers/Bundle/Application/.jbroot-",
+            "/var/mobile/Containers/Shared/AppGroup/.jbroot-",
+            "/private/var/mobile/Containers/Shared/AppGroup/.jbroot-",
         )
     ):
         return ("forbidden_cross_jbroot", None)
@@ -257,7 +271,7 @@ def fix_or_check_jbroot(
                     f"symlink points to foreign .jbroot container: {rel_link} -> {target}"
                 )
                 continue
-            if kind == "external":
+            if kind in ("external", "dual_container"):
                 continue
 
             assert rel_target is not None

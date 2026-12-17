@@ -286,6 +286,50 @@ class RoothideFixlinksTests(unittest.TestCase):
         )
         self.assertEqual(post2.returncode, 0, post2.stderr)
 
+    def test_fixlinks_py_preserves_dual_container_and_rejects_foreign_appgroup(self):
+        jb_name = self.jbroot.name
+        (self.jbroot / "private").mkdir(parents=True)
+        os.symlink(
+            f"/private/var/mobile/Containers/Shared/AppGroup/{jb_name}/var",
+            self.jbroot / "private/var",
+        )
+        os.symlink("private/var", self.jbroot / "var")
+        os.symlink("var/tmp", self.jbroot / "tmp")
+        (self.jbroot / "Applications/RootHide.app").mkdir(parents=True)
+        (self.jbroot / "Applications/Patcher.app").mkdir(parents=True)
+
+        res = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            os.readlink(self.jbroot / "private/var"),
+            f"/private/var/mobile/Containers/Shared/AppGroup/{jb_name}/var",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "Applications/RootHide.app/.jbroot"),
+            "../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "Applications/Patcher.app/.jbroot"),
+            "../../.jbroot",
+        )
+
+        # Foreign AppGroup .jbroot-* symlink must fail closed!
+        os.symlink(
+            "/private/var/mobile/Containers/Shared/AppGroup/.jbroot-1000000000000010/var",
+            self.jbroot / "private/foreign_var",
+        )
+        bad = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("foreign .jbroot", bad.stderr)
+
     def test_fixlinks_py_rejects_traversal_escaping_jbroot(self):
         outside = self.tmp / "outside_secret"
         outside.write_text("secret", encoding="utf-8")

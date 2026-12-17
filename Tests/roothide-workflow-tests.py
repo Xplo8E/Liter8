@@ -28,6 +28,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import device_provision  # noqa: E402
+import device_roothide  # noqa: E402
 import device_userspace_reboot  # noqa: E402
 from liter8_workflow import Context, WorkflowError  # noqa: E402
 
@@ -798,6 +799,174 @@ class RoothideWorkflowTests(unittest.TestCase):
                     good_dir2.mkdir()
                     with self.assertRaisesRegex(WorkflowError, r"multiple RootHide \.jbroot-"):
                         device_userspace_reboot.resolve_roothide_jbroot(run_real_probe)
+
+
+class DeviceRootHideCommandTests(unittest.TestCase):
+    """Mocked-SSH unit tests for `scripts/device_roothide.py`."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="l8-dev-rh-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.resources = self.root / "resources"
+        (self.resources / "device").mkdir(parents=True)
+        self.askpass = self.resources / "device/askpass-sshpass"
+        self.askpass.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.askpass.chmod(0o755)
+        self.source = self.root / "source"
+        self.source.mkdir(parents=True)
+        self.liter8 = self.root / "liter8"
+        self.liter8.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.liter8.chmod(0o755)
+        self.ctx_path = self.root / "context.json"
+        self.ctx_path.write_text(
+            json.dumps({
+                "schema": 3,
+                "profileID": "ios27-test-n104ap",
+                "sourceRoot": str(self.source),
+                "components": {"iBSS": "Firmware/dfu/iBSS.im4p"},
+                "bootPlan": {
+                    "normalIBSSAdditionalPlans": [],
+                    "restoreIBSSAdditionalPlans": [],
+                    "preservesIM4PCompression": False,
+                    "normalBootUsesStaticTrustCache": False,
+                    "patchesRestoreIBEC": False,
+                    "optionalPassthroughFirmware": [],
+                },
+                "bootArguments": {
+                    "restore": "rd=md0 -v fixture",
+                    "normal": "-v fixture",
+                },
+                "tss": {
+                    "productType": "iPhone12,1",
+                    "deviceClass": "n104ap",
+                    "boardID": 4,
+                    "chipID": 32816,
+                    "build": "24B5110a",
+                    "productVersion": "27.0",
+                },
+            }),
+            encoding="utf-8",
+        )
+        self.base_env = {
+            "LITER8_RESOURCE_DIR": str(self.resources),
+            "LITER8_CONTEXT": str(self.ctx_path),
+            "LITER8_SELF": str(self.liter8),
+            "LITER8_SSH_HOST": "localhost",
+            "LITER8_SSH_PORT": "2222",
+        }
+
+    def _run_with_mock_ssh(self, env_extra: dict[str, str], handler):
+        env = {**self.base_env, **env_extra}
+        calls: list[str] = []
+
+        def fake_run(cmd, **kwargs):
+            remote = cmd[-1]
+            calls.append(remote)
+            rc, out, err = handler(remote)
+            return subprocess.CompletedProcess(cmd, rc, stdout=out.encode(), stderr=err.encode())
+
+        buf = io.StringIO()
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(device_roothide.subprocess, "run", side_effect=fake_run), \
+             redirect_stdout(buf):
+            device_roothide.run_roothide()
+        return calls, buf.getvalue()
+
+    def test_status_varclean_rerandomize_and_blacklist(self) -> None:
+        jb = f"{APPS_DIR}/{VALID_JBROOT_NAME}"
+
+        def handler(remote: str):
+            if remote == "exit 0":
+                return 0, "", ""
+            if remote == "/sbin/mount":
+                return 0, NORMAL_MOUNTS, ""
+            if remote == device_userspace_reboot.ROOTHIDE_PROBE_COMMAND:
+                return 0, f"DIR:0:{jb}\n", ""
+            if remote == "test -x /usr/local/bin/l8roothide":
+                return 0, "", ""
+            if remote == "/usr/local/bin/l8roothide status":
+                return 0, "mode: roothide\nleaks: 0\n", ""
+            if remote == "/usr/local/bin/l8roothide varclean --check":
+                return 0, "varclean check: 0 trace(s) found\n", ""
+            if remote == "/usr/local/bin/l8roothide rerandomize --check":
+                return 0, f"rerandomize check: OK (current={VALID_JBROOT_NAME})\n", ""
+            if remote == "/usr/local/bin/l8roothide rerandomize --reboot":
+                return 255, f"rerandomized: {VALID_JBROOT_NAME} -> {VALID_JBROOT_NAME_2}\n", ""
+            if remote == f"{jb}/usr/bin/lhookctl blacklist mode whitelist":
+                return 0, "whitelist\n", ""
+            if remote == f"{jb}/usr/bin/lhookctl blacklist add com.example.bank":
+                return 0, "", ""
+            return 1, "", f"unexpected: {remote}"
+
+        _, out = self._run_with_mock_ssh({"LITER8_ROOTHIDE_SUBCMD": "status"}, handler)
+        self.assertIn("mode: roothide", out)
+
+        _, out = self._run_with_mock_ssh(
+            {"LITER8_ROOTHIDE_SUBCMD": "varclean", "LITER8_CHECK_ONLY": "1"}, handler
+        )
+        self.assertIn("0 trace(s) found", out)
+
+        _, out = self._run_with_mock_ssh(
+            {"LITER8_ROOTHIDE_SUBCMD": "rerandomize", "LITER8_CHECK_ONLY": "1"}, handler
+        )
+        self.assertIn("rerandomize check: OK", out)
+
+        _, out = self._run_with_mock_ssh(
+            {"LITER8_ROOTHIDE_SUBCMD": "rerandomize", "LITER8_ROOTHIDE_REBOOT": "1"}, handler
+        )
+        self.assertIn("userspace reboot triggered", out)
+
+        _, out = self._run_with_mock_ssh(
+            {"LITER8_ROOTHIDE_SUBCMD": "blacklist", "LITER8_ROOTHIDE_ARG1": "mode", "LITER8_ROOTHIDE_ARG2": "whitelist"},
+            handler,
+        )
+        self.assertIn("whitelist", out)
+
+        self._run_with_mock_ssh(
+            {"LITER8_ROOTHIDE_SUBCMD": "blacklist", "LITER8_ROOTHIDE_ARG1": "add", "LITER8_ROOTHIDE_ARG2": "com.example.bank"},
+            handler,
+        )
+
+    def test_refuses_sshrd_and_conflicts_fail_closed(self) -> None:
+        def sshrd_handler(remote: str):
+            if remote == "exit 0":
+                return 0, "", ""
+            if remote == "/sbin/mount":
+                return 0, "/dev/md0 on / (hfs, local)\n", ""
+            return 1, "", ""
+
+        with self.assertRaisesRegex(WorkflowError, r"SSHRD"):
+            self._run_with_mock_ssh({"LITER8_ROOTHIDE_SUBCMD": "status"}, sshrd_handler)
+
+        def conflict_handler(remote: str):
+            if remote == "exit 0":
+                return 0, "", ""
+            if remote == "/sbin/mount":
+                return 0, NORMAL_MOUNTS, ""
+            if remote == device_userspace_reboot.ROOTHIDE_PROBE_COMMAND:
+                return 0, "CONFLICT:/var/jb\n", ""
+            return 1, "", ""
+
+        with self.assertRaisesRegex(WorkflowError, r"/var/jb exists"):
+            self._run_with_mock_ssh({"LITER8_ROOTHIDE_SUBCMD": "status"}, conflict_handler)
+
+        def missing_helper_handler(remote: str):
+            if remote == "exit 0":
+                return 0, "", ""
+            if remote == "/sbin/mount":
+                return 0, NORMAL_MOUNTS, ""
+            if remote == device_userspace_reboot.ROOTHIDE_PROBE_COMMAND:
+                return 0, f"DIR:0:{APPS_DIR}/{VALID_JBROOT_NAME}\n", ""
+            if remote == "test -x /usr/local/bin/l8roothide":
+                return 1, "", ""
+            return 1, "", ""
+
+        with self.assertRaisesRegex(WorkflowError, r"l8roothide is missing"):
+            self._run_with_mock_ssh({"LITER8_ROOTHIDE_SUBCMD": "status"}, missing_helper_handler)
+
+        with self.assertRaisesRegex(WorkflowError, r"whitespace or control"):
+            device_roothide._validate_token("bad entry", "blacklist entry")
 
 
 if __name__ == "__main__":

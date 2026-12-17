@@ -26,6 +26,8 @@
 #define LHOOK_PLIST_MAX_BYTES     (256u * 1024u)
 #define LHOOK_BLACKLIST_MAX_BYTES (64u * 1024u)
 #define LHOOK_BLACKLIST_REL       "etc/roothide.blacklist"
+#define LHOOK_RHCONFIG_MAX_BYTES  (256u * 1024u)
+#define LHOOK_RHCONFIG_REL        "var/mobile/Library/RootHide/RootHideConfig.plist"
 
 struct lhook_bl_entry {
     char *text;
@@ -48,13 +50,74 @@ struct lhook_bl_cache {
     int has_bundle_id_entries;
 };
 
+struct lhook_rhcfg_entry {
+    char *bundle_id;
+    uint8_t blacklisted;
+};
+
+struct lhook_rhcfg_cache {
+    int valid;
+    int present;
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+    struct timespec ctime;
+    int blacklist_disabled;
+    int whitelist_mode;
+    struct lhook_rhcfg_entry *entries;
+    size_t count;
+};
+
+struct lhook_bl_summary {
+    int text_count;
+    int plist_present;
+    int blacklist_disabled;
+    int whitelist_mode;
+    int plist_blacklisted_count;
+    int plist_allowed_count;
+};
+
 static pthread_mutex_t g_lhook_bl_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct lhook_bl_cache g_lhook_bl_cache = {0};
+static struct lhook_rhcfg_cache g_lhook_rhcfg_cache = {0};
 
 static inline void lhook_bl_cache_clear_locked(void) {
     free(g_lhook_bl_cache.entries);
     free(g_lhook_bl_cache.raw);
     memset(&g_lhook_bl_cache, 0, sizeof(g_lhook_bl_cache));
+}
+
+static inline void lhook_rhcfg_cache_clear_locked(void) {
+    if (g_lhook_rhcfg_cache.entries) {
+        for (size_t i = 0; i < g_lhook_rhcfg_cache.count; i++) {
+            free(g_lhook_rhcfg_cache.entries[i].bundle_id);
+        }
+        free(g_lhook_rhcfg_cache.entries);
+    }
+    memset(&g_lhook_rhcfg_cache, 0, sizeof(g_lhook_rhcfg_cache));
+}
+
+/* Builtin jailbreak apps never auto-blacklisted by RootHide whitelist mode. */
+static inline int lhook_is_builtin_exempt_bundle_id(const char *bundle_id) {
+    if (!bundle_id || bundle_id[0] == '\0') {
+        return 0;
+    }
+    static const char *const k_exempt[] = {
+        "org.coolstar.SileoStore",
+        "com.roothide.manager",
+        "com.roothide.patcher",
+        "xyz.willy.Zebra",
+        "com.opa334.TrollStore",
+        "com.opa334.TrollStoreLite",
+    };
+    for (size_t i = 0; i < sizeof(k_exempt) / sizeof(k_exempt[0]); i++) {
+        if (strcmp(bundle_id, k_exempt[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static inline int lhook_is_hex_char(char c) {
@@ -894,10 +957,608 @@ static inline int lhook_bl_parse_into_cache_locked(const char *jbroot, const cha
     return 0;
 }
 
-/* Check whether exec_path matches <jbroot>/etc/roothide.blacklist by:
+/* ----------------------------------------- RootHideConfig.plist parser */
+
+static inline int lhook_rhcfg_append_entry(struct lhook_rhcfg_entry **entries,
+                                           size_t *count, size_t *cap,
+                                           const char *bundle_id, uint8_t blacklisted) {
+    if (!bundle_id || bundle_id[0] == '\0') {
+        return 0;
+    }
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp((*entries)[i].bundle_id, bundle_id) == 0) {
+            (*entries)[i].blacklisted = blacklisted;
+            return 0;
+        }
+    }
+    if (*count == *cap) {
+        size_t new_cap = (*cap == 0) ? 16u : (*cap * 2u);
+        if (new_cap > 4096u) {
+            return -1;
+        }
+        struct lhook_rhcfg_entry *grown = (struct lhook_rhcfg_entry *)realloc(
+            *entries, new_cap * sizeof(struct lhook_rhcfg_entry));
+        if (!grown) {
+            return -1;
+        }
+        *entries = grown;
+        *cap = new_cap;
+    }
+    char *dup = strdup(bundle_id);
+    if (!dup) {
+        return -1;
+    }
+    (*entries)[*count].bundle_id = dup;
+    (*entries)[*count].blacklisted = blacklisted;
+    (*count)++;
+    return 0;
+}
+
+static inline int lhook_bplist_read_bool_val(const uint8_t *buf, size_t limit, size_t val_off,
+                                             int *out_bool) {
+    if (val_off >= limit) {
+        return -1;
+    }
+    uint8_t marker = buf[val_off];
+    if (marker == 0x08u) {
+        *out_bool = 0;
+        return 0;
+    }
+    if (marker == 0x09u) {
+        *out_bool = 1;
+        return 0;
+    }
+    if ((marker & 0xF0u) == 0x10u) {
+        uint8_t pow2 = marker & 0x0Fu;
+        if (pow2 > 3u) {
+            return -1;
+        }
+        size_t nbytes = (size_t)1u << pow2;
+        if (nbytes > limit - (val_off + 1u)) {
+            return -1;
+        }
+        uint64_t val = lhook_bplist_read_be(buf + val_off + 1u, nbytes);
+        *out_bool = (val != 0u) ? 1 : 0;
+        return 0;
+    }
+    return -1;
+}
+
+static inline int lhook_bplist_parse_rhcfg(const uint8_t *buf, size_t len,
+                                           int *out_disabled, int *out_whitelist,
+                                           struct lhook_rhcfg_entry **out_entries,
+                                           size_t *out_count) {
+    *out_disabled = 0;
+    *out_whitelist = 0;
+    *out_entries = NULL;
+    *out_count = 0;
+
+    if (len < 40u || memcmp(buf, "bplist00", 8u) != 0) {
+        return -1;
+    }
+    size_t trailer_off = len - 32u;
+    uint8_t offset_int_size = buf[trailer_off + 6u];
+    uint8_t object_ref_size = buf[trailer_off + 7u];
+    if (offset_int_size == 0u || offset_int_size > 8u ||
+        object_ref_size == 0u || object_ref_size > 8u) {
+        return -1;
+    }
+
+    uint64_t num_objects = lhook_bplist_read_be(buf + trailer_off + 8u, 8u);
+    uint64_t top_object = lhook_bplist_read_be(buf + trailer_off + 16u, 8u);
+    uint64_t offset_table_off_u64 = lhook_bplist_read_be(buf + trailer_off + 24u, 8u);
+    if (num_objects == 0u || num_objects > 65536u || top_object >= num_objects) {
+        return -1;
+    }
+    if (offset_table_off_u64 < 8u || offset_table_off_u64 >= (uint64_t)trailer_off) {
+        return -1;
+    }
+    size_t offset_table_off = (size_t)offset_table_off_u64;
+    if (num_objects * (uint64_t)offset_int_size > (uint64_t)(trailer_off - offset_table_off)) {
+        return -1;
+    }
+
+    size_t top_off = lhook_bplist_obj_offset(buf, offset_table_off, offset_int_size,
+                                             num_objects, top_object);
+    if (top_off == 0 || (buf[top_off] & 0xF0u) != 0xD0u) {
+        return -1;
+    }
+
+    size_t count = 0;
+    size_t entries_pos = top_off + 1u;
+    if (lhook_bplist_read_len(buf, offset_table_off, entries_pos,
+                              buf[top_off] & 0x0Fu, &count, &entries_pos) != 0) {
+        return -1;
+    }
+    if (count > (offset_table_off - entries_pos) / (2u * (size_t)object_ref_size)) {
+        return -1;
+    }
+
+    struct lhook_rhcfg_entry *entries = NULL;
+    size_t ecount = 0;
+    size_t ecap = 0;
+    char keybuf[256];
+    char subkey[256];
+
+    for (size_t i = 0; i < count; i++) {
+        uint64_t kref = lhook_bplist_read_be(
+            buf + entries_pos + i * (size_t)object_ref_size, object_ref_size);
+        uint64_t vref = lhook_bplist_read_be(
+            buf + entries_pos + (count + i) * (size_t)object_ref_size, object_ref_size);
+        if (kref >= num_objects || vref >= num_objects) {
+            goto fail;
+        }
+        size_t koff = lhook_bplist_obj_offset(buf, offset_table_off, offset_int_size,
+                                              num_objects, kref);
+        size_t voff = lhook_bplist_obj_offset(buf, offset_table_off, offset_int_size,
+                                              num_objects, vref);
+        if (koff == 0 || voff == 0) {
+            goto fail;
+        }
+        if (lhook_bplist_extract_string(buf, offset_table_off, koff, keybuf, sizeof(keybuf)) != 0) {
+            continue;
+        }
+
+        if (strcmp(keybuf, "blacklistDisabled") == 0) {
+            int b = 0;
+            if (lhook_bplist_read_bool_val(buf, offset_table_off, voff, &b) == 0) {
+                *out_disabled = b;
+            }
+        } else if ((strcmp(keybuf, "appconfig") == 0 || strcmp(keybuf, "settings") == 0) &&
+                   (buf[voff] & 0xF0u) == 0xD0u) {
+            int is_appconfig = (strcmp(keybuf, "appconfig") == 0);
+            size_t sub_count = 0;
+            size_t sub_pos = voff + 1u;
+            if (lhook_bplist_read_len(buf, offset_table_off, sub_pos,
+                                      buf[voff] & 0x0Fu, &sub_count, &sub_pos) != 0) {
+                goto fail;
+            }
+            if (sub_count > (offset_table_off - sub_pos) / (2u * (size_t)object_ref_size)) {
+                goto fail;
+            }
+            for (size_t j = 0; j < sub_count; j++) {
+                uint64_t skref = lhook_bplist_read_be(
+                    buf + sub_pos + j * (size_t)object_ref_size, object_ref_size);
+                uint64_t svref = lhook_bplist_read_be(
+                    buf + sub_pos + (sub_count + j) * (size_t)object_ref_size, object_ref_size);
+                if (skref >= num_objects || svref >= num_objects) {
+                    goto fail;
+                }
+                size_t skoff = lhook_bplist_obj_offset(buf, offset_table_off, offset_int_size,
+                                                       num_objects, skref);
+                size_t svoff = lhook_bplist_obj_offset(buf, offset_table_off, offset_int_size,
+                                                       num_objects, svref);
+                if (skoff == 0 || svoff == 0) {
+                    goto fail;
+                }
+                if (lhook_bplist_extract_string(buf, offset_table_off, skoff,
+                                                subkey, sizeof(subkey)) != 0) {
+                    continue;
+                }
+                int bval = 0;
+                if (lhook_bplist_read_bool_val(buf, offset_table_off, svoff, &bval) != 0) {
+                    continue;
+                }
+                if (is_appconfig) {
+                    if (lhook_rhcfg_append_entry(&entries, &ecount, &ecap,
+                                                 subkey, bval ? 1u : 0u) != 0) {
+                        goto fail;
+                    }
+                } else if (strcmp(subkey, "whitelistMode") == 0) {
+                    *out_whitelist = bval;
+                }
+            }
+        }
+    }
+
+    *out_entries = entries;
+    *out_count = ecount;
+    return 0;
+
+fail:
+    for (size_t i = 0; i < ecount; i++) {
+        free(entries[i].bundle_id);
+    }
+    free(entries);
+    return -1;
+}
+
+static inline int lhook_xml_parse_rhcfg(const char *buf, size_t len,
+                                        int *out_disabled, int *out_whitelist,
+                                        struct lhook_rhcfg_entry **out_entries,
+                                        size_t *out_count) {
+    *out_disabled = 0;
+    *out_whitelist = 0;
+    *out_entries = NULL;
+    *out_count = 0;
+
+    if (len == 0 || memchr(buf, '\0', len) != NULL) {
+        return -1;
+    }
+    const char *p = buf;
+    const char *end = buf + len;
+    if (len >= 3u && (uint8_t)p[0] == 0xEFu && (uint8_t)p[1] == 0xBBu && (uint8_t)p[2] == 0xBFu) {
+        p += 3;
+    }
+    p = lhook_xml_skip_ws_and_comments(p, end);
+    if (!p || p >= end || *p != '<') {
+        return -1;
+    }
+
+    int saw_plist = 0;
+    int dict_depth = 0;
+    int array_depth = 0;
+    /* section: 0=none/other, 1=appconfig, 2=settings */
+    int section = 0;
+    char top_key[64] = {0};
+    char sub_key[256] = {0};
+    int have_top_key = 0;
+    int have_sub_key = 0;
+
+    struct lhook_rhcfg_entry *entries = NULL;
+    size_t ecount = 0;
+    size_t ecap = 0;
+
+    while (p < end) {
+        p = lhook_xml_skip_ws_and_comments(p, end);
+        if (!p) {
+            goto fail;
+        }
+        const char *lt = (const char *)memchr(p, '<', (size_t)(end - p));
+        if (!lt) {
+            break;
+        }
+        p = lt;
+        if ((size_t)(end - p) >= 4u && memcmp(p, "<!--", 4u) == 0) {
+            const char *ce = lhook_xml_find_str(p + 4, end, "-->");
+            if (!ce) goto fail;
+            p = ce + 3;
+            continue;
+        }
+        if ((size_t)(end - p) >= 2u && (p[1] == '?' || p[1] == '!')) {
+            const char *gt = lhook_xml_find_tag_end(p + 2, end);
+            if (!gt) goto fail;
+            p = gt + 1;
+            continue;
+        }
+
+        const char *gt = lhook_xml_find_tag_end(p + 1, end);
+        if (!gt) goto fail;
+
+        const char *tag_start = p + 1;
+        int is_close = 0;
+        if (tag_start < gt && *tag_start == '/') {
+            is_close = 1;
+            tag_start++;
+        }
+        while (tag_start < gt && lhook_xml_is_ws(*tag_start)) tag_start++;
+        const char *name_end = tag_start;
+        while (name_end < gt && !lhook_xml_is_ws(*name_end) && *name_end != '/') name_end++;
+        size_t name_len = (size_t)(name_end - tag_start);
+        int self_closing = (!is_close && gt > tag_start && gt[-1] == '/');
+        p = gt + 1;
+
+        if (!is_close && name_len == 5u && memcmp(tag_start, "plist", 5u) == 0) {
+            saw_plist = 1;
+            continue;
+        }
+        if (!saw_plist) {
+            continue;
+        }
+
+        if (name_len == 5u && memcmp(tag_start, "array", 5u) == 0) {
+            if (!is_close && !self_closing) {
+                array_depth++;
+            } else if (is_close && array_depth > 0) {
+                array_depth--;
+            }
+            if (dict_depth == 1 && array_depth == 0) have_top_key = 0;
+            if (dict_depth == 2 && array_depth == 0) have_sub_key = 0;
+            continue;
+        }
+
+        if (name_len == 4u && memcmp(tag_start, "dict", 4u) == 0) {
+            if (!is_close) {
+                if (self_closing) {
+                    if (dict_depth == 1 && array_depth == 0) have_top_key = 0;
+                    if (dict_depth == 2 && array_depth == 0) have_sub_key = 0;
+                } else {
+                    if (dict_depth == 1 && array_depth == 0 && have_top_key) {
+                        if (strcmp(top_key, "appconfig") == 0) section = 1;
+                        else if (strcmp(top_key, "settings") == 0) section = 2;
+                        else section = 0;
+                        have_top_key = 0;
+                    } else if (dict_depth >= 2) {
+                        have_sub_key = 0;
+                    }
+                    dict_depth++;
+                }
+            } else {
+                if (dict_depth == 2 && array_depth == 0) {
+                    section = 0;
+                    have_sub_key = 0;
+                }
+                if (dict_depth > 0) dict_depth--;
+                if (dict_depth == 0) break;
+            }
+            continue;
+        }
+
+        if (array_depth > 0) {
+            continue;
+        }
+
+        if (!is_close && !self_closing && name_len == 3u && memcmp(tag_start, "key", 3u) == 0) {
+            const char *close_key = lhook_xml_find_str(p, end, "</key>");
+            if (!close_key) goto fail;
+            if (memchr(p, '<', (size_t)(close_key - p)) != NULL) goto fail;
+            const char *ks = p;
+            const char *ke = close_key;
+            while (ks < ke && lhook_xml_is_ws(*ks)) ks++;
+            while (ke > ks && lhook_xml_is_ws(ke[-1])) ke--;
+            size_t klen = (size_t)(ke - ks);
+            p = close_key + 6;
+
+            if (dict_depth == 1) {
+                if (klen > 0 && klen < sizeof(top_key)) {
+                    memcpy(top_key, ks, klen);
+                    top_key[klen] = '\0';
+                    have_top_key = 1;
+                } else {
+                    have_top_key = 0;
+                }
+            } else if (dict_depth == 2 && section != 0) {
+                if (klen > 0 && klen < sizeof(sub_key)) {
+                    memcpy(sub_key, ks, klen);
+                    sub_key[klen] = '\0';
+                    have_sub_key = 1;
+                } else {
+                    have_sub_key = 0;
+                }
+            }
+            continue;
+        }
+
+        int is_bool_val = 0;
+        int bool_val = 0;
+        if (!is_close && name_len == 4u && memcmp(tag_start, "true", 4u) == 0) {
+            is_bool_val = 1;
+            bool_val = 1;
+        } else if (!is_close && name_len == 5u && memcmp(tag_start, "false", 5u) == 0) {
+            is_bool_val = 1;
+            bool_val = 0;
+        } else if (!is_close && !self_closing &&
+                   name_len == 7u && memcmp(tag_start, "integer", 7u) == 0) {
+            const char *close_int = lhook_xml_find_str(p, end, "</integer>");
+            if (!close_int) goto fail;
+            const char *vs = p;
+            const char *ve = close_int;
+            while (vs < ve && lhook_xml_is_ws(*vs)) vs++;
+            while (ve > vs && lhook_xml_is_ws(ve[-1])) ve--;
+            is_bool_val = 1;
+            bool_val = !((size_t)(ve - vs) == 1u && vs[0] == '0');
+            p = close_int + 10;
+        }
+
+        if (is_bool_val) {
+            if (dict_depth == 1 && have_top_key) {
+                if (strcmp(top_key, "blacklistDisabled") == 0) {
+                    *out_disabled = bool_val;
+                }
+                have_top_key = 0;
+            } else if (dict_depth == 2 && have_sub_key) {
+                if (section == 1) {
+                    if (lhook_rhcfg_append_entry(&entries, &ecount, &ecap,
+                                                 sub_key, bool_val ? 1u : 0u) != 0) {
+                        goto fail;
+                    }
+                } else if (section == 2 && strcmp(sub_key, "whitelistMode") == 0) {
+                    *out_whitelist = bool_val;
+                }
+                have_sub_key = 0;
+            }
+            continue;
+        }
+
+        /* Any other non-dict value tag clears pending key at current depth. */
+        if (!is_close) {
+            if (dict_depth == 1) have_top_key = 0;
+            if (dict_depth == 2) have_sub_key = 0;
+        }
+    }
+
+    if (!saw_plist) {
+        goto fail;
+    }
+    *out_entries = entries;
+    *out_count = ecount;
+    return 0;
+
+fail:
+    for (size_t i = 0; i < ecount; i++) {
+        free(entries[i].bundle_id);
+    }
+    free(entries);
+    return -1;
+}
+
+static inline int lhook_rhcfg_uid_allowed(uid_t uid) {
+    if (!lhook_bl_require_root()) {
+        return 1;
+    }
+    /* RootHideConfig.plist is written by root (CLI/lhookctl) or mobile (501, RootHideManagerApp). */
+    return uid == 0u || uid == 501u;
+}
+
+static inline int lhook_rhcfg_parse_into_cache_locked(const char *jbroot, const char *cfg_path) {
+    struct stat st;
+    if (lstat(cfg_path, &st) != 0) {
+        lhook_rhcfg_cache_clear_locked();
+        return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
+    }
+    if (!S_ISREG(st.st_mode) ||
+        !lhook_rhcfg_uid_allowed(st.st_uid) ||
+        (st.st_mode & S_IWOTH) != 0 ||
+        st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)LHOOK_RHCONFIG_MAX_BYTES) {
+        lhook_rhcfg_cache_clear_locked();
+        return -1;
+    }
+
+    if (g_lhook_rhcfg_cache.valid &&
+        strcmp(g_lhook_rhcfg_cache.jbroot, jbroot) == 0 &&
+        g_lhook_rhcfg_cache.dev == st.st_dev &&
+        g_lhook_rhcfg_cache.ino == st.st_ino &&
+        g_lhook_rhcfg_cache.size == st.st_size &&
+        g_lhook_rhcfg_cache.mtime.tv_sec == st.st_mtimespec.tv_sec &&
+        g_lhook_rhcfg_cache.mtime.tv_nsec == st.st_mtimespec.tv_nsec &&
+        g_lhook_rhcfg_cache.ctime.tv_sec == st.st_ctimespec.tv_sec &&
+        g_lhook_rhcfg_cache.ctime.tv_nsec == st.st_ctimespec.tv_nsec) {
+        return 0;
+    }
+
+    struct stat fst;
+    size_t raw_len = 0;
+    char *raw = lhook_read_bounded_regular(cfg_path, LHOOK_RHCONFIG_MAX_BYTES, 0, 0, &fst, &raw_len);
+    if (!raw) {
+        lhook_rhcfg_cache_clear_locked();
+        return -1;
+    }
+    if (!lhook_rhcfg_uid_allowed(fst.st_uid) || (fst.st_mode & S_IWOTH) != 0) {
+        free(raw);
+        lhook_rhcfg_cache_clear_locked();
+        return -1;
+    }
+
+    int disabled = 0;
+    int whitelist = 0;
+    struct lhook_rhcfg_entry *entries = NULL;
+    size_t count = 0;
+    int rc;
+    if (raw_len >= 8u && memcmp(raw, "bplist00", 8u) == 0) {
+        rc = lhook_bplist_parse_rhcfg((const uint8_t *)raw, raw_len,
+                                      &disabled, &whitelist, &entries, &count);
+    } else {
+        rc = lhook_xml_parse_rhcfg(raw, raw_len, &disabled, &whitelist, &entries, &count);
+    }
+    free(raw);
+    if (rc != 0) {
+        lhook_rhcfg_cache_clear_locked();
+        return -1;
+    }
+
+    lhook_rhcfg_cache_clear_locked();
+    if (l8_jbroot_copy_out(g_lhook_rhcfg_cache.jbroot, sizeof(g_lhook_rhcfg_cache.jbroot),
+                           jbroot, strlen(jbroot)) != 0) {
+        for (size_t i = 0; i < count; i++) free(entries[i].bundle_id);
+        free(entries);
+        return -1;
+    }
+    g_lhook_rhcfg_cache.valid = 1;
+    g_lhook_rhcfg_cache.present = 1;
+    g_lhook_rhcfg_cache.dev = fst.st_dev;
+    g_lhook_rhcfg_cache.ino = fst.st_ino;
+    g_lhook_rhcfg_cache.size = fst.st_size;
+    g_lhook_rhcfg_cache.mtime = fst.st_mtimespec;
+    g_lhook_rhcfg_cache.ctime = fst.st_ctimespec;
+    g_lhook_rhcfg_cache.blacklist_disabled = disabled;
+    g_lhook_rhcfg_cache.whitelist_mode = whitelist;
+    g_lhook_rhcfg_cache.entries = entries;
+    g_lhook_rhcfg_cache.count = count;
+    return 0;
+}
+
+static inline int lhook_eval_bundle_id_locked(const char *bundle_id, int is_removable_app) {
+    if (g_lhook_bl_cache.valid) {
+        for (size_t i = 0; i < g_lhook_bl_cache.count; i++) {
+            const struct lhook_bl_entry *ent = &g_lhook_bl_cache.entries[i];
+            if (!ent->is_path && strcmp(bundle_id, ent->text) == 0) {
+                return 1;
+            }
+        }
+    }
+
+    if (lhook_is_builtin_exempt_bundle_id(bundle_id)) {
+        return 0;
+    }
+
+    if (!g_lhook_rhcfg_cache.valid || !g_lhook_rhcfg_cache.present ||
+        g_lhook_rhcfg_cache.blacklist_disabled) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < g_lhook_rhcfg_cache.count; i++) {
+        if (strcmp(g_lhook_rhcfg_cache.entries[i].bundle_id, bundle_id) == 0) {
+            return g_lhook_rhcfg_cache.entries[i].blacklisted ? 1 : 0;
+        }
+    }
+
+    if (g_lhook_rhcfg_cache.whitelist_mode && is_removable_app &&
+        strncmp(bundle_id, "com.apple.", 10u) != 0) {
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Query whether a CFBundleIdentifier is blacklisted by etc/roothide.blacklist
+ * or RootHideConfig.plist (including whitelistMode for non-Apple, non-exempt IDs).
+ */
+static inline int lhook_is_bundle_id_blacklisted(const char *bundle_id, const char *jbroot) {
+    if (!bundle_id || bundle_id[0] == '\0' || !jbroot || jbroot[0] == '\0') {
+        return 0;
+    }
+    char bl_path[L8_JBROOT_SCRATCH_MAX];
+    char cfg_path[L8_JBROOT_SCRATCH_MAX];
+    int have_bl = (l8_jbroot_join(bl_path, sizeof(bl_path), jbroot, LHOOK_BLACKLIST_REL) == 0);
+    int have_cfg = (l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot, LHOOK_RHCONFIG_REL) == 0);
+
+    pthread_mutex_lock(&g_lhook_bl_mutex);
+    if (have_bl) (void)lhook_bl_parse_into_cache_locked(jbroot, bl_path);
+    if (have_cfg) (void)lhook_rhcfg_parse_into_cache_locked(jbroot, cfg_path);
+    int res = lhook_eval_bundle_id_locked(bundle_id, 1);
+    pthread_mutex_unlock(&g_lhook_bl_mutex);
+    return res;
+}
+
+static inline int lhook_get_blacklist_summary(const char *jbroot, struct lhook_bl_summary *out) {
+    if (!jbroot || jbroot[0] == '\0' || !out) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    char bl_path[L8_JBROOT_SCRATCH_MAX];
+    char cfg_path[L8_JBROOT_SCRATCH_MAX];
+    int have_bl = (l8_jbroot_join(bl_path, sizeof(bl_path), jbroot, LHOOK_BLACKLIST_REL) == 0);
+    int have_cfg = (l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot, LHOOK_RHCONFIG_REL) == 0);
+
+    pthread_mutex_lock(&g_lhook_bl_mutex);
+    if (have_bl) (void)lhook_bl_parse_into_cache_locked(jbroot, bl_path);
+    if (have_cfg) (void)lhook_rhcfg_parse_into_cache_locked(jbroot, cfg_path);
+    if (g_lhook_bl_cache.valid) {
+        out->text_count = (int)g_lhook_bl_cache.count;
+    }
+    if (g_lhook_rhcfg_cache.valid && g_lhook_rhcfg_cache.present) {
+        out->plist_present = 1;
+        out->blacklist_disabled = g_lhook_rhcfg_cache.blacklist_disabled;
+        out->whitelist_mode = g_lhook_rhcfg_cache.whitelist_mode;
+        for (size_t i = 0; i < g_lhook_rhcfg_cache.count; i++) {
+            if (g_lhook_rhcfg_cache.entries[i].blacklisted) {
+                out->plist_blacklisted_count++;
+            } else {
+                out->plist_allowed_count++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lhook_bl_mutex);
+    return 0;
+}
+
+/* Check whether exec_path matches <jbroot>/etc/roothide.blacklist OR
+ * <jbroot>/var/mobile/Library/RootHide/RootHideConfig.plist by:
  * - exact executable path (/...)
  * - .app basename (Foo.app)
  * - CFBundleIdentifier read from <bundle>/Info.plist (XML or bplist00)
+ * - whitelistMode for non-Apple, non-exempt removable apps
  * Returns 1 if blacklisted, 0 otherwise (fail-safe).
  */
 static inline int lhook_is_blacklisted(const char *exec_path, const char *jbroot) {
@@ -906,7 +1567,10 @@ static inline int lhook_is_blacklisted(const char *exec_path, const char *jbroot
     }
 
     char bl_path[L8_JBROOT_SCRATCH_MAX];
-    if (l8_jbroot_join(bl_path, sizeof(bl_path), jbroot, LHOOK_BLACKLIST_REL) != 0) {
+    char cfg_path[L8_JBROOT_SCRATCH_MAX];
+    int have_bl = (l8_jbroot_join(bl_path, sizeof(bl_path), jbroot, LHOOK_BLACKLIST_REL) == 0);
+    int have_cfg = (l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot, LHOOK_RHCONFIG_REL) == 0);
+    if (!have_bl && !have_cfg) {
         return 0;
     }
 
@@ -916,25 +1580,28 @@ static inline int lhook_is_blacklisted(const char *exec_path, const char *jbroot
                                                app_name, sizeof(app_name)) == 0);
 
     pthread_mutex_lock(&g_lhook_bl_mutex);
-    if (lhook_bl_parse_into_cache_locked(jbroot, bl_path) != 0 ||
-        !g_lhook_bl_cache.valid || g_lhook_bl_cache.count == 0) {
-        pthread_mutex_unlock(&g_lhook_bl_mutex);
-        return 0;
+    if (have_bl) (void)lhook_bl_parse_into_cache_locked(jbroot, bl_path);
+    if (have_cfg) (void)lhook_rhcfg_parse_into_cache_locked(jbroot, cfg_path);
+
+    if (g_lhook_bl_cache.valid && g_lhook_bl_cache.count > 0) {
+        for (size_t i = 0; i < g_lhook_bl_cache.count; i++) {
+            const struct lhook_bl_entry *ent = &g_lhook_bl_cache.entries[i];
+            if (ent->is_path && strcmp(exec_path, ent->text) == 0) {
+                pthread_mutex_unlock(&g_lhook_bl_mutex);
+                return 1;
+            }
+            if (has_bundle && ent->is_app && strcmp(app_name, ent->text) == 0) {
+                pthread_mutex_unlock(&g_lhook_bl_mutex);
+                return 1;
+            }
+        }
     }
 
-    for (size_t i = 0; i < g_lhook_bl_cache.count; i++) {
-        const struct lhook_bl_entry *ent = &g_lhook_bl_cache.entries[i];
-        if (ent->is_path && strcmp(exec_path, ent->text) == 0) {
-            pthread_mutex_unlock(&g_lhook_bl_mutex);
-            return 1;
-        }
-        if (has_bundle && ent->is_app && strcmp(app_name, ent->text) == 0) {
-            pthread_mutex_unlock(&g_lhook_bl_mutex);
-            return 1;
-        }
-    }
-
-    int check_bundle_id = (has_bundle && g_lhook_bl_cache.has_bundle_id_entries);
+    int need_plist_id = (g_lhook_bl_cache.valid && g_lhook_bl_cache.has_bundle_id_entries) ||
+                        (g_lhook_rhcfg_cache.valid && g_lhook_rhcfg_cache.present &&
+                         !g_lhook_rhcfg_cache.blacklist_disabled &&
+                         (g_lhook_rhcfg_cache.count > 0 || g_lhook_rhcfg_cache.whitelist_mode));
+    int check_bundle_id = (has_bundle && need_plist_id);
     pthread_mutex_unlock(&g_lhook_bl_mutex);
 
     if (!check_bundle_id) {
@@ -947,19 +1614,11 @@ static inline int lhook_is_blacklisted(const char *exec_path, const char *jbroot
     }
 
     pthread_mutex_lock(&g_lhook_bl_mutex);
-    if (lhook_bl_parse_into_cache_locked(jbroot, bl_path) != 0 || !g_lhook_bl_cache.valid) {
-        pthread_mutex_unlock(&g_lhook_bl_mutex);
-        return 0;
-    }
-    for (size_t i = 0; i < g_lhook_bl_cache.count; i++) {
-        const struct lhook_bl_entry *ent = &g_lhook_bl_cache.entries[i];
-        if (!ent->is_path && strcmp(bundle_id, ent->text) == 0) {
-            pthread_mutex_unlock(&g_lhook_bl_mutex);
-            return 1;
-        }
-    }
+    if (have_bl) (void)lhook_bl_parse_into_cache_locked(jbroot, bl_path);
+    if (have_cfg) (void)lhook_rhcfg_parse_into_cache_locked(jbroot, cfg_path);
+    int res = lhook_eval_bundle_id_locked(bundle_id, 1);
     pthread_mutex_unlock(&g_lhook_bl_mutex);
-    return 0;
+    return res;
 }
 
 #endif /* LITER8_LHOOK_BLACKLIST_H */

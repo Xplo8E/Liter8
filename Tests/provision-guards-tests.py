@@ -1557,6 +1557,7 @@ class RootHideProvisionGuardTests(unittest.TestCase):
         (self.h.device_dir / "ddiwatch").mkdir(parents=True, exist_ok=True)
         (self.h.device_dir / "boothelper").mkdir(parents=True, exist_ok=True)
         (self.h.device_dir / "reboot").mkdir(parents=True, exist_ok=True)
+        (self.h.device_dir / "roothide").mkdir(parents=True, exist_ok=True)
         (self.h.device_dir / "launchdhook").mkdir(parents=True, exist_ok=True)
         (self.h.device_dir / "launchdhook/lhook.deny").write_text("launchd\n", encoding="utf-8")
 
@@ -1713,6 +1714,12 @@ class RootHideProvisionGuardTests(unittest.TestCase):
         l8reboot_pin.write_text(sha256_bytes(l8reboot) + "\n", encoding="utf-8")
         l8reboot_pin.chmod(0o600)
 
+        l8roothide = b"\xcf\xfa\xed\xfe\x01l8roothide"
+        (self.h.device_dir / "roothide/l8roothide").write_bytes(l8roothide)
+        (self.h.device_dir / "roothide/l8roothide").chmod(0o755)
+        (sysvol / "usr/local/bin/l8roothide").write_bytes(l8roothide)
+        (sysvol / "usr/local/bin/l8roothide").chmod(0o755)
+
         # Procursus uikittools 2.1.8 uicache (must NOT be overwritten in roothide mode)
         uicache_rh = jbroot / "usr/bin/uicache"
         uicache_rh.write_bytes(b"procursus-uikittools-2.1.8-uicache")
@@ -1769,13 +1776,14 @@ class RootHideProvisionGuardTests(unittest.TestCase):
                 ("libinjector.dylib", b"\xcf\xfa\xed\xfeinjector-rh"),
                 ("MobileSafety.dylib", b"\xcf\xfa\xed\xfesafety-rh"),
                 ("libellekit.dylib", b"\xcf\xfa\xed\xfeellekit-rh"),
+                ("libroot.dylib", b"\xcf\xfa\xed\xfelibroot-rh"),
                 ("LICENSE", b"BSD-3-Clause\n"),
                 ("l8sepbag", b"\xcf\xfa\xed\xfesepbag-rh"),
             ):
                 p = host_tw / fname
                 p.write_bytes(data)
                 p.chmod(0o644 if fname == "LICENSE" else 0o755)
-            for tname in ("l8localauth", "l8persona", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui"):
+            for tname in ("l8localauth", "l8persona", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks"):
                 d = host_tw / f"TweakInject/{tname}.dylib"
                 d.write_bytes(f"\xcf\xfa\xed\xfe{tname}".encode())
                 d.chmod(0o755)
@@ -1800,13 +1808,14 @@ class RootHideProvisionGuardTests(unittest.TestCase):
                 ("libinjector.dylib", jbroot / "usr/lib/ellekit/libinjector.dylib", 0o755),
                 ("MobileSafety.dylib", jbroot / "usr/lib/ellekit/MobileSafety.dylib", 0o755),
                 ("libellekit.dylib", jbroot / "usr/lib/libellekit.dylib", 0o755),
+                ("libroot.dylib", jbroot / "usr/lib/libroot.dylib", 0o755),
                 ("LICENSE", jbroot / "usr/share/doc/ellekit/LICENSE", 0o644),
                 ("l8sepbag", jbroot / "usr/bin/l8sepbag", 0o755),
             ):
                 dst.write_bytes((host_tw / fname).read_bytes() if include_host_tweaks else fname.encode())
                 dst.chmod(mode)
 
-            for tname in ("l8localauth", "l8persona", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui"):
+            for tname in ("l8localauth", "l8persona", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks"):
                 d = jbroot / f"usr/lib/TweakInject/{tname}.dylib"
                 d.write_bytes(
                     (host_tw / f"TweakInject/{tname}.dylib").read_bytes()
@@ -2037,8 +2046,12 @@ class RootHideProvisionGuardTests(unittest.TestCase):
         self.assertTrue((jbroot / "usr/lib/ellekit/libinjector.dylib").is_file())
         self.assertTrue((jbroot / "usr/lib/ellekit/MobileSafety.dylib").is_file())
         self.assertTrue((jbroot / "usr/lib/libellekit.dylib").is_file())
+        self.assertTrue((jbroot / "usr/lib/libroot.dylib").is_file())
         self.assertTrue((jbroot / "usr/lib/TweakInject/l8localauth.dylib").is_file())
         self.assertTrue((jbroot / "usr/lib/TweakInject/l8localauth.plist").is_file())
+        self.assertTrue((jbroot / "usr/lib/TweakInject/l8roothidehooks.dylib").is_file())
+        self.assertTrue((jbroot / "usr/lib/TweakInject/l8roothidehooks.plist").is_file())
+        self.assertTrue((sysvol / "usr/local/bin/l8roothide").is_file())
         self.assertTrue((jbroot / "bin/jbboot.sh").is_file())
         self.assertTrue((jbroot / "usr/bin/pfruntimeprobe").is_file())
 
