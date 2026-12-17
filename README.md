@@ -72,7 +72,7 @@ You need macOS 14 or newer, Xcode command line tools with Swift 6, and Homebrew.
 ```sh
 brew install \
   sevenzip blacktop/tap/ipsw gnu-tar coreutils zstd ldid-procursus sshpass autoconf automake libtool pkg-config \
-  libimobiledevice libimobiledevice-glue libirecovery libusbmuxd libplist libtatsu libzip curl
+  libimobiledevice libimobiledevice-glue libirecovery libusbmuxd libplist libtatsu libzip curl libusb
 ```
 
 ```sh
