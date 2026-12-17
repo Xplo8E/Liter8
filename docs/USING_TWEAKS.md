@@ -132,13 +132,17 @@ When provisioned with `--jb-mode roothide`:
   lhookctl blacklist check com.example.app
   lhookctl blacklist remove com.example.app
   ```
-- **Daemon hiding hooks, `libroot.dylib`, & host management (`fw roothide`):**
+- **Daemon hiding hooks, `cfprefsd` redirection, `libroot.dylib`, & host management (`fw roothide`):**
   Pure-ObjC, PPL-safe `l8roothidehooks.dylib` (targeting only `SpringBoard` and
   `lsd`, gated per-call by `<jbroot>/.liter8-roothide-hooks`) redirects snapshot
-  paths and hides jailbreak apps/URL schemes from blacklisted apps.
-  `<jbroot>/usr/lib/libroot.dylib` exposes `libroot_*` symbols without `jbserver`.
-  On-device `/usr/local/bin/l8roothide` and host `liter8 fw roothide` expose
-  `status`, `blacklist`, `varclean [--check]`, and atomic `rerandomize [--check] [--reboot]`.
+  paths and hides jailbreak apps/URL schemes from blacklisted apps. RootHide-only
+  `l8cfprefshook.dylib` (targeting only `cfprefsd`, gated by
+  `<jbroot>/.liter8-cfprefsd-hook` and automatically dormant on A12 `T8020` PPL)
+  redirects non-Apple tweak plists into `<jbroot>/var/<user>/Library/Preferences/`
+  while denying blacklisted clients. `<jbroot>/usr/lib/libroot.dylib` exposes
+  `libroot_*` symbols without `jbserver`. On-device `/usr/local/bin/l8roothide`
+  and host `liter8 fw roothide` expose `status`, `blacklist`,
+  `varclean [--check]`, and atomic `rerandomize [--check] [--reboot]`.
 - **A13 TXM vs A12 `22H390` PPL hooking limit:** A13 / iOS 27 (`n104ap` TXM
   `boot-permissive`) supports ObjC hooks, `__DATA,__interpose`, and
   `MSHookFunction` / `%hookf`. A12 / iOS 18.7.12 (`22H390`, `ios18_7_12-22H390-d331`)
@@ -157,11 +161,12 @@ When provisioned with `--jb-mode roothide`:
   `debugserver-16` from RootHide APT into `<jbroot>/usr/bin/debugserver-16` and
   skips TrollStore Lite.
 - **Markers & emergency SSH recovery:** `.lhook_autoenable`,
-  `.liter8-roothide-hooks`, `.liter8-localauth`, `.liter8-persona`, and
-  `.liter8-lsrebuild` move to `<jbroot>/` (and the domestic passcode verifier
-  moves to `<jbroot>/var/mobile/Library/Preferences/com.liter8.passcode.db`). To
+  `.liter8-roothide-hooks`, `.liter8-cfprefsd-hook`, `.liter8-localauth`,
+  `.liter8-persona`, and `.liter8-lsrebuild` move to `<jbroot>/` (and the
+  domestic passcode verifier moves to
+  `<jbroot>/var/mobile/Library/Preferences/com.liter8.passcode.db`). To
   recover over SSH without rebooting or knowing a domestic passcode:
   ```sh
   tools/sshdev 'lhookctl disable && killall SpringBoard'
-  ssh -p 2222 root@localhost 'rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-roothide-hooks /private/var/containers/Bundle/Application/.jbroot-*/.liter8-localauth'
+  ssh -p 2222 root@localhost 'rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-roothide-hooks /private/var/containers/Bundle/Application/.jbroot-*/.liter8-cfprefsd-hook /private/var/containers/Bundle/Application/.jbroot-*/.liter8-localauth'
   ```

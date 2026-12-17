@@ -310,6 +310,10 @@ def test_dynamic_dual_mode_roothide_and_rootless() -> None:
         (jbroot / ".liter8-localauth").chmod(0o644)
         (jbroot / ".liter8-persona").write_text("")
         (jbroot / ".liter8-persona").chmod(0o644)
+        (jbroot / ".liter8-roothide-hooks").write_text("")
+        (jbroot / ".liter8-roothide-hooks").chmod(0o644)
+        (jbroot / ".liter8-cfprefsd-hook").write_text("")
+        (jbroot / ".liter8-cfprefsd-hook").chmod(0o644)
         # Plant a stale /tmp/bin symlink to verify auto also cleans it in roothide mode.
         (tmp / "bin").symlink_to(jbroot / "usr/bin")
 
@@ -318,7 +322,8 @@ def test_dynamic_dual_mode_roothide_and_rootless() -> None:
         assert len(rh_flag.read_bytes()) == 36 and rh_flag.stat().st_mode & 0o777 == 0o644
         assert not (tmp / "bin").exists() and not (tmp / "bin").is_symlink()
         for daemon in ("ctkd", "mobileactivationd", "akd", "accountsd",
-                       "coreauthd", "installd", "installcoordinationd", "appstored"):
+                       "coreauthd", "installd", "installcoordinationd", "appstored",
+                       "lsd", "cfprefsd"):
             assert f"would restart {daemon}" in out, f"missing {daemon} in: {out}"
         assert "already enabled" in run("auto").stdout
 
@@ -338,12 +343,20 @@ def test_dynamic_dual_mode_roothide_and_rootless() -> None:
 
         # 5. Rootless mode via dynamic discovery: remove .jbroot-*, keep var/jb.
         shutil.rmtree(jbroot)
+        # Even if RootHide-only markers are manually dropped under /var/jb, rootless
+        # mode must NOT restart lsd or cfprefsd.
+        (var_jb / ".liter8-roothide-hooks").write_text("")
+        (var_jb / ".liter8-roothide-hooks").chmod(0o644)
+        (var_jb / ".liter8-cfprefsd-hook").write_text("")
+        (var_jb / ".liter8-cfprefsd-hook").chmod(0o644)
         res_rl_links = run("links")
         assert res_rl_links.returncode == 0, res_rl_links.stdout + res_rl_links.stderr
         assert os.readlink(tmp / "bin") == str(var_jb / "usr/bin")
         assert os.readlink(tmp / "usr/bin") == str(var_jb / "usr/sbin")
         out_rl = run("auto").stdout
         assert "injection enabled for this boot" in out_rl, out_rl
+        assert "would restart lsd" not in out_rl, out_rl
+        assert "would restart cfprefsd" not in out_rl, out_rl
         assert len((var_jb / ".lhook_enabled").read_bytes()) == 36
 
 

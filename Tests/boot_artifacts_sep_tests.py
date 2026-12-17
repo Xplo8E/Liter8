@@ -101,9 +101,15 @@ class BootArtifactsSEPTests(unittest.TestCase):
             ("boot-sep", None),
         )
 
-    def test_normal_boot_plans_refuses_tfp0_and_with_sep(self):
-        with self.assertRaisesRegex(WorkflowError, "cannot combine --tfp0 and --with-sep"):
-            normal_boot_plans(patch_txm=True, tfp0=True, with_sep=True)
+    def test_normal_boot_plans_combines_tfp0_and_with_sep(self):
+        self.assertEqual(
+            normal_boot_plans(patch_txm=True, tfp0=True, with_sep=True),
+            ("boot-sep-tfp0", "boot-permissive"),
+        )
+        self.assertEqual(
+            normal_boot_plans(patch_txm=False, tfp0=True, with_sep=True),
+            ("boot-sep-tfp0", None),
+        )
 
     def test_devicetree_plan_selection(self):
         self.assertEqual(devicetree_plan("normal"), "normal")
@@ -190,10 +196,11 @@ class BootArtifactsSEPTests(unittest.TestCase):
         self.assertEqual(manifest["kernelPlan"], "boot-sep")
         self.assertIs(manifest["withSep"], True)
 
-    def test_build_normal_boot_rejects_with_sep_and_tfp0(self):
+    def test_build_normal_boot_combines_with_sep_and_tfp0(self):
         context = self._build_context()
         with (
             patch("boot_artifacts.Context.load", return_value=context),
+            patch("boot_artifacts.create_img4") as mock_create,
             patch.dict(
                 os.environ,
                 {
@@ -203,9 +210,17 @@ class BootArtifactsSEPTests(unittest.TestCase):
                 },
                 clear=True,
             ),
-            self.assertRaisesRegex(WorkflowError, "cannot combine --tfp0 and --with-sep"),
+            redirect_stdout(io.StringIO()),
         ):
             build_normal_boot()
+
+        mock_create.assert_not_called()
+        self.assertIn(("devicetree", "normal-sep", ".DeviceTree.im4p"), context.apply_calls)
+        self.assertIn(("kernel", "boot-sep-tfp0", ".Kernelcache.im4p"), context.apply_calls)
+        manifest = json.loads((self.work / "Ramdisk" / "liter8-boot.json").read_text())
+        self.assertEqual(manifest["schema"], 2)
+        self.assertEqual(manifest["kernelPlan"], "boot-sep-tfp0")
+        self.assertIs(manifest["withSep"], True)
 
     def test_write_boot_manifest_rejects_with_sep_for_restore(self):
         context = self._build_context()

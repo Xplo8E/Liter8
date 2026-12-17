@@ -915,6 +915,44 @@ PY
             ok "armed $RH_HOOKS_MARKER (SpringBoard + lsd pure-ObjC hiding hooks)"
         fi
     fi
+
+    # Marker-gated RootHide cfprefsd preference-redirection hook.
+    # Uses MSHookFunction, so on A12 T8020 PPL (no kernel-codesign-invalid)
+    # leave unarmed unless an operator opts in explicitly; on A13 TXM
+    # (boot-permissive), arm <jbroot>/.liter8-cfprefsd-hook and ensure both
+    # mobile and root Preferences directories exist inside <jbroot>/var.
+    if sh_dev "$RPATH; [ -f '$JBROOT/usr/lib/TweakInject/l8cfprefshook.dylib' ] && [ -f '$JBROOT/usr/lib/TweakInject/l8cfprefshook.plist' ]" < /dev/null >/dev/null 2>&1; then
+        CFPREFS_MARKER="$JBROOT/.liter8-cfprefsd-hook"
+        DEV_KVER=$(sh_dev "$RPATH; uname -v" < /dev/null 2>/dev/null | tr -d '\r') || true
+        if [[ "$DEV_KVER" == *T8020* ]]; then
+            skip "A12 T8020 PPL lacks kernel-codesign-invalid; leaving $CFPREFS_MARKER unarmed so cfprefsd stays PPL-safe"
+        else
+            cfprefs_state=$(sh_dev "$RPATH
+                m='$CFPREFS_MARKER'
+                if [ -L \"\$m\" ]; then echo BAD
+                elif [ ! -e \"\$m\" ]; then echo ABSENT
+                else
+                    set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}
+                    case \"\$mode\" in -*) ;; *) echo BAD; exit 0 ;; esac
+                    case \"\$mode\" in ?????w*|????????w*) echo BAD; exit 0 ;; esac
+                    [ \"\$3\" = 0 ] && echo OK || echo BAD
+                fi" < /dev/null 2>/dev/null | tr -d '\r') || true
+            if [[ "$cfprefs_state" == "OK" ]]; then
+                ok "$CFPREFS_MARKER is armed (cfprefsd preference redirection active)"
+            elif (( CHECK_ONLY )); then
+                skip "PENDING: $CFPREFS_MARKER is ${cfprefs_state:-ABSENT}"
+                FINALIZE_INCOMPLETE=1
+            else
+                sh_dev "$RPATH
+                    mkdir -p '$JBROOT/var/mobile/Library/Preferences' '$JBROOT/var/root/Library/Preferences' &&
+                    chown 501:501 '$JBROOT/var/mobile/Library/Preferences' &&
+                    chmod 0755 '$JBROOT/var/mobile/Library/Preferences' '$JBROOT/var/root/Library/Preferences' &&
+                    rm -f '$CFPREFS_MARKER' && : > '$CFPREFS_MARKER' && chown 0:0 '$CFPREFS_MARKER' && chmod 0644 '$CFPREFS_MARKER'" < /dev/null \
+                    || die "could not arm $CFPREFS_MARKER"
+                ok "armed $CFPREFS_MARKER (cfprefsd preference redirection)"
+            fi
+        fi
+    fi
 else
 say "ElleKit package"
 # Version and digest come from device/ellekit.pin, the same file fetch_payloads.sh
@@ -1803,6 +1841,10 @@ if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^ena
     if [[ "$JB_MODE" == roothide ]] && sh_dev "$RPATH; [ -f '$JBROOT/.liter8-roothide-hooks' ]" < /dev/null >/dev/null 2>&1; then
         sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 lsd 2>/dev/null || true" < /dev/null
         ok "restarted lsd under lhook (l8roothidehooks armed)"
+    fi
+    if [[ "$JB_MODE" == roothide ]] && sh_dev "$RPATH; [ -f '$JBROOT/.liter8-cfprefsd-hook' ]" < /dev/null >/dev/null 2>&1; then
+        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 cfprefsd 2>/dev/null || true" < /dev/null
+        ok "restarted cfprefsd under lhook (l8cfprefshook armed)"
     fi
 else
     skip "injection is disabled for this boot; installd, installcoordinationd, and appstored were not restarted"

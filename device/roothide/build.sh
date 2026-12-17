@@ -76,7 +76,13 @@ st = subprocess.run([str(bin_path), "status"], check=True, capture_output=True, 
 assert "mode: roothide" in st.stdout, st.stdout
 assert "appgroup: dual-container" in st.stdout, st.stdout
 assert "roothide_hooks: armed" in st.stdout, st.stdout
+assert "cfprefsd_hook: off" in st.stdout, st.stdout
 assert "leaks: 0" in st.stdout, st.stdout
+
+(prim / ".liter8-cfprefsd-hook").write_text("")
+(prim / ".liter8-cfprefsd-hook").chmod(0o644)
+st2 = subprocess.run([str(bin_path), "status"], check=True, capture_output=True, text=True)
+assert "cfprefsd_hook: armed" in st2.stdout, st2.stdout
 
 # 2. varclean --check (read-only)
 vc_chk = subprocess.run([str(bin_path), "varclean", "--check"], check=True, capture_output=True, text=True)

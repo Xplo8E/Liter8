@@ -105,6 +105,12 @@ static int cmd_status(void) {
                     trusted_marker_at(hooks_marker));
     printf("roothide_hooks: %s\n", hooks_on ? "armed" : "off");
 
+    char cfprefs_marker[L8_JBROOT_SCRATCH_MAX];
+    int cfprefs_on = (l8_jbroot_join(cfprefs_marker, sizeof(cfprefs_marker),
+                                     jbroot, ".liter8-cfprefsd-hook") == 0 &&
+                      trusted_marker_at(cfprefs_marker));
+    printf("cfprefsd_hook: %s\n", cfprefs_on ? "armed" : "off");
+
     struct lhook_bl_summary sum;
     if (lhook_get_blacklist_summary(jbroot, &sum) == 0) {
         const char *bl_mode = sum.blacklist_disabled

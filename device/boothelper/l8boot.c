@@ -93,6 +93,7 @@ struct l8boot_paths {
     char localauth_marker[L8_JBROOT_SCRATCH_MAX];
     char persona_marker[L8_JBROOT_SCRATCH_MAX];
     char roothide_hooks_marker[L8_JBROOT_SCRATCH_MAX];
+    char cfprefsd_hook_marker[L8_JBROOT_SCRATCH_MAX];
 };
 
 static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
@@ -116,6 +117,13 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
 #ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
     if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
                            L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
+        if (out_err) *out_err = errno;
+        return 0;
+    }
+#endif
+#ifdef L8BOOT_CFPREFSD_HOOK_MARKER
+    if (l8_jbroot_copy_out(paths->cfprefsd_hook_marker, sizeof(paths->cfprefsd_hook_marker),
+                           L8BOOT_CFPREFSD_HOOK_MARKER, strlen(L8BOOT_CFPREFSD_HOOK_MARKER)) != 0) {
         if (out_err) *out_err = errno;
         return 0;
     }
@@ -182,7 +190,16 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
 #ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
     ok = ok && (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker), L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) == 0);
 #else
-    ok = ok && (l8_jbroot_join(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker), paths->jbroot, ".liter8-roothide-hooks") == 0);
+    if (paths->is_roothide) {
+        ok = ok && (l8_jbroot_join(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker), paths->jbroot, ".liter8-roothide-hooks") == 0);
+    }
+#endif
+#ifdef L8BOOT_CFPREFSD_HOOK_MARKER
+    ok = ok && (l8_jbroot_copy_out(paths->cfprefsd_hook_marker, sizeof(paths->cfprefsd_hook_marker), L8BOOT_CFPREFSD_HOOK_MARKER, strlen(L8BOOT_CFPREFSD_HOOK_MARKER)) == 0);
+#else
+    if (paths->is_roothide) {
+        ok = ok && (l8_jbroot_join(paths->cfprefsd_hook_marker, sizeof(paths->cfprefsd_hook_marker), paths->jbroot, ".liter8-cfprefsd-hook") == 0);
+    }
 #endif
     if (!ok) {
         if (out_err) *out_err = errno;
@@ -201,13 +218,6 @@ static int displace(const char *path) {
         return 0;
     }
     printf("l8boot: moved an unexpected %s to %s\n", path, aside);
-#ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
     return 1;
 }
 
@@ -230,14 +240,7 @@ static int ensure_link(const char *path, const char *target) {
         if (lstat(path, &st) == 0 && !displace(path)) return 0;
         if (symlink(target, path) == 0) {
             printf("l8boot: linked %s -> %s\n", path, target);
-        #ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
-    return 1;
+            return 1;
         }
         // EEXIST means something reappeared between the two calls; go round.
         if (errno != EEXIST) {
@@ -254,14 +257,7 @@ static int ensure_private_dir(const char *path) {
     struct stat st;
     if (lstat(path, &st) == 0) {
         if (S_ISDIR(st.st_mode) && st.st_uid == L8BOOT_OWNER_UID && !(st.st_mode & (S_IWGRP | S_IWOTH))) {
-        #ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
-    return 1;
+            return 1;
         }
         if (!displace(path)) return 0;
     }
@@ -275,13 +271,6 @@ static int ensure_private_dir(const char *path) {
         printf("l8boot: %s is not a private directory after creating it\n", path);
         return 0;
     }
-#ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
     return 1;
 }
 
@@ -293,27 +282,13 @@ static int remove_stale_symlink(const char *path) {
         return 0;
     }
     if (!S_ISLNK(st.st_mode)) {
-    #ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
-    return 1;
+        return 1;
     }
     if (unlink(path) != 0 && errno != ENOENT) {
         printf("l8boot: could not remove stale symlink %s: %s\n", path, strerror(errno));
         return 0;
     }
     printf("l8boot: removed stale symlink %s in roothide mode\n", path);
-#ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
     return 1;
 }
 
@@ -406,6 +381,7 @@ static void restart_opted_in_daemons(const struct l8boot_paths *paths) {
         { paths->persona_marker,        "installcoordinationd" },
         { paths->persona_marker,        "appstored" },
         { paths->roothide_hooks_marker, "lsd" },
+        { paths->cfprefsd_hook_marker,  "cfprefsd" },
     };
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
         if (!targets[i].marker || targets[i].marker[0] == '\0' || !trusted_marker(targets[i].marker)) continue;
@@ -473,14 +449,7 @@ static int auto_enable(void) {
             printf("l8boot: no jailbreak root found; nothing enabled\n");
             return 0;
         }
-    #ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
-    return 1;
+        return 1;
     }
     // /tmp may have been cleaned after the boot job ran; the check is cheap.
     sync_path_links(&paths);
@@ -528,28 +497,14 @@ int main(int argc, char **argv) {
         return linked ? 0 : 1;
     }
     if (!resolved && err == EEXIST) {
-    #ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
-    return 1;
+        return 1;
     }
 
     fflush(stdout);
     pid_t child = fork();
     if (child < 0) {
         printf("l8boot: fork failed: %s\n", strerror(errno));
-    #ifdef L8BOOT_ROOTHIDE_HOOKS_MARKER
-    if (l8_jbroot_copy_out(paths->roothide_hooks_marker, sizeof(paths->roothide_hooks_marker),
-                           L8BOOT_ROOTHIDE_HOOKS_MARKER, strlen(L8BOOT_ROOTHIDE_HOOKS_MARKER)) != 0) {
-        if (out_err) *out_err = errno;
-        return 0;
-    }
-#endif
-    return 1;
+        return 1;
     }
     if (child > 0) return linked ? 0 : 1;
     setsid();

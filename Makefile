@@ -111,6 +111,7 @@ integration: build test-host-files
 	python3 Tests/roothide-workflow-tests.py
 	python3 Tests/lhook-roothide-tests.py
 	bash device/roothidehooks/build.sh --host-test-only
+	bash device/cfprefshook/build.sh --host-test-only
 	bash device/libroot/build.sh --host-test-only
 	bash device/roothide/build.sh --host-test-only
 	# Scoped help and per-action option isolation. Needs no firmware: the checks

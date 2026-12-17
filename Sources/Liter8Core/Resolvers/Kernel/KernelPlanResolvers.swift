@@ -130,6 +130,24 @@ public struct KernelBootWithSEPResolver: Sendable {
     }
 }
 
+/// Opt-in normal-boot kernel plan combining live hardware SEPOS (`boot-sep`)
+/// with the profile-gated `tfp0` kernel task port patches (`kernel-tfp0`).
+///
+/// Calls `KernelTFP0Resolver.requiredRecords` first so profiles without an
+/// explicit `kernel-tfp0` variant fail closed immediately. Combining `--with-sep`
+/// and `--tfp0` composes disjoint kernel sites (`AppleKeyStore` passthrough
+/// shim vs Mach `task_for_pid(0)` / `TASK_DYLD_INFO` slide cave) and remains
+/// subject to `GuardedPatchApplier` overlap preflight and hardware validation.
+public struct KernelBootWithSEPTFP0Resolver: Sendable {
+    public static let name = "kernel-boot-sep-tfp0"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        let tfp0 = try KernelTFP0Resolver.requiredRecords(in: image)
+        return try KernelBootWithSEPResolver().resolve(in: image) + tfp0
+    }
+}
+
 /// Diagnostic kernel plan: retain the anti-hang AKS changes, but deliberately
 /// omit SEP panic silencing, CredentialManager suppression, USB restore-mode
 /// forcing, persona changes, and Sandbox relaxation. If SEP still fails, this

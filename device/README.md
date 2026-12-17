@@ -322,9 +322,12 @@ Key behavioral differences from rootless mode:
   binaries, and parses both `etc/roothide.blacklist` and upstream
   `RootHideConfig.plist` (incl. `whitelistMode`). `device/roothidehooks/`
   provides marker-gated, pure-ObjC PPL-safe `SpringBoard` + `lsd` hiding hooks
-  (`.liter8-roothide-hooks`); `device/libroot/` provides `libroot.dylib`; and
-  `device/roothide/` builds `/usr/local/bin/l8roothide` (`status`, `varclean`,
-  `rerandomize`), mirrored on the host by `liter8 fw roothide`.
+  (`.liter8-roothide-hooks`); `device/cfprefshook/` provides a RootHide-only,
+  marker-gated `cfprefsd` preference-redirection hook (`.liter8-cfprefsd-hook`,
+  automatically dormant on A12 `T8020` PPL without `kernel-codesign-invalid`,
+  never installed in rootless mode); `device/libroot/` provides `libroot.dylib`;
+  and `device/roothide/` builds `/usr/local/bin/l8roothide` (`status`,
+  `varclean`, `rerandomize`), mirrored on the host by `liter8 fw roothide`.
 - **`@loader_path/.jbroot` symlinks & signing:** `roothide_fixlinks.py` and the
   on-device `roothide-fixlinks.sh` dpkg post-invoke hook maintain relative
   symlinks and `.jbroot` links without kernel R/W `dyldhook`, and `tweaksign.sh`

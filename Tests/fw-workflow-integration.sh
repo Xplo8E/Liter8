@@ -529,15 +529,16 @@ rm -f "$WORK_DIR/stub-handoff.json"
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff finalize-with-sep
 
-# 10. fw get-boot --with-sep --tfp0 fails closed before launching Python.
+# 10. fw get-boot --with-sep --tfp0 still fails closed before launching Python
+#     on a profile whose bootPlan has supportsTFP0KernelTaskPort == false (24A5390f).
 rm -f "$WORK_DIR/stub-handoff.json"
 if "$PATCHER" fw get-boot --with-sep --tfp0 --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
-    > "$TEST_ROOT/get-boot-sep-tfp0-mutex.log" 2>&1; then
-    echo "fw get-boot --with-sep --tfp0 unexpectedly succeeded" >&2
+    > "$TEST_ROOT/get-boot-sep-tfp0-unsupported.log" 2>&1; then
+    echo "fw get-boot --with-sep --tfp0 unexpectedly succeeded on non-tfp0 profile" >&2
     exit 1
 fi
-grep -q 'cannot be combined with --tfp0' "$TEST_ROOT/get-boot-sep-tfp0-mutex.log"
+grep -q 'tfp0 is not supported for firmware profile' "$TEST_ROOT/get-boot-sep-tfp0-unsupported.log"
 test ! -e "$WORK_DIR/stub-handoff.json"
 
 # 11. CLI `resolve`/`apply` wiring for `devicetree normal-sep` and `kernel boot-sep`.
@@ -598,6 +599,15 @@ if "$PATCHER" resolve kernel boot-sep /dev/null > "$TEST_ROOT/kernel-boot-sep.lo
 fi
 if grep -qE 'unknown plan|unknown resolver' "$TEST_ROOT/kernel-boot-sep.log"; then
     echo "kernel boot-sep was not dispatched to KernelBootWithSEPResolver" >&2
+    exit 1
+fi
+
+if "$PATCHER" resolve kernel boot-sep-tfp0 /dev/null > "$TEST_ROOT/kernel-boot-sep-tfp0.log" 2>&1; then
+    echo "resolve kernel boot-sep-tfp0 /dev/null unexpectedly succeeded" >&2
+    exit 1
+fi
+if grep -qE 'unknown plan|unknown resolver' "$TEST_ROOT/kernel-boot-sep-tfp0.log"; then
+    echo "kernel boot-sep-tfp0 was not dispatched to KernelBootWithSEPTFP0Resolver" >&2
     exit 1
 fi
 

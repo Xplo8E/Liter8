@@ -1633,6 +1633,8 @@ $PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.dylib:$JBROOT/usr/lib/TweakInject/l8r
 $PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.plist:$JBROOT/usr/lib/TweakInject/l8rebootui.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8roothidehooks.dylib:$JBROOT/usr/lib/TweakInject/l8roothidehooks.dylib:0755:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8roothidehooks.plist:$JBROOT/usr/lib/TweakInject/l8roothidehooks.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8cfprefshook.dylib:$JBROOT/usr/lib/TweakInject/l8cfprefshook.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8cfprefshook.plist:$JBROOT/usr/lib/TweakInject/l8cfprefshook.plist:0644:-
 $PAYLOAD_DIR/tweaks/libroot.dylib:$JBROOT/usr/lib/libroot.dylib:0755:-
 $PAYLOAD_DIR/tweaks/l8sepbag:$JBROOT/usr/bin/l8sepbag:0755:-
 "

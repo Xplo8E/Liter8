@@ -1783,7 +1783,7 @@ class RootHideProvisionGuardTests(unittest.TestCase):
                 p = host_tw / fname
                 p.write_bytes(data)
                 p.chmod(0o644 if fname == "LICENSE" else 0o755)
-            for tname in ("l8localauth", "l8persona", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks"):
+            for tname in ("l8localauth", "l8persona", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks", "l8cfprefshook"):
                 d = host_tw / f"TweakInject/{tname}.dylib"
                 d.write_bytes(f"\xcf\xfa\xed\xfe{tname}".encode())
                 d.chmod(0o755)
@@ -1815,7 +1815,7 @@ class RootHideProvisionGuardTests(unittest.TestCase):
                 dst.write_bytes((host_tw / fname).read_bytes() if include_host_tweaks else fname.encode())
                 dst.chmod(mode)
 
-            for tname in ("l8localauth", "l8persona", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks"):
+            for tname in ("l8localauth", "l8persona", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks", "l8cfprefshook"):
                 d = jbroot / f"usr/lib/TweakInject/{tname}.dylib"
                 d.write_bytes(
                     (host_tw / f"TweakInject/{tname}.dylib").read_bytes()
@@ -2051,6 +2051,8 @@ class RootHideProvisionGuardTests(unittest.TestCase):
         self.assertTrue((jbroot / "usr/lib/TweakInject/l8localauth.plist").is_file())
         self.assertTrue((jbroot / "usr/lib/TweakInject/l8roothidehooks.dylib").is_file())
         self.assertTrue((jbroot / "usr/lib/TweakInject/l8roothidehooks.plist").is_file())
+        self.assertTrue((jbroot / "usr/lib/TweakInject/l8cfprefshook.dylib").is_file())
+        self.assertTrue((jbroot / "usr/lib/TweakInject/l8cfprefshook.plist").is_file())
         self.assertTrue((sysvol / "usr/local/bin/l8roothide").is_file())
         self.assertTrue((jbroot / "bin/jbboot.sh").is_file())
         self.assertTrue((jbroot / "usr/bin/pfruntimeprobe").is_file())
@@ -2248,6 +2250,7 @@ cmd = cmd.replace("/bin/ps aux", f"{fake_dev_bin}/ps aux")
 cmd = cmd.replace("/sbin/mount", f"{fake_dev_bin}/mount")
 cmd = cmd.replace("chown root:wheel", "true")
 cmd = cmd.replace("chown 0:0", "true")
+cmd = cmd.replace("chown 501:501", "true")
 
 env = os.environ.copy()
 env["PATH"] = f"{fake_dev_bin}:{env.get('PATH', '')}"

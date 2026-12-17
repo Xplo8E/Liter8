@@ -48,4 +48,33 @@ final class KernelBootWithSEPResolverTests: XCTestCase {
         )
         _ = try GuardedPatchApplier.apply(sepPlan, to: image)
     }
+
+    func testSEPWithTFP0PlanMetadataAndFailClosed() throws {
+        XCTAssertEqual(KernelBootWithSEPTFP0Resolver.name, "kernel-boot-sep-tfp0")
+        XCTAssertEqual(
+            KernelOptInResolvers.optInKey(forResolver: KernelBootWithSEPTFP0Resolver.name),
+            "kernel-tfp0"
+        )
+        var data = Data(count: 0x4000)
+        data.replaceSubrange(
+            0..<4,
+            with: withUnsafeBytes(of: UInt32(0xFEED_FACF).littleEndian, Array.init)
+        )
+        let image = BinaryImage(data: data)
+        XCTAssertThrowsError(try KernelBootWithSEPTFP0Resolver().resolve(in: image))
+    }
+
+    func testSEPWithTFP0ComposesDisjointlyOnRealKernelWhenSupported() throws {
+        let kernel24B119 = privateFixtureRoot.appendingPathComponent("offsets/24B119/kernelcache.release.iphone12.bin")
+        guard FileManager.default.fileExists(atPath: kernel24B119.path) else {
+            throw XCTSkip("local 24B119 kernelcache fixture is absent")
+        }
+
+        let image = try BinaryImage(contentsOf: kernel24B119)
+        let sepPlan = try KernelBootWithSEPResolver().resolve(in: image)
+        let combined = try KernelBootWithSEPTFP0Resolver().resolve(in: image)
+        XCTAssertGreaterThan(combined.count, sepPlan.count)
+        XCTAssertEqual(Array(combined.prefix(sepPlan.count)), sepPlan)
+        _ = try GuardedPatchApplier.apply(combined, to: image)
+    }
 }

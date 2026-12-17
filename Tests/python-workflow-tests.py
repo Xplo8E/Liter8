@@ -2498,8 +2498,14 @@ class ContextTests(unittest.TestCase):
             normal_boot_plans(patch_txm=False, with_sep=True),
             ("boot-sep", None),
         )
-        with self.assertRaisesRegex(WorkflowError, "cannot combine --tfp0 and --with-sep"):
-            normal_boot_plans(patch_txm=True, tfp0=True, with_sep=True)
+        self.assertEqual(
+            normal_boot_plans(patch_txm=True, tfp0=True, with_sep=True),
+            ("boot-sep-tfp0", "boot-permissive"),
+        )
+        self.assertEqual(
+            normal_boot_plans(patch_txm=False, tfp0=True, with_sep=True),
+            ("boot-sep-tfp0", None),
+        )
 
     def test_devicetree_plan_selection(self):
         self.assertEqual(devicetree_plan("normal"), "normal")

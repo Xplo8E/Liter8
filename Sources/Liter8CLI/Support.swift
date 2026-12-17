@@ -58,6 +58,7 @@ let resolverGroups: [String: [String: String]] = [
         "boot-jit": KernelBootJITResolver.name,
         "boot-tfp0": KernelBootTFP0Resolver.name,
         "boot-sep": KernelBootWithSEPResolver.name,
+        "boot-sep-tfp0": KernelBootWithSEPTFP0Resolver.name,
         // Keep the public CLI spelling stable while the Swift type describes
         // the plan's real cross-build compatibility contract.
         "boot-public": KernelBootCompatibilityResolver.name,
@@ -276,6 +277,9 @@ func resolveRecords(
     case KernelBootWithSEPResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelBootWithSEPResolver().resolve(in: image)
+    case KernelBootWithSEPTFP0Resolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelBootWithSEPTFP0Resolver().resolve(in: image)
     case KernelDiagnosticResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelDiagnosticResolver().resolve(in: image)

@@ -401,9 +401,9 @@ struct Firmware: ParsableCommand {
             name: .customLong("with-sep"),
             help: """
             Keep hardware SEPOS active in normal boot using the handle-0 AKS \
-            passthrough kernel plan (boot-sep) and normal-sep DeviceTree \
-            (omitting boot-ios-diagnostics). Off by default; cannot be \
-            combined with --tfp0.
+            passthrough kernel plan (boot-sep, or boot-sep-tfp0 when combined \
+            with --tfp0 on a tfp0-supported profile) and normal-sep DeviceTree \
+            (omitting boot-ios-diagnostics). Off by default.
             """
         )
         var withSEP = false
@@ -413,14 +413,6 @@ struct Firmware: ParsableCommand {
         @OptionGroup var serial: SerialConsoleOption
         @OptionGroup var demotion: APDemotionOption
         @OptionGroup var freshTicket: FreshTicketOption
-
-        func validate() throws {
-            if withSEP && tfp0 {
-                throw ValidationError(
-                    "fw get-boot --with-sep cannot be combined with --tfp0"
-                )
-            }
-        }
 
         func run() throws {
             let resolved: URL?

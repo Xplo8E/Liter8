@@ -108,11 +108,12 @@ def normal_boot_plans(
     task_for_pid(0) patches, and is only reachable for a profile whose boot
     plan opts in. `with_sep` swaps the kernel plan for boot-sep, which keeps
     hardware SEPOS active by replacing full AKS stubbing with the handle-0-only
-    selector 7/17/35 passthrough shim. The two cannot be combined.
+    selector 7/17/35 passthrough shim. Combining both selects boot-sep-tfp0
+    (still gated on profile tfp0 support by the Swift runner and resolver).
     """
     if tfp0 and with_sep:
-        raise WorkflowError("normal boot cannot combine --tfp0 and --with-sep")
-    if with_sep:
+        kernel_plan = "boot-sep-tfp0"
+    elif with_sep:
         kernel_plan = "boot-sep"
     elif tfp0:
         kernel_plan = "boot-tfp0"

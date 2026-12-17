@@ -821,6 +821,16 @@ if [ "$EK_FETCHED" = 1 ]; then
             || die "l8roothidehooks.dylib install name is not @rpath/l8roothidehooks.dylib"
         ok "l8roothidehooks.dylib and SpringBoard/lsd filter plist staged"
 
+        ( cd cfprefshook && ./build.sh ) || die "l8cfprefshook build failed"
+        cp cfprefshook/l8cfprefshook.dylib "$STAGE/TweakInject/l8cfprefshook.dylib"
+        cp cfprefshook/l8cfprefshook.plist "$STAGE/TweakInject/l8cfprefshook.plist"
+        plutil -lint "$STAGE/TweakInject/l8cfprefshook.plist" >/dev/null \
+            || die "l8cfprefshook.plist does not lint"
+        otool -D "$STAGE/TweakInject/l8cfprefshook.dylib" \
+            | grep -qx '@rpath/l8cfprefshook.dylib' \
+            || die "l8cfprefshook.dylib install name is not @rpath/l8cfprefshook.dylib"
+        ok "l8cfprefshook.dylib and cfprefsd filter plist staged"
+
         ( cd libroot && ./build.sh ) || die "libroot build failed"
         cp libroot/libroot.dylib "$STAGE/libroot.dylib"
         otool -D "$STAGE/libroot.dylib" \
