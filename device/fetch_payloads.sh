@@ -39,6 +39,18 @@ set -e
 BASE="$(cd "$(dirname "$0")" && pwd)"
 cd "$BASE"
 
+say()  { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
+ok()   { printf '    [+] %s\n' "$1"; }
+skip() { printf '    [=] %s\n' "$1"; }
+die()  { printf '    [!] %s\n' "$1"; exit 1; }
+
+JB_MODE="${LITER8_JB_MODE-rootless}"
+case "$JB_MODE" in
+    rootless|roothide) ;;
+    *) die "invalid LITER8_JB_MODE '${JB_MODE}' (expected rootless or roothide)" ;;
+esac
+export LITER8_JB_MODE="$JB_MODE"
+
 # Host-side helper binaries. Where tools/ sits is the only thing that differs
 # between the repo and research copies, so it is resolved once here.
 TOOLS="$BASE/../tools"
@@ -50,8 +62,12 @@ TOOLS="$BASE/../tools"
 LDID="$TOOLS/ldid_macosx_arm64"
 "$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
 IPSW_ROOT=${IPSW_ROOT:-/tmp/ios27-rootfs} # decrypted root filesystem, mounted
-OUT="$BASE/payload"
-WORK="$BASE/payload/.work"
+if [ "$JB_MODE" = roothide ]; then
+    OUT="$BASE/payload-roothide"
+else
+    OUT="$BASE/payload"
+fi
+WORK="$OUT/.work"
 
 # PID 1 and its service cache are never patched by shape alone. Swift exports
 # their exact hashes and counts from the selected firmware profile, so a copied
@@ -65,75 +81,120 @@ LAUNCHD_SHA=${LITER8_LAUNCHD_SHA:-}
 LAUNCHD_CACHE_SHA=${LITER8_LAUNCHD_CACHE_SHA:-}
 LAUNCHD_CACHE_DAEMONS=${LITER8_LAUNCHD_CACHE_DAEMONS:-}
 
-SILEO_VER=2.5.1
-SILEO_DEB="org.coolstar.sileo_${SILEO_VER}_iphoneos-arm64.deb"   # arm64 == rootless
-SILEO_URL="https://github.com/Sileo/Sileo/releases/download/${SILEO_VER}/${SILEO_DEB}"
-SILEO_SHA=8e3c90e5a7d32f4ca207a0ac30d3cfa8a13dca86a2b4e11cb3f9e5c68d7bc97a
+if [ "$JB_MODE" = roothide ]; then
+    SILEO_VER="2.5.1-14"
+    SILEO_DEB="sileo-roothide.deb"
+    SILEO_URL="https://raw.githubusercontent.com/roothide/Dopamine-roothide/3.x/Application/Dopamine/Resources/sileo.deb"
+    SILEO_SHA=ba1e5c2f07e58aadba1acfcff946472de74eb8a7d34fcc79f54101e6c22ff636
 
-UICACHE_VER=v1.0.0-ios27
-UICACHE_URL="https://github.com/Xplo8E/uikittools-ng/releases/download/${UICACHE_VER}/uicache27"
-UICACHE_SHA=2a59540d47cff7631470a98dd230bb233a3f081dc0ad37860970bf8a17f6f16a
+    LIBKRW0_DUMMY_DEB="libkrw0-dummy.deb"
+    LIBKRW0_DUMMY_URL="https://raw.githubusercontent.com/roothide/Bootstrap/main/libkrw0-dummy.deb"
+    LIBKRW0_DUMMY_SHA=2e0054419a379ba3ca8d42f5769cbdcd1b85e5e753a73cf1204039472e0388b4
 
-# debugserver's own deb, pinned from the Procursus 1900 Packages index
-# (Version/Size/SHA256/Filename). This is the SIGNING SOURCE only: the Mac needs
-# the exact stock binary to re-sign, and pinning it means the thing we sign is
-# byte-verified rather than whatever a device happened to have.
-#
-# Its dependencies are deliberately NOT pinned here. libllvm16 and
-# libclang-cpp16 are installed by apt on the device at the matching version, so
-# the dependency closure stays apt's problem. Hand-maintaining it means a
-# Procursus bump that adds a dependency fails as an unmet-dependency error on
-# someone else's phone.
-PROCURSUS_LLVM="https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1900/llvm"
-LLVM_VER="16.0.0~5.9.2~RELEASE-1"
-DEBUGSERVER_DEB="debugserver-16_${LLVM_VER}_iphoneos-arm64.deb"
-DEBUGSERVER_SHA=81f58c62f933a96912a7416aa4b73915bfd05ab4c1340f89a336337afe67e748
+    . "$BASE/ellekit-roothide.pin"
+else
+    SILEO_VER=2.5.1
+    SILEO_DEB="org.coolstar.sileo_${SILEO_VER}_iphoneos-arm64.deb"   # arm64 == rootless
+    SILEO_URL="https://github.com/Sileo/Sileo/releases/download/${SILEO_VER}/${SILEO_DEB}"
+    SILEO_SHA=8e3c90e5a7d32f4ca207a0ac30d3cfa8a13dca86a2b4e11cb3f9e5c68d7bc97a
 
-# The stock binary ships ad-hoc with exactly this many entitlements. Asserting
-# it means a Procursus rebuild that changes the set stops here instead of
-# silently shipping a debugger signed against different assumptions.
-DEBUGSERVER_STOCK_ENTS=205
+    UICACHE_VER=v1.0.0-ios27
+    UICACHE_URL="https://github.com/Xplo8E/uikittools-ng/releases/download/${UICACHE_VER}/uicache27"
+    UICACHE_SHA=2a59540d47cff7631470a98dd230bb233a3f081dc0ad37860970bf8a17f6f16a
 
-# TrollStore Lite helper, patched for iOS 27 registration. Pinned by SHA256
-# because it is a GitHub release rather than an apt package, so nothing else
-# verifies it. Its own dependencies (ldid, and libplist3 beneath that) come from
-# apt on the device for the same reason as above.
-#
-# Nothing is re-signed here: the deb ships the patched helper and its postinst
-# installs the bundled TrollStoreLite.ipa itself.
-TROLLSTORE_VER="2.1.1-ios27+2"
-TROLLSTORE_DEB="com.opa334.trollstorehelper27_${TROLLSTORE_VER}_iphoneos-arm64.deb"
-TROLLSTORE_URL="https://github.com/Xplo8E/TrollStore27/releases/download/v2.1.1-ios27.2/${TROLLSTORE_DEB}"
-TROLLSTORE_SHA=e8ea96c560268430fd437aa50cb9a97b774ee70c242a34fef12b38ef8b099c0d
+    # debugserver's own deb, pinned from the Procursus 1900 Packages index
+    # (Version/Size/SHA256/Filename). This is the SIGNING SOURCE only: the Mac needs
+    # the exact stock binary to re-sign, and pinning it means the thing we sign is
+    # byte-verified rather than whatever a device happened to have.
+    #
+    # Its dependencies are deliberately NOT pinned here. libllvm16 and
+    # libclang-cpp16 are installed by apt on the device at the matching version, so
+    # the dependency closure stays apt's problem. Hand-maintaining it means a
+    # Procursus bump that adds a dependency fails as an unmet-dependency error on
+    # someone else's phone.
+    PROCURSUS_LLVM="https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1900/llvm"
+    LLVM_VER="16.0.0~5.9.2~RELEASE-1"
+    DEBUGSERVER_DEB="debugserver-16_${LLVM_VER}_iphoneos-arm64.deb"
+    DEBUGSERVER_SHA=81f58c62f933a96912a7416aa4b73915bfd05ab4c1340f89a336337afe67e748
 
-# ElleKit, for its tweak injector only. lhook already dlopens
-# /var/jb/usr/lib/TweakLoader.dylib, which is ElleKit's own symlink to
-# libinjector.dylib, so its pspawn hook and launchd-side loader are neither
-# needed nor deployed. ElleKit's postinst takes the same view: where a
-# jailbreak's own hook already loads TweakLoader.dylib it installs the files
-# and runs nothing.
-#
-# That is also why this is deployed from the host rather than apt-installed on
-# the device. Our bootstrap marker is /var/jb/.installed_usbl8r, which that
-# postinst does not recognise, so apt would fall through to its default branch
-# and start ElleKit's own injection path alongside lhook.
-#
-# Pinned from ellekit.space, the only place built binaries exist: the GitHub
-# repo publishes no releases, and its newest tag (v1.1.3) is six commits behind
-# the main branch 1.2 was built from. Across those six commits
-# injector/injector.c changes by one copyright line, so the loader is the same
-# code either way; the one real change disables exception-handler hooking on
-# iOS 17.4 and later, which is the correct behaviour here.
-# Version and digest live in device/ellekit.pin so finalize.sh checks the same
-# numbers this fetch verified, rather than a second copy that can drift.
-. "$BASE/ellekit.pin"
-ELLEKIT_DEB="ellekit_${ELLEKIT_VER}_iphoneos-arm64.deb"   # arm64 == rootless here
-ELLEKIT_URL="https://ellekit.space/pool/${ELLEKIT_DEB}"
+    # The stock binary ships ad-hoc with exactly this many entitlements. Asserting
+    # it means a Procursus rebuild that changes the set stops here instead of
+    # silently shipping a debugger signed against different assumptions.
+    DEBUGSERVER_STOCK_ENTS=205
 
-say()  { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
-ok()   { printf '    [+] %s\n' "$1"; }
-skip() { printf '    [=] %s\n' "$1"; }
-die()  { printf '    [!] %s\n' "$1"; exit 1; }
+    # TrollStore Lite helper, patched for iOS 27 registration. Pinned by SHA256
+    # because it is a GitHub release rather than an apt package, so nothing else
+    # verifies it. Its own dependencies (ldid, and libplist3 beneath that) come from
+    # apt on the device for the same reason as above.
+    #
+    # Nothing is re-signed here: the deb ships the patched helper and its postinst
+    # installs the bundled TrollStoreLite.ipa itself.
+    TROLLSTORE_VER="2.1.1-ios27+2"
+    TROLLSTORE_DEB="com.opa334.trollstorehelper27_${TROLLSTORE_VER}_iphoneos-arm64.deb"
+    TROLLSTORE_URL="https://github.com/Xplo8E/TrollStore27/releases/download/v2.1.1-ios27.2/${TROLLSTORE_DEB}"
+    TROLLSTORE_SHA=e8ea96c560268430fd437aa50cb9a97b774ee70c242a34fef12b38ef8b099c0d
+
+    # ElleKit, for its tweak injector only. lhook already dlopens
+    # /var/jb/usr/lib/TweakLoader.dylib, which is ElleKit's own symlink to
+    # libinjector.dylib, so its pspawn hook and launchd-side loader are neither
+    # needed nor deployed. ElleKit's postinst takes the same view: where a
+    # jailbreak's own hook already loads TweakLoader.dylib it installs the files
+    # and runs nothing.
+    #
+    # That is also why this is deployed from the host rather than apt-installed on
+    # the device. Our bootstrap marker is /var/jb/.installed_usbl8r, which that
+    # postinst does not recognise, so apt would fall through to its default branch
+    # and start ElleKit's own injection path alongside lhook.
+    #
+    # Pinned from ellekit.space, the only place built binaries exist: the GitHub
+    # repo publishes no releases, and its newest tag (v1.1.3) is six commits behind
+    # the main branch 1.2 was built from. Across those six commits
+    # injector/injector.c changes by one copyright line, so the loader is the same
+    # code either way; the one real change disables exception-handler hooking on
+    # iOS 17.4 and later, which is the correct behaviour here.
+    # Version and digest live in device/ellekit.pin so finalize.sh checks the same
+    # numbers this fetch verified, rather than a second copy that can drift.
+    . "$BASE/ellekit.pin"
+    ELLEKIT_DEB="ellekit_${ELLEKIT_VER}_iphoneos-arm64.deb"   # arm64 == rootless here
+    ELLEKIT_URL="https://ellekit.space/pool/${ELLEKIT_DEB}"
+fi
+
+deb_decompressor() {
+    case "$1" in
+        *.xz)  echo "xz -dc" ;;
+        *.zst) command -v zstd >/dev/null 2>&1 || die "zstd required to unpack $1"; echo "zstd -dc" ;;
+        *.gz)  echo "gzip -dc" ;;
+        *.bz2) echo "bzip2 -dc" ;;
+        *.tar) echo "cat" ;;
+        *) die "unsupported deb member compression: $1" ;;
+    esac
+}
+
+deb_member_name() {
+    ar t "$1" | grep -E "^${2}\\.tar(\\.xz|\\.zst|\\.gz|\\.bz2)?$" | head -n 1
+}
+
+extract_deb_member() {
+    edm_deb=$1
+    edm_prefix=$2
+    edm_dest=$3
+    shift 3
+    edm_member=$(deb_member_name "$edm_deb" "$edm_prefix")
+    [ -n "$edm_member" ] || die "no ${edm_prefix}.tar* member found in $edm_deb"
+    edm_decomp=$(deb_decompressor "$edm_member")
+    if [ "$#" -gt 0 ]; then
+        ( cd "$edm_dest" && ar p "$edm_deb" "$edm_member" | $edm_decomp | tar xf - "$@" )
+    else
+        ( cd "$edm_dest" && ar p "$edm_deb" "$edm_member" | $edm_decomp | tar xf - )
+    fi
+}
+
+list_deb_data() {
+    ldd_member=$(deb_member_name "$1" "data")
+    [ -n "$ldd_member" ] || die "no data.tar* member found in $1"
+    ldd_decomp=$(deb_decompressor "$ldd_member")
+    ar p "$1" "$ldd_member" | $ldd_decomp | tar tvf - 2>/dev/null
+}
 
 # Download to a temporary name and rename only on success, so a cached file is
 # only ever a complete one. `curl -o` writes in place, and a transfer that drops
@@ -186,25 +247,42 @@ if wants sileo; then
     ok "downloaded and hash-verified"
 
     rm -rf "$WORK/sileo" && mkdir -p "$WORK/sileo"
-    ( cd "$WORK/sileo" && ar x "$deb" && xz -dc data.tar.xz | tar xf - )
-    APP="$WORK/sileo/var/jb/Applications/Sileo.app"
-    [ -d "$APP" ] || die "Sileo.app not found in the deb"
-    # Verify setuid in the ARCHIVE, not the extracted copy: macOS tar drops
-    # setuid bits when extracting as a non-root user, so the extracted file
-    # never has it and checking there would always fail. It is restored with an
-    # explicit chmod below, and the device-side tar (running as root) preserves
-    # what we set.
-    xz -dc "$WORK/sileo/data.tar.xz" | tar tvf - 2>/dev/null \
-        | grep -q '^-rws.*giveMeRoot$' \
-        || die "giveMeRoot is not setuid in the deb; refusing"
-    ok "extracted, giveMeRoot setuid confirmed in the archive"
+    if [ "$JB_MODE" = roothide ]; then
+        extract_deb_member "$deb" control "$WORK/sileo" || die "could not extract control from $SILEO_DEB"
+        grep -q '^Package: org\.coolstar\.sileo$' "$WORK/sileo/control" \
+            || die "unexpected package name in $SILEO_DEB"
+        grep -q "^Version: ${SILEO_VER}\$" "$WORK/sileo/control" \
+            || die "unexpected version in $SILEO_DEB"
+        list_deb_data "$deb" > "$WORK/sileo/data.list"
+        grep -q '^-.*giveMeRoot$' "$WORK/sileo/data.list" \
+            || die "giveMeRoot missing or not a regular file in $SILEO_DEB"
+        extract_deb_member "$deb" data "$WORK/sileo" || die "could not extract data from $SILEO_DEB"
+        [ ! -e "$WORK/sileo/var/jb" ] || die "unexpected /var/jb layout inside $SILEO_DEB"
+        APP="$WORK/sileo/Applications/Sileo.app"
+        [ -d "$APP" ] || die "Applications/Sileo.app not found in $SILEO_DEB"
+        otool -L "$APP/Sileo" | grep -q '@loader_path/\.jbroot/usr/lib/libroothide\.dylib' \
+            || die "Sileo binary does not link @loader_path/.jbroot/usr/lib/libroothide.dylib"
+        ok "extracted RootHide Sileo, libroothide linkage confirmed"
+    else
+        ( cd "$WORK/sileo" && ar x "$deb" && xz -dc data.tar.xz | tar xf - )
+        APP="$WORK/sileo/var/jb/Applications/Sileo.app"
+        [ -d "$APP" ] || die "Sileo.app not found in the deb"
+        # Verify setuid in the ARCHIVE, not the extracted copy: macOS tar drops
+        # setuid bits when extracting as a non-root user, so the extracted file
+        # never has it and checking there would always fail. It is restored with an
+        # explicit chmod below, and the device-side tar (running as root) preserves
+        # what we set.
+        xz -dc "$WORK/sileo/data.tar.xz" | tar tvf - 2>/dev/null \
+            | grep -q '^-rws.*giveMeRoot$' \
+            || die "giveMeRoot is not setuid in the deb; refusing"
+        ok "extracted, giveMeRoot setuid confirmed in the archive"
 
-    # Sileo chooses /var/jb/usr/bin helpers only after recognizing a named
-    # jailbreak. This CFW is intentionally not Dopamine/Xina, so patch the
-    # Xina marker literal to a private, same-length usbliter8 marker. Sileo
-    # still classifies its bootstrap as Procursus, while ElleKit and other
-    # software do not mistake the device for a jailbreak it is not running.
-    python3 - "$APP/Sileo" <<'PY'
+        # Sileo chooses /var/jb/usr/bin helpers only after recognizing a named
+        # jailbreak. This CFW is intentionally not Dopamine/Xina, so patch the
+        # Xina marker literal to a private, same-length usbliter8 marker. Sileo
+        # still classifies its bootstrap as Procursus, while ElleKit and other
+        # software do not mistake the device for a jailbreak it is not running.
+        python3 - "$APP/Sileo" <<'PY'
 import pathlib, sys
 
 path = pathlib.Path(sys.argv[1])
@@ -224,8 +302,9 @@ path.write_bytes(blob.replace(old, new).replace(group_old, group_new))
 print("        Sileo marker: .installed_xina15 -> .installed_usbl8r")
 print("        Sileo chown: mobile:mobile -> 000501:000501")
 PY
+    fi
 
-    # Sileo needs sandbox exemption to load dylibs out of /var/jb. Its own
+    # Sileo needs sandbox exemption to load dylibs out of /var/jb (or .jbroot). Its own
     # 34-entitlement set cannot be granted wholesale: AMFI SIGKILLs an ad-hoc
     # binary claiming all of them (one of the 30 we do not need is restricted).
     cat > "$WORK/sileo.ent" <<'EOF'
@@ -286,6 +365,8 @@ import pathlib, plistlib, subprocess, sys
 ldid, binary, source = sys.argv[1:]
 signed = plistlib.loads(subprocess.check_output([ldid, "-e", binary]))
 expected = plistlib.loads(pathlib.Path(source).read_bytes())
+if "get-task-allow" in signed:
+    raise SystemExit("Sileo unexpectedly retained get-task-allow")
 if signed != expected:
     raise SystemExit("Sileo entitlements changed while signing the bundle")
 PY
@@ -293,7 +374,28 @@ PY
     rm -rf "$OUT/Sileo.app" && cp -R "$APP" "$OUT/Sileo.app"
     chmod 4755 "$OUT/Sileo.app/giveMeRoot"
     codesign -v "$OUT/Sileo.app" || die "copied Sileo bundle signature verification failed"
-    ok "payload/Sileo.app ready ($(codesign -dv "$OUT/Sileo.app/Sileo" 2>&1 | grep -o 'flags=0x[0-9a-f]*([a-z]*)'))"
+    codesign -dv "$OUT/Sileo.app/Sileo" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+        || die "Sileo binary is not ad-hoc signed"
+    if [ "$JB_MODE" = roothide ]; then
+        cp "$deb" "$OUT/sileo-roothide.deb"
+        ok "payload-roothide/Sileo.app and sileo-roothide.deb ready ($(codesign -dv "$OUT/Sileo.app/Sileo" 2>&1 | grep -o 'flags=0x[0-9a-f]*([a-z]*)'))"
+    else
+        ok "payload/Sileo.app ready ($(codesign -dv "$OUT/Sileo.app/Sileo" 2>&1 | grep -o 'flags=0x[0-9a-f]*([a-z]*)'))"
+    fi
+fi
+
+if [ "$JB_MODE" = roothide ] && { wants sileo || wants libkrw0; }; then
+    say "libkrw0-dummy (RootHide offline dependency closure)"
+    deb="$WORK/$LIBKRW0_DUMMY_DEB"
+    fetch_cached "$deb" "$LIBKRW0_DUMMY_URL" || die "download failed: $LIBKRW0_DUMMY_URL"
+    got=$(shasum -a 256 "$deb" | awk '{print $1}')
+    [ "$got" = "$LIBKRW0_DUMMY_SHA" ] || die "$LIBKRW0_DUMMY_DEB sha256 mismatch: got $got expected $LIBKRW0_DUMMY_SHA"
+    rm -rf "$WORK/libkrw0-dummy" && mkdir -p "$WORK/libkrw0-dummy"
+    extract_deb_member "$deb" control "$WORK/libkrw0-dummy" || die "could not extract control from $LIBKRW0_DUMMY_DEB"
+    grep -q '^Package: libkrw0-dummy$' "$WORK/libkrw0-dummy/control" \
+        || die "unexpected package name in $LIBKRW0_DUMMY_DEB"
+    cp "$deb" "$OUT/$LIBKRW0_DUMMY_DEB"
+    ok "$LIBKRW0_DUMMY_DEB hash-verified and staged"
 fi
 
 # --------------------------------------------------------------- injection
@@ -401,29 +503,65 @@ if [ "$EK_FETCHED" = 1 ]; then
         || die "$ELLEKIT_DEB sha256 mismatch: got $got expected $ELLEKIT_SHA"
 
     rm -rf "$WORK/ellekit" && mkdir -p "$WORK/ellekit"
-    # Only the two regular files provisioning installs, named explicitly.
-    # Extracting the whole payload would also unpack the deb's symlinks, every
-    # one of which points at an absolute /var/jb path that does not exist on a
-    # Mac, and a dangling symlink under device/ breaks the copytree in
-    # scripts/device_provision.py's prepare_runtime. Naming the members also
-    # makes "we take only what provisioning needs" a property of the extraction
-    # rather than of a later copy step.
-    #
-    # libellekit.dylib is deliberately not among them. Neither tweak here links
-    # it, and finalize.sh installs the whole deb on a booted device, which is
-    # what brings the hooking library, the substrate compatibility symlinks and
-    # the dpkg record that lets a tweak depending on mobilesubstrate install.
-    # The licence comes out with them: provisioning installs these two dylibs on
-    # their own, without dpkg, so the notice ElleKit's BSD terms ask binary
-    # redistributions to carry has to travel with them. The deb path gets it for
-    # free, since the package contains this same file.
-    ( cd "$WORK/ellekit" && ar x "$deb" \
-        && xz -dc control.tar.xz | tar xf - \
-        && xz -dc data.tar.xz | tar xf - \
-            ./var/jb/usr/lib/ellekit/libinjector.dylib \
-            ./var/jb/usr/lib/ellekit/MobileSafety.dylib \
-            ./var/jb/usr/share/doc/ellekit/LICENSE ) \
-        || die "could not extract $ELLEKIT_DEB"
+    if [ "$JB_MODE" = roothide ]; then
+        extract_deb_member "$deb" control "$WORK/ellekit" \
+            || die "could not extract control from $ELLEKIT_DEB"
+        list_deb_data "$deb" > "$WORK/ellekit/data.list"
+        EK_ARCHIVE_FILES=""
+        for rel in "${ELLEKIT_FILES[@]}"; do
+            mpath=$(awk -v rel="$rel" '
+                {
+                    p = $NF
+                    if (p == rel || p == "./" rel) {
+                        if (substr($1, 1, 1) != "-") {
+                            exit 1
+                        }
+                        print p
+                        found = 1
+                        exit 0
+                    }
+                }
+                END { if (!found) exit 2 }
+            ' "$WORK/ellekit/data.list") || die "$rel missing or not a regular file in $ELLEKIT_DEB"
+            EK_ARCHIVE_FILES="$EK_ARCHIVE_FILES $mpath"
+        done
+        EK_ARCHIVE_LICENSE=$(awk '
+            {
+                p = $NF
+                if (p == "usr/share/doc/ellekit/LICENSE" || p == "./usr/share/doc/ellekit/LICENSE") {
+                    if (substr($1, 1, 1) == "-") { print p; exit 0 }
+                }
+            }
+        ' "$WORK/ellekit/data.list" || true)
+        # shellcheck disable=SC2086
+        extract_deb_member "$deb" data "$WORK/ellekit" $EK_ARCHIVE_FILES $EK_ARCHIVE_LICENSE \
+            || die "could not extract $ELLEKIT_DEB"
+        [ ! -e "$WORK/ellekit/var/jb" ] || die "unexpected /var/jb layout inside $ELLEKIT_DEB"
+    else
+        # Only the two regular files provisioning installs, named explicitly.
+        # Extracting the whole payload would also unpack the deb's symlinks, every
+        # one of which points at an absolute /var/jb path that does not exist on a
+        # Mac, and a dangling symlink under device/ breaks the copytree in
+        # scripts/device_provision.py's prepare_runtime. Naming the members also
+        # makes "we take only what provisioning needs" a property of the extraction
+        # rather than of a later copy step.
+        #
+        # libellekit.dylib is deliberately not among them. Neither tweak here links
+        # it, and finalize.sh installs the whole deb on a booted device, which is
+        # what brings the hooking library, the substrate compatibility symlinks and
+        # the dpkg record that lets a tweak depending on mobilesubstrate install.
+        # The licence comes out with them: provisioning installs these two dylibs on
+        # their own, without dpkg, so the notice ElleKit's BSD terms ask binary
+        # redistributions to carry has to travel with them. The deb path gets it for
+        # free, since the package contains this same file.
+        ( cd "$WORK/ellekit" && ar x "$deb" \
+            && xz -dc control.tar.xz | tar xf - \
+            && xz -dc data.tar.xz | tar xf - \
+                ./var/jb/usr/lib/ellekit/libinjector.dylib \
+                ./var/jb/usr/lib/ellekit/MobileSafety.dylib \
+                ./var/jb/usr/share/doc/ellekit/LICENSE ) \
+            || die "could not extract $ELLEKIT_DEB"
+    fi
     # Nothing under the extraction may be a symlink, dangling or otherwise.
     [ -z "$(find "$WORK/ellekit" -type l)" ] \
         || die "extraction left a symlink under $WORK/ellekit"
@@ -432,18 +570,31 @@ if [ "$EK_FETCHED" = 1 ]; then
     grep -q "^Version: ${ELLEKIT_VER}\$" "$WORK/ellekit/control" \
         || die "unexpected version in $ELLEKIT_DEB"
 
-    EK="$WORK/ellekit/var/jb/usr/lib"
+    if [ "$JB_MODE" = roothide ]; then
+        EK="$WORK/ellekit/usr/lib"
+        EK_LIBS="ellekit/libinjector.dylib ellekit/MobileSafety.dylib libellekit.dylib"
+    else
+        EK="$WORK/ellekit/var/jb/usr/lib"
+        EK_LIBS="ellekit/libinjector.dylib ellekit/MobileSafety.dylib"
+    fi
     [ -f "$EK/ellekit/libinjector.dylib" ] \
         || die "$ELLEKIT_DEB has no ellekit/libinjector.dylib; layout changed?"
     # The loader is dlopened into arm64e processes, so an arm64-only build would
     # fail exactly there and nowhere a host check would notice.
-    for lib in ellekit/libinjector.dylib ellekit/MobileSafety.dylib; do
+    for lib in $EK_LIBS; do
+        [ -f "$EK/$lib" ] || die "$ELLEKIT_DEB is missing $lib"
         archs=$(lipo -archs "$EK/$lib")
         case " $archs " in *" arm64 "*)  ;; *) die "$lib is missing arm64"  ;; esac
         case " $archs " in *" arm64e "*) ;; *) die "$lib is missing arm64e" ;; esac
         [ -z "$("$LDID" -e "$EK/$lib")" ] \
             || die "$lib unexpectedly carries entitlements"
     done
+    if [ "$JB_MODE" = roothide ]; then
+        for lib in ellekit/libinjector.dylib ellekit/MobileSafety.dylib; do
+            otool -L "$EK/$lib" | grep -q '@loader_path/\.jbroot/usr/lib/libroothide\.dylib' \
+                || die "$lib does not link @loader_path/.jbroot/usr/lib/libroothide.dylib"
+        done
+    fi
     # lhook only dlopens the loader and never calls into it, so everything the
     # injector does has to happen from a module initialiser. __init_offsets is
     # the chained-fixups form of __mod_init_func; accept either.
@@ -470,14 +621,27 @@ if [ "$EK_FETCHED" = 1 ]; then
     # Named by libinjector itself, so it is staged rather than left to resolve
     # to a path that does not exist.
     cp "$EK/ellekit/MobileSafety.dylib" "$STAGE/MobileSafety.dylib"
+    if [ "$JB_MODE" = roothide ]; then
+        cp "$EK/libellekit.dylib" "$STAGE/libellekit.dylib"
+    fi
 
     # Staged beside them, for the same reason it was extracted. Checked against
     # the copy kept in the repo so the two cannot say different things.
-    EK_DOC="$WORK/ellekit/var/jb/usr/share/doc/ellekit/LICENSE"
-    [ -f "$EK_DOC" ] || die "$ELLEKIT_DEB has no share/doc/ellekit/LICENSE; layout changed?"
-    cmp -s "$EK_DOC" "$BASE/$ELLEKIT_LICENSE" \
-        || die "$ELLEKIT_LICENSE differs from the licence in $ELLEKIT_DEB; review it and update the pin"
-    cp "$EK_DOC" "$STAGE/LICENSE"
+    if [ "$JB_MODE" = roothide ]; then
+        [ -s "$BASE/$ELLEKIT_LICENSE" ] || die "missing repo $ELLEKIT_LICENSE"
+        EK_DOC="$WORK/ellekit/usr/share/doc/ellekit/LICENSE"
+        if [ -f "$EK_DOC" ]; then
+            cmp -s "$EK_DOC" "$BASE/$ELLEKIT_LICENSE" \
+                || die "$ELLEKIT_LICENSE differs from the licence in $ELLEKIT_DEB; review it and update the pin"
+        fi
+        cp "$BASE/$ELLEKIT_LICENSE" "$STAGE/LICENSE"
+    else
+        EK_DOC="$WORK/ellekit/var/jb/usr/share/doc/ellekit/LICENSE"
+        [ -f "$EK_DOC" ] || die "$ELLEKIT_DEB has no share/doc/ellekit/LICENSE; layout changed?"
+        cmp -s "$EK_DOC" "$BASE/$ELLEKIT_LICENSE" \
+            || die "$ELLEKIT_LICENSE differs from the licence in $ELLEKIT_DEB; review it and update the pin"
+        cp "$EK_DOC" "$STAGE/LICENSE"
+    fi
 
     # The deb itself, for finalize.sh to install on a booted device. It is the
     # upstream package, unmodified and hash-pinned above, so ElleKit stays
@@ -490,7 +654,9 @@ if [ "$EK_FETCHED" = 1 ]; then
     # consistency with every other payload and because a payload whose signature
     # state we chose is one less variable when something fails to load. Their
     # identifiers are already their file names, so ldid's default preserves them.
-    for lib in libinjector.dylib MobileSafety.dylib; do
+    STAGE_LIBS="libinjector.dylib MobileSafety.dylib"
+    [ "$JB_MODE" = roothide ] && STAGE_LIBS="libinjector.dylib MobileSafety.dylib libellekit.dylib"
+    for lib in $STAGE_LIBS; do
         "$LDID" -S -Cadhoc "$STAGE/$lib" || die "could not re-sign $lib"
         codesign -dv "$STAGE/$lib" 2>&1 | grep -q 'flags=0x2(adhoc)' \
             || die "$lib is still not ad-hoc signed"
@@ -517,10 +683,16 @@ if [ "$EK_FETCHED" = 1 ]; then
         plutil -lint "$STAGE/TweakInject/$name.plist" >/dev/null \
             || die "$name.plist does not lint"
         # All are ElleKit tweaks loaded by filter, so the install name has to
-        # be the TweakInject path and not wherever the build ran.
-        otool -D "$STAGE/TweakInject/$name.dylib" \
-            | grep -qx "/var/jb/usr/lib/TweakInject/$name.dylib" \
-            || die "$name.dylib install name is not its TweakInject path"
+        # be the TweakInject path (or @rpath in RootHide mode) and not wherever the build ran.
+        if [ "$JB_MODE" = roothide ]; then
+            otool -D "$STAGE/TweakInject/$name.dylib" \
+                | grep -qx "@rpath/$name.dylib" \
+                || die "$name.dylib install name is not @rpath/$name.dylib"
+        else
+            otool -D "$STAGE/TweakInject/$name.dylib" \
+                | grep -qx "/var/jb/usr/lib/TweakInject/$name.dylib" \
+                || die "$name.dylib install name is not its TweakInject path"
+        fi
         ok "$name.dylib and its filter plist staged"
     done
     cp sepctkd/l8sepbag "$STAGE/l8sepbag"
@@ -722,15 +894,19 @@ if wants helpers; then
         die "userspace reboot helper build failed"
     fi
 
-    uicache_asset="$WORK/uicache27-$UICACHE_VER"
-    fetch_cached "$uicache_asset" "$UICACHE_URL" \
-        || die "uicache download failed: $UICACHE_URL"
-    got=$(shasum -a 256 "$uicache_asset" | awk '{print $1}')
-    [ "$got" = "$UICACHE_SHA" ] \
-        || die "uicache sha256 mismatch: got $got expected $UICACHE_SHA"
-    cp "$uicache_asset" "$OUT/uicache"
-    chmod 0755 "$OUT/uicache"
-    ok "uicache $UICACHE_VER downloaded and hash-verified"
+    if [ "$JB_MODE" = roothide ]; then
+        skip "skipping rootless uicache27 in roothide mode (keeping Procursus-roothide uikittools 2.1.8 uicache)"
+    else
+        uicache_asset="$WORK/uicache27-$UICACHE_VER"
+        fetch_cached "$uicache_asset" "$UICACHE_URL" \
+            || die "uicache download failed: $UICACHE_URL"
+        got=$(shasum -a 256 "$uicache_asset" | awk '{print $1}')
+        [ "$got" = "$UICACHE_SHA" ] \
+            || die "uicache sha256 mismatch: got $got expected $UICACHE_SHA"
+        cp "$uicache_asset" "$OUT/uicache"
+        chmod 0755 "$OUT/uicache"
+        ok "uicache $UICACHE_VER downloaded and hash-verified"
+    fi
 fi
 
 
@@ -750,63 +926,68 @@ fi
 # entitlements: the write to a shared-cache code page is silently discarded, so
 # `breakpoint set -H` is mandatory. See docs/design/DEBUGGING_PLATFORM_DAEMONS.md.
 if wants debugserver; then
-    say "debugserver $LLVM_VER"
-    rm -rf "$WORK/debugserver" && mkdir -p "$WORK/debugserver"
+    if [ "$JB_MODE" = roothide ]; then
+        say "debugserver (roothide)"
+        skip "skipping rootless iphoneos-arm64 debugserver-16 in roothide mode (installed from RootHide APT by setup_debugger.sh)"
+    else
+        say "debugserver $LLVM_VER"
+        rm -rf "$WORK/debugserver" && mkdir -p "$WORK/debugserver"
 
-    deb="$WORK/$DEBUGSERVER_DEB"
-    fetch_cached "$deb" "$PROCURSUS_LLVM/$DEBUGSERVER_DEB" \
-        || die "download failed: $PROCURSUS_LLVM/$DEBUGSERVER_DEB"
-    got=$(shasum -a 256 "$deb" | awk '{print $1}')
-    [ "$got" = "$DEBUGSERVER_SHA" ] \
-        || die "$DEBUGSERVER_DEB sha256 mismatch: got $got expected $DEBUGSERVER_SHA"
-    ok "$DEBUGSERVER_DEB hash-verified"
+        deb="$WORK/$DEBUGSERVER_DEB"
+        fetch_cached "$deb" "$PROCURSUS_LLVM/$DEBUGSERVER_DEB" \
+            || die "download failed: $PROCURSUS_LLVM/$DEBUGSERVER_DEB"
+        got=$(shasum -a 256 "$deb" | awk '{print $1}')
+        [ "$got" = "$DEBUGSERVER_SHA" ] \
+            || die "$DEBUGSERVER_DEB sha256 mismatch: got $got expected $DEBUGSERVER_SHA"
+        ok "$DEBUGSERVER_DEB hash-verified"
 
-    # Procursus ships this zstd-compressed, unlike Sileo's xz.
-    ( cd "$WORK/debugserver" && ar x "$deb" && zstd -dc data.tar.zst | tar xf - )
-    ds="$WORK/debugserver/var/jb/usr/lib/llvm-16/bin/debugserver"
-    [ -f "$ds" ] || die "debugserver not found in $DEBUGSERVER_DEB"
+        # Procursus ships this zstd-compressed, unlike Sileo's xz.
+        ( cd "$WORK/debugserver" && ar x "$deb" && zstd -dc data.tar.zst | tar xf - )
+        ds="$WORK/debugserver/var/jb/usr/lib/llvm-16/bin/debugserver"
+        [ -f "$ds" ] || die "debugserver not found in $DEBUGSERVER_DEB"
 
-    # Kept inside the per-run directory wiped above. codesign will not overwrite
-    # an existing output file, so a path that survives between runs silently
-    # feeds the previous run's merged plist back into the assertions below.
-    ent="$WORK/debugserver/entitlements.plist"
-    codesign -d --entitlements "$ent" --xml "$ds" 2>/dev/null \
-        || die "cannot read debugserver entitlements"
-    plutil -convert xml1 "$ent"
-    stock=$(grep -c '<key>' "$ent")
-    [ "$stock" = "$DEBUGSERVER_STOCK_ENTS" ] \
-        || die "debugserver ships $stock entitlements, expected $DEBUGSERVER_STOCK_ENTS"
+        # Kept inside the per-run directory wiped above. codesign will not overwrite
+        # an existing output file, so a path that survives between runs silently
+        # feeds the previous run's merged plist back into the assertions below.
+        ent="$WORK/debugserver/entitlements.plist"
+        codesign -d --entitlements "$ent" --xml "$ds" 2>/dev/null \
+            || die "cannot read debugserver entitlements"
+        plutil -convert xml1 "$ent"
+        stock=$(grep -c '<key>' "$ent")
+        [ "$stock" = "$DEBUGSERVER_STOCK_ENTS" ] \
+            || die "debugserver ships $stock entitlements, expected $DEBUGSERVER_STOCK_ENTS"
 
-    # set-exception-port: without it debugserver is SIGKILLed with EXC_GUARD on
-    #   task_set_exception_ports(mach_task_self()), which iOS 27 guards.
-    # thread-set-state: programs the ARM64 debug registers, so hardware
-    #   breakpoints fire. This is the one the stock binary most visibly lacks.
-    # cs.debugger: satisfies TXM's debug-mapping entitlement check.
-    for k in com.apple.private.set-exception-port \
-             com.apple.private.thread-set-state \
-             com.apple.private.cs.debugger; do
-        /usr/libexec/PlistBuddy -c "Add :$k bool true" "$ent" >/dev/null \
-            || die "could not add $k"
-    done
-    merged=$(grep -c '<key>' "$ent")
-    [ "$merged" = "$((DEBUGSERVER_STOCK_ENTS + 3))" ] \
-        || die "merged entitlements are $merged, expected $((DEBUGSERVER_STOCK_ENTS + 3))"
+        # set-exception-port: without it debugserver is SIGKILLed with EXC_GUARD on
+        #   task_set_exception_ports(mach_task_self()), which iOS 27 guards.
+        # thread-set-state: programs the ARM64 debug registers, so hardware
+        #   breakpoints fire. This is the one the stock binary most visibly lacks.
+        # cs.debugger: satisfies TXM's debug-mapping entitlement check.
+        for k in com.apple.private.set-exception-port \
+                 com.apple.private.thread-set-state \
+                 com.apple.private.cs.debugger; do
+            /usr/libexec/PlistBuddy -c "Add :$k bool true" "$ent" >/dev/null \
+                || die "could not add $k"
+        done
+        merged=$(grep -c '<key>' "$ent")
+        [ "$merged" = "$((DEBUGSERVER_STOCK_ENTS + 3))" ] \
+            || die "merged entitlements are $merged, expected $((DEBUGSERVER_STOCK_ENTS + 3))"
 
-    # Keep the stock name and identifier: this replaces the packaged binary at
-    # its own path, so the debugserver-16 symlink keeps working and there is no
-    # second copy to keep in sync.
-    "$LDID" -Idebugserver -S"$ent" -Cadhoc "$ds"
-    for k in set-exception-port thread-set-state cs.debugger; do
-        "$LDID" -e "$ds" 2>/dev/null | grep -q "com.apple.private.$k" \
-            || die "com.apple.private.$k missing after signing"
-    done
-    cp "$ds" "$OUT/debugserver"
-    chmod 0755 "$OUT/debugserver"
-    # The deb goes along too: apt installs it on the device so the dependency
-    # closure is resolved there, then the re-signed binary replaces the one it
-    # unpacked.
-    cp "$deb" "$OUT/$DEBUGSERVER_DEB"
-    ok "debugserver re-signed, $merged entitlements, all three present"
+        # Keep the stock name and identifier: this replaces the packaged binary at
+        # its own path, so the debugserver-16 symlink keeps working and there is no
+        # second copy to keep in sync.
+        "$LDID" -Idebugserver -S"$ent" -Cadhoc "$ds"
+        for k in set-exception-port thread-set-state cs.debugger; do
+            "$LDID" -e "$ds" 2>/dev/null | grep -q "com.apple.private.$k" \
+                || die "com.apple.private.$k missing after signing"
+        done
+        cp "$ds" "$OUT/debugserver"
+        chmod 0755 "$OUT/debugserver"
+        # The deb goes along too: apt installs it on the device so the dependency
+        # closure is resolved there, then the re-signed binary replaces the one it
+        # unpacked.
+        cp "$deb" "$OUT/$DEBUGSERVER_DEB"
+        ok "debugserver re-signed, $merged entitlements, all three present"
+    fi
 fi
 
 
@@ -816,43 +997,62 @@ fi
 #
 #   ./fetch_payloads.sh trollstore
 if wants trollstore; then
-    say "TrollStore helper $TROLLSTORE_VER"
-    deb="$WORK/$TROLLSTORE_DEB"
-    fetch_cached "$deb" "$TROLLSTORE_URL" \
-        || die "download failed: $TROLLSTORE_URL"
-    got=$(shasum -a 256 "$deb" | awk '{print $1}')
-    [ "$got" = "$TROLLSTORE_SHA" ] \
-        || die "$TROLLSTORE_DEB sha256 mismatch: got $got expected $TROLLSTORE_SHA"
+    if [ "$JB_MODE" = roothide ]; then
+        say "TrollStore helper (roothide)"
+        skip "skipping rootless iphoneos-arm64 trollstorehelper27 in roothide mode (no pinned iphoneos-arm64e RootHide package)"
+    else
+        say "TrollStore helper $TROLLSTORE_VER"
+        deb="$WORK/$TROLLSTORE_DEB"
+        fetch_cached "$deb" "$TROLLSTORE_URL" \
+            || die "download failed: $TROLLSTORE_URL"
+        got=$(shasum -a 256 "$deb" | awk '{print $1}')
+        [ "$got" = "$TROLLSTORE_SHA" ] \
+            || die "$TROLLSTORE_DEB sha256 mismatch: got $got expected $TROLLSTORE_SHA"
 
-    # Confirm it is the package we think it is before shipping it to a device.
-    rm -rf "$WORK/trollstore" && mkdir -p "$WORK/trollstore"
-    ( cd "$WORK/trollstore" && ar x "$deb" && xz -dc control.tar.xz | tar xf - )
-    grep -q '^Package: com.opa334.trollstorehelper27$' "$WORK/trollstore/control" \
-        || die "unexpected package name in $TROLLSTORE_DEB"
-    grep -q "^Version: ${TROLLSTORE_VER}\$" "$WORK/trollstore/control" \
-        || die "unexpected version in $TROLLSTORE_DEB"
+        # Confirm it is the package we think it is before shipping it to a device.
+        rm -rf "$WORK/trollstore" && mkdir -p "$WORK/trollstore"
+        ( cd "$WORK/trollstore" && ar x "$deb" && xz -dc control.tar.xz | tar xf - )
+        grep -q '^Package: com.opa334.trollstorehelper27$' "$WORK/trollstore/control" \
+            || die "unexpected package name in $TROLLSTORE_DEB"
+        grep -q "^Version: ${TROLLSTORE_VER}\$" "$WORK/trollstore/control" \
+            || die "unexpected version in $TROLLSTORE_DEB"
 
-    cp "$deb" "$OUT/$TROLLSTORE_DEB"
-    ok "$TROLLSTORE_DEB hash-verified, package and version confirmed"
+        cp "$deb" "$OUT/$TROLLSTORE_DEB"
+        ok "$TROLLSTORE_DEB hash-verified, package and version confirmed"
+    fi
 fi
 
 say "summary"
-for p in "$OUT/Sileo.app/Sileo" "$OUT/Sileo.app/giveMeRoot" \
-         "$OUT/launchd.orig" "$OUT/launchd.hooked" "$OUT/lhook.dylib" \
-         "$OUT/systemhook.dylib" "$OUT/sbextissue" "$OUT/l8pair.dylib" \
-         "$OUT/l8remotepairing.dylib" "$OUT/l8coreauth.dylib" \
-         "$OUT/l8fdr.dylib" "$OUT/l8wifi.dylib" "$OUT/uicache" \
-         "$OUT/tweaks/libinjector.dylib" "$OUT/tweaks/ellekit.deb" \
-         "$OUT/tweaks/TweakInject/l8localauth.dylib" \
-         "$OUT/tweaks/TweakInject/l8persona.dylib" \
-         "$OUT/tweaks/TweakInject/l8icloud.dylib" \
-         "$OUT/tweaks/TweakInject/l8cdp.dylib" \
-         "$OUT/tweaks/TweakInject/l8ctkd.dylib" \
-         "$OUT/tweaks/TweakInject/l8act.dylib" \
-         "$OUT/tweaks/l8sepbag" \
-         photodiag/photodiag spawnprobe/personaalloc appreg/appreg \
-         photoforce/pfruntimeprobe photoforce/pfwatch ddiwatch/ddiwatch boothelper/l8boot \
-         reboot/l8reboot "$OUT/debugserver"; do
+SUMMARY_LIST="$OUT/Sileo.app/Sileo $OUT/Sileo.app/giveMeRoot"
+if [ "$JB_MODE" = roothide ]; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/sileo-roothide.deb $OUT/libkrw0-dummy.deb"
+fi
+SUMMARY_LIST="$SUMMARY_LIST $OUT/launchd.orig $OUT/launchd.hooked $OUT/lhook.dylib \
+    $OUT/systemhook.dylib $OUT/sbextissue $OUT/l8pair.dylib \
+    $OUT/l8remotepairing.dylib $OUT/l8coreauth.dylib \
+    $OUT/l8fdr.dylib $OUT/l8wifi.dylib"
+if [ "$JB_MODE" = rootless ]; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/uicache"
+fi
+SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/libinjector.dylib"
+if [ "$JB_MODE" = roothide ]; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/libellekit.dylib"
+fi
+SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/ellekit.deb \
+    $OUT/tweaks/TweakInject/l8localauth.dylib \
+    $OUT/tweaks/TweakInject/l8persona.dylib \
+    $OUT/tweaks/TweakInject/l8icloud.dylib \
+    $OUT/tweaks/TweakInject/l8cdp.dylib \
+    $OUT/tweaks/TweakInject/l8ctkd.dylib \
+    $OUT/tweaks/TweakInject/l8act.dylib \
+    $OUT/tweaks/l8sepbag \
+    photodiag/photodiag spawnprobe/personaalloc appreg/appreg \
+    photoforce/pfruntimeprobe photoforce/pfwatch ddiwatch/ddiwatch boothelper/l8boot \
+    reboot/l8reboot"
+if [ "$JB_MODE" = rootless ]; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/debugserver"
+fi
+for p in $SUMMARY_LIST; do
     if [ -f "$p" ]; then
         # "$BASE" quoted separately inside ${..}: unquoted it is treated as a
         # glob pattern, so a path containing [ or * would strip the wrong prefix
