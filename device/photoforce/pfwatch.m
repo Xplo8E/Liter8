@@ -19,6 +19,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pfwatch_reboot.h"
+
 #define PROC_ALL_PIDS 1
 extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer,
                          int buffersize);
@@ -258,6 +260,7 @@ int main(void) {
     watch_logf("[pfwatch] pid %d started\n", getpid());
 
     struct watch_state st = {0};
+    pfwatch_reboot_state_t reboot_state = {0};
 
     for (;;) {
         BOOL target_live = st.target > 1 && is_live_posterboard(st.target);
@@ -318,6 +321,7 @@ int main(void) {
                 if (sleep_us == 0) sleep_us = 1000;
             }
         }
+        (void)pfwatch_reboot_poll_if_due(&reboot_state);
         usleep(sleep_us);
     }
 }
