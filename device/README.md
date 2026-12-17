@@ -276,3 +276,53 @@ marker-gated domestic software passcode using PPL-safe Objective-C
   kernel Data Protection: `/private/var` stays unencrypted (no APFS Content
   Protection or effaceable storage), and hardware SEP passcode enrollment and
   hardware Apple Pay remain unsupported.
+
+### Opt-in RootHide mode (`--jb-mode roothide`, hardware-unverified)
+
+Default mode across all device commands remains rootless (`/var/jb`). Passing
+`--jb-mode roothide` (supported only on `fw bootstrap`, `fw provision`,
+`fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot`)
+selects a RootHide layout anchored inside a randomized, XOR-checksummed
+`/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>` directory.
+**All on-device RootHide execution is hardware-unverified** (host/compile/mocked-SSH
+tests only); see [docs/ROOTHIDE_MODE.md](../docs/ROOTHIDE_MODE.md) for the full
+specification and operator sequence.
+
+Key behavioral differences from rootless mode:
+
+- **Shared discovery (`common/l8_jbroot.h`):** System helpers (`lhook`,
+  `lhookctl`, `systemhook_icon`, `sbextissue`, `l8boot`, `l8reboot`, `ddiwatch`,
+  `l8sepbag`) call `l8_jbroot_discover()` and fail closed (`EEXIST`) if
+  `/var/jb` coexists with `.jbroot-*`, multiple `.jbroot-*` directories exist, or
+  `.jbroot-*` is a symlink. All 7 `TweakInject` shims resolve their `.liter8-*`
+  markers and `etc/l8sepbag.kb` via `dladdr()` (`l8_jbroot_from_dso()`) and build
+  with `-install_name @rpath/<name>.dylib`.
+- **PID 1 blacklist & env self-cleanup (`launchdhook/`):** `lhook` issues
+  Seatbelt read/exec grants on `<jbroot>`, enforces `<jbroot>/etc/roothide.blacklist`
+  via pure-C XML/`bplist00` `CFBundleIdentifier` / `.app` / path matching
+  (`lhook_blacklist.h`), strips injection env vars and tokens on denied or
+  blacklisted spawns, and self-unsets `LITER8_SANDBOX_*`, `__LHOOK_ROOT`, and
+  its own `DYLD_INSERT_LIBRARIES` entries before `main()`. Manage exclusions on
+  device with `lhookctl blacklist <list|add|remove|check> [entry]`.
+- **No `/var/jb`, `/Applications/Sileo.app`, or `/tmp/bin` symlinks:** `l8boot`
+  skips creating `/tmp/bin` and `/tmp/usr/bin` symlinks (and unlinks stale ones);
+  interactive root shells discover `<jbroot>` dynamically in `PATH`, while
+  non-interactive commands use `tools/sshdev '<cmd>'` or explicit `<jbroot>`
+  paths. `Sileo.app` is installed inside `<jbroot>/Applications/Sileo.app` and
+  held via `apt-mark hold org.coolstar.sileo` (registered via
+  `uicache -p "$JBROOT/Applications/Sileo.app"` alongside guarded `uicache -a`).
+- **`@loader_path/.jbroot` symlinks & signing:** `roothide_fixlinks.py` and the
+  on-device `roothide-fixlinks.sh` dpkg post-invoke hook maintain relative
+  symlinks and `.jbroot` links without kernel R/W `dyldhook`, and `tweaksign.sh`
+  re-signs `usr/lib/ellekit`, `usr/lib/libellekit.dylib`, and
+  `Library/PreferenceBundles` (`flags=0x0 -> 0x2`) in addition to `TweakInject`.
+- **Debugger & A12 `22H390` hook limit:** `fw setup-debugger --jb-mode roothide`
+  installs `debugserver-16` from RootHide APT and explicitly skips TrollStore
+  Lite. On A12 `22H390` (PPL without `kernel-codesign-invalid`), only ObjC
+  hooks (`%hook`, `MSHookMessageEx`, `method_setImplementation`) and
+  `__DATA,__interpose` are safe (`MSHookFunction` faults).
+- **Emergency SSH recovery:** Root SSH (`dropbear` / `sshd`) remains in
+  `lhook`'s `kHardDeny`. Run `lhookctl disable && killall SpringBoard` (or
+  `tools/sshdev 'lhookctl disable && killall SpringBoard'`) to stop injection
+  without rebooting, or `rm <jbroot>/.liter8-localauth` to disable domestic
+  passcode locking immediately without a passcode or reboot.

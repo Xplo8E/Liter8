@@ -26,7 +26,7 @@ Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone 
 - **Live hardware SEP (`--with-sep`)**: keeps hardware SEPOS active with native `SecKey*` operations and real hardware SIK attestation via stock `ctkd` + `l8ctkd.dylib` and a persistent SEPOS keybag (`/private/var/jb/etc/l8sepbag.kb`). Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`); other boards and builds are unverified
 - **Real Apple activation, APNs push, and iCloud (`--with-sep`)**: genuine `albert.apple.com` activation (`activation_record.plist`, FairPlay `IC-Info.sisv`, `AAAbsintheSigner`), live `apsd` push connection, Settings iCloud sign-in, Octagon circle join (`CliqueStatusIn`), PCS, and iCloud Keychain sync. Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`)
 - **App Store**: Apple ID sign-in and app installs
-- **Tweaks**: ElleKit injection with ObjC hooks (`%hook`, `MSHookMessageEx`) and `__DATA,__interpose` across supported builds, plus C function hooks (`MSHookFunction` / `%hookf`) on A13 / iOS 27 (TXM, device-tested on iPhone 11 `24B5099f`; A12 / iOS 18.7.12 uses PPL without runtime code-page patching). See [using the tweak loader](docs/USING_TWEAKS.md)
+- **Tweaks**: ElleKit injection with ObjC hooks (`%hook`, `MSHookMessageEx`) and `__DATA,__interpose` across supported builds, plus C function hooks (`MSHookFunction` / `%hookf`) on A13 / iOS 27 (TXM, device-tested on iPhone 11 `24B5099f`; A12 / iOS 18.7.12 uses PPL without runtime code-page patching, so `MSHookFunction` faults without `kernel-codesign-invalid`). Rootless `/var/jb` is the default; opt-in `--jb-mode roothide` is **hardware-unverified**. See [using the tweak loader](docs/USING_TWEAKS.md) and [RootHide mode](docs/ROOTHIDE_MODE.md)
 - **Keychain**: software class-key provider (`l8keychain.dylib`, including iOS 18 extended classes and RFC 3394 compact wrap)
 - **Domestic software passcode (opt-in)**: PBKDF2-HMAC-SHA256 software passcode via `l8localauth.dylib` (gated by `/private/var/jb/.liter8-localauth`, scoped to `SpringBoard`, `Preferences`, and `coreauthd`) with native Settings Turn On / Change / Turn Off, dynamic Lock Screen keypad styles, non-locking Notification Center, `--with-sep` iCloud/CDP isolation, and instant SSH recovery (`rm /private/var/jb/.liter8-localauth`). Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`, `--with-sep`); iPhone 11 / iOS 27 and System-volume SSHRD re-provisioning of updated `l8coreauth`/`l8boot` are host-tested only
 - **tfp0**: kernel read/write for `libkrw0-tfp0`, with `fw get-boot --tfp0` (iPhone 11; mutually exclusive with `--with-sep`)
@@ -235,6 +235,8 @@ lldb -o 'platform select remote-ios' -o 'process connect connect://127.0.0.1:123
 
 `-H` is not optional: software breakpoints are silently dropped on this platform. Attaching to a daemon also needs a DeviceSupport tree for your exact build, or lldb hangs on connect. Both are explained in [debugging platform daemons](docs/design/DEBUGGING_PLATFORM_DAEMONS.md).
 
+**RootHide mode (`--jb-mode roothide`, opt-in, hardware-unverified)**. Rootless (`/var/jb`) remains the default. Passing `--jb-mode roothide` to `fw bootstrap`, `fw provision`, `fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot` places the jailbreak inside a randomized `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>` directory with no `/var/jb`, `/Applications/Sileo.app`, or `/tmp/bin` symlinks, places and holds `Sileo.app` inside `<jbroot>/Applications/Sileo.app`, adds `lhookctl blacklist <list|add|remove|check>`, skips TrollStore Lite in `fw setup-debugger --jb-mode roothide`, and respects the A12 `22H390` PPL ObjC-only hook limit. Host-tested and compile-checked only; all on-device execution is **hardware-unverified**. See [RootHide mode](docs/ROOTHIDE_MODE.md).
+
 </details>
 
 ## How it works
@@ -253,6 +255,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 
 **Using it**
 - [Using the tweak loader](docs/USING_TWEAKS.md)
+- [RootHide mode (`--jb-mode roothide`, hardware-unverified)](docs/ROOTHIDE_MODE.md)
 - [Device provisioning, `--with-sep` shims, and domestic passcode](device/README.md)
 - [Debugging platform daemons](docs/design/DEBUGGING_PLATFORM_DAEMONS.md)
 

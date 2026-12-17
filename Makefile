@@ -95,6 +95,14 @@ integration: build test-host-files
 	# otherwise uncovered; point L18_LAUNCHD at a 22H390 /sbin/launchd to repeat
 	# the chain on the real binary.
 	python3 Tests/launchd-patch-tests.py
+	# RootHide mode: shared dynamic jbroot discovery (l8_jbroot.h + iPhoneOS SDK
+	# syntax checks), symlink normalizer / .jbroot synthesis / tweaksign / pin,
+	# mocked-SSH workflow & userspace-reboot guards, and PID 1 lhook blacklist /
+	# env self-cleanup / iPhoneOS SDK launchdhook build checks.
+	python3 Tests/l8-jbroot-tests.py
+	python3 Tests/roothide-fixlinks-tests.py
+	python3 Tests/roothide-workflow-tests.py
+	python3 Tests/lhook-roothide-tests.py
 	# Scoped help and per-action option isolation. Needs no firmware: the checks
 	# that want one skip unless MACHO, KERNEL and IM4P are exported.
 	zsh Tests/cli_assert.sh .build/debug/liter8

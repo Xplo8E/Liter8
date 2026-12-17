@@ -40,7 +40,7 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 
 `MachOLayout` and `ObjCMetadata` handle userland structure.
 
-`IPSWManifest` holds firmware identity and `DeviceWorkflowRegistry`. `IPSWUnzip` does archive preflight, extraction and verification. `FirmwareArtifact` and `IMG4Signing` handle the containers natively.
+`IPSWManifest` holds firmware identity and `DeviceWorkflowRegistry`. `JailbreakMode` and `JBRand` (`Sources/Liter8Core/Firmware/JailbreakMode.swift`) model the default `rootless` layout and opt-in `roothide` `.jbroot-<16HEX>` checksummed naming. `IPSWUnzip` does archive preflight, extraction and verification. `FirmwareArtifact` and `IMG4Signing` handle the containers natively.
 
 `KernelResolverProfileRegistry` maps an embedded XNU fingerprint to signature and payload variants. It stores no resolved offsets, and an unknown fingerprint returns nothing rather than a near miss.
 
@@ -57,6 +57,8 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 7. Send the restore, SSHRD or normal-boot sequence.
 
 For an already-booted jailbroken device, `fw userspace-reboot [--check]` validates the prepared `BuildManifest.plist` via `FirmwareWorkflowRunner` (requiring `--board` on multi-board IPSWs and `--experimental` for experimental profiles, e.g. `--board d331pap --experimental` on A12 / iOS 18.7.12 `22H390`) before dispatching through `scripts/device_userspace_reboot.py` to verify and run `/usr/local/bin/l8reboot` over normal-boot SSH. `l8reboot` checks `uname.version` for `/PATCHED_ARM64_` and restarts userspace via `reboot3(RB2_USERREBOOT)` while preserving the active patched kernel, trustcaches, and PPL/TXM state (permissive TXM on A13 iOS 27; PPL without TXM/SPTM on A12 `T8020`) without the Mac or RP2350. This path is **hardware-unverified** (and `d331pap` / `22H390` itself has not completed a device boot — see [docs/runs/UNTETHERED_RUNBOOK.md](docs/runs/UNTETHERED_RUNBOOK.md)); a full reboot still requires step 7 (`fw boot`) from pwn DFU.
+
+Opt-in RootHide mode (`--jb-mode roothide`, **hardware-unverified**; default `rootless`) is scoped to `fw bootstrap`, `fw provision`, `fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot`. `device/common/l8_jbroot.h` provides pure-C runtime `<jbroot>` discovery (`l8_jbroot_discover`) and `dladdr()` shim resolution (`l8_jbroot_from_dso`), `device/launchdhook/lhook_blacklist.h` handles pure-C XML/`bplist00` app blacklisting (`lhookctl blacklist`), and `device/roothide_fixlinks.py` / `device/tweaksign/roothide-fixlinks.sh` maintain `@loader_path/.jbroot` symlinks without kernel R/W `dyldhook`; see [docs/ROOTHIDE_MODE.md](docs/ROOTHIDE_MODE.md).
 
 ## Supported builds
 
@@ -107,7 +109,9 @@ filesystems, but none of those boards have completed a restore and normal boot.
 - `--rootfs`: a root filesystem you mounted yourself.
 - `--records-out`: write the records from this same guarded apply.
 - `--resource-dir`, `--check`: resource override, and inspect a phase without changing it.
+- `--jb-mode <rootless|roothide>`: jailbreak layout (default `rootless`; `roothide` opt-in, **hardware-unverified**), scoped strictly to `bootstrap`, `provision`, `finalize`, `setup-shell`, `setup-debugger`, and `userspace-reboot`.
 - `LITER8_SELF`: the CLI path, exported to the Python helpers.
+- `LITER8_JB_MODE`: scrubbed from the inherited environment by `FirmwareScriptRunner` and set explicitly only for the six `--jb-mode` actions.
 
 ## Build and test
 
@@ -118,7 +122,7 @@ make
 .build/debug/liter8 fw actions
 ```
 
-`make test` is the edit loop. `make test-fixtures` runs the optimized exact-build verification. `make test-full` is everything optimized except the deliberately uncached production composition, which is what `make test-e2e` runs on its own. `make integration` covers the Swift-to-Python handoff. `make check` runs the lot.
+`make test` is the edit loop. `make test-fixtures` runs the optimized exact-build verification. `make test-full` is everything optimized except the deliberately uncached production composition, which is what `make test-e2e` runs on its own. `make integration` covers the Swift-to-Python handoff as well as the four host-verified RootHide test suites (`Tests/l8-jbroot-tests.py`, `Tests/roothide-fixlinks-tests.py`, `Tests/roothide-workflow-tests.py`, and `Tests/lhook-roothide-tests.py`). `make check` runs the lot.
 
 Fixture-backed tests need real Apple binaries, which are not in this repo. Point `LITER8_FIXTURE_ROOT` at a private tree and they wake up; leave it unset and they skip.
 
