@@ -26,9 +26,9 @@ Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 - **Live hardware SEP (`--with-sep`)**: keeps hardware SEPOS active with native `SecKey*` operations and real hardware SIK attestation via stock `ctkd` + `l8ctkd.dylib` and a persistent SEPOS keybag (`/private/var/jb/etc/l8sepbag.kb`). Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`); other boards and builds are unverified
 - **Real Apple activation, APNs push, and iCloud (`--with-sep`)**: genuine `albert.apple.com` activation (`activation_record.plist`, FairPlay `IC-Info.sisv`, `AAAbsintheSigner`), live `apsd` push connection, Settings iCloud sign-in, Octagon circle join (`CliqueStatusIn`), PCS, and iCloud Keychain sync. Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`)
 - **App Store**: Apple ID sign-in and app installs
-- **Tweaks**: ElleKit injection, ObjC and C function hooks. See [using the tweak loader](docs/USING_TWEAKS.md)
+- **Tweaks**: ElleKit injection with ObjC hooks (`%hook`, `MSHookMessageEx`) and `__DATA,__interpose` across supported builds, plus C function hooks (`MSHookFunction` / `%hookf`) on A13 / iOS 27 (TXM, device-tested on iPhone 11 `24B5099f`; A12 / iOS 18.7.12 uses PPL without runtime code-page patching). See [using the tweak loader](docs/USING_TWEAKS.md)
 - **Keychain**: software class-key provider (`l8keychain.dylib`, including iOS 18 extended classes and RFC 3394 compact wrap)
-- **Domestic software passcode (opt-in)**: PBKDF2-HMAC-SHA256 software passcode via `l8localauth.dylib` (gated by `/private/var/jb/.liter8-localauth`, scoped to `SpringBoard`, `Preferences`, and `coreauthd`) with native Settings Turn On / Change / Turn Off, dynamic Lock Screen keypad styles, and instant SSH recovery (`rm /private/var/jb/.liter8-localauth`). Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`, `--with-sep`); iPhone 11 / iOS 27 is host-tested only
+- **Domestic software passcode (opt-in)**: PBKDF2-HMAC-SHA256 software passcode via `l8localauth.dylib` (gated by `/private/var/jb/.liter8-localauth`, scoped to `SpringBoard`, `Preferences`, and `coreauthd`) with native Settings Turn On / Change / Turn Off, dynamic Lock Screen keypad styles, non-locking Notification Center, `--with-sep` iCloud/CDP isolation, and instant SSH recovery (`rm /private/var/jb/.liter8-localauth`). Hardware-verified on iPhone XS Max (`iPhone11,6` / `d331pap`, iOS `18.7.12` / `22H390`, `--with-sep`); iPhone 11 / iOS 27 and System-volume SSHRD re-provisioning of updated `l8coreauth`/`l8boot` are host-tested only
 - **tfp0**: kernel read/write for `libkrw0-tfp0`, with `fw get-boot --tfp0` (iPhone 11; mutually exclusive with `--with-sep`)
 - **Cellular**: no flags needed. SIM ready, carrier bundle matched, registered on the network
 - **Calls and SMS**: over IMS, carried by WiFi Calling, so they need WiFi connected *and* WiFi Calling on
@@ -36,12 +36,12 @@ Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 
 ### Doesn't work yet
 
-- **Hardware SEP device passcode**: domestic software passcode works opt-in via `/private/var/jb/.liter8-localauth` (see [using the tweak loader](docs/USING_TWEAKS.md)), but hardware SEP passcode enrollment and APFS Content Protection encryption remain unsupported because `/private/var` runs unencrypted, including on `--with-sep` boots
+- **Hardware SEP device passcode**: domestic software passcode works opt-in via `/private/var/jb/.liter8-localauth` (see [using the tweak loader](docs/USING_TWEAKS.md)), but hardware SEP passcode enrollment, APFS Content Protection encryption, and hardware Apple Pay remain unsupported because `/private/var` runs unencrypted, including on `--with-sep` boots
 - **Live SEP & Apple services on A13 / iOS 27**: `--with-sep` is only hardware-validated on iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`). Default SEP-less iOS 27 boots remain without SEP, APNs push, or iCloud (the App Store is the exception, see above)
 - **Cellular data**, and VoLTE with it. The bearer comes up with a real carrier address and the modem acknowledges every instruction, but nothing ever comes back. Narrowed to inside the baseband, with everything above it ruled out: [the blocker, and what was eliminated](docs/CELLULAR_DATA_BLOCKER.md)
 - **MobileBackup2**. Both clients reach the service and negotiate, then the backup fails because the boot has no normal persona state
 
-PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27, device passcode, and cellular data.
+PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27, hardware SEP passcode, and cellular data.
 
 ## Supported firmware
 
@@ -60,7 +60,7 @@ PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27,
 | iOS 27.2.1      | `24B156`   | run                  | experimental      | experimental          | -                  | -                 |
 | iOS 27.3 beta 1 | `24C5037i` | run                  | experimental      | experimental          | -                  | -                 |
 
-**run**: erase-restored, booted normally, and rebooted back up on real hardware. \*iPhone XS Max (`iPhone11,6` / `d331pap`) on iOS `18.7.12` (`22H390`) is hardware-tested including `--with-sep` live SEPOS, real Apple activation, and iCloud sign-in/Keychain sync; its profile is currently tagged `.experimental` in `DeviceWorkflowRegistry` and shares a multi-board IPSW, so pass `--experimental --board d331pap`.
+**run**: erase-restored, booted normally, and rebooted back up on real hardware. \*iPhone XS Max (`iPhone11,6` / `d331pap`) on iOS `18.7.12` (`22H390`) is hardware-tested including `--with-sep` live SEPOS, real Apple activation, iCloud sign-in/Keychain sync, and the opt-in domestic software passcode; its profile is currently tagged `.experimental` in `DeviceWorkflowRegistry` and shares a multi-board IPSW, so pass `--experimental --board d331pap`.
 
 **experimental**: resolves, and you can use it with `--experimental` (and `--board` for multi-board IPSWs), but nobody has confirmed it on that phone/board yet. If you own one and try it, report back and the tag can be updated.
 
@@ -171,11 +171,13 @@ Wait until you can SSH into the booted OS, then:
 The second `--check` is just so you can see it went through.
 
 <details>
-<summary><b>Build options</b>: <code>--serial</code>, <code>--tfp0</code>, <code>--with-sep</code>, and what TXM ships with</summary>
+<summary><b>Build options</b>: <code>--serial</code>, <code>--fresh-ticket</code>, <code>--tfp0</code>, <code>--with-sep</code>, and TXM / PPL</summary>
 
 <br>
 
-**`--serial`** on `fw make-cfw`, `fw get-rd` and `fw get-boot` writes `serial=3` into the boot args, which moves the kernel console onto the UART. Useful when a boot dies early. The downside is the phone screen goes quiet, no boot log on the device anymore. It's off by default, and because it gets baked in at build time you have to pass it to each command separately.
+**`--serial`** on `fw make-cfw`, `fw get-rd` and `fw get-boot` writes `serial=3` into the boot args, which moves the kernel console onto the UART. Useful when a boot dies early. The downside is the phone screen goes quiet, no boot log on the device anymore. It's off by default, and because it gets baked in at build time you have to pass it to each command separately. For `fw boot-rd` and `fw boot --fresh-ticket`, `--serial` must match the flag used to build that boot set (`fw boot --serial` is only valid with `--fresh-ticket`).
+
+**`--fresh-ticket`** on `fw get-boot` and `fw boot` switches normal boot from offline saved-ticket signing (the default, using `--ticket` or `apticket.im4m`) to live TSS signing. `fw get-boot --fresh-ticket` publishes patched, unsigned intermediates (cannot be combined with `--ticket`), and `fw boot --fresh-ticket` reads the APNonce the device presents at boot time and mints a fresh APTicket over the network before uploading.
 
 **`--tfp0`** on `fw get-boot` adds the tfp0 kernel patches used by `libkrw0-tfp0`. iPhone 11 only, on every build in the table except 27.0 beta 4. Off by default. The slide is handed out only when the kernel task is the one being asked about, so every other process keeps its real `TASK_DYLD_INFO` and lldb still sees a module list.
 
@@ -188,18 +190,33 @@ The second `--check` is just so you can see it went through.
 .build/release/liter8 fw finalize --with-sep
 ```
 
-On iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`), also pass `--experimental --board d331pap` to each `fw` command. Hardware-validated on `iPhone11,6` / `d331pap` (`22H390`); other boards and builds remain unverified, and setting a hardware device passcode remains unsupported on unencrypted `/private/var`.
+On iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`), also pass `--experimental --board d331pap` to each `fw` command. Hardware-validated on `iPhone11,6` / `d331pap` (`22H390`); other boards and builds remain unverified. Hardware SEP device passcode enrollment remains unsupported on unencrypted `/private/var` (for a userspace lock screen and Settings passcode, see the opt-in domestic software passcode under Optional below).
 
-**TXM**: on A13 / iOS 27 builds that carry TXM, `fw get-boot` always builds TXM with its code-signing policy flags on (any signature, unrestricted local signing, relaxed profile trust, CS enforcement disabled, unrestricted task_for_pid) plus the patches C function hooks need. CoreTrust stays enforced. The boot manifest records it as `txmPlan: boot-permissive`. (A12 / iOS 18 uses PPL rather than TXM, handled by the T8020 PPL patches in the kernel plan.)
+**TXM and PPL**: on A13 / iOS 27 builds that carry TXM, `fw get-boot` always builds TXM with its code-signing policy flags on (any signature, unrestricted local signing, relaxed profile trust, CS enforcement disabled, unrestricted task_for_pid) plus the patches C function hooks need. CoreTrust stays enforced. The boot manifest records it as `txmPlan: boot-permissive`. On A12 / iOS `18.7.12` (`22H390`), PPL takes the place of TXM and is handled by the T8020 PPL trust-cache and `task_for_pid`/entitlements patches in the kernel plan, with `StaticTrustCache` uploaded on normal boot.
 
 </details>
 
 <details>
-<summary><b>Optional</b>: debugger and TrollStore</summary>
+<summary><b>Optional</b>: domestic software passcode, debugger, and TrollStore</summary>
 
 <br>
 
-Not part of the jailbreak. The device needs internet for this one, because apt resolves the dependencies on the phone.
+**Domestic software passcode** (opt-in, off by default). `l8localauth.dylib` stays dormant until its root-owned marker exists:
+
+```sh
+ssh -p 2222 root@localhost \
+  'touch /private/var/jb/.liter8-localauth && chmod 644 /private/var/jb/.liter8-localauth && killall coreauthd SpringBoard && (killall Preferences 2>/dev/null || true)'
+```
+
+On subsequent boots, `l8boot` restarts `coreauthd` automatically when `/private/var/jb/.liter8-localauth` is present. The passcode verifier is stored with PBKDF2-HMAC-SHA256 (100,000 iterations, no plaintext on disk) at `/var/mobile/Library/Preferences/com.liter8.passcode.db` (`0600`), and injection is scoped strictly to `SpringBoard`, `Preferences`, and `coreauthd` so `--with-sep` iCloud/CDP and `dropbear` SSH stay unaffected. This is a userspace lock only (not hardware SEP / APFS Content Protection). For instant emergency unlock over SSH without the passcode or a reboot:
+
+```sh
+ssh -p 2222 root@localhost 'rm /private/var/jb/.liter8-localauth'
+```
+
+Then swipe up on the Lock Screen. See [using the tweak loader](docs/USING_TWEAKS.md) and the [domestic software passcode design](docs/superpowers/specs/2026-12-17-domestic-passcode-design.md).
+
+**Debugger and TrollStore** (not part of the jailbreak; the device needs internet because apt resolves the dependencies on the phone):
 
 ```sh
 .build/release/liter8 fw setup-debugger
@@ -236,12 +253,15 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 
 **Using it**
 - [Using the tweak loader](docs/USING_TWEAKS.md)
+- [Device provisioning, `--with-sep` shims, and domestic passcode](device/README.md)
 - [Debugging platform daemons](docs/design/DEBUGGING_PLATFORM_DAEMONS.md)
 
 **Design**
 - [Architecture and onboarding](CODEBASE_GUIDE.md)
 - [Firmware and device support guide](docs/FIRMWARE_SUPPORT_GUIDE.md)
 - [Normal boot handoff](docs/design/NORMAL_BOOT_HANDOFF.md)
+- [Fresh-ticket TSS signing](docs/design/TSS_FRESH_TICKET_SIGNING.md)
+- [Domestic software passcode design](docs/superpowers/specs/2026-12-17-domestic-passcode-design.md)
 - [Bootstrap and provisioning status](docs/design/BOOTSTRAP_JB_STATUS.md)
 - [How the cellular patches work](docs/design/CELLULAR_PATCHES.md): what each patch targets, changes and verifies
 - [Performance backlog](docs/BACKLOG.md)
@@ -249,6 +269,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 **Research and device runs**
 - [Cellular data blocker](docs/CELLULAR_DATA_BLOCKER.md): why data still doesn't flow, what's been ruled out, and what's worth researching next
 - [Baseband and cellular](docs/design/BASEBAND_AND_CELLULAR.md): how each problem was found, and what failed
+- [iPhone XS Max / XS iOS 18.7.12 (`22H390`) runbook](docs/runs/IPHONE11_6_22H390_RUNBOOK.md)
 - [iOS 27 `24A435` resolver and device evidence](docs/plans/IOS_27_24A435_RC_PATCHES.md)
 - [iPhone 11 beta 4 device run](docs/runs/IOS_27_BETA4_IPHONE11.md)
 - [iPhone 11 `24A446` pairing and watchdog research](docs/runs/IOS_27_24A446_PAIRING_AND_WATCHDOG.md)
@@ -258,7 +279,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 
 Start with [CONTRIBUTING.md](docs/CONTRIBUTING.md). If you're porting a firmware, read [ADDING_FIRMWARE_SUPPORT.md](docs/ADDING_FIRMWARE_SUPPORT.md) too.
 
-PRs are welcome on anything under [Doesn't work yet](#doesnt-work-yet), especially validating `--with-sep` on A13 / iOS 27, device passcode, and cellular data. The 11 Pro, 11 Pro Max, and `d331ap` XS Max are open too: if you own one and want to test or take the port on, help is welcome. Or if you'd rather help on the hardware side, there's a [coffee link](https://buymeacoffee.com/xplo8e) and that's what it'd go towards. Either route is fine, and so is neither.
+PRs are welcome on anything under [Doesn't work yet](#doesnt-work-yet), especially validating `--with-sep` on A13 / iOS 27, hardware SEP passcode, and cellular data. The 11 Pro, 11 Pro Max, and `d331ap` XS Max are open too: if you own one and want to test or take the port on, help is welcome. Or if you'd rather help on the hardware side, there's a [coffee link](https://buymeacoffee.com/xplo8e) and that's what it'd go towards. Either route is fine, and so is neither.
 
 ## Credits
 
