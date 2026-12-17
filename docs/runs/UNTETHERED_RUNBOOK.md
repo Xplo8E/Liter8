@@ -146,7 +146,7 @@ the numbered order.
 - `--demote-ap` → documented as non-booting research. Leave unset; `FirmwareCommands` writes `"0"` into the child environment so an inherited `LITER8_DEMOTE_AP=1` cannot enable it.
 - `--serial` → moves the kernel console to UART and blanks the on-screen verbose log. Both `n104ap` reference runs used it; the on-screen path is unverified here.
 - `fw userspace-reboot` → refuses SSHRD (`md0 on /`), refuses un-finalized devices lacking `/var/jb/usr/bin/l8reboot`, and refuses `NOT_JAILBROKEN` (stock) kernels.
-- `kernel-boot-jit` → composes `boot-public` (131 records, including `kernel.amfi.launch-constraints.landing` and `kernel.ppl.loaded-trust-cache-result`), `KernelPPLRestrictedEntitlementsResolver` (`kernel.ppl.restricted-entitlements` and `kernel.ppl.task-for-pid-hardened` for T8020 PPL without TXM), and `kernel.exception-port.behavior-enforcement` (`fixtures/22H390/d331pap/kernel-boot-jit-d331pap-22H390.json` pins the 132-record base set).
+- `kernel-boot-jit` → live resolution on `22H390` emits 134 records: `boot-public` (131 records, including `kernel.amfi.launch-constraints.landing` and `kernel.ppl.loaded-trust-cache-result`), `KernelPPLRestrictedEntitlementsResolver` (`kernel.ppl.restricted-entitlements` and `kernel.ppl.task-for-pid-hardened` — 2 records for T8020 PPL without TXM), and `kernel.exception-port.behavior-enforcement` (1 record). Note that `fixtures/22H390/d331pap/kernel-boot-jit-d331pap-22H390.json` still pins the pre-`a536a58` 132-record set (before `KernelPPLRestrictedEntitlementsResolver` was added).
 
 ## What still needs the Mac + RP2350
 
@@ -154,8 +154,9 @@ On iPhone XS Max (`d331pap`, A12 T8020, `22H390`), a userspace reboot restarts
 PID 1 (`/sbin/launchd`) and all userspace processes while keeping patched XNU
 (`xnu-11417.140.69.706.66~1/PATCHED_ARM64_T8020`), A12 PPL patches (T8020 has
 **no TXM/SPTM**), loaded trustcaches (`StaticTrustCache`), and kernel personas
-in RAM. The Mac + RP2350 (`fw boot --work-dir <work> --board d331pap --experimental`
-from pwn DFU) is still required for:
+in RAM (**UNVERIFIED on `d331pap` / `22H390` hardware; see below**). The Mac +
+RP2350 (`fw boot --work-dir <work> --board d331pap --experimental` from pwn DFU)
+is still required for:
 
 - **Full cold reboot** (hardware button restart, Settings shutdown, `reboot(2)`).
 - **Power-off or battery drain** (power loss clears volatile kernel, PPL, and trustcache state in RAM).
@@ -360,14 +361,20 @@ item carries the smallest discriminating on-device test.
     (`launchdCacheSHA256` for `iphone11,6-d331pap-22H390` in
     `Sources/Liter8Core/Firmware/IPSWManifest.swift`) and `.sig` are only
     checked by `sshrd_provision.sh`'s mutating `cache` step.
-    *Smallest test:* After a userspace reboot, boot SSHRD via `fw boot-rd`, run
-    `fw prepare-rootfs`, and run `liter8 fw provision --work-dir <work> --board d331pap --experimental --check`
-    (then `fw unmount-rootfs`) to confirm `launchd cache` reports `631 daemons,
-    all jobs present, watchdogd mitigated`. In that same read-only SSHRD
-    session, read back `/mnt1/System/Library/xpc/launchd.plist.orig` and
+    *Smallest test:* After a userspace reboot, rebuild the SSHRD boot set with
+    `liter8 fw get-rd --work-dir <work> --board d331pap --experimental` (since
+    `Ramdisk/` holds normal-boot artifacts after Step 13), enter pwn DFU and
+    boot SSHRD via `liter8 fw boot-rd --work-dir <work> --board d331pap --experimental`,
+    run `liter8 fw prepare-rootfs --work-dir <work> --board d331pap --experimental`,
+    and run `liter8 fw provision --work-dir <work> --board d331pap --experimental --check`
+    (then `liter8 fw unmount-rootfs --work-dir <work> --board d331pap --experimental`)
+    to confirm `launchd cache` reports `631 daemons, all jobs present, watchdogd
+    mitigated`. In that same read-only SSHRD session, read back
+    `/mnt1/System/Library/xpc/launchd.plist.orig` and
     `/mnt1/System/Library/xpc/launchd.plist.sig` and verify with `shasum -a 256`
     on the host that `.orig` still matches `e1a888384a0f465b033634022eb98de76a735bf268c001a7dc2fd2c7557871ae`
-    and `.sig` is intact.
+    and `.sig` is intact. (Re-run `fw get-boot --work-dir <work> --board d331pap --experimental`
+    before the next normal `fw boot`.)
 
 16. **Stock-boot behavior after a full cold reboot with Liter8 provisioning on disk.**
     Whether a `d331pap` / `22H390` device carrying Liter8's System/Preboot/Data

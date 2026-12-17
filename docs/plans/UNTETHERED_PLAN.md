@@ -154,10 +154,9 @@
    - Assert `fw userspace-reboot --check --help` parses cleanly and `--ticket` / `--serial` / `--fresh-ticket` / `--rootfs` fail at parse time (`Unknown option`).
 5. **`Tests/fw-workflow-integration.sh` (`d331pap` / `22H390` coverage):**
    - Assert `fw userspace-reboot` and `fw userspace-reboot --check` dispatch cleanly to `device_userspace_reboot.py` with `LITER8_FW_ACTION=userspace-reboot`, `LITER8_CHECK_ONLY` (`None` vs `"1"`), `LITER8_FRESH_TICKET=0`, scrubbed `LITER8_AP_TICKET`, and absent `LITER8_LAUNCHD_*` variables.
-   - Add synthetic `22H390` multi-board (`d331ap` + `d331pap`, `iPhone11,2`/`iPhone11,4`/`iPhone11,6`, `ApChipID: 0x8020`, `ApBoardID: 0x0A` / `0x1A`) IPSW tests verifying:
-     - `fw prepare` and `fw userspace-reboot` refuse ambiguous `22H390` without `--board` and refuse `.experimental` `iphone11,6-d331pap-22H390` without `--experimental`.
-     - `fw userspace-reboot --board d321ap --experimental` refuses with unknown-board guidance (`d331ap, d331pap`).
-     - `fw userspace-reboot --board d331pap --experimental [--check]` succeeds and writes `context.json` matching `iphone11,6-d331pap-22H390` (`deviceClass: "d331pap"`, `boardID: 26`, `chipID: 0x8020`, `build: "22H390"`, `normalIBSSAdditionalPlans: []`, `preservesIM4PCompression: true`, `normalBootUsesStaticTrustCache: true`, `optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]`, `supportsTFP0KernelTaskPort: false`).
+   - Add synthetic `22H390` multi-board (`d331ap` + `d331pap`, `iPhone11,4`/`iPhone11,6`, `ApChipID: 0x8020`, `ApBoardID: 0x0A` / `0x1A`) IPSW tests verifying:
+     - `fw userspace-reboot` refuses ambiguous `22H390` without `--board` and refuses `.experimental` `iphone11,6-d331pap-22H390` without `--experimental` (before Python runs).
+     - `fw userspace-reboot --board d331pap --experimental [--check]` succeeds and writes `context.json` matching `iphone11,6-d331pap-22H390` (`deviceClass: "d331pap"`, `boardID: 26`, `chipID: 0x8020`, `build: "22H390"`, `preservesIM4PCompression: true`, `normalBootUsesStaticTrustCache: true`, `optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]`).
 
 ### Verification
 - `swift build` exits `0`.
@@ -220,11 +219,11 @@
    - Keep support status honest: `iPhone11,6` (`d331pap`, `22H390`) is `.experimental` / resolver-verified only (**no d331 device has booted yet**; requires `--board d331pap --experimental`), while `iPhone12,1` (`n104ap`, iOS 27) status reflects its own validated builds (*measured on n104, UNVERIFIED on d331*).
    - Link [`docs/runs/UNTETHERED_RUNBOOK.md`](../runs/UNTETHERED_RUNBOOK.md) under Docs.
 2. **`device/README.md`:**
-   - Document `/usr/local/bin/l8reboot` (`reboot/`), `/private/var/root/.liter8/l8reboot.sha256`, `/var/jb/usr/bin/l8reboot` installed by `fw finalize`, and `liter8 fw userspace-reboot [--board d331pap --experimental] [--check]`, explicitly noting `(hardware-unverified)` and `22H390` specifics (PPL + `StaticTrustCache`, no SPTM/TXM/PMP, no `kernel-codesign-invalid` in `boot-jit`, `--reclaim-metadata` launchd shape, and `n104ap` daemon/normal-boot observations labeled `"measured on n104, UNVERIFIED on d331"`).
+   - Document `/usr/local/bin/l8reboot` (`reboot/`), `/private/var/root/.liter8/l8reboot.sha256`, `/var/jb/usr/bin/l8reboot` installed by `fw finalize`, and `liter8 fw userspace-reboot [--board d331pap --experimental] [--check]`, explicitly noting `(hardware-unverified)` and `22H390` specifics (PPL + `StaticTrustCache`, no SPTM/TXM/PMP, `--reclaim-metadata` launchd shape).
 3. **`CODEBASE_GUIDE.md`:**
    - Document `device/reboot/` and `fw userspace-reboot [--check]` (`--board d331pap --experimental` on `22H390`), noting `iphone11,6-d331pap-22H390` is `.experimental` / unbooted and `(hardware-unverified)`.
 4. **`docs/BACKLOG.md`:**
-   - Add entry for an on-device launcher app icon for `l8reboot` (explicit non-goal of the current semi-tethered userspace-reboot work, referencing `docs/runs/UNTETHERED_RUNBOOK.md`), plus track `kernel-codesign-invalid` relaxation for `xnu-11417` if runtime instruction hooking is needed on `22H390`.
+   - Add entry for an on-device launcher app icon for `l8reboot` (explicit non-goal of the current semi-tethered userspace-reboot work, referencing `docs/runs/UNTETHERED_RUNBOOK.md`).
 5. **`docs/runs/UNTETHERED_RUNBOOK.md`:**
    - Clearly marked **OPERATOR-ONLY — no agent runs this**.
    - Target: **iPhone XS Max (`iPhone11,6` / `d331pap`, A12 T8020, `0x8020`, `BDID 0x1A`) on iOS 18.7.12 (`22H390`)**, cross-linked to [`docs/runs/IPHONE11_6_22H390_RUNBOOK.md`](../runs/IPHONE11_6_22H390_RUNBOOK.md). Explicitly states `.experimental` / resolver-verified only — **no d331 device has booted yet**.
