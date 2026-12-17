@@ -135,6 +135,7 @@ assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resol
 assert os.environ.get("LITER8_FRESH_TICKET") == "0"
 assert os.environ.get("LITER8_WITH_SEP") == "0"
 assert "LITER8_AP_TICKET" not in os.environ
+assert "LITER8_JB_MODE" not in os.environ
 context = Path(os.environ["LITER8_CONTEXT"])
 assert context.resolve() == (Path.cwd() / "context.json").resolve()
 document = __import__("json").loads(context.read_text())
@@ -175,6 +176,8 @@ handoff = {
     "fresh_ticket": os.environ.get("LITER8_FRESH_TICKET"),
     "serial": os.environ.get("LITER8_SERIAL"),
     "with_sep": os.environ.get("LITER8_WITH_SEP"),
+    "has_jb_mode": "LITER8_JB_MODE" in os.environ,
+    "jb_mode": os.environ.get("LITER8_JB_MODE"),
     "boot_arguments_normal": document["bootArguments"]["normal"],
 }
 (Path.cwd() / "stub-handoff.json").write_text(json.dumps(handoff))
@@ -206,6 +209,8 @@ handoff = {
     "has_launchd_cache_sha": "LITER8_LAUNCHD_CACHE_SHA" in os.environ,
     "has_launchd_cache_daemons": "LITER8_LAUNCHD_CACHE_DAEMONS" in os.environ,
     "has_setup_methods": "LITER8_SETUP_METHODS" in os.environ,
+    "has_jb_mode": "LITER8_JB_MODE" in os.environ,
+    "jb_mode": os.environ.get("LITER8_JB_MODE"),
 }
 (Path.cwd() / "stub-handoff.json").write_text(json.dumps(handoff))
 '''
@@ -271,8 +276,8 @@ fi
 test ! -e "$BAD_WORK_DIR/escaped"
 
 # The validated work tree must beat a stale legacy IPSW_SRC value, and
-# unrelated actions scrub inherited LITER8_FRESH_TICKET / LITER8_AP_TICKET / LITER8_WITH_SEP.
-IPSW_SRC=/deliberately/wrong-tree LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+# unrelated actions scrub inherited LITER8_FRESH_TICKET / LITER8_AP_TICKET / LITER8_WITH_SEP / LITER8_JB_MODE.
+IPSW_SRC=/deliberately/wrong-tree LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_JB_MODE=roothide \
     WORK_DIR="$WORK_DIR" \
     "$PATCHER" fw verify-cfw --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 
@@ -299,6 +304,7 @@ if mode == "get-boot-default":
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "0"
+    assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
@@ -307,6 +313,7 @@ elif mode == "get-boot-with-sep":
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "1"
+    assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
@@ -315,6 +322,14 @@ elif mode in ("provision-default", "provision-with-sep", "finalize-default", "fi
     want_sep = "1" if mode.endswith("-with-sep") else "0"
     assert handoff["action"] == want_action
     assert handoff["with_sep"] == want_sep
+    assert handoff["has_jb_mode"] is True
+    assert handoff["jb_mode"] == "rootless"
+elif mode == "jb-mode":
+    want_action = sys.argv[5]
+    want_mode = sys.argv[6]
+    assert handoff["action"] == want_action
+    assert handoff["has_jb_mode"] is True
+    assert handoff["jb_mode"] == want_mode
 elif mode == "get-boot-fresh":
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "1"
@@ -327,6 +342,7 @@ elif mode == "boot-default":
     assert handoff["action"] == "boot"
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "0"
+    assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is False
     assert handoff["serial"] == "0"
 elif mode == "boot-fresh-serial":
@@ -411,10 +427,10 @@ assert_handoff() {
     assert_handoff_in "$WORK_DIR" "$@"
 }
 
-# 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1 and passes --ticket.
-# 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1 and LITER8_WITH_SEP=1 and passes --ticket.
+# 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1, LITER8_WITH_SEP=1,
+#    and LITER8_JB_MODE=roothide, and passes --ticket.
 rm -f "$WORK_DIR/stub-handoff.json"
-LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 \
+LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_JB_MODE=roothide \
     "$PATCHER" fw get-boot --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff get-boot-default "$REAL_TICKET"
@@ -427,9 +443,9 @@ LITER8_AP_TICKET=/deliberately/stale.im4m \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff get-boot-fresh
 
-# 3. Default fw boot scrubs inherited LITER8_FRESH_TICKET=1 and LITER8_AP_TICKET.
+# 3. Default fw boot scrubs inherited LITER8_FRESH_TICKET=1, LITER8_AP_TICKET, and LITER8_JB_MODE.
 rm -f "$WORK_DIR/stub-handoff.json"
-LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_JB_MODE=roothide \
     "$PATCHER" fw boot --work-dir "$WORK_DIR" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff boot-default
@@ -674,5 +690,24 @@ rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
     --board d331pap --experimental --check \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff_in "$D331_DUAL_WORK_DIR" userspace-reboot-d331pap-check
+
+# 19. --jb-mode defaults strictly to rootless (scrubbing inherited LITER8_JB_MODE=roothide)
+#     and forwards roothide when --jb-mode roothide is explicitly passed on all 6 commands.
+for jb_action in bootstrap provision finalize setup-shell setup-debugger userspace-reboot; do
+    rm -f "$WORK_DIR/stub-handoff.json"
+    LITER8_JB_MODE=roothide "$PATCHER" fw "$jb_action" --work-dir "$WORK_DIR" \
+        --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+    assert_handoff jb-mode "$jb_action" rootless
+
+    rm -f "$WORK_DIR/stub-handoff.json"
+    LITER8_JB_MODE=roothide "$PATCHER" fw "$jb_action" --jb-mode rootless --work-dir "$WORK_DIR" \
+        --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+    assert_handoff jb-mode "$jb_action" rootless
+
+    rm -f "$WORK_DIR/stub-handoff.json"
+    "$PATCHER" fw "$jb_action" --jb-mode roothide --work-dir "$WORK_DIR" \
+        --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+    assert_handoff jb-mode "$jb_action" roothide
+done
 
 echo "fw workflow integration: passed"

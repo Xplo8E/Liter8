@@ -135,6 +135,20 @@ struct FreshTicketOption: ParsableArguments {
     }
 }
 
+extension JailbreakMode: ExpressibleByArgument {}
+
+/// `--jb-mode` selects the jailbreak root layout for device/bootstrap stages.
+struct JailbreakModeOption: ParsableArguments {
+    @Option(
+        name: .customLong("jb-mode"),
+        help: ArgumentHelp(
+            "Jailbreak root layout: 'rootless' (/var/jb, default) or 'roothide' (randomized .jbroot-<16HEX>).",
+            valueName: "rootless|roothide"
+        )
+    )
+    var jbMode: JailbreakMode = .rootless
+}
+
 /// Shared execution path for the prepared actions.
 func runPreparedFirmwareAction(
     _ action: String,
@@ -143,6 +157,7 @@ func runPreparedFirmwareAction(
     ticket: URL? = nil,
     sshrdPayload: String? = nil,
     withSEP: Bool = false,
+    jbMode: JailbreakMode = .rootless,
     environment: [String: String] = [:]
 ) throws {
     try FirmwareWorkflowRunner.runPreparedAction(
@@ -157,6 +172,7 @@ func runPreparedFirmwareAction(
         includeExperimental: common.experimental,
         board: common.board,
         withSEP: withSEP,
+        jbMode: jbMode,
         workflowEnvironment: environment
     )
 }
@@ -565,10 +581,13 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "bootstrap", common: common, prepared: prepared, environment: check.environment
+                "bootstrap", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                environment: check.environment
             )
         }
     }
@@ -599,6 +618,7 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
 
         func run() throws {
             var environment = check.environment
@@ -606,6 +626,7 @@ struct Firmware: ParsableCommand {
             try runPreparedFirmwareAction(
                 "provision", common: common, prepared: prepared,
                 withSEP: withSEP,
+                jbMode: jailbreakMode.jbMode,
                 environment: environment
             )
         }
@@ -629,11 +650,13 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
 
         func run() throws {
             try runPreparedFirmwareAction(
                 "finalize", common: common, prepared: prepared,
                 withSEP: withSEP,
+                jbMode: jailbreakMode.jbMode,
                 environment: check.environment
             )
         }
@@ -647,10 +670,13 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "setup-shell", common: common, prepared: prepared, environment: check.environment
+                "setup-shell", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                environment: check.environment
             )
         }
     }
@@ -669,10 +695,13 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "setup-debugger", common: common, prepared: prepared, environment: check.environment
+                "setup-debugger", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                environment: check.environment
             )
         }
     }
@@ -692,10 +721,13 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "userspace-reboot", common: common, prepared: prepared, environment: check.environment
+                "userspace-reboot", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                environment: check.environment
             )
         }
     }

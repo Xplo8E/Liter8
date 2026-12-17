@@ -195,6 +195,7 @@ enum FirmwareWorkflowRunner {
         includeExperimental: Bool,
         board: String?,
         withSEP: Bool = false,
+        jbMode: JailbreakMode = .rootless,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         // Scan the work directory once, then narrow. Keeping the unnarrowed
@@ -305,6 +306,7 @@ enum FirmwareWorkflowRunner {
             ticket: ticket,
             sshrdPayload: sshrdPayload,
             withSEP: withSEP,
+            jbMode: jbMode,
             workflowEnvironment: selectedEnvironment
         )
     }
