@@ -96,16 +96,19 @@ class DeviceIdentity(TypedDict):
 
 # A device handed a raw iBSS, or a fresh iBEC, re-enumerates as recovery some
 # seconds later, so a non-zero status there is "not yet" rather than "no
-# device". `boot-rd` sends the iBSS and queries three seconds later, which is
-# too early on a device that takes longer to come back. Only the boot path asks
-# for this wait; every other read still fails immediately.
-QUERY_WAIT_SECONDS = 20.0
+# device". The window is generous because the pwned-DFU transport is still a
+# USB re-enumeration: measured once at over 20 s on the RP2350 attachment.
+# Only the boot path asks for this wait; every other read fails immediately.
+QUERY_WAIT_SECONDS = 120.0
 QUERY_INTERVAL_SECONDS = 0.5
+QUERY_PROGRESS_SECONDS = 5.0
 
 
 def _query(irecovery: str, wait_seconds: float = 0.0) -> dict[str, str]:
     """Read the recovery-mode descriptor tags without echoing any of them."""
-    deadline = time.monotonic() + wait_seconds
+    started = time.monotonic()
+    deadline = started + wait_seconds
+    announced = started
     while True:
         try:
             result = subprocess.run(
@@ -115,11 +118,20 @@ def _query(irecovery: str, wait_seconds: float = 0.0) -> dict[str, str]:
             raise WorkflowError(f"could not query the device: {error}") from error
         if not result.returncode:
             break
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline:
             # `-q` also prints the serial number and ECID; never reproduce it.
             raise WorkflowError(
                 f"device query exited with status {result.returncode}"
             )
+        if now - announced >= QUERY_PROGRESS_SECONDS:
+            # Silence reads as a hang; the phone is usually still enumerating.
+            print(
+                "[*] waiting for the device to report its nonce "
+                f"({now - started:.0f}s of {wait_seconds:.0f}s)",
+                flush=True,
+            )
+            announced = now
         time.sleep(QUERY_INTERVAL_SECONDS)
     fields: dict[str, str] = {}
     for line in result.stdout.splitlines():

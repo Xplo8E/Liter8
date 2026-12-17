@@ -4695,7 +4695,7 @@ class FreshTicketTests(unittest.TestCase):
                 return_value=subprocess.CompletedProcess([], 255, "", ""),
             ) as run,
             patch("fresh_ticket.time.sleep"),
-            patch("fresh_ticket.time.monotonic", side_effect=[0.0, 0.0, 30.0]),
+            patch("fresh_ticket.time.monotonic", side_effect=[0.0, 0.0, 200.0]),
             self.assertRaises(WorkflowError),
         ):
             fresh_ticket.read_device_identity(
