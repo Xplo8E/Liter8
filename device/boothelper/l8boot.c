@@ -6,18 +6,22 @@
  * held up and no zombie is left under pfwatch, and the child, reparented to
  * launchd, does the waiting.
  *
- * 1. PATH for SSH commands. Dropbear (System, v2016.74) runs every remote
- *    command through /bin/sh with its compiled-in PATH
+ * 1. PATH for SSH commands (rootless mode only). Dropbear (System, v2016.74)
+ *    runs every remote command through /bin/sh with its compiled-in PATH
  *        /usr/bin:/bin:/tmp/bin:/tmp/usr/bin:/binpack/usr/bin:/binpack/bin
  *    and no bootstrap directory, so `ssh root@... dpkg -i` fails. /tmp is
- *    wiped at every boot, so the two writable slots are recreated here:
- *        /tmp/bin     -> /var/jb/usr/bin   (dpkg, apt, killall, ldid, ...)
- *        /tmp/usr/bin -> /var/jb/usr/sbin
+ *    wiped at every boot, so in rootless mode the two writable slots are
+ *    recreated here:
+ *        /tmp/bin     -> <jbroot>/usr/bin   (dpkg, apt, killall, ldid, ...)
+ *        /tmp/usr/bin -> <jbroot>/usr/sbin
  *    /var/jb/bin only duplicates usr/bin. /tmp is world-writable, so anything
  *    already at those paths that is not exactly our root-owned link is moved
  *    aside first: left there, it would sit in front of root's commands.
+ *    In RootHide mode (is_roothide == 1), /tmp/bin and /tmp/usr/bin symlinks
+ *    are NEVER created (to avoid leaking the randomized .jbroot-<16HEX> path),
+ *    and any pre-existing symlink at those paths is removed via lstat+S_ISLNK.
  *
- * 2. Optional lhook auto-enable, only while /var/jb/.lhook_autoenable exists,
+ * 2. Optional lhook auto-enable, only while <jbroot>/.lhook_autoenable exists,
  *    root-owned and not group/other writable. Waits until SpringBoard has been
  *    up for a while, publishes the session flag exactly as `lhookctl enable`
  *    does, then restarts SpringBoard once so its tweaks load. Enabling after the
@@ -27,7 +31,14 @@
  * after this ran. Everything is logged to stdout, which jbboot appends to
  * /var/mobile/jbboot.log. Paths are macros so the host test can redirect them.
  */
+#ifdef LHOOK_ENABLE_PATH
+#define L8BOOT_HAS_ENABLE_PATH 1
+#else
+#define L8BOOT_HAS_ENABLE_PATH 0
+#endif
+
 #include "lhook_session.h"
+#include "../common/l8_jbroot.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -42,30 +53,6 @@
 #ifndef L8BOOT_TMP
 #define L8BOOT_TMP "/private/var/tmp"
 #endif
-#ifndef L8BOOT_USR_BIN
-#define L8BOOT_USR_BIN "/var/jb/usr/bin"
-#endif
-#ifndef L8BOOT_USR_SBIN
-#define L8BOOT_USR_SBIN "/var/jb/usr/sbin"
-#endif
-#ifndef L8BOOT_AUTO_MARKER
-#define L8BOOT_AUTO_MARKER "/var/jb/.lhook_autoenable"
-#endif
-#ifndef L8BOOT_SEP_CTKD_MARKER
-#define L8BOOT_SEP_CTKD_MARKER "/var/jb/.liter8-sep-ctkd"
-#endif
-#ifndef L8BOOT_REAL_ACT_MARKER
-#define L8BOOT_REAL_ACT_MARKER "/var/jb/.liter8-real-activate"
-#endif
-#ifndef L8BOOT_ICLOUD_MARKER
-#define L8BOOT_ICLOUD_MARKER "/var/jb/.liter8-icloud"
-#endif
-#ifndef L8BOOT_LOCALAUTH_MARKER
-#define L8BOOT_LOCALAUTH_MARKER "/private/var/jb/.liter8-localauth"
-#endif
-#ifndef L8BOOT_PERSONA_MARKER
-#define L8BOOT_PERSONA_MARKER "/private/var/jb/.liter8-persona"
-#endif
 #ifndef L8BOOT_SB_NAME
 #define L8BOOT_SB_NAME "SpringBoard"
 #endif
@@ -77,11 +64,120 @@
 #define L8BOOT_RESPRING 1
 #endif
 
+#if defined(L8BOOT_USR_BIN) && defined(L8BOOT_USR_SBIN) && \
+    defined(L8BOOT_AUTO_MARKER) && L8BOOT_HAS_ENABLE_PATH && \
+    defined(L8BOOT_SEP_CTKD_MARKER) && defined(L8BOOT_REAL_ACT_MARKER) && \
+    defined(L8BOOT_ICLOUD_MARKER) && defined(L8BOOT_LOCALAUTH_MARKER) && \
+    defined(L8BOOT_PERSONA_MARKER)
+#define L8BOOT_STATIC_PATHS 1
+#else
+#define L8BOOT_STATIC_PATHS 0
+#endif
+
 /* SpringBoard must have been running this long before injection is enabled. */
 #define SB_SETTLE_SECONDS 20
 /* Give up waiting for SpringBoard after this long; the boot is not healthy. */
 #define SB_WAIT_LIMIT_SECONDS 600
 #define POLL_SECONDS 2
+
+struct l8boot_paths {
+    int is_roothide;
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    char usr_bin[L8_JBROOT_SCRATCH_MAX];
+    char usr_sbin[L8_JBROOT_SCRATCH_MAX];
+    char enable_path[L8_JBROOT_SCRATCH_MAX];
+    char auto_marker[L8_JBROOT_SCRATCH_MAX];
+    char sep_ctkd_marker[L8_JBROOT_SCRATCH_MAX];
+    char real_act_marker[L8_JBROOT_SCRATCH_MAX];
+    char icloud_marker[L8_JBROOT_SCRATCH_MAX];
+    char localauth_marker[L8_JBROOT_SCRATCH_MAX];
+    char persona_marker[L8_JBROOT_SCRATCH_MAX];
+};
+
+static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
+    memset(paths, 0, sizeof(*paths));
+    if (out_err) *out_err = 0;
+
+#if L8BOOT_STATIC_PATHS
+    paths->is_roothide = 0;
+    if (l8_jbroot_copy_out(paths->usr_bin, sizeof(paths->usr_bin), L8BOOT_USR_BIN, strlen(L8BOOT_USR_BIN)) != 0 ||
+        l8_jbroot_copy_out(paths->usr_sbin, sizeof(paths->usr_sbin), L8BOOT_USR_SBIN, strlen(L8BOOT_USR_SBIN)) != 0 ||
+        l8_jbroot_copy_out(paths->enable_path, sizeof(paths->enable_path), LHOOK_ENABLE_PATH, strlen(LHOOK_ENABLE_PATH)) != 0 ||
+        l8_jbroot_copy_out(paths->auto_marker, sizeof(paths->auto_marker), L8BOOT_AUTO_MARKER, strlen(L8BOOT_AUTO_MARKER)) != 0 ||
+        l8_jbroot_copy_out(paths->sep_ctkd_marker, sizeof(paths->sep_ctkd_marker), L8BOOT_SEP_CTKD_MARKER, strlen(L8BOOT_SEP_CTKD_MARKER)) != 0 ||
+        l8_jbroot_copy_out(paths->real_act_marker, sizeof(paths->real_act_marker), L8BOOT_REAL_ACT_MARKER, strlen(L8BOOT_REAL_ACT_MARKER)) != 0 ||
+        l8_jbroot_copy_out(paths->icloud_marker, sizeof(paths->icloud_marker), L8BOOT_ICLOUD_MARKER, strlen(L8BOOT_ICLOUD_MARKER)) != 0 ||
+        l8_jbroot_copy_out(paths->localauth_marker, sizeof(paths->localauth_marker), L8BOOT_LOCALAUTH_MARKER, strlen(L8BOOT_LOCALAUTH_MARKER)) != 0 ||
+        l8_jbroot_copy_out(paths->persona_marker, sizeof(paths->persona_marker), L8BOOT_PERSONA_MARKER, strlen(L8BOOT_PERSONA_MARKER)) != 0) {
+        if (out_err) *out_err = errno;
+        return 0;
+    }
+    return 1;
+#else
+    if (l8_jbroot_discover(paths->jbroot, sizeof(paths->jbroot), &paths->is_roothide) != 0) {
+        int saved = errno;
+        if (out_err) *out_err = saved;
+        if (saved == EEXIST) {
+            printf("l8boot: mixed or ambiguous jailbreak roots (%s); failing closed\n", strerror(saved));
+        } else if (saved != ENOENT) {
+            printf("l8boot: could not discover jailbreak root: %s\n", strerror(saved));
+        }
+        return 0;
+    }
+
+    int ok = 1;
+#ifdef L8BOOT_USR_BIN
+    ok = ok && (l8_jbroot_copy_out(paths->usr_bin, sizeof(paths->usr_bin), L8BOOT_USR_BIN, strlen(L8BOOT_USR_BIN)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->usr_bin, sizeof(paths->usr_bin), paths->jbroot, "usr/bin") == 0);
+#endif
+#ifdef L8BOOT_USR_SBIN
+    ok = ok && (l8_jbroot_copy_out(paths->usr_sbin, sizeof(paths->usr_sbin), L8BOOT_USR_SBIN, strlen(L8BOOT_USR_SBIN)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->usr_sbin, sizeof(paths->usr_sbin), paths->jbroot, "usr/sbin") == 0);
+#endif
+#if L8BOOT_HAS_ENABLE_PATH
+    ok = ok && (l8_jbroot_copy_out(paths->enable_path, sizeof(paths->enable_path), LHOOK_ENABLE_PATH, strlen(LHOOK_ENABLE_PATH)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->enable_path, sizeof(paths->enable_path), paths->jbroot, ".lhook_enabled") == 0);
+#endif
+#ifdef L8BOOT_AUTO_MARKER
+    ok = ok && (l8_jbroot_copy_out(paths->auto_marker, sizeof(paths->auto_marker), L8BOOT_AUTO_MARKER, strlen(L8BOOT_AUTO_MARKER)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->auto_marker, sizeof(paths->auto_marker), paths->jbroot, ".lhook_autoenable") == 0);
+#endif
+#ifdef L8BOOT_SEP_CTKD_MARKER
+    ok = ok && (l8_jbroot_copy_out(paths->sep_ctkd_marker, sizeof(paths->sep_ctkd_marker), L8BOOT_SEP_CTKD_MARKER, strlen(L8BOOT_SEP_CTKD_MARKER)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->sep_ctkd_marker, sizeof(paths->sep_ctkd_marker), paths->jbroot, ".liter8-sep-ctkd") == 0);
+#endif
+#ifdef L8BOOT_REAL_ACT_MARKER
+    ok = ok && (l8_jbroot_copy_out(paths->real_act_marker, sizeof(paths->real_act_marker), L8BOOT_REAL_ACT_MARKER, strlen(L8BOOT_REAL_ACT_MARKER)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->real_act_marker, sizeof(paths->real_act_marker), paths->jbroot, ".liter8-real-activate") == 0);
+#endif
+#ifdef L8BOOT_ICLOUD_MARKER
+    ok = ok && (l8_jbroot_copy_out(paths->icloud_marker, sizeof(paths->icloud_marker), L8BOOT_ICLOUD_MARKER, strlen(L8BOOT_ICLOUD_MARKER)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->icloud_marker, sizeof(paths->icloud_marker), paths->jbroot, ".liter8-icloud") == 0);
+#endif
+#ifdef L8BOOT_LOCALAUTH_MARKER
+    ok = ok && (l8_jbroot_copy_out(paths->localauth_marker, sizeof(paths->localauth_marker), L8BOOT_LOCALAUTH_MARKER, strlen(L8BOOT_LOCALAUTH_MARKER)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->localauth_marker, sizeof(paths->localauth_marker), paths->jbroot, ".liter8-localauth") == 0);
+#endif
+#ifdef L8BOOT_PERSONA_MARKER
+    ok = ok && (l8_jbroot_copy_out(paths->persona_marker, sizeof(paths->persona_marker), L8BOOT_PERSONA_MARKER, strlen(L8BOOT_PERSONA_MARKER)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->persona_marker, sizeof(paths->persona_marker), paths->jbroot, ".liter8-persona") == 0);
+#endif
+    if (!ok) {
+        if (out_err) *out_err = errno;
+        printf("l8boot: could not construct paths under %s: %s\n", paths->jbroot, strerror(errno));
+    }
+    return ok;
+#endif
+}
 
 /* Move whatever occupies path out of the way, keeping it for inspection. */
 static int displace(const char *path) {
@@ -148,10 +244,37 @@ static int ensure_private_dir(const char *path) {
     return 1;
 }
 
-static int ensure_path_links(void) {
-    int ok = ensure_link(L8BOOT_TMP "/bin", L8BOOT_USR_BIN);
+static int remove_stale_symlink(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return 1;
+        printf("l8boot: could not inspect %s: %s\n", path, strerror(errno));
+        return 0;
+    }
+    if (!S_ISLNK(st.st_mode)) {
+        return 1;
+    }
+    if (unlink(path) != 0 && errno != ENOENT) {
+        printf("l8boot: could not remove stale symlink %s: %s\n", path, strerror(errno));
+        return 0;
+    }
+    printf("l8boot: removed stale symlink %s in roothide mode\n", path);
+    return 1;
+}
+
+static int sync_path_links(const struct l8boot_paths *paths) {
+    if (paths->is_roothide) {
+        int ok = remove_stale_symlink(L8BOOT_TMP "/bin");
+        struct stat st_usr;
+        /* Only inspect /tmp/usr/bin if /tmp/usr itself is a real directory (not a symlink). */
+        if (lstat(L8BOOT_TMP "/usr", &st_usr) == 0 && S_ISDIR(st_usr.st_mode)) {
+            ok = remove_stale_symlink(L8BOOT_TMP "/usr/bin") && ok;
+        }
+        return ok;
+    }
+    int ok = ensure_link(L8BOOT_TMP "/bin", paths->usr_bin);
     if (!ensure_private_dir(L8BOOT_TMP "/usr")) return 0;
-    return ensure_link(L8BOOT_TMP "/usr/bin", L8BOOT_USR_SBIN) && ok;
+    return ensure_link(L8BOOT_TMP "/usr/bin", paths->usr_sbin) && ok;
 }
 
 /* Same predicate every liter8 marker uses: a regular file, owned by the
@@ -162,8 +285,8 @@ static int trusted_marker(const char *path) {
            st.st_uid == L8BOOT_OWNER_UID && !(st.st_mode & (S_IWGRP | S_IWOTH));
 }
 
-static int auto_enable_requested(void) {
-    return trusted_marker(L8BOOT_AUTO_MARKER);
+static int auto_enable_requested(const struct l8boot_paths *paths) {
+    return trusted_marker(paths->auto_marker);
 }
 
 #if L8BOOT_RESPRING
@@ -214,19 +337,19 @@ static void restart_daemon_by_name(const char *name) {
 }
 #endif
 
-static void restart_opted_in_daemons(void) {
-    static const struct {
+static void restart_opted_in_daemons(const struct l8boot_paths *paths) {
+    const struct {
         const char *marker;
         const char *daemon;
     } targets[] = {
-        { L8BOOT_SEP_CTKD_MARKER,  "ctkd" },
-        { L8BOOT_REAL_ACT_MARKER,  "mobileactivationd" },
-        { L8BOOT_ICLOUD_MARKER,    "akd" },
-        { L8BOOT_ICLOUD_MARKER,    "accountsd" },
-        { L8BOOT_LOCALAUTH_MARKER, "coreauthd" },
-        { L8BOOT_PERSONA_MARKER,   "installd" },
-        { L8BOOT_PERSONA_MARKER,   "installcoordinationd" },
-        { L8BOOT_PERSONA_MARKER,   "appstored" },
+        { paths->sep_ctkd_marker,  "ctkd" },
+        { paths->real_act_marker,  "mobileactivationd" },
+        { paths->icloud_marker,    "akd" },
+        { paths->icloud_marker,    "accountsd" },
+        { paths->localauth_marker, "coreauthd" },
+        { paths->persona_marker,   "installd" },
+        { paths->persona_marker,   "installcoordinationd" },
+        { paths->persona_marker,   "appstored" },
     };
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
         if (!trusted_marker(targets[i].marker)) continue;
@@ -272,41 +395,44 @@ static pid_t wait_for_settled_springboard(void) {
     return 0;
 }
 
-/* Publish the session flag the same way lhookctl enable does. */
-static int publish_session_flag(void) {
-    char boot[64] = {0};
-    if (!lhook_boot_id(boot)) return 0;
-    char temporary[1024];
-    if (snprintf(temporary, sizeof temporary, "%s.XXXXXX", LHOOK_ENABLE_PATH) >= (int)sizeof temporary) return 0;
-    int fd = mkstemp(temporary);
-    if (fd < 0) return 0;
-    int ok = fchmod(fd, 0644) == 0 && write(fd, boot, 36) == 36 && fsync(fd) == 0;
-    if (close(fd) != 0) ok = 0;
-    if (ok && rename(temporary, LHOOK_ENABLE_PATH) == 0) return 1;
-    unlink(temporary);
-    return 0;
+static int session_enabled_at(const char *enable_path) {
+    return lhook_session_enabled_at(enable_path);
 }
 
-static void auto_enable(void) {
+/* Publish the session flag the same way lhookctl enable does. */
+static int publish_session_flag_at(const char *enable_path) {
+    return lhook_session_write_at(enable_path) == 0;
+}
+
+static int auto_enable(void) {
     pid_t sb = wait_for_settled_springboard();
     if (!sb) {
         printf("l8boot: SpringBoard did not settle within %d s; nothing enabled\n", SB_WAIT_LIMIT_SECONDS);
-        return;
+        return 0;
+    }
+    struct l8boot_paths paths;
+    int err = 0;
+    if (!resolve_paths(&paths, &err)) {
+        if (err == ENOENT) {
+            printf("l8boot: no jailbreak root found; nothing enabled\n");
+            return 0;
+        }
+        return 1;
     }
     // /tmp may have been cleaned after the boot job ran; the check is cheap.
-    ensure_path_links();
-    if (!auto_enable_requested()) return;
-    if (lhook_session_enabled()) {
+    sync_path_links(&paths);
+    if (!auto_enable_requested(&paths)) return 0;
+    if (session_enabled_at(paths.enable_path)) {
         printf("l8boot: injection was already enabled for this boot\n");
-        return;
+        return 0;
     }
-    if (!publish_session_flag() || !lhook_session_enabled()) {
+    if (!publish_session_flag_at(paths.enable_path) || !session_enabled_at(paths.enable_path)) {
         printf("l8boot: could not enable injection for this boot\n");
-        return;
+        return 0;
     }
     printf("l8boot: injection enabled for this boot\n");
-    restart_opted_in_daemons();
-    if (!L8BOOT_RESPRING) return;
+    restart_opted_in_daemons(&paths);
+    if (!L8BOOT_RESPRING) return 0;
     // SpringBoard started before injection was on, so its tweaks need a fresh
     // process; launchd starts it again.
     if (kill(sb, SIGKILL) == 0) {
@@ -314,6 +440,7 @@ static void auto_enable(void) {
     } else {
         printf("l8boot: could not restart SpringBoard: %s\n", strerror(errno));
     }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -325,11 +452,21 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (wait_only) {
-        auto_enable();
-        return 0;
+        return auto_enable();
     }
-    int linked = ensure_path_links();
-    if (links_only) return linked ? 0 : 1;
+    struct l8boot_paths paths;
+    int err = 0;
+    int resolved = resolve_paths(&paths, &err);
+    int linked = resolved ? sync_path_links(&paths) : 0;
+    if (links_only) {
+        if (!resolved && err == ENOENT) {
+            printf("l8boot: no jailbreak root found; nothing to link\n");
+        }
+        return linked ? 0 : 1;
+    }
+    if (!resolved && err == EEXIST) {
+        return 1;
+    }
 
     fflush(stdout);
     pid_t child = fork();

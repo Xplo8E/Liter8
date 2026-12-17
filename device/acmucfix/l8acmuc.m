@@ -31,7 +31,8 @@
  * pool with SEP-bound garbage, the E07 wall) links the same client library,
  * so one dylib loaded into coreauthd replaces the kernel store there too.
  *
- * Marker-gated like l8localauth: /private/var/jb/.liter8-localauth, root
+ * Marker-gated like l8localauth: <jbroot>/.liter8-localauth (resolved via
+ * l8_jbroot_from_dso(), fallback /private/var/jb/.liter8-localauth), root
  * 0600. Marker off = pure forward, zero behaviour change.
  *
  * Build 1: serves context lifecycle (create/delete/getinfo/ping) and
@@ -52,9 +53,9 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#ifndef LITER8_ACMUC_MARKER
-#define LITER8_ACMUC_MARKER "/private/var/jb/.liter8-localauth"
-#endif
+#include "../common/l8_jbroot.h"
+
+#define L8_ACMUC_DEFAULT_MARKER "/private/var/jb/.liter8-localauth"
 #ifndef LITER8_ACMUC_MARKER_UID
 #define LITER8_ACMUC_MARKER_UID 0
 #endif
@@ -101,6 +102,31 @@ static atomic_int g_marker_cached;
 static atomic_long g_marker_checked_at;
 static atomic_int g_marker_state;
 
+#ifdef LITER8_ACMUC_MARKER
+static const char *l8_acmuc_marker_path(void) {
+    return LITER8_ACMUC_MARKER;
+}
+#else
+static char g_acmuc_marker_path[L8_JBROOT_SCRATCH_MAX];
+static pthread_once_t g_acmuc_marker_once = PTHREAD_ONCE_INIT;
+
+static void l8_acmuc_init_marker_path(void) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_from_dso((const void *)&l8_acmuc_init_marker_path, jbroot,
+                           sizeof(jbroot), NULL) != 0 ||
+        l8_jbroot_join(g_acmuc_marker_path, sizeof(g_acmuc_marker_path),
+                       jbroot, ".liter8-localauth") != 0) {
+        snprintf(g_acmuc_marker_path, sizeof(g_acmuc_marker_path), "%s",
+                 L8_ACMUC_DEFAULT_MARKER);
+    }
+}
+
+static const char *l8_acmuc_marker_path(void) {
+    pthread_once(&g_acmuc_marker_once, l8_acmuc_init_marker_path);
+    return g_acmuc_marker_path;
+}
+#endif
+
 static int l8_acmuc_marker_now(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -111,7 +137,7 @@ static int l8_acmuc_marker_now(void) {
 
     struct stat st;
     int enabled = 0;
-    if (lstat(LITER8_ACMUC_MARKER, &st) == 0 && S_ISREG(st.st_mode) &&
+    if (lstat(l8_acmuc_marker_path(), &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_uid == LITER8_ACMUC_MARKER_UID &&
         (st.st_mode & (S_IWGRP | S_IWOTH)) == 0) {
         enabled = 1;

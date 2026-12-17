@@ -99,3 +99,55 @@ SSH commands see the bootstrap: `ssh root@… dpkg -i …` (and Theos's `make in
 works without exporting PATH. Dropbear's fixed PATH names `/tmp/bin` and
 `/tmp/usr/bin`, and the boot job links them to `/var/jb/usr/bin` and
 `/var/jb/usr/sbin` every boot.
+
+## RootHide mode (`--jb-mode roothide`, hardware-unverified)
+
+> [!WARNING]
+> Rootless (`/var/jb`) remains the default. `--jb-mode roothide` is an explicit
+> opt-in (`fw bootstrap`, `fw provision`, `fw finalize`, `fw setup-shell`,
+> `fw setup-debugger`, `fw userspace-reboot`) whose on-device execution is
+> **hardware-unverified** across all targets. See [RootHide mode](ROOTHIDE_MODE.md)
+> for full architecture, pinned SHA-256 inputs, and workflow steps.
+
+When provisioned with `--jb-mode roothide`:
+
+- **Dynamic `<jbroot>` and zero `/var/jb` or `/tmp/bin` links:** Everything lives
+  under `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>`
+  (including `<jbroot>/Applications/Sileo.app` and `<jbroot>/usr/lib/TweakInject/`).
+  Neither `/var/jb` nor `/tmp/bin` symlinks are created. Interactive SSH shells
+  resolve `<jbroot>` into `PATH`; non-interactive SSH commands should use
+  `tools/sshdev '<cmd>'` or explicit `<jbroot>` paths.
+- **Per-app blacklist (`lhookctl blacklist`):** PID 1 `lhook` excludes apps
+  listed in `<jbroot>/etc/roothide.blacklist` (matched by `CFBundleIdentifier`,
+  `<Name>.app`, or exact executable path) and strips injection variables and
+  Seatbelt tokens from denied/blacklisted spawns:
+  ```sh
+  lhookctl blacklist list
+  lhookctl blacklist add com.example.app
+  lhookctl blacklist check com.example.app
+  lhookctl blacklist remove com.example.app
+  ```
+- **A13 TXM vs A12 `22H390` PPL hooking limit:** A13 / iOS 27 (`n104ap` TXM
+  `boot-permissive`) supports ObjC hooks, `__DATA,__interpose`, and
+  `MSHookFunction` / `%hookf`. A12 / iOS 18.7.12 (`22H390`, `ios18_7_12-22H390-d331`)
+  does **not** register `kernel-codesign-invalid`, so runtime `__TEXT` patching
+  (`MSHookFunction`, `%hookf`, `DobbyHook`) faults (`CODESIGNING / Invalid Page`)
+  under PPL; deploy only ObjC hooks (`%hook`, `MSHookMessageEx`,
+  `method_setImplementation`) or `__DATA,__interpose` on `22H390`.
+- **dpkg hooks & `Sileo.app`:** `roothide-fixlinks` and `tweaksign` run after
+  package installs to maintain `@loader_path/.jbroot` symlinks and re-sign
+  `usr/lib/TweakInject`, `usr/lib/ellekit`, `usr/lib/libellekit.dylib`, and
+  `Library/PreferenceBundles` (`flags=0x0 -> 0x2`). `Sileo.app` is installed
+  and pinned via `apt-mark hold org.coolstar.sileo` inside `<jbroot>/Applications/Sileo.app`.
+- **Debugger:** `fw setup-debugger --jb-mode roothide` installs and re-signs
+  `debugserver-16` from RootHide APT into `<jbroot>/usr/bin/debugserver-16` and
+  skips TrollStore Lite.
+- **Markers & emergency SSH recovery:** `.lhook_autoenable`, `.liter8-localauth`,
+  `.liter8-persona`, and `.liter8-lsrebuild` move to `<jbroot>/` (and the
+  domestic passcode verifier moves to
+  `<jbroot>/var/mobile/Library/Preferences/com.liter8.passcode.db`). To recover
+  over SSH without rebooting or knowing a domestic passcode:
+  ```sh
+  tools/sshdev 'lhookctl disable && killall SpringBoard'
+  ssh -p 2222 root@localhost 'rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-localauth'
+  ```

@@ -1,3 +1,5 @@
+#include "../common/l8_jbroot.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -12,12 +14,6 @@ extern char **environ;
 
 static const char *kReadyPlist =
     "/System/Developer/Library/LaunchDaemons/com.apple.coredevice.dtdeviceinfod.plist";
-static const char *kBootstrapCommand =
-    "exec /var/jb/usr/bin/launchctl bootstrap system "
-    "/System/Developer/Library/LaunchDaemons";
-static const char *kRegistrationCheck =
-    "/var/jb/usr/bin/launchctl print "
-    "system/com.apple.coredevice.dtdeviceinfod >/dev/null 2>&1";
 static const char *kLogPath = "/private/var/mobile/ddiwatch.log";
 static const char *kLockPath = "/private/var/tmp/liter8-ddiwatch.lock";
 
@@ -32,7 +28,32 @@ static void write_log(const char *message, int status) {
     fclose(log);
 }
 
-static int run_shell(const char *command, bool capture_output) {
+static bool resolve_launchctl_path(char *out_buf, size_t out_size, int *out_err) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_roothide = 0;
+    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_roothide) != 0) {
+        if (out_err) *out_err = errno;
+        return false;
+    }
+    if (!l8_jbroot_is_valid_path(jbroot, NULL)) {
+        if (out_err) *out_err = EINVAL;
+        return false;
+    }
+    if (l8_jbroot_join(out_buf, out_size, jbroot, "usr/bin/launchctl") != 0) {
+        if (out_err) *out_err = errno;
+        return false;
+    }
+    if (access(out_buf, X_OK) != 0) {
+        if (out_err) *out_err = errno;
+        return false;
+    }
+    if (out_err) *out_err = 0;
+    return true;
+}
+
+static int run_launchctl(
+    const char *launchctl_path, char *const arguments[], bool capture_output
+) {
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions) != 0) return 125;
 
@@ -45,17 +66,19 @@ static int run_shell(const char *command, bool capture_output) {
             posix_spawn_file_actions_destroy(&actions);
             return 125;
         }
+    } else {
+        if (posix_spawn_file_actions_addopen(
+                &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+            posix_spawn_file_actions_addopen(
+                &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0) {
+            posix_spawn_file_actions_destroy(&actions);
+            return 125;
+        }
     }
 
-    char *const arguments[] = {
-        "/bin/sh",
-        "-c",
-        (char *)command,
-        NULL,
-    };
     pid_t child = 0;
     int result = posix_spawn(
-        &child, "/bin/sh", &actions, NULL, arguments, environ
+        &child, launchctl_path, &actions, NULL, arguments, environ
     );
     posix_spawn_file_actions_destroy(&actions);
     if (result != 0) return result;
@@ -69,8 +92,22 @@ static int run_shell(const char *command, bool capture_output) {
     return 125;
 }
 
+static bool services_registered_with(const char *launchctl_path) {
+    char *const arguments[] = {
+        (char *)launchctl_path,
+        "print",
+        "system/com.apple.coredevice.dtdeviceinfod",
+        NULL,
+    };
+    return run_launchctl(launchctl_path, arguments, false) == 0;
+}
+
 static bool services_registered(void) {
-    return run_shell(kRegistrationCheck, false) == 0;
+    char launchctl_path[L8_JBROOT_SCRATCH_MAX];
+    if (!resolve_launchctl_path(launchctl_path, sizeof(launchctl_path), NULL)) {
+        return false;
+    }
+    return services_registered_with(launchctl_path);
 }
 
 int main(void) {
@@ -81,6 +118,7 @@ int main(void) {
     bool image_ready = false;
     bool registered = false;
     unsigned retry_ticks = 0;
+    int last_discover_err = 0;
 
     for (;;) {
         bool ready = access(kReadyPlist, R_OK) == 0;
@@ -89,6 +127,7 @@ int main(void) {
             image_ready = false;
             registered = false;
             retry_ticks = 0;
+            last_discover_err = 0;
             usleep(250000);
             continue;
         }
@@ -99,19 +138,41 @@ int main(void) {
         }
 
         if (!registered && retry_ticks == 0) {
-            if (services_registered()) {
-                registered = true;
-                write_log("services already registered", -1);
+            char launchctl_path[L8_JBROOT_SCRATCH_MAX];
+            int discover_err = 0;
+            if (!resolve_launchctl_path(
+                    launchctl_path, sizeof(launchctl_path), &discover_err)) {
+                if (discover_err != last_discover_err) {
+                    write_log(discover_err == EEXIST
+                                  ? "jbroot conflict (EEXIST)"
+                                  : "launchctl unavailable",
+                              discover_err);
+                    last_discover_err = discover_err;
+                }
+                retry_ticks = 20;
             } else {
-                int result = run_shell(kBootstrapCommand, true);
-                write_log("bootstrap exit", result);
-                registered = result == 0 || services_registered();
-                if (registered) {
-                    write_log("services registered", -1);
+                last_discover_err = 0;
+                if (services_registered_with(launchctl_path)) {
+                    registered = true;
+                    write_log("services already registered", -1);
                 } else {
-                    // Five seconds at the 250 ms loop interval.  A mount may
-                    // become visible just before all image contents are ready.
-                    retry_ticks = 20;
+                    char *const bootstrap_args[] = {
+                        launchctl_path,
+                        "bootstrap",
+                        "system",
+                        "/System/Developer/Library/LaunchDaemons",
+                        NULL,
+                    };
+                    int result = run_launchctl(launchctl_path, bootstrap_args, true);
+                    write_log("bootstrap exit", result);
+                    registered = result == 0 || services_registered();
+                    if (registered) {
+                        write_log("services registered", -1);
+                    } else {
+                        // Five seconds at the 250 ms loop interval.  A mount may
+                        // become visible just before all image contents are ready.
+                        retry_ticks = 20;
+                    }
                 }
             }
         }

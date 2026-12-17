@@ -98,6 +98,12 @@ expect_help "fw boot-rd --help names --serial"       "--serial" fw boot-rd --hel
 expect_help "fw provision --help names --rootfs"     "--rootfs" fw provision --help
 expect_help "fw provision --help names --with-sep"   "--with-sep" fw provision --help
 expect_help "fw finalize --help names --with-sep"    "--with-sep" fw finalize --help
+expect_help "fw bootstrap --help names --jb-mode"    "--jb-mode" fw bootstrap --help
+expect_help "fw provision --help names --jb-mode"    "--jb-mode" fw provision --help
+expect_help "fw finalize --help names --jb-mode"     "--jb-mode" fw finalize --help
+expect_help "fw setup-shell --help names --jb-mode"  "--jb-mode" fw setup-shell --help
+expect_help "fw setup-debugger --help names --jb-mode" "--jb-mode" fw setup-debugger --help
+expect_help "fw userspace-reboot --help names --jb-mode" "--jb-mode" fw userspace-reboot --help
 expect_help "fw prepare --help names --file"         "--file" fw prepare --help
 expect_help "fw setup-debugger --help names --check" "--check" fw setup-debugger --help
 expect_help "fw --help lists userspace-reboot"        "userspace-reboot" fw --help
@@ -177,6 +183,27 @@ expect_fail "fw userspace-reboot rejects --serial"  fw userspace-reboot --serial
 expect_contains "fw userspace-reboot --serial fails at parse time" "Unknown option '--serial'" fw userspace-reboot --serial
 expect_fail "fw userspace-reboot rejects --fresh-ticket" fw userspace-reboot --fresh-ticket
 expect_fail "fw userspace-reboot rejects --rootfs"  fw userspace-reboot --rootfs /tmp
+expect_ok "fw bootstrap accepts --jb-mode roothide"  fw bootstrap --jb-mode roothide --help
+expect_ok "fw provision accepts --jb-mode roothide"  fw provision --jb-mode roothide --help
+expect_ok "fw finalize accepts --jb-mode roothide"   fw finalize --jb-mode roothide --help
+expect_ok "fw setup-shell accepts --jb-mode roothide" fw setup-shell --jb-mode roothide --help
+expect_ok "fw setup-debugger accepts --jb-mode roothide" fw setup-debugger --jb-mode roothide --help
+expect_ok "fw userspace-reboot accepts --jb-mode roothide" fw userspace-reboot --jb-mode roothide --help
+expect_fail "fw provision rejects invalid --jb-mode" fw provision --jb-mode bogus
+expect_contains "fw provision --jb-mode bogus fails at parse time" "is invalid for '--jb-mode" fw provision --jb-mode bogus
+expect_fail "fw boot rejects --jb-mode"              fw boot --jb-mode roothide
+expect_contains "fw boot --jb-mode fails at parse time" "Unknown option '--jb-mode'" fw boot --jb-mode roothide
+expect_fail "fw get-boot rejects --jb-mode"          fw get-boot --jb-mode roothide
+expect_fail "fw prepare rejects --jb-mode"           fw prepare --jb-mode roothide
+expect_contains "fw prepare --jb-mode fails at parse time" "Unknown option '--jb-mode'" fw prepare --jb-mode roothide
+expect_fail "fw make-cfw rejects --jb-mode"          fw make-cfw --jb-mode roothide
+expect_fail "fw restore-cfw rejects --jb-mode"       fw restore-cfw --jb-mode roothide
+expect_fail "fw get-rd rejects --jb-mode"            fw get-rd --jb-mode roothide
+expect_fail "fw boot-rd rejects --jb-mode"           fw boot-rd --jb-mode roothide
+expect_fail "fw verify-cfw rejects --jb-mode"        fw verify-cfw --jb-mode roothide
+expect_fail "fw prepare-rootfs rejects --jb-mode"    fw prepare-rootfs --jb-mode roothide
+expect_fail "fw unmount-rootfs rejects --jb-mode"    fw unmount-rootfs --jb-mode roothide
+expect_fail "fw capture-ticket rejects --jb-mode"    fw capture-ticket --jb-mode roothide
 
 print -r -- ""; print -r -- "== read-only commands still work =="
 expect_ok "profiles"                      profiles

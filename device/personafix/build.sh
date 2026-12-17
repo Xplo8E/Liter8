@@ -22,6 +22,13 @@ for proc in installd installcoordinationd appstored; do
     fi
 done
 
+JB_MODE="${LITER8_JB_MODE-rootless}"
+case "$JB_MODE" in
+    rootless) INSTALL_NAME="/var/jb/usr/lib/TweakInject/l8persona.dylib" ;;
+    roothide) INSTALL_NAME="@rpath/l8persona.dylib" ;;
+    *) echo "[!] invalid LITER8_JB_MODE: $JB_MODE (expected rootless or roothide)" >&2; exit 1 ;;
+esac
+
 # Self-test on the host first, with stand-in classes: macOS ships its own
 # InstalledContentLibrary with classes of the same names, so the test names its
 # own. The marker owner becomes the invoking user so the test needs no root.
@@ -55,12 +62,15 @@ SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 
 xcrun clang -isysroot "$SDK" -arch arm64 -arch arm64e \
     -miphoneos-version-min=15.0 -O2 -Wall -Wextra -dynamiclib \
-    -Wl,-not_for_dyld_shared_cache -install_name /var/jb/usr/lib/TweakInject/l8persona.dylib \
+    -Wl,-not_for_dyld_shared_cache -install_name "$INSTALL_NAME" \
     -framework Foundation l8persona.m -o l8persona.dylib
 # The filter reaches only installd and installcoordinationd, but the tweak still
 # links nothing beyond Foundation: MIAppIdentity is resolved by name at runtime.
 otool -L l8persona.dylib | grep -q InstalledContentLibrary \
     && { echo "[!] l8persona links InstalledContentLibrary" >&2; exit 1; }
+install_name=$(otool -arch arm64 -D l8persona.dylib | tail -n 1)
+[ "$install_name" = "$INSTALL_NAME" ] \
+    || { echo "[!] unexpected install_name: $install_name (expected $INSTALL_NAME)" >&2; exit 1; }
 "$LDID" -S -Icom.liter8.l8persona -Cadhoc l8persona.dylib
 codesign -d --entitlements :- l8persona.dylib 2>/dev/null | grep -q get-task-allow \
     && { echo "[!] l8persona carries get-task-allow, AMFI will kill it"; exit 1; }

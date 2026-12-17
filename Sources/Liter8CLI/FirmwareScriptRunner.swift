@@ -29,6 +29,15 @@ enum FirmwareScriptRunner {
         "verify-cfw": "verify_cfw.py",
     ]
 
+    private static let jailbreakModeActions: Set<String> = [
+        "bootstrap",
+        "provision",
+        "finalize",
+        "setup-shell",
+        "setup-debugger",
+        "userspace-reboot",
+    ]
+
     static var actionNames: [String] { scripts.keys.sorted() }
 
     static func run(
@@ -41,6 +50,7 @@ enum FirmwareScriptRunner {
         ticket: URL? = nil,
         sshrdPayload: URL? = nil,
         withSEP: Bool = false,
+        jbMode: JailbreakMode = .rootless,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         guard let scriptName = scripts[action] else {
@@ -130,6 +140,13 @@ enum FirmwareScriptRunner {
         // so an inherited LITER8_WITH_SEP=1 can never silently switch normal boot
         // artifacts to --with-sep.
         environment["LITER8_WITH_SEP"] = withSEP ? "1" : "0"
+        // Always scrub inherited LITER8_JB_MODE so an ancestor environment
+        // variable can never promote a default rootless run to roothide, and
+        // only forward it explicitly for the six actions that accept --jb-mode.
+        environment.removeValue(forKey: JailbreakMode.environmentKey)
+        if jailbreakModeActions.contains(action) {
+            environment[JailbreakMode.environmentKey] = jbMode.rawValue
+        }
         process.environment = environment
 
         // Inherit the terminal handles. Python progress and the records printed

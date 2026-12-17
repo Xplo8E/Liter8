@@ -18,7 +18,11 @@ SRC = REBOOT_DIR / "l8reboot.c"
 WRAPPER = REBOOT_DIR / "l8reboot-wrapper.sh"
 BUILD_SH = REBOOT_DIR / "build.sh"
 SESSION_HDR = ROOT / "device/launchdhook/lhook_session.h"
+COMMON_HDR = ROOT / "device/common/l8_jbroot.h"
 TOOLS_LDID = ROOT / "tools/ldid_macosx_arm64"
+
+VALID_JBROOT_1 = ".jbroot-A1B2C3D4E5F60710"
+VALID_JBROOT_2 = ".jbroot-1122334455667700"
 
 PATCHED_VERSION = (
     "Darwin Kernel Version 27.0.0: Fri Sep 1 00:00:00 PDT 2026; "
@@ -37,7 +41,9 @@ def compile_host_l8reboot(
     uname_version: str | None,
     require_root: int,
     dry_run: int,
-    enable_path: Path,
+    enable_path: Path | None = None,
+    var_jb_path: Path | None = None,
+    apps_dir: Path | None = None,
 ) -> Path:
     binary = work / name
     flags = [
@@ -46,10 +52,17 @@ def compile_host_l8reboot(
         "-Werror",
         "-I",
         str(SESSION_HDR.parent),
-        f"-DLHOOK_ENABLE_PATH={c_string_literal(str(enable_path))}",
         f"-DL8REBOOT_REQUIRE_ROOT={require_root}",
         f"-DL8REBOOT_DRY_RUN={dry_run}",
     ]
+    if enable_path is not None:
+        flags.append(f"-DLHOOK_ENABLE_PATH={c_string_literal(str(enable_path))}")
+    if var_jb_path is not None:
+        flags.append(f"-DL8_JBROOT_VAR_JB_PATH={c_string_literal(str(var_jb_path))}")
+    if apps_dir is not None:
+        flags.append(f"-DL8_JBROOT_APPS_DIR={c_string_literal(str(apps_dir))}")
+    if var_jb_path is not None or apps_dir is not None:
+        flags.append("-DL8_JBROOT_SKIP_UID_CHECK")
     if uname_version is not None:
         flags.append(f"-DL8REBOOT_UNAME_VERSION={c_string_literal(uname_version)}")
     subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
@@ -246,6 +259,109 @@ class L8RebootHostTests(unittest.TestCase):
                 self.assertIn("usage: l8reboot [status]", res.stderr)
                 self.assertTrue(self.flag.exists())
 
+    def test_dynamic_roothide_and_rootless_discovery(self) -> None:
+        var_jb = self.work / "private/var/jb"
+        apps = self.work / "private/var/containers/Bundle/Application"
+        apps.mkdir(parents=True)
+        binary = compile_host_l8reboot(
+            self.work,
+            name="l8reboot_dynamic",
+            uname_version=PATCHED_VERSION,
+            require_root=0,
+            dry_run=1,
+            var_jb_path=var_jb,
+            apps_dir=apps,
+        )
+
+        boot_uuid = subprocess.check_output(
+            ["sysctl", "-n", "kern.bootsessionuuid"], text=True
+        ).strip()
+
+        # 1. Neither rootless nor roothide present (ENOENT): status reports off, reboot proceeds cleanly.
+        res_empty_status = subprocess.run([str(binary), "status"], capture_output=True, text=True)
+        self.assertEqual(res_empty_status.returncode, 0, res_empty_status.stderr)
+        self.assertEqual(res_empty_status.stdout.splitlines()[0], "JAILBROKEN")
+        self.assertIn("lhook_session=off", res_empty_status.stdout)
+
+        res_empty_reboot = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(res_empty_reboot.returncode, 0, res_empty_reboot.stderr)
+        self.assertIn("DRY_RUN: reboot3(0x2000000000000000)", res_empty_reboot.stdout)
+
+        # 2. RootHide mode: status reads <jbroot>/.lhook_enabled and reboot unlinks it.
+        jbroot = apps / VALID_JBROOT_1
+        jbroot.mkdir()
+        rh_flag = jbroot / ".lhook_enabled"
+        rh_flag.write_text(boot_uuid)
+
+        res_rh_status = subprocess.run([str(binary), "status"], capture_output=True, text=True)
+        self.assertEqual(res_rh_status.returncode, 0, res_rh_status.stderr)
+        self.assertIn("lhook_session=on", res_rh_status.stdout)
+
+        res_rh_reboot = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(res_rh_reboot.returncode, 0, res_rh_reboot.stderr)
+        self.assertFalse(rh_flag.exists(), "roothide .lhook_enabled must be unlinked")
+        self.assertIn("DRY_RUN: reboot3(0x2000000000000000)", res_rh_reboot.stdout)
+
+        res_rh_after = subprocess.run([str(binary), "status"], capture_output=True, text=True)
+        self.assertEqual(res_rh_after.returncode, 0, res_rh_after.stderr)
+        self.assertIn("lhook_session=off", res_rh_after.stdout)
+
+        # 3. Symlinked .jbroot-* must NOT be followed to unlink inside its target.
+        spoof_target = self.work / "spoof_target"
+        spoof_target.mkdir()
+        spoof_flag = spoof_target / ".lhook_enabled"
+        spoof_flag.write_text(boot_uuid)
+        jbroot.rmdir()
+        jbroot.symlink_to(spoof_target)
+        res_symlink = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(res_symlink.returncode, 0, res_symlink.stderr)
+        self.assertTrue(spoof_flag.exists(), "symlinked .jbroot-* must be ignored")
+        jbroot.unlink()
+
+        # 4. Mixed-mode conflict (/var/jb + .jbroot-* -> EEXIST): fail closed before reboot3.
+        jbroot.mkdir()
+        var_jb.mkdir(parents=True)
+        rh_flag.write_text(boot_uuid)
+        rl_flag = var_jb / ".lhook_enabled"
+        rl_flag.write_text(boot_uuid)
+
+        res_mixed_status = subprocess.run([str(binary), "status"], capture_output=True, text=True)
+        self.assertNotEqual(res_mixed_status.returncode, 0)
+
+        res_mixed_reboot = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertNotEqual(res_mixed_reboot.returncode, 0)
+        self.assertNotIn("DRY_RUN:", res_mixed_reboot.stdout)
+        self.assertTrue(rh_flag.exists(), "mixed-mode refusal must not unlink roothide flag")
+        self.assertTrue(rl_flag.exists(), "mixed-mode refusal must not unlink rootless flag")
+
+        # 5. Multiple valid .jbroot-* dirs (EEXIST): fail closed before reboot3.
+        shutil.rmtree(var_jb)
+        jbroot2 = apps / VALID_JBROOT_2
+        jbroot2.mkdir()
+        rh_flag2 = jbroot2 / ".lhook_enabled"
+        rh_flag2.write_text(boot_uuid)
+
+        res_multi_reboot = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertNotEqual(res_multi_reboot.returncode, 0)
+        self.assertNotIn("DRY_RUN:", res_multi_reboot.stdout)
+        self.assertTrue(rh_flag.exists())
+        self.assertTrue(rh_flag2.exists())
+
+        # 6. Rootless mode via dynamic discovery: remove .jbroot-*, restore var/jb.
+        shutil.rmtree(jbroot)
+        shutil.rmtree(jbroot2)
+        var_jb.mkdir(parents=True)
+        rl_flag.write_text(boot_uuid)
+
+        res_rl_status = subprocess.run([str(binary), "status"], capture_output=True, text=True)
+        self.assertEqual(res_rl_status.returncode, 0, res_rl_status.stderr)
+        self.assertIn("lhook_session=on", res_rl_status.stdout)
+
+        res_rl_reboot = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(res_rl_reboot.returncode, 0, res_rl_reboot.stderr)
+        self.assertFalse(rl_flag.exists(), "rootless .lhook_enabled must be unlinked dynamically")
+        self.assertIn("DRY_RUN: reboot3(0x2000000000000000)", res_rl_reboot.stdout)
+
     def test_source_never_calls_reboot_or_kill(self) -> None:
         src_text = SRC.read_text()
         # Strip C comments before scanning for forbidden calls.
@@ -319,9 +435,11 @@ class L8RebootIOSSDKBuildTests(unittest.TestCase):
             stage = Path(tmp)
             stage_reboot = stage / "device/reboot"
             stage_hook = stage / "device/launchdhook"
+            stage_common = stage / "device/common"
             stage_tools = stage / "tools"
             stage_reboot.mkdir(parents=True)
             stage_hook.mkdir(parents=True)
+            stage_common.mkdir(parents=True)
             stage_tools.mkdir(parents=True)
 
             for item in REBOOT_DIR.iterdir():
@@ -329,6 +447,7 @@ class L8RebootIOSSDKBuildTests(unittest.TestCase):
                     continue
                 shutil.copy2(item, stage_reboot / item.name)
             shutil.copy2(SESSION_HDR, stage_hook / SESSION_HDR.name)
+            shutil.copy2(COMMON_HDR, stage_common / COMMON_HDR.name)
             if TOOLS_LDID.exists():
                 shutil.copy2(TOOLS_LDID, stage_tools / TOOLS_LDID.name)
 

@@ -12,6 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../common/l8_jbroot.h"
+
 _Static_assert(sizeof(l8_passcode_record_t) == L8_PC_RECORD_SIZE,
                "l8_passcode_record_t must be exactly 96 bytes");
 _Static_assert(offsetof(l8_passcode_record_t, magic) == 0, "magic offset");
@@ -43,6 +45,19 @@ static bool l8_is_coreauthd_runtime(void) {
     return prog != NULL && strcmp(prog, "coreauthd") == 0;
 }
 
+static char gResolvedStorePath[L8_JBROOT_SCRATCH_MAX];
+static pthread_once_t gStorePathOnce = PTHREAD_ONCE_INIT;
+
+static void l8_init_store_path(void) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_from_dso((const void *)&l8_init_store_path,
+                           jbroot, sizeof(jbroot), NULL) != 0 ||
+        l8_jbroot_join(gResolvedStorePath, sizeof(gResolvedStorePath),
+                       jbroot, "var/mobile/Library/Preferences/com.liter8.passcode.db") != 0) {
+        snprintf(gResolvedStorePath, sizeof(gResolvedStorePath), "%s", L8_PC_DEFAULT_PATH);
+    }
+}
+
 static const char *l8_store_path(void) {
 #ifdef LITER8_LOCALAUTH_TEST
     const char *env = getenv("L8_PASSCODE_STORE_PATH");
@@ -50,7 +65,8 @@ static const char *l8_store_path(void) {
         return env;
     }
 #endif
-    return L8_PC_DEFAULT_PATH;
+    pthread_once(&gStorePathOnce, l8_init_store_path);
+    return gResolvedStorePath;
 }
 
 static const char *l8_legacy_store_path(void) {

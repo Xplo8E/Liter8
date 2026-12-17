@@ -15,8 +15,37 @@ from rootfs import STATE_SCHEMA, validate_rootfs
 
 
 BOOTSTRAP_SHA256 = "8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb"
+ROOTHIDE_BOOTSTRAP_SHA256 = "73beee2f377199b522dc5cb201c913119bd80be8aa481d8a7cb1ef4d5b417eb6"
 SSHRD_PAYLOAD_SHA256 = "ddfa230acd2789c7e61ddb0d2ec3df9a6c741f2ddcab58fc1a826d278be1d74d"
 OSLOG_SHA256 = "b15e0091dbf9d4276a2159d1f8f912425411c0b1516e8f0df873364ce909bbeb"
+VALID_JB_MODES = frozenset({"rootless", "roothide"})
+
+
+def resolve_jb_mode(environment: Mapping[str, str] | None = None) -> str:
+    """Validate and return the requested jailbreak layout mode."""
+    env = os.environ if environment is None else environment
+    if "LITER8_JB_MODE" not in env:
+        return "rootless"
+    mode = env["LITER8_JB_MODE"]
+    if mode not in VALID_JB_MODES:
+        raise WorkflowError(
+            f"unsupported LITER8_JB_MODE={mode!r}; expected 'rootless' or 'roothide'"
+        )
+    return mode
+
+
+def _verify_roothide_bootstrap_if_present(path: Path, *, label: str) -> None:
+    """Verify a bundled or staged RootHide bootstrap archive when present.
+
+    RootHide tarballs are downloaded on demand by install_bootstrap.sh /
+    fetch_payloads.sh rather than committed to git, so absence is allowed;
+    any present archive or broken symlink must still match the pinned digest.
+    """
+    if not (path.exists() or path.is_symlink()):
+        return
+    if not path.is_file() or sha256_file(path) != ROOTHIDE_BOOTSTRAP_SHA256:
+        raise WorkflowError(f"{label} failed its SHA-256 check")
+
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -26,14 +55,25 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def prepare_runtime(context: Context) -> Path:
+def prepare_runtime(context: Context, *, jb_mode: str | None = None) -> Path:
     """Create a persistent mutable copy while keeping installed resources clean."""
+    mode = (
+        resolve_jb_mode(os.environ)
+        if jb_mode is None
+        else resolve_jb_mode({"LITER8_JB_MODE": jb_mode})
+    )
     source = context.resources / "device"
     if not source.is_dir():
         raise WorkflowError(f"device workflow resources are missing: {source}")
-    bootstrap = source / "bootstrap_1900.tar.zst"
-    if not bootstrap.is_file() or sha256_file(bootstrap) != BOOTSTRAP_SHA256:
-        raise WorkflowError("bundled bootstrap archive failed its SHA-256 check")
+    if mode == "rootless":
+        bootstrap = source / "bootstrap_1900.tar.zst"
+        if not bootstrap.is_file() or sha256_file(bootstrap) != BOOTSTRAP_SHA256:
+            raise WorkflowError("bundled bootstrap archive failed its SHA-256 check")
+    else:
+        _verify_roothide_bootstrap_if_present(
+            source / "bootstrap_roothide_1900.tar.zst",
+            label="roothide bootstrap archive",
+        )
 
     root = context.state / "device-runtime"
     workflow = root / "workflow"
@@ -42,6 +82,11 @@ def prepare_runtime(context: Context) -> Path:
     # Refresh source-controlled inputs on every invocation, while leaving
     # payload/, boot/work and other generated state intact for resumability.
     shutil.copytree(source, workflow, dirs_exist_ok=True)
+    if mode == "roothide":
+        _verify_roothide_bootstrap_if_present(
+            workflow / "bootstrap_roothide_1900.tar.zst",
+            label="staged roothide bootstrap archive",
+        )
 
     tools = root / "tools"
     tools.mkdir(exist_ok=True)
@@ -169,6 +214,8 @@ def provision() -> None:
         raise WorkflowError(f"unexpected provisioning action: {action}")
     check_only = os.environ.get("LITER8_CHECK_ONLY") == "1"
     environment = dict(os.environ)
+    jb_mode = resolve_jb_mode(environment)
+    environment["LITER8_JB_MODE"] = jb_mode
 
     if action == "provision":
         # Swift owns firmware selection and exports the reviewed guards from the

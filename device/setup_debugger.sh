@@ -44,15 +44,97 @@ PW=alpine
 SSHPASS=${0:A:h}/askpass-sshpass
 
 CHECK_ONLY=0
-[[ "$1" == "--check" ]] && CHECK_ONLY=1
+[[ "${1:-}" == "--check" ]] && CHECK_ONLY=1
 
 say()  { printf '\n\033[1m==> %s\033[0m\n' "$1" }
 ok()   { printf '    [+] %s\n' "$1" }
 skip() { printf '    [=] %s\n' "$1" }
 die()  { printf '    [!] %s\n' "$1"; exit 1 }
 
+JB_MODE="${LITER8_JB_MODE-rootless}"
+case "$JB_MODE" in
+    rootless|roothide) ;;
+    *) die "invalid LITER8_JB_MODE '${JB_MODE}' (expected rootless or roothide)" ;;
+esac
+
 sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
 put()    { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "cat > $2" < "$1" }
+
+validate_roothide_probe() {
+    python3 -c '
+import re, sys
+
+apps_dir = "/private/var/containers/Bundle/Application"
+name_re = re.compile(r"^\.jbroot-([0-9A-F]{16})$")
+
+def valid_name(name: str) -> bool:
+    m = name_re.fullmatch(name)
+    if not m:
+        return False
+    val = int(m.group(1), 16)
+    if val == 0:
+        return False
+    chk = ((val >> 8) ^ (val >> 16) ^ (val >> 24) ^ (val >> 32) ^ (val >> 40) ^ (val >> 48) ^ (val >> 56)) & 0xFF
+    return (val & 0xFF) == chk
+
+mode = sys.argv[1]
+raw = sys.stdin.read()
+candidates = []
+for raw_line in raw.splitlines():
+    line = raw_line.rstrip("\r")
+    if not line:
+        continue
+    if line.startswith("CONFLICT:"):
+        if mode == "roothide":
+            path = line.split(":", 1)[1]
+            raise SystemExit(f"RootHide mode refuses mixed rootless state: {path} exists on device")
+        continue
+    if line == "NO_APPS_DIR":
+        if mode == "roothide":
+            raise SystemExit(f"RootHide applications directory is missing or invalid: {apps_dir}")
+        continue
+    if line.startswith("SYMLINK:"):
+        if mode == "roothide":
+            path = line.split(":", 1)[1]
+            raise SystemExit(f"RootHide jbroot must not be a symbolic link: {path}")
+        continue
+    if line.startswith("OTHER:"):
+        if mode == "roothide":
+            path = line.split(":", 1)[1]
+            raise SystemExit(f"RootHide jbroot entry is not a directory: {path}")
+        continue
+    if line.startswith("STAT_ERR:"):
+        if mode == "roothide":
+            path = line.split(":", 1)[1]
+            raise SystemExit(f"failed to inspect RootHide jbroot entry: {path}")
+        continue
+    if line.startswith("DIR:"):
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            raise SystemExit(f"unexpected RootHide probe output: {line!r}")
+        _, uid, entry_path = parts
+        base = entry_path.rsplit("/", 1)[-1]
+        if mode == "rootless":
+            if valid_name(base):
+                raise SystemExit(f"rootless mode refuses mixed RootHide jbroot: {entry_path}")
+            continue
+        if not valid_name(base):
+            raise SystemExit(f"invalid RootHide jbroot directory name: {base}")
+        if uid != "0":
+            raise SystemExit(f"RootHide jbroot directory is not root-owned (uid={uid}): {entry_path}")
+        candidates.append(entry_path)
+        continue
+    raise SystemExit(f"unexpected probe output: {line!r}")
+
+if mode == "roothide":
+    if not candidates:
+        raise SystemExit(f"no valid RootHide .jbroot-<16HEX> directory found under {apps_dir}")
+    if len(candidates) > 1:
+        joined = ", ".join(candidates)
+        raise SystemExit(f"multiple RootHide .jbroot-<16HEX> directories found under {apps_dir}: {joined}")
+    print(candidates[0])
+' "$1"
+}
 
 # apt_install_dev <deb> <tail-lines> [extra apt flags...]
 #
@@ -81,6 +163,9 @@ apt_install_dev() {
         exit \$rc"
 }
 
+LDID=../tools/ldid_macosx_arm64
+"$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
+
 RPATH='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin'
 
 # Must match the pins in fetch_payloads.sh.
@@ -94,18 +179,27 @@ DS_PATH=/var/jb/usr/lib/llvm-16/bin/debugserver
 # to know about libllvm16, libclang-cpp16, ldid or libplist3. That needs working
 # internet on the phone, which is checked before anything is installed.
 
-say "checking payloads"
-for f in debugserver "$DEBUGSERVER_DEB" "$TROLLSTORE_DEB"; do
-    [[ -f "payload/$f" ]] \
-        || die "payload/$f missing. Run ./fetch_payloads.sh debugserver trollstore first."
-done
-for k in set-exception-port thread-set-state cs.debugger; do
-    ../tools/ldid_macosx_arm64 -e payload/debugserver 2>/dev/null \
-        | grep -q "com.apple.private.$k" \
-        || die "payload/debugserver is missing com.apple.private.$k; re-run fetch_payloads.sh"
-done
-PAYLOAD_SHA=$(shasum -a 256 payload/debugserver | awk '{print $1}')
-ok "payload present, re-signed, all three entitlements"
+if [[ "$JB_MODE" == "roothide" ]]; then
+    "$LDID" -v 2>&1 | grep -q "Link Identity Editor" \
+        || die "ldid not found on host; brew install ldid-procursus"
+    command -v python3 >/dev/null || die "python3 not found on host"
+    command -v codesign >/dev/null || die "codesign not found on host"
+    command -v plutil >/dev/null || die "plutil not found on host"
+    [[ -x /usr/libexec/PlistBuddy ]] || die "/usr/libexec/PlistBuddy not found on host"
+else
+    say "checking payloads"
+    for f in debugserver "$DEBUGSERVER_DEB" "$TROLLSTORE_DEB"; do
+        [[ -f "payload/$f" ]] \
+            || die "payload/$f missing. Run ./fetch_payloads.sh debugserver trollstore first."
+    done
+    for k in set-exception-port thread-set-state cs.debugger; do
+        "$LDID" -e payload/debugserver 2>/dev/null \
+            | grep -q "com.apple.private.$k" \
+            || die "payload/debugserver is missing com.apple.private.$k; re-run fetch_payloads.sh"
+    done
+    PAYLOAD_SHA=$(shasum -a 256 payload/debugserver | awk '{print $1}')
+    ok "payload present, re-signed, all three entitlements"
+fi
 
 say "checking the device"
 if ! sh_dev 'exit 0' >/dev/null 2>&1; then
@@ -126,10 +220,48 @@ if print -r -- "$MOUNTS" | grep -q 'md0 on /'; then
 fi
 ok "normal boot"
 
-sh_dev "$RPATH; command -v dpkg >/dev/null" \
-    || die "dpkg not found. Run ./install_bootstrap.sh first."
-sh_dev "$RPATH; command -v apt-get >/dev/null" \
-    || die "apt-get not found. Run ./install_bootstrap.sh first."
+PROBE_CMD='if [ -e /var/jb ] || [ -L /var/jb ]; then echo CONFLICT:/var/jb; fi
+if [ -e /private/var/jb ] || [ -L /private/var/jb ]; then echo CONFLICT:/private/var/jb; fi
+if [ ! -d /private/var/containers/Bundle/Application ] || [ -L /private/var/containers/Bundle/Application ]; then
+    echo NO_APPS_DIR
+else
+    for p in /private/var/containers/Bundle/Application/.jbroot-*; do
+        [ -e "$p" ] || [ -L "$p" ] || continue
+        if [ -L "$p" ]; then echo "SYMLINK:$p"
+        elif [ -d "$p" ]; then
+            ls_out=$(/bin/ls -ldn "$p" 2>/dev/null) || { echo "STAT_ERR:$p"; continue; }
+            set -- $ls_out
+            echo "DIR:${3:-}:$p"
+        else
+            echo "OTHER:$p"
+        fi
+    done
+fi'
+
+if ! PROBE_RAW=$(sh_dev "$PROBE_CMD" 2>/dev/null); then
+    die "normal-boot SSH disconnected while probing the bootstrap"
+fi
+
+if [[ "$JB_MODE" == "roothide" ]]; then
+    JBROOT=$(print -r -- "$PROBE_RAW" | validate_roothide_probe roothide) || exit 1
+    RPATH="export PATH=${JBROOT}/usr/bin:${JBROOT}/usr/sbin:${JBROOT}/bin:${JBROOT}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+    DS_PATH="${JBROOT}/usr/lib/llvm-16/bin/debugserver"
+    DS_BIN="${JBROOT}/usr/bin/debugserver-16"
+    WORK_DIR="payload-roothide/.work"
+    ok "RootHide jbroot: $JBROOT"
+
+    sh_dev "$RPATH; [ -x '${JBROOT}/usr/bin/dpkg' ]" \
+        || die "dpkg not found under $JBROOT. Run ./install_bootstrap.sh first."
+    sh_dev "$RPATH; [ -x '${JBROOT}/usr/bin/apt-get' ]" \
+        || die "apt-get not found under $JBROOT. Run ./install_bootstrap.sh first."
+else
+    print -r -- "$PROBE_RAW" | validate_roothide_probe rootless >/dev/null || exit 1
+    WORK_DIR="payload/.work"
+    sh_dev "$RPATH; command -v dpkg >/dev/null" \
+        || die "dpkg not found. Run ./install_bootstrap.sh first."
+    sh_dev "$RPATH; command -v apt-get >/dev/null" \
+        || die "apt-get not found. Run ./install_bootstrap.sh first."
+fi
 
 # The device needs internet because apt resolves the dependencies there. Probe
 # the repo itself rather than a generic host: a captive portal or a DNS-only
@@ -155,6 +287,14 @@ ok "device package lists updated"
 # and `libkrw0` wants a libkrw0-plugin. apt then refuses every install below with
 # "Unmet dependencies". Repair them here, where the network is known to work; it
 # is what `apt --fix-broken install` did by hand on the devices that hit this.
+# In roothide mode, require fw finalize --jb-mode roothide (roothide-fixlinks)
+# BEFORE any mutating apt-get commands so apt --fix-broken cannot run before
+# sileo-roothide.deb is registered/held and libkrw0-dummy is installed.
+if [[ "$JB_MODE" == "roothide" ]] && (( ! CHECK_ONLY )); then
+    sh_dev "$RPATH; [ -x '${JBROOT}/usr/libexec/liter8/roothide-fixlinks' ]" \
+        || die "${JBROOT}/usr/libexec/liter8/roothide-fixlinks missing; run fw finalize --jb-mode roothide first"
+fi
+
 # --no-remove: a repair is only allowed to install. If apt's plan would remove
 # a package (one of the user's, or a bootstrap one whose dependency vanished),
 # it aborts instead of -y silently accepting the removal.
@@ -173,6 +313,162 @@ else
     sh_dev "$RPATH; apt-get check" >/dev/null 2>&1 \
         || die "dependencies are still broken after apt --fix-broken install"
     ok "broken dependencies repaired"
+fi
+
+if [[ "$JB_MODE" == "roothide" ]]; then
+    has_resigned_debugger() {
+        local candidate=$1
+        [[ -s "$candidate" ]] || return 1
+        codesign -dv "$candidate" 2>&1 | grep -q 'flags=0x2(adhoc)' || return 1
+        codesign -v "$candidate" >/dev/null 2>&1 || return 1
+        local k
+        for k in set-exception-port thread-set-state cs.debugger; do
+            "$LDID" -e "$candidate" 2>/dev/null | grep -q "com.apple.private.$k" || return 1
+        done
+        return 0
+    }
+
+    mkdir -p "$WORK_DIR"
+    READBACK="$WORK_DIR/setup_debugger.readback"
+    rm -f "$READBACK"
+    sh_dev "$RPATH; [ -f '$DS_PATH' ] && cat '$DS_PATH'" > "$READBACK" 2>/dev/null || true
+
+    INSTALLED=0
+    if has_resigned_debugger "$READBACK" && sh_dev "$RPATH; [ -x '$DS_BIN' ]" >/dev/null 2>&1; then
+        skip "device already has re-signed debugserver with all three debugger entitlements"
+        INSTALLED=1
+    elif [[ -s "$READBACK" ]]; then
+        ok "device has debugserver without full debugger entitlements/signature, will re-sign"
+    else
+        ok "debugserver not installed yet"
+    fi
+
+    if (( CHECK_ONLY )); then
+        say "check only, nothing changed"
+        sh_dev "$RPATH; dpkg-query -W -f='    \${Package} \${Version} \${db:Status-Status}\n' \
+            debugserver-16 libllvm16 libclang-cpp16 2>&1" || true
+        if (( INSTALLED )); then
+            ok "debugserver at $DS_PATH is ad-hoc signed with all 3 debugger entitlements"
+        else
+            skip "debugserver is absent or not re-signed with the 3 debugger entitlements"
+        fi
+        skip "TrollStore Lite skipped in roothide mode (com.opa334.trollstorehelper27 has no pinned iphoneos-arm64e RootHide package)"
+        exit 0
+    fi
+
+    if (( ! INSTALLED )); then
+        say "installing debugserver-16 from RootHide APT"
+        sh_dev "$RPATH
+            DEBIAN_FRONTEND=noninteractive '${JBROOT}/usr/bin/apt-get' install -y debugserver-16 > /tmp/.liter8-apt.log 2>&1
+            rc=\$?
+            tail -8 /tmp/.liter8-apt.log
+            rm -f /tmp/.liter8-apt.log
+            exit \$rc" || die "apt-get install -y debugserver-16 failed"
+        ok "debugserver-16 and its RootHide dependencies installed"
+
+        sh_dev "$RPATH; [ -x '${JBROOT}/usr/libexec/liter8/roothide-fixlinks' ]" \
+            || die "${JBROOT}/usr/libexec/liter8/roothide-fixlinks missing; run fw finalize --jb-mode roothide first"
+        sh_dev "$RPATH; '${JBROOT}/usr/libexec/liter8/roothide-fixlinks'" \
+            || die "roothide-fixlinks failed after installing debugserver-16"
+        ok "roothide-fixlinks normalized debugserver symlinks and .jbroot links"
+
+        say "re-signing debugserver with debugger entitlements"
+        STOCK_BIN="$WORK_DIR/debugserver.stock"
+        ENT_PLIST="$WORK_DIR/debugserver.entitlements.plist"
+        rm -f "$STOCK_BIN" "$ENT_PLIST"
+        sh_dev "$RPATH; [ -f '$DS_PATH' ] && cat '$DS_PATH'" > "$STOCK_BIN" 2>/dev/null || true
+        [[ -s "$STOCK_BIN" ]] || die "$DS_PATH missing after installing debugserver-16"
+
+        codesign -d --entitlements "$ENT_PLIST" --xml "$STOCK_BIN" 2>/dev/null \
+            || die "cannot read stock debugserver entitlements"
+        plutil -convert xml1 "$ENT_PLIST"
+        stock_count=$(grep -c '<key>' "$ENT_PLIST" || true)
+        [[ "${stock_count:-0}" -ge 1 ]] || die "unexpected empty entitlements on stock debugserver"
+
+        for k in com.apple.private.set-exception-port \
+                 com.apple.private.thread-set-state \
+                 com.apple.private.cs.debugger; do
+            if /usr/libexec/PlistBuddy -c "Print :$k" "$ENT_PLIST" >/dev/null 2>&1; then
+                /usr/libexec/PlistBuddy -c "Set :$k true" "$ENT_PLIST" >/dev/null \
+                    || die "could not set $k"
+            else
+                /usr/libexec/PlistBuddy -c "Add :$k bool true" "$ENT_PLIST" >/dev/null \
+                    || die "could not add $k"
+            fi
+        done
+
+        "$LDID" -Idebugserver -S"$ENT_PLIST" -Cadhoc "$STOCK_BIN" \
+            || die "ldid failed to re-sign debugserver"
+        has_resigned_debugger "$STOCK_BIN" \
+            || die "re-signed debugserver failed entitlements or ad-hoc signature check"
+
+        RESIGNED_SHA=$(shasum -a 256 "$STOCK_BIN" | awk '{print $1}')
+        put "$STOCK_BIN" "$DS_PATH.liter8-new"
+        sh_dev "$RPATH; chmod 755 '$DS_PATH.liter8-new' && mv -f '$DS_PATH.liter8-new' '$DS_PATH'" \
+            || die "could not replace $DS_PATH on device"
+        sh_dev "$RPATH; cat '$DS_PATH'" > "$READBACK" 2>/dev/null || true
+        GOT=$(shasum -a 256 "$READBACK" | awk '{print $1}')
+        [[ "$GOT" == "$RESIGNED_SHA" ]] \
+            || die "on-device debugserver hash is ${GOT:-unreadable}, expected $RESIGNED_SHA"
+
+        # Ensure debugserver-16 resolves cleanly to the re-signed debugserver.
+        if sh_dev "$RPATH; [ -L '$DS_BIN' ]" >/dev/null 2>&1; then
+            sh_dev "$RPATH; '${JBROOT}/usr/libexec/liter8/roothide-fixlinks'" \
+                || die "roothide-fixlinks failed"
+        elif sh_dev "$RPATH; [ -f '$DS_BIN' ]" >/dev/null 2>&1; then
+            put "$STOCK_BIN" "$DS_BIN.liter8-new"
+            sh_dev "$RPATH; chmod 755 '$DS_BIN.liter8-new' && mv -f '$DS_BIN.liter8-new' '$DS_BIN'" \
+                || die "could not replace $DS_BIN on device"
+            sh_dev "$RPATH; cat '$DS_BIN'" > "$READBACK" 2>/dev/null || true
+            GOT_BIN=$(shasum -a 256 "$READBACK" | awk '{print $1}')
+            [[ "$GOT_BIN" == "$RESIGNED_SHA" ]] \
+                || die "on-device $DS_BIN hash is ${GOT_BIN:-unreadable}, expected $RESIGNED_SHA"
+        else
+            sh_dev "$RPATH; ln -s ../lib/llvm-16/bin/debugserver '$DS_BIN'" \
+                || die "could not link $DS_BIN -> ../lib/llvm-16/bin/debugserver"
+        fi
+        ok "re-signed debugserver in place ($RESIGNED_SHA)"
+    fi
+
+    say "holding the packages"
+    sh_dev "$RPATH; '${JBROOT}/usr/bin/apt-mark' hold debugserver-16 libllvm16 libclang-cpp16 2>&1 | sed 's/^/    /'" || true
+
+    if sh_dev "$RPATH; [ -x '${JBROOT}/usr/libexec/liter8/roothide-fixlinks' ]" >/dev/null 2>&1; then
+        sh_dev "$RPATH; '${JBROOT}/usr/libexec/liter8/roothide-fixlinks'" \
+            || die "roothide-fixlinks failed"
+        ok "roothide-fixlinks verified"
+    fi
+    if sh_dev "$RPATH; [ -x '${JBROOT}/usr/libexec/liter8/tweaksign' ]" >/dev/null 2>&1; then
+        sh_dev "$RPATH; '${JBROOT}/usr/libexec/liter8/tweaksign'" >/dev/null 2>&1 || true
+    fi
+
+    say "TrollStore helper (roothide)"
+    skip "TrollStore Lite skipped in roothide mode (com.opa334.trollstorehelper27 has no pinned iphoneos-arm64e RootHide package)"
+
+    say "verifying"
+    VER=$(sh_dev "$RPATH; '$DS_BIN' --version 2>&1 | head -1" | tr -d '\r')
+    print -r -- "$VER" | grep -q 'PROJECT:lldb' || die "debugserver did not report a version: $VER"
+    ok "$VER"
+
+    say "done"
+    cat <<EOF
+    Start a session (one pid or process name):
+
+      ssh -p 2222 root@localhost \\
+        'nohup $DS_BIN 127.0.0.1:1237 --attach=<pid> >/var/root/ds.log 2>&1 &'
+      ssh -N -L 1237:127.0.0.1:1237 -p 2222 root@127.0.0.1
+
+      lldb -o 'platform select remote-ios' -o 'process connect connect://127.0.0.1:1237'
+      (lldb) breakpoint set -H -n <symbol>
+
+    breakpoint set -H is required. Software breakpoints are silently dropped.
+    Always \`detach\` in lldb before stopping debugserver: killing debugserver
+    takes the attached process with it.
+
+    Attaching to a daemon needs a DeviceSupport tree for this exact build or
+    lldb hangs on connect. See docs/design/DEBUGGING_PLATFORM_DAEMONS.md.
+EOF
+    exit 0
 fi
 
 # The device has no shasum and no openssl, so the file is read back and hashed

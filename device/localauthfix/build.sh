@@ -59,12 +59,19 @@ fi
 SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 [ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
 
+JB_MODE="${LITER8_JB_MODE-rootless}"
+case "$JB_MODE" in
+    rootless) INSTALL_NAME="/var/jb/usr/lib/TweakInject/l8localauth.dylib" ;;
+    roothide) INSTALL_NAME="@rpath/l8localauth.dylib" ;;
+    *) echo "[!] invalid LITER8_JB_MODE: $JB_MODE (expected rootless or roothide)" >&2; exit 1 ;;
+esac
+
 # Device fat dylib (arm64 + arm64e)
 for arch in arm64 arm64e; do
     xcrun clang -isysroot "$SDK" -arch "$arch" \
         -miphoneos-version-min=15.0 -O2 -fno-objc-arc -Wall -Wextra -Werror \
         -dynamiclib -Wl,-not_for_dyld_shared_cache \
-        -install_name /var/jb/usr/lib/TweakInject/l8localauth.dylib \
+        -install_name "$INSTALL_NAME" \
         -framework Foundation \
         $SRCS -o "l8localauth_$arch.dylib"
 done
@@ -80,8 +87,8 @@ case " $archs " in *" arm64e "*) ;; *) echo "[!] missing arm64e slice" >&2; exit
 
 otool -arch arm64 -D l8localauth.dylib > "$SANDBOX/install_name.txt"
 install_name=$(tail -n 1 "$SANDBOX/install_name.txt")
-[ "$install_name" = "/var/jb/usr/lib/TweakInject/l8localauth.dylib" ] \
-    || { echo "[!] unexpected install_name: $install_name" >&2; exit 1; }
+[ "$install_name" = "$INSTALL_NAME" ] \
+    || { echo "[!] unexpected install_name: $install_name (expected $INSTALL_NAME)" >&2; exit 1; }
 
 for arch in arm64 arm64e; do
     otool -arch "$arch" -L l8localauth.dylib > "$SANDBOX/otool_$arch.txt"

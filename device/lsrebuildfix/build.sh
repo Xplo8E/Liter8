@@ -16,6 +16,13 @@ fi
 SANDBOX=$(mktemp -d "${TMPDIR:-/tmp}/l8lsrebuild-build.XXXXXX")
 trap 'rm -rf "$SANDBOX"' EXIT
 
+JB_MODE="${LITER8_JB_MODE-rootless}"
+case "$JB_MODE" in
+    rootless) INSTALL_NAME="/var/jb/usr/lib/TweakInject/l8lsrebuild.dylib" ;;
+    roothide) INSTALL_NAME="@rpath/l8lsrebuild.dylib" ;;
+    *) echo "[!] invalid LITER8_JB_MODE: $JB_MODE (expected rootless or roothide)" >&2; exit 1 ;;
+esac
+
 # Validate filter plist strictly.
 plutil -lint l8lsrebuild.plist >/dev/null
 if grep -q 'com\.apple\.Foundation' l8lsrebuild.plist; then
@@ -58,7 +65,7 @@ SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 xcrun clang -isysroot "$SDK" -arch arm64 -arch arm64e \
     -miphoneos-version-min=15.0 -O2 -fno-objc-arc -Wall -Wextra -Werror \
     -dynamiclib -Wl,-not_for_dyld_shared_cache \
-    -install_name /var/jb/usr/lib/TweakInject/l8lsrebuild.dylib \
+    -install_name "$INSTALL_NAME" \
     -framework Foundation l8lsrebuild.m -o l8lsrebuild.dylib
 
 codesign -f -s - -i com.liter8.l8lsrebuild l8lsrebuild.dylib
@@ -70,8 +77,8 @@ case " $archs " in *" arm64e "*) ;; *) echo "[!] missing arm64e slice" >&2; exit
 
 for arch in arm64 arm64e; do
     install_name=$(otool -arch "$arch" -D l8lsrebuild.dylib | tail -n 1)
-    [ "$install_name" = "/var/jb/usr/lib/TweakInject/l8lsrebuild.dylib" ] \
-        || { echo "[!] unexpected install_name ($arch): $install_name" >&2; exit 1; }
+    [ "$install_name" = "$INSTALL_NAME" ] \
+        || { echo "[!] unexpected install_name ($arch): $install_name (expected $INSTALL_NAME)" >&2; exit 1; }
     if otool -arch "$arch" -L l8lsrebuild.dylib | grep -qE 'CoreServices|MobileCoreServices'; then
         echo "[!] l8lsrebuild.dylib ($arch) unexpectedly links CoreServices/MobileCoreServices" >&2
         exit 1

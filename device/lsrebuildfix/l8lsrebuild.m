@@ -33,6 +33,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <dispatch/dispatch.h>
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -48,15 +49,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../common/l8_jbroot.h"
+
 extern char **environ;
 
 #ifndef LITER8_LSREBUILD_TEST
 extern void objc_addLoadImageFunc(void (*func)(const struct mach_header *header));
 #endif
 
-#ifndef L8_LSREBUILD_MARKER
-#define L8_LSREBUILD_MARKER "/private/var/jb/.liter8-lsrebuild"
-#endif
+#define L8_LSREBUILD_DEFAULT_MARKER "/private/var/jb/.liter8-lsrebuild"
+#define L8_JB_APPS_DEFAULT_DIR      "/var/jb/Applications"
+#define L8_UICACHE_DEFAULT_PATH     "/var/jb/usr/bin/uicache"
 
 #ifndef L8_LSREBUILD_OWNER
 #define L8_LSREBUILD_OWNER 0 /* root */
@@ -74,15 +77,16 @@ extern void objc_addLoadImageFunc(void (*func)(const struct mach_header *header)
 #define L8_SYSTEM_APPS_DIR "/Applications"
 #endif
 
-#ifndef L8_JB_APPS_DIR
-#define L8_JB_APPS_DIR "/var/jb/Applications"
-#endif
-
-#ifndef L8_UICACHE_PATH
-#define L8_UICACHE_PATH "/var/jb/usr/bin/uicache"
-#endif
-
 #ifdef LITER8_LSREBUILD_TEST
+#ifndef L8_LSREBUILD_MARKER
+#define L8_LSREBUILD_MARKER L8_LSREBUILD_DEFAULT_MARKER
+#endif
+#ifndef L8_JB_APPS_DIR
+#define L8_JB_APPS_DIR L8_JB_APPS_DEFAULT_DIR
+#endif
+#ifndef L8_UICACHE_PATH
+#define L8_UICACHE_PATH L8_UICACHE_DEFAULT_PATH
+#endif
 static const char *g_test_progname = "trollstorehelper";
 static char g_test_marker_path[PATH_MAX];
 static char g_test_sys_apps_dir[PATH_MAX];
@@ -115,12 +119,42 @@ static uid_t l8_expected_owner(void) {
     return g_test_owner_override ? g_test_owner_uid : (uid_t)(L8_LSREBUILD_OWNER);
 }
 #else
+static char g_marker_buf[L8_JBROOT_SCRATCH_MAX];
+static char g_jb_apps_buf[L8_JBROOT_SCRATCH_MAX];
+static char g_uicache_buf[L8_JBROOT_SCRATCH_MAX];
+
+static void l8_resolve_runtime_paths(void) {
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        char jbroot[L8_JBROOT_SCRATCH_MAX];
+        int have_jb = (l8_jbroot_from_dso((const void *)&l8_resolve_runtime_paths,
+                                          jbroot, sizeof(jbroot), NULL) == 0);
+        if (!have_jb ||
+            l8_jbroot_join(g_marker_buf, sizeof(g_marker_buf), jbroot, ".liter8-lsrebuild") != 0) {
+            snprintf(g_marker_buf, sizeof(g_marker_buf), "%s", L8_LSREBUILD_DEFAULT_MARKER);
+        }
+        if (!have_jb ||
+            l8_jbroot_join(g_jb_apps_buf, sizeof(g_jb_apps_buf), jbroot, "Applications") != 0) {
+            snprintf(g_jb_apps_buf, sizeof(g_jb_apps_buf), "%s", L8_JB_APPS_DEFAULT_DIR);
+        }
+        if (!have_jb ||
+            l8_jbroot_join(g_uicache_buf, sizeof(g_uicache_buf), jbroot, "usr/bin/uicache") != 0) {
+            snprintf(g_uicache_buf, sizeof(g_uicache_buf), "%s", L8_UICACHE_DEFAULT_PATH);
+        }
+    });
+}
+
 static const char *l8_progname(void) {
     return getprogname();
 }
 
 static const char *l8_marker_path(void) {
+#ifdef L8_LSREBUILD_MARKER
     return L8_LSREBUILD_MARKER;
+#else
+    l8_resolve_runtime_paths();
+    return g_marker_buf;
+#endif
 }
 
 static const char *l8_system_apps_dir(void) {
@@ -128,11 +162,21 @@ static const char *l8_system_apps_dir(void) {
 }
 
 static const char *l8_jb_apps_dir(void) {
+#ifdef L8_JB_APPS_DIR
     return L8_JB_APPS_DIR;
+#else
+    l8_resolve_runtime_paths();
+    return g_jb_apps_buf;
+#endif
 }
 
 static const char *l8_uicache_path(void) {
+#ifdef L8_UICACHE_PATH
     return L8_UICACHE_PATH;
+#else
+    l8_resolve_runtime_paths();
+    return g_uicache_buf;
+#endif
 }
 
 static uid_t l8_expected_owner(void) {

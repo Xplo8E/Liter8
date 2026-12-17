@@ -1,9 +1,9 @@
 /*
- * l8sepbag — idempotent helper to create or verify /private/var/jb/etc/l8sepbag.kb
+ * l8sepbag — idempotent helper to create or verify <jbroot>/etc/l8sepbag.kb
  * for hardware SEPOS ctkd keybag persistence on --with-sep boots.
  *
  * Usage:
- *   l8sepbag [-h|--help] [path]   (default: /private/var/jb/etc/l8sepbag.kb)
+ *   l8sepbag [-h|--help] [path]   (default: <jbroot>/etc/l8sepbag.kb via l8_jbroot_discover)
  *
  * Behavior:
  *   - If the bag already exists as a trusted regular file, loads and unlocks it
@@ -25,7 +25,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define DEFAULT_BAG_PATH "/private/var/jb/etc/l8sepbag.kb"
+#include "../common/l8_jbroot.h"
+
 #define MAX_BAG_BYTES 65536u
 
 typedef int (*aks_create_bag_fn)(const void *, int, int32_t, int32_t *);
@@ -59,9 +60,14 @@ static int verify_bag_bytes(const void *buf, int len,
 static void print_usage(FILE *stream, const char *prog)
 {
     const char *name = (prog != NULL && prog[0] != '\0') ? prog : "l8sepbag";
+#ifdef L8SEPBAG_DEFAULT_PATH
+    const char *def = L8SEPBAG_DEFAULT_PATH;
+#else
+    const char *def = "<jbroot>/etc/l8sepbag.kb";
+#endif
     fprintf(stream, "usage: %s [-h|--help] [path]\n"
                     "  default path: %s\n",
-            name, DEFAULT_BAG_PATH);
+            name, def);
 }
 
 int main(int argc, char **argv)
@@ -71,7 +77,12 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    const char *path = DEFAULT_BAG_PATH;
+#ifndef L8SEPBAG_DEFAULT_PATH
+    char discovered_jbroot[L8_JBROOT_SCRATCH_MAX];
+    char discovered_bag[L8_JBROOT_SCRATCH_MAX];
+#endif
+    const char *path = NULL;
+
     if (argc == 2) {
         if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
             print_usage(stdout, argv[0]);
@@ -84,6 +95,29 @@ int main(int argc, char **argv)
             return 2;
         }
         path = argv[1];
+    } else {
+#ifdef L8SEPBAG_DEFAULT_PATH
+        path = L8SEPBAG_DEFAULT_PATH;
+#else
+        if (l8_jbroot_discover(discovered_jbroot, sizeof(discovered_jbroot), NULL) != 0) {
+            if (errno == EEXIST) {
+                fprintf(stderr,
+                        "[!] conflicting jailbreak roots detected (mixed-mode); "
+                        "refusing default bag path\n");
+            } else {
+                fprintf(stderr, "[!] could not discover jailbreak root: %s\n",
+                        strerror(errno));
+            }
+            return 1;
+        }
+        if (l8_jbroot_join(discovered_bag, sizeof(discovered_bag),
+                           discovered_jbroot, "etc/l8sepbag.kb") != 0) {
+            fprintf(stderr, "[!] could not construct default bag path: %s\n",
+                    strerror(errno));
+            return 1;
+        }
+        path = discovered_bag;
+#endif
     }
 
     void *aks = dlopen(

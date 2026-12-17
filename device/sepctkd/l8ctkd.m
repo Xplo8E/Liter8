@@ -6,17 +6,18 @@
  * +[TKLocalSEPKey keybagHandleForceSystemSession:] returns 0 and hardware SEP
  * SecKeyCreateRandomKey / SecKeyCreateSignature / SecKeyCreateAttestation(SIK)
  * fail with kIOReturnNotFound. On live hardware SEPOS (--with-sep), loading an
- * unlocked SEPOS keybag from /private/var/jb/etc/l8sepbag.kb yields a valid
+ * unlocked SEPOS keybag from <jbroot>/etc/l8sepbag.kb yields a valid
  * non-zero handle (typically 1) backed by real hardware SEPOS, enabling native
  * SEP key operations and real hardware SIK attestation through stock ctkd.
  *
  * Safety & pass-through invariants:
  *   1. Process-scoped strictly to "ctkd" (both l8ctkd.plist and getprogname()).
  *   2. Gated on every call by a root-owned, non-group/world-writable regular
- *      file at /private/var/jb/.liter8-sep-ctkd (checked via lstat). When the
+ *      file at <jbroot>/.liter8-sep-ctkd (resolved via l8_jbroot_from_dso(),
+ *      fallback /private/var/jb/.liter8-sep-ctkd, checked via lstat). When the
  *      marker is absent or removed, AppleKeyStore is never opened and every
  *      call passes straight through to stock keybagHandleForceSystemSession:.
- *   3. The persistent bag file at /private/var/jb/etc/l8sepbag.kb is validated
+ *   3. The persistent bag file at <jbroot>/etc/l8sepbag.kb is validated
  *      with lstat (regular file, root-owned, not group/world writable, bounded
  *      size <= 64 KiB) before loading. If a bag file exists but fails trust
  *      checks, the shim fails closed and forwards to stock rather than loading
@@ -28,6 +29,7 @@
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -35,18 +37,16 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef L8CTKD_MARKER_PATH
-#define L8CTKD_MARKER_PATH "/private/var/jb/.liter8-sep-ctkd"
-#endif
+#include "../common/l8_jbroot.h"
 
-#ifndef L8CTKD_BAG_PATH
-#define L8CTKD_BAG_PATH "/private/var/jb/etc/l8sepbag.kb"
-#endif
+#define L8CTKD_DEFAULT_MARKER_PATH "/private/var/jb/.liter8-sep-ctkd"
+#define L8CTKD_DEFAULT_BAG_PATH    "/private/var/jb/etc/l8sepbag.kb"
 
 #ifndef L8CTKD_TARGET_CLASS
 #define L8CTKD_TARGET_CLASS "TKLocalSEPKey"
@@ -74,6 +74,60 @@ static bool l8ctkd_is_target_process(void)
 {
     const char *prog = getprogname();
     return prog != NULL && strcmp(prog, "ctkd") == 0;
+}
+
+#if !defined(L8CTKD_MARKER_PATH) || !defined(L8CTKD_BAG_PATH)
+static const char *l8ctkd_jbroot(void)
+{
+    static char s_jbroot[L8_JBROOT_SCRATCH_MAX];
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        if (l8_jbroot_from_dso((const void *)&l8ctkd_jbroot, s_jbroot,
+                               sizeof(s_jbroot), NULL) != 0) {
+            s_jbroot[0] = '\0';
+        }
+    });
+    return s_jbroot[0] != '\0' ? s_jbroot : NULL;
+}
+#endif
+
+static const char *l8ctkd_marker_path(void)
+{
+#ifdef L8CTKD_MARKER_PATH
+    return L8CTKD_MARKER_PATH;
+#else
+    static char s_marker[L8_JBROOT_SCRATCH_MAX];
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        const char *jbroot = l8ctkd_jbroot();
+        if (jbroot == NULL ||
+            l8_jbroot_join(s_marker, sizeof(s_marker), jbroot,
+                           ".liter8-sep-ctkd") != 0) {
+            snprintf(s_marker, sizeof(s_marker), "%s",
+                     L8CTKD_DEFAULT_MARKER_PATH);
+        }
+    });
+    return s_marker;
+#endif
+}
+
+static const char *l8ctkd_bag_path(void)
+{
+#ifdef L8CTKD_BAG_PATH
+    return L8CTKD_BAG_PATH;
+#else
+    static char s_bag[L8_JBROOT_SCRATCH_MAX];
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        const char *jbroot = l8ctkd_jbroot();
+        if (jbroot == NULL ||
+            l8_jbroot_join(s_bag, sizeof(s_bag), jbroot,
+                           "etc/l8sepbag.kb") != 0) {
+            snprintf(s_bag, sizeof(s_bag), "%s", L8CTKD_DEFAULT_BAG_PATH);
+        }
+    });
+    return s_bag;
+#endif
 }
 
 static bool l8ctkd_trusted_regular_file(const char *path, struct stat *out_st)
@@ -105,7 +159,7 @@ static bool l8ctkd_trusted_regular_file(const char *path, struct stat *out_st)
 
 static bool l8ctkd_marker_enabled(void)
 {
-    return l8ctkd_trusted_regular_file(L8CTKD_MARKER_PATH, NULL);
+    return l8ctkd_trusted_regular_file(l8ctkd_marker_path(), NULL);
 }
 
 static bool l8ctkd_resolve_aks(l8ctkd_aks_load_bag_fn *out_load,
@@ -143,13 +197,14 @@ static int l8ctkd_read_bag_file(uint8_t **out_buf, size_t *out_len)
     *out_buf = NULL;
     *out_len = 0;
 
-    int fd = open(L8CTKD_BAG_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const char *bag_path = l8ctkd_bag_path();
+    int fd = open(bag_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) {
             return 0;
         }
         os_log_error(OS_LOG_DEFAULT, "l8ctkd: refused bag %{public}s (errno=%d)",
-                     L8CTKD_BAG_PATH, errno);
+                     bag_path, errno);
         return -1;
     }
 
@@ -164,7 +219,7 @@ static int l8ctkd_read_bag_file(uint8_t **out_buf, size_t *out_len)
         st.st_size <= 0 || (uint64_t)st.st_size > L8CTKD_MAX_BAG_BYTES) {
         close(fd);
         os_log_error(OS_LOG_DEFAULT, "l8ctkd: untrusted or invalid bag file %{public}s",
-                     L8CTKD_BAG_PATH);
+                     bag_path);
         return -1;
     }
 
@@ -227,7 +282,7 @@ static int32_t l8ctkd_ensure_sep_bag_handle(void)
         rc = load_bag(bag_buf, (int)bag_len, &handle);
         os_log(OS_LOG_DEFAULT,
                "l8ctkd: aks_load_bag(%{public}s, len=%zu) -> rc=0x%x handle=%d",
-               L8CTKD_BAG_PATH, bag_len, rc, handle);
+               l8ctkd_bag_path(), bag_len, rc, handle);
     } else if (bag_state == 0 && create_bag != NULL) {
         rc = create_bag(NULL, 0, 0, &handle);
         os_log(OS_LOG_DEFAULT,

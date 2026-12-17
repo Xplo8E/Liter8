@@ -4888,14 +4888,24 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
         self.assertIn("lsrebuildfix/l8lsrebuild", fetcher)
         self.assertIn("$OUT/tweaks/TweakInject/l8lsrebuild.dylib", fetcher)
 
-        tweak_set = provisioner.split('TWEAK_SET="', 1)[1].split('"', 1)[0]
+        tweak_sets = re.findall(r'TWEAK_SET="(.*?)"', provisioner, re.S)
+        self.assertGreaterEqual(len(tweak_sets), 2)
+        all_tweak_sets = "\n".join(tweak_sets)
         self.assertIn(
             "payload/tweaks/TweakInject/l8lsrebuild.dylib:/mnt2/jb/usr/lib/TweakInject/l8lsrebuild.dylib:0755:-",
-            tweak_set,
+            all_tweak_sets,
         )
         self.assertIn(
             "payload/tweaks/TweakInject/l8lsrebuild.plist:/mnt2/jb/usr/lib/TweakInject/l8lsrebuild.plist:0644:-",
-            tweak_set,
+            all_tweak_sets,
+        )
+        self.assertIn(
+            "$PAYLOAD_DIR/tweaks/TweakInject/l8lsrebuild.dylib:$JBROOT/usr/lib/TweakInject/l8lsrebuild.dylib:0755:-",
+            all_tweak_sets,
+        )
+        self.assertIn(
+            "$PAYLOAD_DIR/tweaks/TweakInject/l8lsrebuild.plist:$JBROOT/usr/lib/TweakInject/l8lsrebuild.plist:0644:-",
+            all_tweak_sets,
         )
         self.assertIn("payload/tweaks/TweakInject/l8lsrebuild.dylib", provisioner)
         markers_fn = re.search(
@@ -4905,7 +4915,7 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
         assert markers_fn is not None
         self.assertIn(".liter8-lsrebuild", markers_fn.group(1))
         self.assertIn(
-            'note "l8lsrebuild first boot" "$(tweak_marker /mnt2/jb/.liter8-lsrebuild)"',
+            'note "l8lsrebuild first boot" "$(tweak_marker "$V_JBROOT/.liter8-lsrebuild")"',
             provisioner,
         )
 
@@ -4915,13 +4925,15 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
         self.assertNotIn("l8lsrebuild", sep_block)
         self.assertNotIn(".liter8-persona", sep_block)
         self.assertNotIn(".liter8-lsrebuild", sep_block)
-        self.assertIn("/var/jb/usr/lib/TweakInject/l8persona.dylib", finalizer)
-        self.assertIn("/var/jb/usr/lib/TweakInject/l8persona.plist", finalizer)
-        self.assertIn("/var/jb/usr/lib/TweakInject/l8lsrebuild.dylib", finalizer)
-        self.assertIn("/var/jb/usr/lib/TweakInject/l8lsrebuild.plist", finalizer)
+        self.assertIn("$JBROOT/usr/lib/TweakInject/l8persona.dylib", finalizer)
+        self.assertIn("$JBROOT/usr/lib/TweakInject/l8persona.plist", finalizer)
+        self.assertIn("$JBROOT/usr/lib/TweakInject/l8lsrebuild.dylib", finalizer)
+        self.assertIn("$JBROOT/usr/lib/TweakInject/l8lsrebuild.plist", finalizer)
         self.assertIn("/private/var/jb/.liter8-persona", finalizer)
         self.assertIn("/private/var/jb/.liter8-lsrebuild", finalizer)
-        self.assertIn("killall -9 installd installcoordinationd appstored 2>/dev/null || true", finalizer)
+        self.assertIn("$JBROOT/.liter8-persona", finalizer)
+        self.assertIn("$JBROOT/.liter8-lsrebuild", finalizer)
+        self.assertIn("killall' -9 installd installcoordinationd appstored 2>/dev/null || true", finalizer)
 
     def test_no_missing_at_suffix_in_ls_ln_stripping(self):
         for rel in ("finalize.sh", "sshrd_provision.sh", "install_bootstrap.sh"):
@@ -5352,8 +5364,8 @@ exec /bin/sh -c "$translated"
 
     def test_sshrd_provision_wifi_keychain_mutual_exclusion_and_sha256_verification(self):
         provisioner = (DEVICE / "sshrd_provision.sh").read_text(encoding="utf-8")
-        self.assertIn('verify_system_dylib "l8keychain dylib" payload/l8keychain.dylib', provisioner)
-        self.assertIn('verify_system_dylib "l8trustd dylib" payload/l8trustd.dylib', provisioner)
+        self.assertIn('verify_system_dylib "l8keychain dylib" "$PAYLOAD_DIR/l8keychain.dylib"', provisioner)
+        self.assertIn('verify_system_dylib "l8trustd dylib" "$PAYLOAD_DIR/l8trustd.dylib"', provisioner)
         self.assertIn('verify_jbtool_sha "jbboot.sh System"', provisioner)
         self.assertIn('verify_jbtool_sha "personaalloc System"', provisioner)
         self.assertIn('verify_jbtool_sha "pfwatch System"', provisioner)
