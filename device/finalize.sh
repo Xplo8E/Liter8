@@ -351,13 +351,13 @@ if [[ "$JB_MODE" == roothide ]]; then
         sh_dev "$RPATH
             if [ -L '${script_dev:h}' ]; then echo 'symlink parent' >&2; exit 1; fi
             mkdir -p '${script_dev:h}' && rm -f '${script_dev}.new' &&
-            cat > '${script_dev}.new' && chown 0:0 '${script_dev}.new' && chmod 0755 '${script_dev}.new' &&
+            tee '${script_dev}.new' >/dev/null && chown 0:0 '${script_dev}.new' && chmod 0755 '${script_dev}.new' &&
             mv -f '${script_dev}.new' '$script_dev'" < "$src_script" \
             || die "could not install $script_dev"
         printf '%s' "$cfg_text" | sh_dev "$RPATH
             if [ -L '${cfg_dev:h}' ]; then echo 'symlink parent' >&2; exit 1; fi
             mkdir -p '${cfg_dev:h}' && rm -f '${cfg_dev}.new' &&
-            cat > '${cfg_dev}.new' && chown 0:0 '${cfg_dev}.new' && chmod 0644 '${cfg_dev}.new' &&
+            tee '${cfg_dev}.new' >/dev/null && chown 0:0 '${cfg_dev}.new' && chmod 0644 '${cfg_dev}.new' &&
             mv -f '${cfg_dev}.new' '$cfg_dev'" \
             || die "could not install $cfg_dev"
         rh_hook_installed "$script_dev" "$cfg_dev" "$script_sha" "$cfg_sha" \
@@ -460,7 +460,7 @@ PY
             fi
             mv -f \"\$S\" \"\$B\" || exit 1
             rm -rf '$JBROOT/Applications/.Sileo.app.prev' '$JBROOT/Applications/.sileo-stage'
-            rm -f '$JBROOT/.installed_usbl8r' && : > '$JBROOT/.installed_usbl8r' && chmod 0644 '$JBROOT/.installed_usbl8r'" < /dev/null \
+            rm -f '$JBROOT/.installed_usbl8r' && touch '$JBROOT/.installed_usbl8r' && chmod 0644 '$JBROOT/.installed_usbl8r'" < /dev/null \
             || die "could not activate sanitized Sileo.app under $JBROOT/Applications"
     }
 
@@ -584,7 +584,7 @@ PY
                     fi
                     codesign -v "$signed_rb" >/dev/null 2>&1 && codesign -dv "$signed_rb" 2>&1 | grep -q 'flags=0x2(adhoc)' \
                         || { rm -rf "$rb_dir"; return 1; }
-                    sh_dev "$RPATH; rm -f '$JBROOT/$rel.new' && cat > '$JBROOT/$rel.new' && chown 0:0 '$JBROOT/$rel.new' && chmod $want_mode '$JBROOT/$rel.new' && mv -f '$JBROOT/$rel.new' '$JBROOT/$rel'" < "$signed_rb" \
+                    sh_dev "$RPATH; rm -f '$JBROOT/$rel.new' && tee '$JBROOT/$rel.new' >/dev/null && chown 0:0 '$JBROOT/$rel.new' && chmod $want_mode '$JBROOT/$rel.new' && mv -f '$JBROOT/$rel.new' '$JBROOT/$rel'" < "$signed_rb" \
                         || { rm -rf "$rb_dir"; return 1; }
                     sh_dev "$RPATH; cat '$JBROOT/$rel'" < /dev/null > "$rb" || { rm -rf "$rb_dir"; return 1; }
                     codesign -v "$rb" >/dev/null 2>&1 && codesign -dv "$rb" 2>&1 | grep -q 'flags=0x2(adhoc)' \
@@ -910,7 +910,7 @@ PY
             skip "PENDING: $RH_HOOKS_MARKER is ${rh_hooks_state:-ABSENT}"
             FINALIZE_INCOMPLETE=1
         else
-            sh_dev "$RPATH; rm -f '$RH_HOOKS_MARKER' && : > '$RH_HOOKS_MARKER' && chown 0:0 '$RH_HOOKS_MARKER' && chmod 0644 '$RH_HOOKS_MARKER'" < /dev/null \
+            sh_dev "$RPATH; rm -f '$RH_HOOKS_MARKER' && touch '$RH_HOOKS_MARKER' && chown 0:0 '$RH_HOOKS_MARKER' && chmod 0644 '$RH_HOOKS_MARKER'" < /dev/null \
                 || die "could not create $RH_HOOKS_MARKER"
             ok "armed $RH_HOOKS_MARKER (SpringBoard + lsd pure-ObjC hiding hooks)"
         fi
@@ -947,7 +947,7 @@ PY
                     mkdir -p '$JBROOT/var/mobile/Library/Preferences' '$JBROOT/var/root/Library/Preferences' &&
                     chown 501:501 '$JBROOT/var/mobile/Library/Preferences' &&
                     chmod 0755 '$JBROOT/var/mobile/Library/Preferences' '$JBROOT/var/root/Library/Preferences' &&
-                    rm -f '$CFPREFS_MARKER' && : > '$CFPREFS_MARKER' && chown 0:0 '$CFPREFS_MARKER' && chmod 0644 '$CFPREFS_MARKER'" < /dev/null \
+                    rm -f '$CFPREFS_MARKER' && touch '$CFPREFS_MARKER' && chown 0:0 '$CFPREFS_MARKER' && chmod 0644 '$CFPREFS_MARKER'" < /dev/null \
                     || die "could not arm $CFPREFS_MARKER"
                 ok "armed $CFPREFS_MARKER (cfprefsd preference redirection)"
             fi
@@ -1317,10 +1317,10 @@ elif (( CHECK_ONLY )); then
     FINALIZE_INCOMPLETE=1
 else
     sh_dev "$RPATH; mkdir -p ${TS_SCRIPT:h} && rm -f $TS_SCRIPT.new &&
-        cat > $TS_SCRIPT.new && chmod 0755 $TS_SCRIPT.new && mv -f $TS_SCRIPT.new $TS_SCRIPT" \
+        tee $TS_SCRIPT.new >/dev/null && chmod 0755 $TS_SCRIPT.new && mv -f $TS_SCRIPT.new $TS_SCRIPT" \
         < tweaksign/tweaksign.sh || die "could not install $TS_SCRIPT"
     sh_dev "$RPATH; mkdir -p ${TS_CFG:h} && rm -f $TS_CFG.new &&
-        cat > $TS_CFG.new && chmod 0644 $TS_CFG.new && mv -f $TS_CFG.new $TS_CFG" \
+        tee $TS_CFG.new >/dev/null && chmod 0644 $TS_CFG.new && mv -f $TS_CFG.new $TS_CFG" \
         < tweaksign/liter8-tweaksign.cfg || die "could not install $TS_CFG"
     ts_installed || die "the dpkg re-sign hook does not read back as installed"
     ok "dpkg re-signs TweakInject dylibs ad-hoc after every package change"
@@ -1408,7 +1408,7 @@ else
         mkdir -p '${L8REBOOT_WRAPPER_DEV:h}' &&
         if [ -d '$L8REBOOT_WRAPPER_DEV' ]; then echo 'destination is a directory' >&2; exit 1; fi
         rm -f '$L8REBOOT_WRAPPER_DEV.new' &&
-        cat > '$L8REBOOT_WRAPPER_DEV.new' &&
+        tee '$L8REBOOT_WRAPPER_DEV.new' >/dev/null &&
         chown 0:0 '$L8REBOOT_WRAPPER_DEV.new' &&
         chmod 0755 '$L8REBOOT_WRAPPER_DEV.new' &&
         mv -f '$L8REBOOT_WRAPPER_DEV.new' '$L8REBOOT_WRAPPER_DEV'" \
@@ -1453,7 +1453,7 @@ elif (( CHECK_ONLY )); then
     skip "INCOMPLETE: $AUTO_MARKER is not a root-owned file that only root can write; l8boot ignores it"
     FINALIZE_INCOMPLETE=1
 else
-    sh_dev "$RPATH; rm -f '$AUTO_MARKER' && : > '$AUTO_MARKER' && chmod 0644 '$AUTO_MARKER'" < /dev/null \
+    sh_dev "$RPATH; rm -f '$AUTO_MARKER' && touch '$AUTO_MARKER' && chmod 0644 '$AUTO_MARKER'" < /dev/null \
         || die "could not create $AUTO_MARKER"
     ok "on: created $AUTO_MARKER; injection is enabled at every boot once SpringBoard is up"
     # l8boot checked the marker before it existed, so enable this boot here;
@@ -1569,7 +1569,7 @@ if (( WITH_SEP )); then
             skip "INCOMPLETE: $SEP_MARKER is $m_state"
             FINALIZE_INCOMPLETE=1
         else
-            sh_dev "$RPATH; rm -f '$SEP_MARKER' && : > '$SEP_MARKER' && chmod 0644 '$SEP_MARKER'" < /dev/null \
+            sh_dev "$RPATH; rm -f '$SEP_MARKER' && touch '$SEP_MARKER' && chmod 0644 '$SEP_MARKER'" < /dev/null \
                 || die "could not create $SEP_MARKER"
             ok "armed $SEP_MARKER"
         fi
@@ -1660,7 +1660,7 @@ else
             sh_dev "$RPATH
                 m='$TWEAK_MARKER'
                 if [ -d \"\$m\" ]; then echo 'marker path is a directory' >&2; exit 1; fi
-                rm -f \"\$m\" && : > \"\$m\" && chown 0:0 \"\$m\" && chmod 0644 \"\$m\"" < /dev/null \
+                rm -f \"\$m\" && touch \"\$m\" && chown 0:0 \"\$m\" && chmod 0644 \"\$m\"" < /dev/null \
                 || die "could not create $TWEAK_MARKER"
             ok "armed $TWEAK_MARKER"
         fi

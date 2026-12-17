@@ -272,8 +272,8 @@ if [[ "$JB_MODE" == "roothide" ]]; then
     # Procursus-roothide zsh resolves HOME=/var/root to <jbroot>/var/root, so
     # mirror .zprofile and .zshrc there too for interactive root zsh sessions.
     sh_dev "$RPATH; mkdir -p /var/root"
-    put "$ZPROF_TMP" "${JBROOT}/var/root/.zprofile"
-    put shell/zshrc "${JBROOT}/var/root/.zshrc"
+    sh_dev "$RPATH; tee '${JBROOT}/var/root/.zprofile' >/dev/null" < "$ZPROF_TMP"
+    sh_dev "$RPATH; tee '${JBROOT}/var/root/.zshrc' >/dev/null" < shell/zshrc
     rm -f "$ZPROF_TMP"
 else
     sh_dev "printf '%s\n' '$RPATH' > /var/root/.zprofile"
