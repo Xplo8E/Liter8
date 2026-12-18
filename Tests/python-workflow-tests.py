@@ -5055,7 +5055,7 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
         self.assertIn("$JBROOT/usr/lib/TweakInject/l8files.plist", finalizer)
         self.assertIn("/private/var/jb/.liter8-files", finalizer)
         self.assertIn("$JBROOT/.liter8-files", finalizer)
-        self.assertIn("killall' -9 fileproviderd 2>/dev/null || true", finalizer)
+        self.assertIn("killall' -9 fileproviderd bird ", finalizer)
         self.assertIn("killall' -9 iconservicesagent 2>/dev/null || true", finalizer)
 
     def test_no_missing_at_suffix_in_ls_ln_stripping(self):

@@ -1095,7 +1095,12 @@ def test_ios_sdk_build(work: pathlib.Path) -> None:
 
         if TOOLS_LDID.exists():
             ents = run_checked([str(TOOLS_LDID), "-e", str(artifact)]).stdout.strip()
-            assert ents == "", f"{name} unexpectedly carries entitlements: {ents}"
+            if name == "lhookctl":
+                assert "com.apple.private.security.storage.AppBundles" in ents, (
+                    f"{name} missing AppBundles entitlement: {ents}"
+                )
+            else:
+                assert ents == "", f"{name} unexpectedly carries entitlements: {ents}"
 
     lhook = out_dir / "lhook.dylib"
     for slice_arch in ("arm64", "arm64e"):
