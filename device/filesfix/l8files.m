@@ -190,6 +190,40 @@ static bool l8files_is_allowed_process(void) {
     if (prog == NULL || prog[0] == '\0') {
         return false;
     }
+    /*
+     * Hard denylist: core boot, container, persona, signing, and UI-shell
+     * daemons that manage or rely on real persona/container state must never
+     * receive a synthetic Personal persona.
+     */
+    static const char *const kDenied[] = {
+        "launchd",
+        "usermanagerd",
+        "containermanagerd",
+        "keybagd",
+        "securityd",
+        "trustd",
+        "amfid",
+        "SpringBoard",
+        "backboardd",
+        "installd",
+        "installcoordinationd",
+        "appstored",
+        "coreauthd",
+        "ctkd",
+        "mobileactivationd",
+        "lockdownd",
+        "remotepairingdeviced",
+        "CommCenter",
+        "lsd",
+        "cfprefsd",
+        "dropbear",
+        "sshd",
+    };
+    for (size_t i = 0; i < sizeof(kDenied) / sizeof(kDenied[0]); i++) {
+        if (strcmp(prog, kDenied[i]) == 0) {
+            return false;
+        }
+    }
     static const char *const kAllowed[] = {
         "fileproviderd",
         "LocalStorageFileProvider",
@@ -202,6 +236,7 @@ static bool l8files_is_allowed_process(void) {
         "MobileSafari",
         "BrowserEngineKit.Intermediary",
         "bird",
+        "cloudd",
         "com.apple.CloudDocs.iCloudDriveFileProvider",
         "com.apple.CloudDocs.MobileDocumentsFileProviderUI",
     };
@@ -210,6 +245,20 @@ static bool l8files_is_allowed_process(void) {
             return true;
         }
     }
+#ifndef LITER8_FILES_TEST
+    /*
+     * Framework-scoped match: when ElleKit loads l8files.dylib via the
+     * Bundles filter into any other Apple FileProvider/CloudDocs/DocumentManager/
+     * BrowserEngineKit app or XPC extension, activate only if one of those
+     * frameworks is actually loaded in this process.
+     */
+    if (objc_getClass("FPItem") != Nil ||
+        objc_getClass("BRContainer") != Nil ||
+        objc_getClass("DOCDownloadImportManager") != Nil ||
+        objc_getClass("BEDownloadMonitor") != Nil) {
+        return true;
+    }
+#endif
     return false;
 }
 

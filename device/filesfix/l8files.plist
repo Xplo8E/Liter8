@@ -10,6 +10,18 @@
 	-->
 	<key>Filter</key>
 	<dict>
+		<key>Mode</key>
+		<string>Any</string>
+		<key>Bundles</key>
+		<array>
+			<string>com.apple.FileProvider</string>
+			<string>com.apple.CloudDocs</string>
+			<string>com.apple.DocumentManagerCore</string>
+			<string>com.apple.BrowserEngineKit</string>
+			<string>com.apple.CloudKitDaemon</string>
+			<string>com.apple.mobilesafari</string>
+			<string>com.apple.DocumentsApp</string>
+		</array>
 		<key>Executables</key>
 		<array>
 			<string>fileproviderd</string>
@@ -23,6 +35,7 @@
 			<string>MobileSafari</string>
 			<string>BrowserEngineKit.Intermediary</string>
 			<string>bird</string>
+			<string>cloudd</string>
 			<string>com.apple.CloudDocs.iCloudDriveFileProvider</string>
 			<string>com.apple.CloudDocs.MobileDocumentsFileProviderUI</string>
 		</array>
