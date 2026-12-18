@@ -779,6 +779,23 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             skip "sanitized Sileo.app already overlaid and held"
         fi
 
+        # Ensure RootHide's Procursus iphoneos-arm64e mirror is configured and
+        # install ldid so tweaksign can ad-hoc sign packages installed via Sileo.
+        sh_dev "$RPATH
+            src='$JBROOT/etc/apt/sources.list.d/procursus.sources'
+            if ! grep -q 'roothide.github.io/procursus' \"\$src\" 2>/dev/null; then
+                mkdir -p '$JBROOT/etc/apt/sources.list.d' &&
+                printf 'Types: deb\nURIs: https://roothide.github.io/procursus/\nSuites: iphoneos-arm64e/1900\nComponents: main\n' | tee \"\$src.new\" >/dev/null &&
+                chown 0:0 \"\$src.new\" && chmod 0644 \"\$src.new\" && mv -f \"\$src.new\" \"\$src\"
+            fi" < /dev/null >/dev/null 2>&1 || true
+        if ! sh_dev "$RPATH; command -v ldid >/dev/null 2>&1" < /dev/null >/dev/null 2>&1; then
+            if sh_dev "$RPATH; apt-get update -qq && apt-get install -y ldid" < /dev/null >/dev/null 2>&1; then
+                ok "installed ldid from RootHide Procursus mirror"
+            else
+                skip "ldid could not be installed via apt (device offline?); host flags=0x2 verification still applies"
+            fi
+        fi
+
         # Run both hooks immediately so ellekit relative symlinks, .jbroot links, and
         # flags=0x2 signatures are normalized even if dpkg postinst/unpack bypassed hooks.
         rf_out=$(sh_dev "$RPATH; '$RF_SCRIPT'" < /dev/null) \

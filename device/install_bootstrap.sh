@@ -90,6 +90,11 @@ Acquire::AllowInsecureRepositories "true";
 Acquire::AllowDowngradeToInsecureRepositories "true";
 APT::Get::AllowUnauthenticated "true";'
 
+ROOTHIDE_PROCURSUS_SOURCES='Types: deb
+URIs: https://roothide.github.io/procursus/
+Suites: iphoneos-arm64e/1900
+Components: main'
+
 # Rootless Procursus has no _apt sandbox account and runs apt as root, so
 # without APT::Sandbox::User "root"; apt either fails sandbox drop or tightens
 # archives/partial away from mobile (501).
@@ -1016,6 +1021,23 @@ sshdev "/usr/sbin/chown 0:0 '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new' && \
         /bin/chmod 0644 '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new' && \
         /bin/mv -f '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new' '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf'" \
     || { print -u2 "[!] could not install 03sandbox.conf"; exit 1; }
+
+if [[ "$JB_MODE" == "roothide" ]]; then
+    # Upstream bootstrap_roothide_1900 ships apt.procurs.us/1900 which 404s for
+    # iphoneos-arm64e; point procursus.sources at RootHide's Procursus mirror so
+    # ldid, libplist3, debugserver-16, and other arm64e tools install cleanly.
+    print "[*] configuring RootHide Procursus APT source (procursus.sources)"
+    RH_SRC_FILE=$(mktemp) || exit 1
+    print -r -- "$ROOTHIDE_PROCURSUS_SOURCES" > "$RH_SRC_FILE"
+    sshdev "/bin/mkdir -p '$DEV_JB/etc/apt/sources.list.d' && /bin/rm -f '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new'" >/dev/null 2>&1 || true
+    sshdev_send "$RH_SRC_FILE" "/bin/cat > '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new'" \
+        || { rm -f "$RH_SRC_FILE"; print -u2 "[!] could not write procursus.sources"; exit 1; }
+    rm -f "$RH_SRC_FILE"
+    sshdev "/usr/sbin/chown 0:0 '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' && \
+            /bin/chmod 0644 '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' && \
+            /bin/mv -f '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' '$DEV_JB/etc/apt/sources.list.d/procursus.sources'" \
+        || { print -u2 "[!] could not install procursus.sources"; exit 1; }
+fi
 
 # ---------------------------------------------------------------- verify
 print "\n[*] verifying on the device\n"
