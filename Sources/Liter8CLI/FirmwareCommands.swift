@@ -228,6 +228,7 @@ struct Firmware: ParsableCommand {
             Boot.self,
             Bootstrap.self,
             Provision.self,
+            HybridProvision.self,
             Finalize.self,
             SetupShell.self,
             SetupDebugger.self,
@@ -652,6 +653,59 @@ struct Firmware: ParsableCommand {
                 "provision", common: common, prepared: prepared,
                 withSEP: withSEP,
                 jbMode: jailbreakMode.jbMode,
+                environment: environment
+            )
+        }
+    }
+
+    struct HybridProvision: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "hybrid-provision",
+            abstract: "Verify or apply an experimental hybrid iOS 27 userland bundle in SSHRD."
+        )
+
+        @Option(
+            name: .customLong("hybrid-bundle"),
+            help: ArgumentHelp(
+                "Directory containing hybrid-bundle.json produced by scripts/hybrid_rootfs.py prepare-bundle.",
+                valueName: "directory"
+            )
+        )
+        var hybridBundle: String?
+
+        @Flag(
+            name: .customLong("rollback"),
+            help: "Disarm both System and Data hybrid27 markers in SSHRD without modifying rootfs."
+        )
+        var rollback = false
+
+        @OptionGroup var common: FirmwareCommonOptions
+        @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var check: CheckOnlyOption
+
+        func validate() throws {
+            if !common.experimental {
+                throw ValidationError("fw hybrid-provision requires --experimental")
+            }
+            if !rollback && (hybridBundle == nil || hybridBundle!.isEmpty) {
+                throw ValidationError("fw hybrid-provision requires --hybrid-bundle <dir> (or --rollback)")
+            }
+            if rollback && check.checkOnly {
+                throw ValidationError("fw hybrid-provision --rollback cannot be combined with --check")
+            }
+        }
+
+        func run() throws {
+            var environment = check.environment
+            environment["LITER8_HYBRID_IOS27"] = "1"
+            if let hybridBundle {
+                environment["LITER8_HYBRID_BUNDLE"] = hybridBundle
+            }
+            if rollback {
+                environment["LITER8_HYBRID_ROLLBACK"] = "1"
+            }
+            try runPreparedFirmwareAction(
+                "hybrid-provision", common: common, prepared: prepared,
                 environment: environment
             )
         }

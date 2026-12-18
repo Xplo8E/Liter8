@@ -20,6 +20,7 @@ enum FirmwareScriptRunner {
         "prepare-rootfs": "rootfs.py",
         "get-boot": "get_boot.py",
         "get-rd": "get_rd.py",
+        "hybrid-provision": "device_hybrid_provision.py",
         "restore-cfw": "restore_cfw.py",
         "roothide": "device_roothide.py",
         "provision": "device_provision.py",
@@ -135,17 +136,22 @@ enum FirmwareScriptRunner {
         // Scrub inherited LITER8_TFP0 before merging workflowEnvironment; only
         // `fw get-boot` sets it from --tfp0 after this point.
         environment["LITER8_TFP0"] = "0"
-        // Scrub inherited LITER8_HYBRID_IOS27 before merging workflowEnvironment;
-        // only `fw get-boot --hybrid-ios27` may set it to "1".
+        // Scrub inherited LITER8_HYBRID_IOS27 and hybrid-provision variables before
+        // merging workflowEnvironment; only `fw get-boot --hybrid-ios27` and
+        // `fw hybrid-provision` may set them.
         environment["LITER8_HYBRID_IOS27"] = "0"
+        environment.removeValue(forKey: "LITER8_HYBRID_BUNDLE")
+        environment.removeValue(forKey: "LITER8_HYBRID_ROLLBACK")
         // Device actions have a few transport-specific settings. Keep them in
         // the child environment so the generic Python helpers remain callable
         // from the same Swift-owned workflow boundary as artifact builders.
         for (name, value) in workflowEnvironment {
             environment[name] = value
         }
-        if action != "get-boot" {
+        if action != "get-boot" && action != "hybrid-provision" {
             environment["LITER8_HYBRID_IOS27"] = "0"
+            environment.removeValue(forKey: "LITER8_HYBRID_BUNDLE")
+            environment.removeValue(forKey: "LITER8_HYBRID_ROLLBACK")
         }
         // Always write LITER8_WITH_SEP ("1" or "0") after merging workflowEnvironment
         // so an inherited LITER8_WITH_SEP=1 can never silently switch normal boot

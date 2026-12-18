@@ -36,8 +36,10 @@ from rootfs import setup_controller_count as _rootfs_setup_controller_count, sha
 
 CRYPTEX_MANIFEST_NAME = "hybrid-cryptex-manifest.json"
 OVERLAY_MANIFEST_NAME = "hybrid-overlay-manifest.json"
+BUNDLE_MANIFEST_NAME = "hybrid-bundle.json"
 CRYPTEX_SCHEMA = 1
 OVERLAY_SCHEMA = 1
+BUNDLE_SCHEMA = 1
 
 LAUNCHD_RELPATH = "sbin/launchd"
 LAUNCHD_CACHE_RELPATH = "System/Library/xpc/launchd.plist"
@@ -1117,6 +1119,83 @@ def build_donor_overlay_manifest(
     }
 
 
+def prepare_hybrid_bundle(
+    boot_rootfs: Path,
+    userland_rootfs: Path,
+    cryptex_os: Path,
+    staging_dir: Path,
+    guards: Mapping[str, Any],
+    *,
+    cryptex_app: Path | None = None,
+    patch_setup_path: Path | None = None,
+    check_only: bool = False,
+) -> dict[str, Any]:
+    """Validate userland guards, stage Cryptex1 Preboot, and materialize donor overlay bundle."""
+    if not isinstance(staging_dir, Path):
+        staging_dir = Path(staging_dir)
+    if staging_dir.is_symlink():
+        raise HybridRootfsError(f"bundle staging directory must not be a symlink: {staging_dir}")
+
+    validation = validate_hybrid_userland_rootfs(
+        userland_rootfs, guards, patch_setup_path=patch_setup_path
+    )
+    preboot_dir = staging_dir / "preboot-stage"
+    cryptex = plan_cryptex_preboot_staging(
+        cryptex_os, cryptex_app, preboot_dir, check_only=check_only
+    )
+    overlay_manifest_path = staging_dir / OVERLAY_MANIFEST_NAME
+    overlay = build_donor_overlay_manifest(
+        boot_rootfs, userland_rootfs, overlay_manifest_path, check_only=check_only
+    )
+
+    resolved_boot = _require_directory_root(boot_rootfs, "boot rootfs")
+    donor_stage_dir = staging_dir / "donor-overlay"
+    staged_donor_count = 0
+    if not check_only:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        if donor_stage_dir.is_symlink():
+            raise HybridRootfsError(f"donor overlay staging dir must not be a symlink: {donor_stage_dir}")
+        donor_stage_dir.mkdir(parents=True, exist_ok=True)
+        for entry in overlay["donorFiles"]:
+            rel_parts = _validate_relative_subpath(entry["relativePath"])
+            src = resolved_boot.joinpath(*rel_parts)
+            dst = donor_stage_dir.joinpath(*rel_parts)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            actual_sha = sha256_file(dst)
+            if actual_sha != entry["sha256"]:
+                raise HybridRootfsError(
+                    f"donor file SHA-256 mismatch after staging {entry['relativePath']}: "
+                    f"expected {entry['sha256']}, got {actual_sha}"
+                )
+            staged_donor_count += 1
+
+    bundle: dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "omit_cryptex1_canary": True,
+        "validation": validation,
+        "cryptexManifest": str((preboot_dir / CRYPTEX_MANIFEST_NAME).resolve()),
+        "overlayManifest": str(overlay_manifest_path.resolve()),
+        "donorStageDir": str(donor_stage_dir.resolve()),
+        "donorFileCount": overlay["donorFileCount"],
+        "donorTotalBytes": overlay["donorTotalBytes"],
+        "stagedDonorFiles": staged_donor_count if not check_only else 0,
+        "cryptexSummary": {
+            "totalFiles": cryptex.get("totalFiles", 0),
+            "totalBytes": cryptex.get("totalBytes", 0),
+            "omit_cryptex1_canary": cryptex.get("omit_cryptex1_canary", True),
+        },
+        "checkOnly": check_only,
+    }
+    bundle_path = staging_dir / BUNDLE_MANIFEST_NAME
+    if not check_only:
+        _write_json_atomically(bundle_path, bundle)
+    return {
+        **bundle,
+        "bundleManifest": str(bundle_path.resolve()),
+    }
+
+
 def _load_guards_for_cli(args: argparse.Namespace) -> dict[str, Any]:
     guards: dict[str, Any] = {}
     if args.guards_json is not None:
@@ -1191,6 +1270,25 @@ def main(argv: list[str] | None = None) -> int:
     overlay_cmd.add_argument("--output", type=Path, help="Manifest JSON output path")
     overlay_cmd.add_argument("--check", action="store_true", help="Dry-run without writing manifest")
 
+    bundle_cmd = subparsers.add_parser(
+        "prepare-bundle",
+        help="Validate userland, stage Cryptex1 Preboot, and materialize donor overlay bundle.",
+    )
+    bundle_cmd.add_argument("--boot-rootfs", required=True, type=Path, help="Boot IPSW rootfs mount")
+    bundle_cmd.add_argument("--userland-rootfs", required=True, type=Path, help="Userland IPSW rootfs mount")
+    bundle_cmd.add_argument("--cryptex-os", required=True, type=Path, help="Unpacked Cryptex1,SystemOS root")
+    bundle_cmd.add_argument("--cryptex-app", type=Path, help="Optional unpacked Cryptex1,AppOS root")
+    bundle_cmd.add_argument("--staging-dir", required=True, type=Path, help="Hybrid bundle staging directory")
+    bundle_cmd.add_argument("--guards-json", type=Path, help="JSON file with reviewed guard fields")
+    bundle_cmd.add_argument("--launchd-sha", help="Expected /sbin/launchd SHA-256")
+    bundle_cmd.add_argument("--launchd-cache-sha", help="Expected launchd.plist SHA-256")
+    bundle_cmd.add_argument("--launchd-cache-daemons", type=int, help="Expected LaunchDaemons count")
+    bundle_cmd.add_argument("--setup-methods", type=int, help="Expected Setup controllerNeedsToRun count")
+    bundle_cmd.add_argument("--patch-setup", type=Path, help="Optional path to device/patch_setup.py")
+    bundle_cmd.add_argument("--product-version", help="Optional expected ProductVersion")
+    bundle_cmd.add_argument("--build", help="Optional expected ProductBuildVersion")
+    bundle_cmd.add_argument("--check", action="store_true", help="Dry-run without writing files")
+
     args = parser.parse_args(argv)
     if args.command == "validate-userland":
         guards = _load_guards_for_cli(args)
@@ -1204,6 +1302,18 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "donor-overlay":
         result = build_donor_overlay_manifest(
             args.boot_rootfs, args.userland_rootfs, args.output, check_only=args.check
+        )
+    elif args.command == "prepare-bundle":
+        guards = _load_guards_for_cli(args)
+        result = prepare_hybrid_bundle(
+            args.boot_rootfs,
+            args.userland_rootfs,
+            args.cryptex_os,
+            args.staging_dir,
+            guards,
+            cryptex_app=args.cryptex_app,
+            patch_setup_path=args.patch_setup,
+            check_only=args.check,
         )
     else:
         raise HybridRootfsError(f"unsupported command: {args.command}")

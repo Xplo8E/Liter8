@@ -76,8 +76,8 @@ for arch in arm64 arm64e; do
 
     interpose_size=$(otool -arch "$arch" -l l8hybrid27.dylib \
         | awk '/sectname __interpose/{found=1} found && /size/{print $2; exit}')
-    [ "$interpose_size" = "0x0000000000000030" ] \
-        || { echo "[!] l8hybrid27 ($arch) expected 3 interposers (0x30 bytes), got ${interpose_size:-none}" >&2; exit 1; }
+    [ "$interpose_size" = "0x0000000000000040" ] \
+        || { echo "[!] l8hybrid27 ($arch) expected 4 interposers (0x40 bytes), got ${interpose_size:-none}" >&2; exit 1; }
 
     otool -arch "$arch" -L l8hybrid27.dylib > "$SANDBOX/otool_L_$arch.txt"
     if ! grep -q '/System/Library/Frameworks/IOKit\.framework/' "$SANDBOX/otool_L_$arch.txt"; then
@@ -97,7 +97,7 @@ for arch in arm64 arm64e; do
 done
 
 strings -a l8hybrid27.dylib > "$SANDBOX/strings.txt"
-for forbidden in LITER8_HYBRID27_TEST LITER8_HYBRID27_MARKER_PATH LITER8_HYBRID27_PRODUCT_PATH l8_test_stock_; do
+for forbidden in LITER8_HYBRID27_TEST LITER8_HYBRID27_MARKER_PATH LITER8_HYBRID27_SYS_MARKER_PATH LITER8_HYBRID27_PRODUCT_PATH l8_test_stock_; do
     if grep -q "$forbidden" "$SANDBOX/strings.txt"; then
         echo "[!] production dylib contains forbidden test string: $forbidden" >&2
         exit 1

@@ -88,6 +88,23 @@
 #define L8HYBRID27_AKS_INPUT_CNT_IOS26 4u
 #define L8HYBRID27_AKS_INPUT_CNT_IOS18 3u
 
+/* Binary-verified IOMobileFramebuffer::_kern_SwapEnd (selector 5) ABI delta:
+ *   24B156 IOMobileFramebuffer sends 0x6e0 (1,760) bytes;
+ *   22H390 IOMobileGraphicsFamily expects 0x514 (1,300) bytes.
+ *   [0x000..0x351] (850 B) are offset-identical across both kernels;
+ *   s_swap_end flag moved 0x3f0 (22H390) -> 0x3f2 (24B156);
+ *   4-byte per-layer flag array moved 0x50c..0x50f (22H390) -> 0x52e..0x531 (24B156).
+ */
+#define L8HYBRID27_IOMFB_SWAP_END_SELECTOR 5u
+#define L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS27 0x6e0u
+#define L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS18 0x514u
+#define L8HYBRID27_IOMFB_PREFIX_COPY_LEN 0x352u
+#define L8HYBRID27_IOMFB_FLAG_OFF_IOS18 0x3f0u
+#define L8HYBRID27_IOMFB_FLAG_OFF_IOS27 0x3f2u
+#define L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS18 0x50cu
+#define L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS27 0x52eu
+#define L8HYBRID27_IOMFB_LAYER_FLAGS_LEN 4u
+
 #ifdef LITER8_HYBRID27_TEST
 
 typedef mach_port_t io_object_t;
@@ -97,6 +114,9 @@ typedef char io_name_t[128];
 
 #ifndef IO_OBJECT_NULL
 #define IO_OBJECT_NULL ((io_object_t)0)
+#endif
+#ifndef kIOReturnError
+#define kIOReturnError ((kern_return_t)0xe00002bc)
 #endif
 #ifndef kIOReturnBadArgument
 #define kIOReturnBadArgument ((kern_return_t)0xe00002c2)
@@ -111,6 +131,8 @@ typedef kern_return_t (*l8_ioconnect_method_fn)(
     const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
 typedef kern_return_t (*l8_ioconnect_scalar_fn)(
     mach_port_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
+typedef kern_return_t (*l8_ioconnect_struct_fn)(
+    mach_port_t, uint32_t, const void *, size_t, void *, size_t *);
 typedef boolean_t (*l8_ioobject_conforms_fn)(io_object_t, const io_name_t);
 typedef kern_return_t (*l8_ioconnect_get_service_fn)(io_connect_t, io_service_t *);
 typedef kern_return_t (*l8_ioobject_release_fn)(io_object_t);
@@ -118,6 +140,7 @@ typedef kern_return_t (*l8_ioobject_release_fn)(io_object_t);
 static l8_sysctlbyname_fn l8_test_stock_sysctlbyname = NULL;
 static l8_ioconnect_method_fn l8_test_stock_IOConnectCallMethod = NULL;
 static l8_ioconnect_scalar_fn l8_test_stock_IOConnectCallScalarMethod = NULL;
+static l8_ioconnect_struct_fn l8_test_stock_IOConnectCallStructMethod = NULL;
 static l8_ioobject_conforms_fn l8_test_stock_IOObjectConformsTo = NULL;
 static l8_ioconnect_get_service_fn l8_test_stock_IOConnectGetService = NULL;
 static l8_ioobject_release_fn l8_test_stock_IOObjectRelease = NULL;
@@ -133,6 +156,15 @@ static const char *l8hybrid27_marker_path(void)
 #else
     return "/private/var/jb/.liter8-hybrid27";
 #endif
+}
+
+static const char *l8hybrid27_sys_marker_path(void)
+{
+    const char *env = getenv("LITER8_HYBRID27_SYS_MARKER_PATH");
+    if (env != NULL && env[0] != '\0') {
+        return env;
+    }
+    return NULL;
 }
 
 static const char *l8hybrid27_product_path(void)
@@ -191,6 +223,19 @@ static kern_return_t l8_stock_IOConnectCallScalarMethod(
     return kIOReturnBadArgument;
 }
 
+static kern_return_t l8_stock_IOConnectCallStructMethod(
+    mach_port_t connection, uint32_t selector,
+    const void *inputStruct, size_t inputStructCnt,
+    void *outputStruct, size_t *outputStructCnt)
+{
+    if (l8_test_stock_IOConnectCallStructMethod != NULL) {
+        return l8_test_stock_IOConnectCallStructMethod(
+            connection, selector, inputStruct, inputStructCnt,
+            outputStruct, outputStructCnt);
+    }
+    return kIOReturnBadArgument;
+}
+
 static boolean_t l8_stock_IOObjectConformsTo(io_object_t object, const io_name_t className)
 {
     if (l8_test_stock_IOObjectConformsTo != NULL) {
@@ -223,6 +268,11 @@ static kern_return_t l8_stock_IOObjectRelease(io_object_t object)
 static const char *l8hybrid27_marker_path(void)
 {
     return "/private/var/jb/.liter8-hybrid27";
+}
+
+static const char *l8hybrid27_sys_marker_path(void)
+{
+    return "/usr/lib/.liter8-hybrid27-pid1";
 }
 
 static const char *l8hybrid27_product_path(void)
@@ -263,6 +313,16 @@ static kern_return_t l8_stock_IOConnectCallScalarMethod(
         connection, selector, input, inputCnt, output, outputCnt);
 }
 
+static kern_return_t l8_stock_IOConnectCallStructMethod(
+    mach_port_t connection, uint32_t selector,
+    const void *inputStruct, size_t inputStructCnt,
+    void *outputStruct, size_t *outputStructCnt)
+{
+    return IOConnectCallStructMethod(
+        connection, selector, inputStruct, inputStructCnt,
+        outputStruct, outputStructCnt);
+}
+
 static boolean_t l8_stock_IOObjectConformsTo(io_object_t object, const io_name_t className)
 {
     return IOObjectConformsTo(object, className);
@@ -286,9 +346,8 @@ static char g_mempath_buf[L8HYBRID27_MEMPATH_MAX_LEN + 1];
 
 static __thread bool g_in_ioconnect = false;
 
-static bool l8hybrid27_marker_enabled(void)
+static bool l8hybrid27_trusted_marker_file(const char *path)
 {
-    const char *path = l8hybrid27_marker_path();
     if (path == NULL || access(path, F_OK) != 0) {
         return false;
     }
@@ -303,6 +362,12 @@ static bool l8hybrid27_marker_enabled(void)
         return false;
     }
     return true;
+}
+
+static bool l8hybrid27_marker_enabled(void)
+{
+    return l8hybrid27_trusted_marker_file(l8hybrid27_marker_path()) ||
+           l8hybrid27_trusted_marker_file(l8hybrid27_sys_marker_path());
 }
 
 static bool l8hybrid27_product_string_valid(const char *s, size_t len)
@@ -511,6 +576,36 @@ static bool l8hybrid27_is_aks_connection(mach_port_t connection)
     return false;
 }
 
+static bool l8hybrid27_is_iomfb_connection(mach_port_t connection)
+{
+    if (connection == IO_OBJECT_NULL) {
+        return false;
+    }
+    if (l8_stock_IOObjectConformsTo(connection, "IOMobileFramebufferUserClient")) {
+        return true;
+    }
+    io_service_t service = IO_OBJECT_NULL;
+    if (l8_stock_IOConnectGetService(connection, &service) == KERN_SUCCESS &&
+        service != IO_OBJECT_NULL) {
+        boolean_t conforms = l8_stock_IOObjectConformsTo(service, "IOMobileFramebuffer");
+        (void)l8_stock_IOObjectRelease(service);
+        if (conforms) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void l8hybrid27_translate_iomfb_swap_end(const uint8_t *src, uint8_t *dst)
+{
+    memset(dst, 0, L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS18);
+    memcpy(dst, src, L8HYBRID27_IOMFB_PREFIX_COPY_LEN);
+    dst[L8HYBRID27_IOMFB_FLAG_OFF_IOS18] = src[L8HYBRID27_IOMFB_FLAG_OFF_IOS27];
+    memcpy(dst + L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS18,
+           src + L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS27,
+           L8HYBRID27_IOMFB_LAYER_FLAGS_LEN);
+}
+
 static kern_return_t l8_IOConnectCallMethod(
     mach_port_t connection,
     uint32_t selector,
@@ -534,8 +629,40 @@ static kern_return_t l8_IOConnectCallMethod(
         output, outputCnt, outputStruct, outputStructCnt);
     g_in_ioconnect = was_in;
 
-    if (was_in ||
-        (uint32_t)rc != (uint32_t)kIOReturnBadArgument ||
+    if (was_in) {
+        return rc;
+    }
+
+    /* Path A: IOMobileFramebuffer::_kern_SwapEnd (selector 5, 0x6e0 -> 0x514). */
+    if (((uint32_t)rc == (uint32_t)kIOReturnBadArgument ||
+         (uint32_t)rc == (uint32_t)kIOReturnError) &&
+        selector == L8HYBRID27_IOMFB_SWAP_END_SELECTOR &&
+        input == NULL && inputCnt == 0u &&
+        inputStruct != NULL &&
+        inputStructCnt == L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS27) {
+        if (!l8hybrid27_marker_enabled() ||
+            !l8hybrid27_is_iomfb_connection(connection)) {
+            return rc;
+        }
+        uint8_t translated[L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS18];
+        l8hybrid27_translate_iomfb_swap_end((const uint8_t *)inputStruct, translated);
+        if (outputCnt != NULL) {
+            *outputCnt = saved_out_cnt;
+        }
+        if (outputStructCnt != NULL) {
+            *outputStructCnt = saved_out_struct_cnt;
+        }
+        g_in_ioconnect = true;
+        rc = l8_stock_IOConnectCallMethod(
+            connection, selector, input, inputCnt,
+            translated, sizeof(translated),
+            output, outputCnt, outputStruct, outputStructCnt);
+        g_in_ioconnect = was_in;
+        return rc;
+    }
+
+    /* Path B: AppleKeyStore::__aks_unlock_bag (selector 12, inputCnt 5 -> 4 -> 3). */
+    if ((uint32_t)rc != (uint32_t)kIOReturnBadArgument ||
         inputCnt != L8HYBRID27_AKS_INPUT_CNT_IOS27 ||
         selector != L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR ||
         input == NULL ||
@@ -626,10 +753,56 @@ static kern_return_t l8_IOConnectCallScalarMethod(
     return rc;
 }
 
+static kern_return_t l8_IOConnectCallStructMethod(
+    mach_port_t connection,
+    uint32_t selector,
+    const void *inputStruct,
+    size_t inputStructCnt,
+    void *outputStruct,
+    size_t *outputStructCnt)
+{
+    size_t saved_out_struct_cnt = (outputStructCnt != NULL) ? *outputStructCnt : 0u;
+
+    bool was_in = g_in_ioconnect;
+    g_in_ioconnect = true;
+    kern_return_t rc = l8_stock_IOConnectCallStructMethod(
+        connection, selector, inputStruct, inputStructCnt,
+        outputStruct, outputStructCnt);
+    g_in_ioconnect = was_in;
+
+    if (was_in ||
+        ((uint32_t)rc != (uint32_t)kIOReturnBadArgument &&
+         (uint32_t)rc != (uint32_t)kIOReturnError) ||
+        selector != L8HYBRID27_IOMFB_SWAP_END_SELECTOR ||
+        inputStruct == NULL ||
+        inputStructCnt != L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS27) {
+        return rc;
+    }
+
+    if (!l8hybrid27_marker_enabled() ||
+        !l8hybrid27_is_iomfb_connection(connection)) {
+        return rc;
+    }
+
+    uint8_t translated[L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS18];
+    l8hybrid27_translate_iomfb_swap_end((const uint8_t *)inputStruct, translated);
+    if (outputStructCnt != NULL) {
+        *outputStructCnt = saved_out_struct_cnt;
+    }
+
+    g_in_ioconnect = true;
+    rc = l8_stock_IOConnectCallStructMethod(
+        connection, selector, translated, sizeof(translated),
+        outputStruct, outputStructCnt);
+    g_in_ioconnect = was_in;
+    return rc;
+}
+
 #ifndef LITER8_HYBRID27_TEST
 DYLD_INTERPOSE(l8_sysctlbyname, sysctlbyname)
 DYLD_INTERPOSE(l8_IOConnectCallMethod, IOConnectCallMethod)
 DYLD_INTERPOSE(l8_IOConnectCallScalarMethod, IOConnectCallScalarMethod)
+DYLD_INTERPOSE(l8_IOConnectCallStructMethod, IOConnectCallStructMethod)
 #endif
 
 #ifdef LITER8_HYBRID27_TEST
@@ -638,8 +811,11 @@ static int g_test_failures = 0;
 static int g_sysctl_calls = 0;
 static int g_io_method_calls = 0;
 static int g_io_scalar_calls = 0;
+static int g_io_struct_calls = 0;
 static uint32_t g_last_io_input_cnt = 0;
 static uint32_t g_last_io_selector = 0;
+static size_t g_last_io_struct_cnt = 0;
+static uint8_t g_last_io_struct_buf[L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS27];
 
 enum {
     MOCK_STOCK_ENOENT = 0,
@@ -653,6 +829,9 @@ enum {
     MOCK_AKS_SERVICE = 0x201u,
     MOCK_AKS_SVC_ONLY_PORT = 0x102u,
     MOCK_NON_AKS_PORT = 0x103u,
+    MOCK_IOMFB_PORT = 0x104u,
+    MOCK_IOMFB_SERVICE = 0x204u,
+    MOCK_IOMFB_SVC_ONLY_PORT = 0x105u,
 };
 
 enum {
@@ -777,11 +956,21 @@ static kern_return_t mock_stock_IOConnectCallMethod(
     void *outputStruct, size_t *outputStructCnt)
 {
     (void)connection;
-    (void)inputStruct;
-    (void)inputStructCnt;
     (void)outputStruct;
     (void)outputStructCnt;
     g_io_method_calls++;
+    g_last_io_selector = selector;
+    g_last_io_struct_cnt = inputStructCnt;
+    if (inputStruct != NULL && inputStructCnt <= sizeof(g_last_io_struct_buf)) {
+        memcpy(g_last_io_struct_buf, inputStruct, inputStructCnt);
+    }
+    if (selector == L8HYBRID27_IOMFB_SWAP_END_SELECTOR &&
+        input == NULL && inputCnt == 0u && inputStruct != NULL) {
+        if (inputStructCnt == L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS18) {
+            return KERN_SUCCESS;
+        }
+        return kIOReturnBadArgument;
+    }
     return mock_stock_ioconnect_common(selector, input, inputCnt, output, outputCnt);
 }
 
@@ -795,12 +984,43 @@ static kern_return_t mock_stock_IOConnectCallScalarMethod(
     return mock_stock_ioconnect_common(selector, input, inputCnt, output, outputCnt);
 }
 
+static kern_return_t mock_stock_IOConnectCallStructMethod(
+    mach_port_t connection, uint32_t selector,
+    const void *inputStruct, size_t inputStructCnt,
+    void *outputStruct, size_t *outputStructCnt)
+{
+    (void)connection;
+    (void)outputStruct;
+    (void)outputStructCnt;
+    g_io_struct_calls++;
+    g_last_io_selector = selector;
+    g_last_io_struct_cnt = inputStructCnt;
+    if (inputStruct != NULL && inputStructCnt <= sizeof(g_last_io_struct_buf)) {
+        memcpy(g_last_io_struct_buf, inputStruct, inputStructCnt);
+    }
+    if (g_mock_io_mode == MOCK_IO_NON_BADARG) {
+        return kIOReturnNotFound;
+    }
+    if (selector == L8HYBRID27_IOMFB_SWAP_END_SELECTOR &&
+        inputStruct != NULL &&
+        inputStructCnt == L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS18) {
+        return KERN_SUCCESS;
+    }
+    return kIOReturnBadArgument;
+}
+
 static boolean_t mock_stock_IOObjectConformsTo(io_object_t object, const io_name_t className)
 {
     if (object == MOCK_AKS_PORT && strcmp(className, "AppleKeyStoreUserClient") == 0) {
         return 1;
     }
     if (object == MOCK_AKS_SERVICE && strcmp(className, "AppleKeyStore") == 0) {
+        return 1;
+    }
+    if (object == MOCK_IOMFB_PORT && strcmp(className, "IOMobileFramebufferUserClient") == 0) {
+        return 1;
+    }
+    if (object == MOCK_IOMFB_SERVICE && strcmp(className, "IOMobileFramebuffer") == 0) {
         return 1;
     }
     return 0;
@@ -813,6 +1033,10 @@ static kern_return_t mock_stock_IOConnectGetService(io_connect_t connect, io_ser
     }
     if (connect == MOCK_AKS_SVC_ONLY_PORT) {
         *service = MOCK_AKS_SERVICE;
+        return KERN_SUCCESS;
+    }
+    if (connect == MOCK_IOMFB_SVC_ONLY_PORT) {
+        *service = MOCK_IOMFB_SERVICE;
         return KERN_SUCCESS;
     }
     *service = IO_OBJECT_NULL;
@@ -830,6 +1054,7 @@ int main(void)
     l8_test_stock_sysctlbyname = mock_stock_sysctlbyname;
     l8_test_stock_IOConnectCallMethod = mock_stock_IOConnectCallMethod;
     l8_test_stock_IOConnectCallScalarMethod = mock_stock_IOConnectCallScalarMethod;
+    l8_test_stock_IOConnectCallStructMethod = mock_stock_IOConnectCallStructMethod;
     l8_test_stock_IOObjectConformsTo = mock_stock_IOObjectConformsTo;
     l8_test_stock_IOConnectGetService = mock_stock_IOConnectGetService;
     l8_test_stock_IOObjectRelease = mock_stock_IOObjectRelease;
@@ -1160,7 +1385,57 @@ int main(void)
     check("stock success passes through untouched",
           krc == KERN_SUCCESS && g_io_scalar_calls == 1 && out_val == 0x42u && out_cnt == 1u);
 
-    /* 5. Removing marker immediately restores stock pass-through. */
+    /* 5. IOMobileFramebuffer::_kern_SwapEnd (0x6e0 -> 0x514) translation tests. */
+    uint8_t swap27[L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS27];
+    memset(swap27, 0xaa, sizeof(swap27));
+    swap27[0x098] = 0x11; swap27[0x099] = 0x22; swap27[0x09a] = 0x33; swap27[0x09b] = 0x44;
+    swap27[0x351] = 0x55;
+    swap27[L8HYBRID27_IOMFB_FLAG_OFF_IOS27] = 0x01;
+    swap27[L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS27 + 0] = 0x01;
+    swap27[L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS27 + 1] = 0x00;
+    swap27[L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS27 + 2] = 0x01;
+    swap27[L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS27 + 3] = 0x00;
+
+    g_mock_io_mode = MOCK_IO_ACCEPT_4;
+    g_io_struct_calls = 0;
+    memset(g_last_io_struct_buf, 0, sizeof(g_last_io_struct_buf));
+    krc = l8_IOConnectCallStructMethod(
+        MOCK_IOMFB_PORT, L8HYBRID27_IOMFB_SWAP_END_SELECTOR,
+        swap27, sizeof(swap27), NULL, NULL);
+    check("IOMFB SwapEnd struct 0x6e0->0x514 translates and succeeds",
+          krc == KERN_SUCCESS && g_io_struct_calls == 2 &&
+          g_last_io_struct_cnt == L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS18 &&
+          g_last_io_struct_buf[0x098] == 0x11 && g_last_io_struct_buf[0x351] == 0x55 &&
+          g_last_io_struct_buf[L8HYBRID27_IOMFB_FLAG_OFF_IOS18] == 0x01 &&
+          g_last_io_struct_buf[0x352] == 0x00 &&
+          g_last_io_struct_buf[L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS18 + 0] == 0x01 &&
+          g_last_io_struct_buf[L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS18 + 1] == 0x00 &&
+          g_last_io_struct_buf[L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS18 + 2] == 0x01 &&
+          g_last_io_struct_buf[L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS18 + 3] == 0x00);
+
+    g_io_method_calls = 0;
+    krc = l8_IOConnectCallMethod(
+        MOCK_IOMFB_SVC_ONLY_PORT, L8HYBRID27_IOMFB_SWAP_END_SELECTOR,
+        NULL, 0, swap27, sizeof(swap27), NULL, NULL, NULL, NULL);
+    check("IOMFB SwapEnd via IOConnectCallMethod (service-conforms) succeeds",
+          krc == KERN_SUCCESS && g_io_method_calls == 2 &&
+          g_last_io_struct_cnt == L8HYBRID27_IOMFB_SWAP_END_SIZE_IOS18);
+
+    g_io_struct_calls = 0;
+    krc = l8_IOConnectCallStructMethod(
+        MOCK_NON_AKS_PORT, L8HYBRID27_IOMFB_SWAP_END_SELECTOR,
+        swap27, sizeof(swap27), NULL, NULL);
+    check("IOMFB SwapEnd non-IOMFB client is NOT retried",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_struct_calls == 1);
+
+    g_io_struct_calls = 0;
+    krc = l8_IOConnectCallStructMethod(
+        MOCK_IOMFB_PORT, L8HYBRID27_IOMFB_SWAP_END_SELECTOR,
+        swap27, 0x400, NULL, NULL);
+    check("IOMFB SwapEnd wrong size (0x400) is NOT retried",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_struct_calls == 1);
+
+    /* 6. Removing marker immediately restores stock pass-through. */
     unlink(marker);
     g_mock_sysctl_mode = MOCK_STOCK_ENOENT;
     errno = 0;
@@ -1168,6 +1443,13 @@ int main(void)
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
     check("marker removed: immediate stock ENOENT pass-through",
           rc == -1 && errno == ENOENT);
+
+    g_io_struct_calls = 0;
+    krc = l8_IOConnectCallStructMethod(
+        MOCK_IOMFB_PORT, L8HYBRID27_IOMFB_SWAP_END_SELECTOR,
+        swap27, sizeof(swap27), NULL, NULL);
+    check("marker removed: IOMFB SwapEnd stock pass-through",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_struct_calls == 1);
 
     g_mock_io_mode = MOCK_IO_ACCEPT_4;
     g_io_scalar_calls = 0;

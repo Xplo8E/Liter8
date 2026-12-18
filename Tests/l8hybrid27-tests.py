@@ -89,6 +89,11 @@ class L8Hybrid27Tests(unittest.TestCase):
             "non-AKS client is NOT retried",
             "inputCnt == 6 is NOT retried",
             "non-kIOReturnBadArgument error is NOT retried",
+            "IOMFB SwapEnd struct 0x6e0->0x514 translates and succeeds",
+            "IOMFB SwapEnd via IOConnectCallMethod (service-conforms) succeeds",
+            "IOMFB SwapEnd non-IOMFB client is NOT retried",
+            "IOMFB SwapEnd wrong size (0x400) is NOT retried",
+            "marker removed: IOMFB SwapEnd stock pass-through",
         ):
             self.assertIn(expected_check, res.stdout)
 
@@ -114,12 +119,15 @@ class L8Hybrid27Tests(unittest.TestCase):
         self.assertIn("DYLD_INTERPOSE", no_comments)
         self.assertIn("__DATA,__interpose", no_comments)
         self.assertIn('"/private/var/jb/.liter8-hybrid27"', no_comments)
+        self.assertIn('"/usr/lib/.liter8-hybrid27-pid1"', no_comments)
         self.assertIn('"/private/var/jb/.liter8-hybrid27-product"', no_comments)
         self.assertIn('"iPhone12,5"', no_comments)
         self.assertIn('"hw.jetsam_properties_product_type"', no_comments)
         self.assertIn('"hw.mempath"', no_comments)
         self.assertIn('"AppleKeyStore"', no_comments)
         self.assertIn('"AppleKeyStoreUserClient"', no_comments)
+        self.assertIn('"IOMobileFramebuffer"', no_comments)
+        self.assertIn('"IOMobileFramebufferUserClient"', no_comments)
 
         # Test override env vars must only appear inside LITER8_HYBRID27_TEST blocks.
         parts = no_comments.split("#ifdef LITER8_HYBRID27_TEST")

@@ -72,41 +72,43 @@ credentials in logs or run reports.
 
 ---
 
-## Current implementation boundary (Milestone M1 vs Milestone M2 CLI wiring)
+## Current implementation status (Host-Verified M1 + M2 + M3 Foundation)
 
-Read this before copying any command below. As verified in current source:
+As verified in current source (`main`):
 
-- **Implemented & host-verified today (Milestone M1):**
+- **Implemented & host-verified today:**
   - Curated dual-IPSW profile `iphone11,6-d331pap-22H390+24B156` in
-    [`HybridWorkflowProfile.swift`](../../Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift)
-    and `FirmwareWorkflowContext.loadHybrid(...)` in
-    [`FirmwareWorkflowContext.swift`](../../Sources/Liter8Core/Firmware/FirmwareWorkflowContext.swift#L207-L264).
-  - Semantic kernel resolvers `hybrid-sandbox` (`2` records) and
-    `boot-hybrid-sep` (`199` records on `22H390` `kernelcache.release.iphone11`:
-    `boot-sep` `197` + `kernel.hybrid-sandbox.eval-allow` +
-    `kernel.hybrid-sandbox.skip-syscall-masks`) via
-    `.build/release/liter8 resolve|apply kernel boot-hybrid-sep ...`.
-  - Host hybrid validation, Cryptex1 Preboot planner, and A12 donor overlay
-    manifest tool [`scripts/hybrid_rootfs.py`](../../scripts/hybrid_rootfs.py).
-  - Marker-gated, PPL-safe compatibility dylib
-    [`device/hybrid27fix/l8hybrid27.c`](../../device/hybrid27fix/l8hybrid27.c)
-    and universal build script [`device/hybrid27fix/build.sh`](../../device/hybrid27fix/build.sh).
-- **Not yet wired in CLI / Python / device scripts (Milestone M2):**
-  - `liter8 hybrid-profiles` is **not yet registered** in
-    [`Liter8Command.swift`](../../Sources/Liter8CLI/Liter8Command.swift).
-  - `fw get-boot --hybrid-ios27` (and dual-IPSW `FirmwareWorkflowRunner` /
-    `boot_artifacts.py` / `rootfs.py` / `device_provision.py` dispatch) is
-    **not yet wired** in [`FirmwareCommands.swift`](../../Sources/Liter8CLI/FirmwareCommands.swift)
-    or [`boot_artifacts.py`](../../scripts/boot_artifacts.py): today
-    `fw get-boot --with-sep` still selects `boot-sep` (`197` records), not
-    `boot-hybrid-sep` (`199` records).
-  - Automated `fetch_payloads.sh` / `sshrd_provision.sh` / `patch_launchd.py`
-    deployment of `/usr/lib/l8hybrid27.dylib`, dual-weak-load slack handling
-    on `24B156` `/sbin/launchd`, and automated SSHRD `24B156` rootfs +
-    Cryptex1 transplant are **not yet integrated** into `device/`.
-
-Where Milestone M2 CLI flags are shown below, the current M1 command or manual
-staging boundary is stated explicitly alongside them.
+    [`HybridWorkflowProfile.swift`](../../Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift),
+    `FirmwareWorkflowContext.loadHybrid(...)`, and CLI command
+    `.build/release/liter8 hybrid-profiles`.
+  - Semantic kernel resolvers `hybrid-sandbox` (`2` records),
+    `hybrid-shared-region` (`2` records expanding `SHARED_REGION_SIZE_ARM64`
+    `0x180000000` -> `0x200000000` to fit `24B156`'s `0x187948000` DSC),
+    `hybrid-mach-msg` (`0` records, verifies `0x0000_001f_0fb7_dbbf`), and
+    `boot-hybrid-sep` (**`201` disjoint records** on `22H390`), wired into
+    `fw get-boot --with-sep --hybrid-ios27 --experimental`.
+  - Host hybrid validation, Cryptex1 Preboot staging, A12 donor overlay, and
+    one-shot `prepare-bundle` in
+    [`scripts/hybrid_rootfs.py`](../../scripts/hybrid_rootfs.py), plus SSHRD
+    transplant / `--check` / `--rollback` automation in
+    [`device/sshrd_hybrid_transplant.sh`](../../device/sshrd_hybrid_transplant.sh),
+    [`scripts/device_hybrid_provision.py`](../../scripts/device_hybrid_provision.py),
+    and `fw hybrid-provision --experimental --hybrid-bundle <dir>`.
+  - Marker-gated, PPL-safe compatibility interposers:
+    - [`device/hybrid27fix/l8hybrid27.c`](../../device/hybrid27fix/l8hybrid27.c)
+      (`4` interposers: `sysctlbyname`, `IOConnectCallMethod`,
+      `IOConnectCallScalarMethod`, `IOConnectCallStructMethod` — covering
+      `hw.jetsam_properties_product_type`, `hw.mempath`, `AppleKeyStore`
+      `aks_unlock_bag` `5 -> 4 -> 3`, and binary-verified
+      `IOMobileFramebuffer::_kern_SwapEnd` `0x6e0 -> 0x514` field translation).
+    - [`device/launchdhook/lhook.c`](../../device/launchdhook/lhook.c)
+      System-volume PID 1 marker (`/usr/lib/.liter8-hybrid27-pid1`) `sysctlbyname`
+      interposer solving `24B156` `/sbin/launchd`'s `48`-byte Mach-O header slack
+      and pre-`/private/var`-mount Jetsam boot ordering.
+- **Hardware-unverified (Operator Bring-Up Required):**
+  - First tethered boot to SSH, `IOMFB::SwapEnd` + `AGXMetalA12` SpringBoard
+    rendering, live `--with-sep` activation/iCloud, and Procursus/Sileo/ElleKit
+    on the physical `iPhone11,6` (`d331pap`).
 
 ---
 

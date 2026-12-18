@@ -259,9 +259,9 @@ enum FirmwareWorkflowRunner {
             )
         }
         if workflowEnvironment["LITER8_HYBRID_IOS27"] == "1" {
-            guard action == "get-boot" else {
+            guard action == "get-boot" || action == "hybrid-provision" else {
                 throw PatchfinderError.invalidFixture(
-                    "--hybrid-ios27 is only valid for fw get-boot"
+                    "--hybrid-ios27 is only valid for fw get-boot or fw hybrid-provision"
                 )
             }
             guard includeExperimental else {
@@ -269,15 +269,17 @@ enum FirmwareWorkflowRunner {
                     "--hybrid-ios27 requires --experimental"
                 )
             }
-            guard withSEP else {
-                throw PatchfinderError.invalidFixture(
-                    "--hybrid-ios27 requires --with-sep"
-                )
-            }
-            guard workflowEnvironment["LITER8_TFP0"] != "1" else {
-                throw PatchfinderError.invalidFixture(
-                    "--hybrid-ios27 cannot be combined with --tfp0"
-                )
+            if action == "get-boot" {
+                guard withSEP else {
+                    throw PatchfinderError.invalidFixture(
+                        "--hybrid-ios27 requires --with-sep"
+                    )
+                }
+                guard workflowEnvironment["LITER8_TFP0"] != "1" else {
+                    throw PatchfinderError.invalidFixture(
+                        "--hybrid-ios27 cannot be combined with --tfp0"
+                    )
+                }
             }
             guard let hybridProfile = HybridWorkflowRegistry.profiles.first(where: {
                 $0.bootProfileID == profile.id

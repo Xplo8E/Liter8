@@ -62,6 +62,14 @@ static int mock_issetugid(void) { return 1; }
 #endif
 
 #define LHOOK_NO_CONSTRUCTOR 1
+static int mock_22h390_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                    void *newp, size_t newlen) {
+    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+
+#define LHOOK_TEST_SYSCTLBYNAME mock_22h390_sysctlbyname
 #include "lhook.c"
 
 static int failures = 0;
@@ -418,6 +426,14 @@ static void *test_dlsym(void *handle, const char *sym) {
 #define dlopen test_dlopen
 #define dlsym test_dlsym
 #define LHOOK_NO_CONSTRUCTOR 1
+static int mock_22h390_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                    void *newp, size_t newlen) {
+    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+
+#define LHOOK_TEST_SYSCTLBYNAME mock_22h390_sysctlbyname
 #include "lhook.c"
 
 static int g_spawn_calls = 0;
@@ -714,6 +730,14 @@ HYBRID27_GATE_HARNESS_C = r'''
 #include <unistd.h>
 
 #define LHOOK_NO_CONSTRUCTOR 1
+static int mock_22h390_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                    void *newp, size_t newlen) {
+    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+
+#define LHOOK_TEST_SYSCTLBYNAME mock_22h390_sysctlbyname
 #include "lhook.c"
 
 static int failures = 0;
@@ -850,6 +874,38 @@ int main(void) {
     check(scrubbed && strcmp(scrubbed, "/usr/lib/third.dylib") == 0,
           "scrub_child_env strips l8hybrid27 paths and preserves third.dylib");
 
+    /* 10. PID 1 early-boot sysctlbyname interposer (System-volume marker gated) */
+    unlink(LHOOK_HYBRID27_MARKER_PATH);
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+    char sbuf[128] = {0};
+    size_t slen = sizeof(sbuf);
+    errno = 0;
+    int src = my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0);
+    check(src == -1 && errno == ENOENT,
+          "PID 1 sysctlbyname returns ENOENT when both hybrid27 markers absent");
+
+    write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
+    slen = sizeof(sbuf);
+    src = my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0);
+    check(src == 0 && strcmp(sbuf, "iPhone12,5") == 0,
+          "PID 1 sysctlbyname synthesizes iPhone12,5 when System marker armed");
+
+    const char *mpath = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.D431.plist";
+    src = my_sysctlbyname("hw.mempath", NULL, NULL, (void *)mpath, strlen(mpath) + 1);
+    check(src == 0, "PID 1 sysctlbyname accepts hw.mempath write when System marker armed");
+
+    slen = sizeof(sbuf);
+    src = my_sysctlbyname("hw.mempath", sbuf, &slen, NULL, 0);
+    check(src == 0 && strcmp(sbuf, mpath) == 0,
+          "PID 1 sysctlbyname reads back written hw.mempath");
+
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+    slen = sizeof(sbuf);
+    errno = 0;
+    src = my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0);
+    check(src == -1 && errno == ENOENT,
+          "PID 1 sysctlbyname immediately returns ENOENT when System marker removed");
+
     return failures ? 1 : 0;
 }
 '''
@@ -882,6 +938,7 @@ def test_hybrid27_marker_gating() -> None:
         enable_file = var_jb / ".lhook_enabled"
         enable_file.write_text(f"{boot_uuid}\n")
         marker_file = var_jb / ".liter8-hybrid27"
+        pid1_marker_file = work / "usr_lib_hybrid27_pid1_marker"
         reg_target = work / "regular_target"
 
         harness_c = work / "test_hybrid27.c"
@@ -899,6 +956,7 @@ def test_hybrid27_marker_gating() -> None:
             f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
             f"-DLHOOK_HYBRID27_PATH={c_str(str(mock_hybrid27))}",
             f"-DLHOOK_HYBRID27_MARKER_PATH={c_str(str(marker_file))}",
+            f"-DLHOOK_HYBRID27_PID1_MARKER_PATH={c_str(str(pid1_marker_file))}",
             f"-DTEST_JBROOT_PATH={c_str(str(var_jb))}",
             f"-DTEST_ENABLE_PATH={c_str(str(enable_file))}",
             f"-DTEST_LOADER_PATH={c_str(str(loader))}",

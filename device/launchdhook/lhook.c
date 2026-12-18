@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "../common/l8_jbroot.h"
@@ -69,6 +70,15 @@ static const char *kIcons = LHOOK_PAYLOAD_A;
 #endif
 static const char *kHybrid27 = LHOOK_HYBRID27_PATH;
 static const char *kHybrid27Marker = LHOOK_HYBRID27_MARKER_PATH;
+
+/* System-volume PID 1 early-boot marker (mounted before /private/var).
+ * 24B156 /sbin/launchd has only 48 bytes of Mach-O header slack (fitting one
+ * LC_LOAD_WEAK_DYLIB, /usr/lib/lhook) and queries hw.jetsam_properties_product_type
+ * and hw.mempath before Data mounts. Absent on all stock 22H390 / iPhone 11 boots. */
+#ifndef LHOOK_HYBRID27_PID1_MARKER_PATH
+#define LHOOK_HYBRID27_PID1_MARKER_PATH "/usr/lib/.liter8-hybrid27-pid1"
+#endif
+static const char *kHybrid27Pid1Marker = LHOOK_HYBRID27_PID1_MARKER_PATH;
 
 /* Sandbox grants the parent mints for an injected child, one environment
  * variable each. Read lets a sandboxed process open <jbroot>; the
@@ -228,15 +238,12 @@ static int file_exists(const char *path) {
     return stat(path, &st) == 0;
 }
 
-static int hybrid27_should_inject(void) {
-    if (!kHybrid27Marker || !kHybrid27Marker[0] || !kHybrid27 || !kHybrid27[0]) {
-        return 0;
-    }
-    if (access(kHybrid27Marker, F_OK) != 0) {
+static int hybrid27_trusted_marker_at(const char *path) {
+    if (!path || !path[0] || access(path, F_OK) != 0) {
         return 0;
     }
     struct stat mst;
-    if (lstat(kHybrid27Marker, &mst) != 0 || !S_ISREG(mst.st_mode)) {
+    if (lstat(path, &mst) != 0 || !S_ISREG(mst.st_mode)) {
         return 0;
     }
 #ifdef L8_JBROOT_SKIP_UID_CHECK
@@ -249,6 +256,16 @@ static int hybrid27_should_inject(void) {
     }
 #endif
     if ((mst.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int hybrid27_should_inject(void) {
+    if (!kHybrid27 || !kHybrid27[0]) {
+        return 0;
+    }
+    if (!hybrid27_trusted_marker_at(kHybrid27Marker)) {
         return 0;
     }
     if (access(kHybrid27, R_OK) != 0) {
@@ -880,8 +897,98 @@ static int my_posix_spawnp(pid_t *pid, const char *path,
     return spawn_common(posix_spawnp, pid, path, actions, attr, argv, envp);
 }
 
+static pthread_mutex_t g_pid1_mempath_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_pid1_mempath_set = 0;
+static char g_pid1_mempath[1025];
+
+static int lhook_serve_sysctl_str(const char *val, void *oldp, size_t *oldlenp) {
+    if (!oldlenp) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t need = strlen(val) + 1;
+    if (!oldp) {
+        *oldlenp = need;
+        errno = 0;
+        return 0;
+    }
+    if (*oldlenp < need) {
+        *oldlenp = need;
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(oldp, val, need);
+    *oldlenp = need;
+    errno = 0;
+    return 0;
+}
+
+static int my_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                           void *newp, size_t newlen) {
+#ifdef LHOOK_TEST_SYSCTLBYNAME
+    int rc = LHOOK_TEST_SYSCTLBYNAME(name, oldp, oldlenp, newp, newlen);
+#else
+    int rc = sysctlbyname(name, oldp, oldlenp, newp, newlen);
+#endif
+    int saved_errno = errno;
+    if (rc == 0 || saved_errno != ENOENT || !name) {
+        errno = saved_errno;
+        return rc;
+    }
+    int is_product = (strcmp(name, "hw.jetsam_properties_product_type") == 0);
+    int is_mempath = (!is_product && strcmp(name, "hw.mempath") == 0);
+    if (!is_product && !is_mempath) {
+        errno = saved_errno;
+        return -1;
+    }
+    if (!hybrid27_trusted_marker_at(kHybrid27Pid1Marker) &&
+        !hybrid27_trusted_marker_at(kHybrid27Marker)) {
+        errno = saved_errno;
+        return -1;
+    }
+    if (is_product) {
+        if (newp != NULL) {
+            errno = saved_errno;
+            return -1;
+        }
+        return lhook_serve_sysctl_str("iPhone12,5", oldp, oldlenp);
+    }
+    if (newp != NULL) {
+        if (newlen == 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (newlen > 1024) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        if (oldp != NULL || oldlenp != NULL) {
+            char prev[1025];
+            pthread_mutex_lock(&g_pid1_mempath_mutex);
+            snprintf(prev, sizeof(prev), "%s", g_pid1_mempath_set ? g_pid1_mempath : "1");
+            pthread_mutex_unlock(&g_pid1_mempath_mutex);
+            if (lhook_serve_sysctl_str(prev, oldp, oldlenp) != 0) {
+                return -1;
+            }
+        }
+        pthread_mutex_lock(&g_pid1_mempath_mutex);
+        memcpy(g_pid1_mempath, newp, newlen);
+        g_pid1_mempath[newlen] = '\0';
+        g_pid1_mempath_set = 1;
+        pthread_mutex_unlock(&g_pid1_mempath_mutex);
+        errno = 0;
+        return 0;
+    }
+    char cur[1025];
+    pthread_mutex_lock(&g_pid1_mempath_mutex);
+    snprintf(cur, sizeof(cur), "%s", g_pid1_mempath_set ? g_pid1_mempath : "1");
+    pthread_mutex_unlock(&g_pid1_mempath_mutex);
+    return lhook_serve_sysctl_str(cur, oldp, oldlenp);
+}
+
 DYLD_INTERPOSE(my_posix_spawn,  posix_spawn)
 DYLD_INTERPOSE(my_posix_spawnp, posix_spawnp)
+DYLD_INTERPOSE(my_sysctlbyname, sysctlbyname)
 
 /* Save bearer tokens into process-local memory before scrub_child_env() removes
  * them from environ, so sandboxed parents like xpcproxy can still propagate grants
