@@ -458,6 +458,10 @@ static void test_process_allowlist(void) {
         "SaveToFiles",
         "com.apple.DocumentManager.Service",
         "MobileSafari",
+        "BrowserEngineKit.Intermediary",
+        "bird",
+        "com.apple.CloudDocs.iCloudDriveFileProvider",
+        "com.apple.CloudDocs.MobileDocumentsFileProviderUI",
     };
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
         setenv("L8_FILES_TEST_PROGNAME", allowed[i], 1);

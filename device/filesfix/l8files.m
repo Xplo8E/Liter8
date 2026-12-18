@@ -200,6 +200,10 @@ static bool l8files_is_allowed_process(void) {
         "SaveToFiles",
         "com.apple.DocumentManager.Service",
         "MobileSafari",
+        "BrowserEngineKit.Intermediary",
+        "bird",
+        "com.apple.CloudDocs.iCloudDriveFileProvider",
+        "com.apple.CloudDocs.MobileDocumentsFileProviderUI",
     };
     for (size_t i = 0; i < sizeof(kAllowed) / sizeof(kAllowed[0]); i++) {
         if (strcmp(prog, kAllowed[i]) == 0) {

@@ -21,6 +21,10 @@
 			<string>SaveToFiles</string>
 			<string>com.apple.DocumentManager.Service</string>
 			<string>MobileSafari</string>
+			<string>BrowserEngineKit.Intermediary</string>
+			<string>bird</string>
+			<string>com.apple.CloudDocs.iCloudDriveFileProvider</string>
+			<string>com.apple.CloudDocs.MobileDocumentsFileProviderUI</string>
 		</array>
 	</dict>
 </dict>

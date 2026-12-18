@@ -512,6 +512,7 @@ static void restart_opted_in_daemons(const struct l8boot_paths *paths) {
         { paths->roothide_hooks_marker, "lsd" },
         { paths->cfprefsd_hook_marker,  "cfprefsd" },
         { paths->files_marker,          "fileproviderd" },
+        { paths->files_marker,          "bird" },
     };
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
         if (!targets[i].marker || targets[i].marker[0] == '\0' || !trusted_marker(targets[i].marker)) continue;

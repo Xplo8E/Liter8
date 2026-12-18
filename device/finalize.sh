@@ -2296,8 +2296,8 @@ if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^ena
         LOCALAUTH_MARKER="/private/var/jb/.liter8-localauth"
     fi
     if trusted_marker_on_device "$FILES_MARKER"; then
-        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 fileproviderd 2>/dev/null || true" < /dev/null
-        ok "restarted fileproviderd under lhook"
+        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 fileproviderd bird com.apple.CloudDocs.iCloudDriveFileProvider BrowserEngineKit.Intermediary 2>/dev/null || true" < /dev/null
+        ok "restarted fileproviderd and CloudDocs/Safari download helpers under lhook"
     fi
     if trusted_marker_on_device "$LOCALAUTH_MARKER"; then
         sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 coreauthd 2>/dev/null || true" < /dev/null
