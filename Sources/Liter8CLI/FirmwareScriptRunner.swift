@@ -135,11 +135,17 @@ enum FirmwareScriptRunner {
         // Scrub inherited LITER8_TFP0 before merging workflowEnvironment; only
         // `fw get-boot` sets it from --tfp0 after this point.
         environment["LITER8_TFP0"] = "0"
+        // Scrub inherited LITER8_HYBRID_IOS27 before merging workflowEnvironment;
+        // only `fw get-boot --hybrid-ios27` may set it to "1".
+        environment["LITER8_HYBRID_IOS27"] = "0"
         // Device actions have a few transport-specific settings. Keep them in
         // the child environment so the generic Python helpers remain callable
         // from the same Swift-owned workflow boundary as artifact builders.
         for (name, value) in workflowEnvironment {
             environment[name] = value
+        }
+        if action != "get-boot" {
+            environment["LITER8_HYBRID_IOS27"] = "0"
         }
         // Always write LITER8_WITH_SEP ("1" or "0") after merging workflowEnvironment
         // so an inherited LITER8_WITH_SEP=1 can never silently switch normal boot

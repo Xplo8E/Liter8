@@ -413,11 +413,37 @@ struct Firmware: ParsableCommand {
         )
         var withSEP = false
 
+        @Flag(
+            name: .customLong("hybrid-ios27"),
+            help: """
+            EXPERIMENTAL: Build normal-boot artifacts using the boot-hybrid-sep \
+            kernel plan (requires --experimental and --with-sep on a registered \
+            hybrid boot profile; cannot be combined with --tfp0). Off by default.
+            """
+        )
+        var hybridIOS27 = false
+
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var serial: SerialConsoleOption
         @OptionGroup var demotion: APDemotionOption
         @OptionGroup var freshTicket: FreshTicketOption
+
+        func validate() throws {
+            if hybridIOS27 {
+                guard common.experimental else {
+                    throw ValidationError("fw get-boot --hybrid-ios27 requires --experimental")
+                }
+                guard withSEP else {
+                    throw ValidationError("fw get-boot --hybrid-ios27 requires --with-sep")
+                }
+                guard !tfp0 else {
+                    throw ValidationError(
+                        "fw get-boot --hybrid-ios27 cannot be combined with --tfp0"
+                    )
+                }
+            }
+        }
 
         func run() throws {
             let resolved: URL?
@@ -443,6 +469,7 @@ struct Firmware: ParsableCommand {
                     .merging(demotion.environment) { _, new in new }
                     .merging(freshTicket.environment) { _, new in new }
                     .merging(["LITER8_TFP0": tfp0 ? "1" : "0"]) { _, new in new }
+                    .merging(["LITER8_HYBRID_IOS27": hybridIOS27 ? "1" : "0"]) { _, new in new }
             )
         }
     }

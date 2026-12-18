@@ -258,6 +258,36 @@ enum FirmwareWorkflowRunner {
                 "tfp0 is not supported for firmware profile \(profile.id)"
             )
         }
+        if workflowEnvironment["LITER8_HYBRID_IOS27"] == "1" {
+            guard action == "get-boot" else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 is only valid for fw get-boot"
+                )
+            }
+            guard includeExperimental else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 requires --experimental"
+                )
+            }
+            guard withSEP else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 requires --with-sep"
+                )
+            }
+            guard workflowEnvironment["LITER8_TFP0"] != "1" else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 cannot be combined with --tfp0"
+                )
+            }
+            guard let hybridProfile = HybridWorkflowRegistry.profiles.first(where: {
+                $0.bootProfileID == profile.id
+            }) else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 is not supported for firmware profile \(profile.id)"
+                )
+            }
+            _ = try HybridWorkflowRegistry.resolveProfiles(for: hybridProfile)
+        }
         let sourceRoot = workDirectory.appendingPathComponent(profile.extractedDirectoryName)
         // `--serial` is carried as a child-process variable, so the literal in
         // the context has to be built from the flag the caller passed rather

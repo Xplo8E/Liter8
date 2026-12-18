@@ -703,7 +703,218 @@ def test_sandbox_boot_session_fallback() -> None:
         print("PASS: sandbox boot-session propagation, fail-closed checks, and TweakLoader dlopen verified")
 
 
+HYBRID27_GATE_HARNESS_C = r'''
+#include <errno.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define LHOOK_NO_CONSTRUCTOR 1
+#include "lhook.c"
+
+static int failures = 0;
+static void check(int cond, const char *what) {
+    printf("%-68s %s\n", what, cond ? "ok" : "FAIL");
+    if (!cond) failures++;
+}
+
+static int g_spawn_calls = 0;
+static char g_captured_env[64][4096];
+static int g_captured_env_count = 0;
+
+static int mock_real_spawn(pid_t *pid, const char *path,
+                           const posix_spawn_file_actions_t *actions,
+                           const posix_spawnattr_t *attr,
+                           char *const argv[], char *const envp[]) {
+    (void)path; (void)actions; (void)attr; (void)argv;
+    g_spawn_calls++;
+    g_captured_env_count = 0;
+    for (int i = 0; envp && envp[i] && i < 64; i++) {
+        snprintf(g_captured_env[i], sizeof(g_captured_env[i]), "%s", envp[i]);
+        g_captured_env_count++;
+    }
+    if (pid) *pid = 4242;
+    return 0;
+}
+
+static const char *find_env_value(const char *key_eq) {
+    size_t len = strlen(key_eq);
+    for (int i = 0; i < g_captured_env_count; i++) {
+        if (strncmp(g_captured_env[i], key_eq, len) == 0) {
+            return g_captured_env[i] + len;
+        }
+    }
+    return NULL;
+}
+
+static void write_file_mode(const char *path, const char *body, mode_t mode) {
+    unlink(path);
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(2); }
+    if (body) fputs(body, f);
+    fclose(f);
+    if (chmod(path, mode) != 0) { perror("chmod"); exit(2); }
+}
+
+int main(void) {
+    const char *uuid = TEST_BOOT_UUID;
+    snprintf(g_saved_session, sizeof(g_saved_session), "%s", uuid);
+
+    char *argv_zsh[] = { TEST_ZSH_BIN, NULL };
+    char *argv_fairplay[] = { "/usr/libexec/fairplayd", NULL };
+    char *clean_env[] = { "PATH=/usr/bin", NULL };
+    pid_t pid = 0;
+
+    /* 1. Session ON + dylib readable, marker absent -> stock DYLD_INSERT_LIBRARIES only */
+    check(hybrid27_should_inject() == 0, "hybrid27_should_inject is 0 when marker missing");
+    check(spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env) == 0,
+          "spawn without marker succeeds");
+    const char *ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A) == 0 &&
+          strstr(ins, LHOOK_HYBRID27_PATH) == NULL,
+          "without marker, DYLD_INSERT_LIBRARIES matches stock kSelf:kIcons");
+
+    /* 2. Marker symlink is rejected */
+    write_file_mode(TEST_REGULAR_TARGET, "marker\n", 0644);
+    unlink(LHOOK_HYBRID27_MARKER_PATH);
+    if (symlink(TEST_REGULAR_TARGET, LHOOK_HYBRID27_MARKER_PATH) != 0) {
+        perror("symlink");
+        return 2;
+    }
+    check(hybrid27_should_inject() == 0, "symlink .liter8-hybrid27 marker rejected");
+    spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strstr(ins, LHOOK_HYBRID27_PATH) == NULL,
+          "symlink marker adds zero l8hybrid27 entries");
+
+    /* 3. Group-writable and world-writable markers are rejected */
+    write_file_mode(LHOOK_HYBRID27_MARKER_PATH, "", 0664);
+    check(hybrid27_should_inject() == 0, "group-writable 0664 marker rejected");
+    write_file_mode(LHOOK_HYBRID27_MARKER_PATH, "", 0646);
+    check(hybrid27_should_inject() == 0, "world-writable 0646 marker rejected");
+
+    /* 4. Trusted 0644 marker without readable dylib is rejected */
+    write_file_mode(LHOOK_HYBRID27_MARKER_PATH, "", 0644);
+    if (chmod(LHOOK_HYBRID27_PATH, 0000) != 0) { perror("chmod 0000"); return 2; }
+    check(hybrid27_should_inject() == 0, "unreadable l8hybrid27.dylib rejected");
+    unlink(LHOOK_HYBRID27_PATH);
+    check(hybrid27_should_inject() == 0, "missing l8hybrid27.dylib rejected");
+
+    /* 5. Restore readable dylib: session OFF -> zero injection and strips inherited hybrid27 */
+    write_file_mode(LHOOK_HYBRID27_PATH, "", 0755);
+    unlink(TEST_ENABLE_PATH);
+    char *dirty_env[] = {
+        "PATH=/usr/bin",
+        "DYLD_INSERT_LIBRARIES=" LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH ":/usr/lib/l8hybrid27.dylib:/usr/lib/third.dylib",
+        "__LHOOK_ROOT=" TEST_JBROOT_PATH,
+        NULL,
+    };
+    spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, dirty_env);
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, "/usr/lib/third.dylib") == 0,
+          "session OFF strips l8hybrid27.dylib and /usr/lib/l8hybrid27.dylib");
+
+    /* 6. Session ON + trusted marker + readable dylib -> appends kHybrid27 */
+    char uuid_line[80];
+    snprintf(uuid_line, sizeof(uuid_line), "%s\n", uuid);
+    write_file_mode(TEST_ENABLE_PATH, uuid_line, 0644);
+    check(hybrid27_should_inject() == 1, "trusted marker + readable dylib enables injection");
+    spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
+          "active session + trusted marker appends l8hybrid27.dylib");
+
+    /* 7. Denied spawn strips both custom and production l8hybrid27 paths */
+    spawn_common(mock_real_spawn, &pid, "/usr/libexec/fairplayd", NULL, NULL, argv_fairplay, dirty_env);
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, "/usr/lib/third.dylib") == 0,
+          "denied fairplayd spawn strips l8hybrid27 paths, preserves third.dylib");
+
+    /* 8. Works without TweakLoader.dylib too (still appends kHybrid27) */
+    unlink(TEST_LOADER_PATH);
+    spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
+          "trusted marker still injects kHybrid27 without TweakLoader.dylib");
+
+    /* 9. scrub_child_env strips l8hybrid27 paths from current process env */
+    setenv("DYLD_INSERT_LIBRARIES",
+           LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH ":/usr/lib/l8hybrid27.dylib:/usr/lib/third.dylib",
+           1);
+    scrub_child_env(TEST_JBROOT_PATH);
+    const char *scrubbed = getenv("DYLD_INSERT_LIBRARIES");
+    check(scrubbed && strcmp(scrubbed, "/usr/lib/third.dylib") == 0,
+          "scrub_child_env strips l8hybrid27 paths and preserves third.dylib");
+
+    return failures ? 1 : 0;
+}
+'''
+
+
+def test_hybrid27_marker_gating() -> None:
+    with tempfile.TemporaryDirectory(prefix="l8-lhook-hybrid27-") as work:
+        work = pathlib.Path(work).resolve()
+        var_jb = work / "var/jb"
+        apps_dir = work / "apps"
+        (var_jb / "usr/lib").mkdir(parents=True)
+        (var_jb / "etc").mkdir(parents=True)
+        apps_dir.mkdir(parents=True)
+
+        mock_self = work / "usr_lib_lhook"
+        mock_self.write_text("")
+        mock_icons = work / "usr_lib_systemhook.dylib"
+        mock_icons.write_text("")
+        mock_hybrid27 = work / "usr_lib_l8hybrid27.dylib"
+        mock_hybrid27.write_text("")
+        loader = var_jb / "usr/lib/TweakLoader.dylib"
+        loader.write_text("")
+
+        zsh_bin = work / "zsh"
+        zsh_bin.write_text("#!/bin/sh\n")
+        zsh_bin.chmod(0o755)
+        boot_uuid = subprocess.check_output(
+            ["sysctl", "-n", "kern.bootsessionuuid"], text=True
+        ).strip()
+        enable_file = var_jb / ".lhook_enabled"
+        enable_file.write_text(f"{boot_uuid}\n")
+        marker_file = var_jb / ".liter8-hybrid27"
+        reg_target = work / "regular_target"
+
+        harness_c = work / "test_hybrid27.c"
+        harness_c.write_text(HYBRID27_GATE_HARNESS_C)
+        harness_bin = work / "test_hybrid27"
+
+        flags = [
+            "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-I", str(SRC), "-I", str(COMMON),
+            "-DL8_JBROOT_SKIP_UID_CHECK",
+            f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+            f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+            f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+            f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+            f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+            f"-DLHOOK_HYBRID27_PATH={c_str(str(mock_hybrid27))}",
+            f"-DLHOOK_HYBRID27_MARKER_PATH={c_str(str(marker_file))}",
+            f"-DTEST_JBROOT_PATH={c_str(str(var_jb))}",
+            f"-DTEST_ENABLE_PATH={c_str(str(enable_file))}",
+            f"-DTEST_LOADER_PATH={c_str(str(loader))}",
+            f"-DTEST_REGULAR_TARGET={c_str(str(reg_target))}",
+            f"-DTEST_ZSH_BIN={c_str(str(zsh_bin))}",
+            f"-DTEST_BOOT_UUID={c_str(boot_uuid)}",
+        ]
+        subprocess.run(["xcrun", "clang", *flags, str(harness_c), "-o", str(harness_bin)], check=True)
+        res = subprocess.run([str(harness_bin)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        print(res.stdout, end="")
+        print("PASS: hybrid27 marker gating and stock pass-through verified cleanly")
+
+
 if __name__ == "__main__":
     test_session_flags()
     test_setuid_and_fairplay_exclusions()
     test_sandbox_boot_session_fallback()
+    test_hybrid27_marker_gating()

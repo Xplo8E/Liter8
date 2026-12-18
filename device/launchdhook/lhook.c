@@ -55,6 +55,21 @@ static const char *kSelf = LHOOK_SELF_PATH;
 #endif
 static const char *kIcons = LHOOK_PAYLOAD_A;
 
+/* Opt-in hybrid iOS 27 userland compatibility interposer (l8hybrid27.c).
+ * Unlike kIcons, kHybrid27 MUST remain un-inserted unless BOTH the lhook
+ * session guard is active AND the trusted root-owned regular marker
+ * /private/var/jb/.liter8-hybrid27 AND the readable dylib exist. Without the
+ * marker, stock 22H390 and iOS 27 spawns see zero extra DYLD_INSERT_LIBRARIES
+ * entries. */
+#ifndef LHOOK_HYBRID27_PATH
+#define LHOOK_HYBRID27_PATH "/usr/lib/l8hybrid27.dylib"
+#endif
+#ifndef LHOOK_HYBRID27_MARKER_PATH
+#define LHOOK_HYBRID27_MARKER_PATH "/private/var/jb/.liter8-hybrid27"
+#endif
+static const char *kHybrid27 = LHOOK_HYBRID27_PATH;
+static const char *kHybrid27Marker = LHOOK_HYBRID27_MARKER_PATH;
+
 /* Sandbox grants the parent mints for an injected child, one environment
  * variable each. Read lets a sandboxed process open <jbroot>; the
  * container profile checks mapping a dylib executable separately
@@ -213,6 +228,39 @@ static int file_exists(const char *path) {
     return stat(path, &st) == 0;
 }
 
+static int hybrid27_should_inject(void) {
+    if (!kHybrid27Marker || !kHybrid27Marker[0] || !kHybrid27 || !kHybrid27[0]) {
+        return 0;
+    }
+    if (access(kHybrid27Marker, F_OK) != 0) {
+        return 0;
+    }
+    struct stat mst;
+    if (lstat(kHybrid27Marker, &mst) != 0 || !S_ISREG(mst.st_mode)) {
+        return 0;
+    }
+#ifdef L8_JBROOT_SKIP_UID_CHECK
+    if (mst.st_uid != 0 && mst.st_uid != geteuid()) {
+        return 0;
+    }
+#else
+    if (mst.st_uid != 0) {
+        return 0;
+    }
+#endif
+    if ((mst.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return 0;
+    }
+    if (access(kHybrid27, R_OK) != 0) {
+        return 0;
+    }
+    struct stat dst;
+    if (stat(kHybrid27, &dst) != 0 || !S_ISREG(dst.st_mode)) {
+        return 0;
+    }
+    return 1;
+}
+
 /* Discover or return cached validated jailbreak root.
  * In child processes, checks transient __LHOOK_ROOT before scanning disk.
  * In PID 1, retries while Data volume is unmounted (ENOENT) and fails closed on
@@ -348,7 +396,7 @@ static int any_payload_exists(const char *jbroot) {
     char loader[L8_JBROOT_SCRATCH_MAX];
     int has_loader = (jbroot && loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
                       file_exists(loader));
-    return has_loader || file_exists(kIcons);
+    return has_loader || file_exists(kIcons) || hybrid27_should_inject();
 }
 
 static int name_in(const char **list, const char *name) {
@@ -574,8 +622,9 @@ static int grant_key(const char *entry) {
 }
 
 static int own_library(const char *path, const char *jbroot) {
-    if (!strcmp(path, kSelf) || !strcmp(path, kIcons) ||
-        !strcmp(path, "/usr/lib/lhook") || !strcmp(path, "/usr/lib/systemhook.dylib")) {
+    if (!strcmp(path, kSelf) || !strcmp(path, kIcons) || !strcmp(path, kHybrid27) ||
+        !strcmp(path, "/usr/lib/lhook") || !strcmp(path, "/usr/lib/systemhook.dylib") ||
+        !strcmp(path, "/usr/lib/l8hybrid27.dylib")) {
         return 1;
     }
 #ifdef LHOOK_PAYLOAD_C
@@ -643,7 +692,9 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
         if (g >= 0 && !inherited[g]) inherited[g] = v + strlen(kGrants[g].key);
     }
 
+    int add_hybrid27 = inject && hybrid27_should_inject();
     size_t capacity = strlen(kSelf) + strlen(kIcons)
+        + (add_hybrid27 ? strlen(kHybrid27) + 1 : 0)
         + (existing ? strlen(existing) : 0) + 4;
     char *libraries = calloc(1, capacity);
     char *copy = existing ? strdup(existing) : NULL;
@@ -658,6 +709,7 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
          * one mistake here that breaks every spawn on the system. */
         strcpy(libraries, kSelf);
         if (file_exists(kIcons)) { strcat(libraries, ":"); strcat(libraries, kIcons); }
+        if (add_hybrid27) { strcat(libraries, ":"); strcat(libraries, kHybrid27); }
     }
     char *cursor = NULL;
     for (char *part = copy ? strtok_r(copy, ":", &cursor) : NULL;
@@ -698,8 +750,10 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
      * this, and the strip below drops any inherited tokens rather than passing
      * on a grant this spawn would not have minted. */
     char loader[L8_JBROOT_SCRATCH_MAX];
-    if (inject && loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
-        file_exists(loader)) {
+    int has_loader = (inject && jbroot &&
+                      loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
+                      file_exists(loader));
+    if (inject && jbroot && (has_loader || add_hybrid27)) {
         /* A sandboxed descendant may be unable to issue a new extension. The
          * inherited bearer (or the token captured before constructor scrub)
          * remains valid for this boot and this directory. */
@@ -719,8 +773,11 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
 
         for (size_t g = 0; g < GRANT_COUNT; g++) {
             const char *grant_target = jbroot;
+            if (g == GRANT_EXEC_IDX && !has_loader) {
+                continue;
+            }
             if (g == GRANT_DATA_RW_IDX) {
-                if (!is_rh) {
+                if (!has_loader || !is_rh) {
                     continue;
                 }
                 grant_target = have_rw_target ? rw_target : NULL;

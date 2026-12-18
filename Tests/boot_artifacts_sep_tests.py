@@ -237,6 +237,146 @@ class BootArtifactsSEPTests(unittest.TestCase):
                 signed_from_source={},
             )
 
+    def test_normal_boot_plans_hybrid_ios27_and_negative_guards(self):
+        self.assertEqual(
+            normal_boot_plans(patch_txm=True, with_sep=True, hybrid_ios27=True),
+            ("boot-hybrid-sep", "boot-permissive"),
+        )
+        self.assertEqual(
+            normal_boot_plans(patch_txm=False, with_sep=True, hybrid_ios27=True),
+            ("boot-hybrid-sep", None),
+        )
+        with self.assertRaisesRegex(WorkflowError, "LITER8_WITH_SEP=1"):
+            normal_boot_plans(patch_txm=False, with_sep=False, hybrid_ios27=True)
+        with self.assertRaisesRegex(WorkflowError, "LITER8_TFP0=1"):
+            normal_boot_plans(
+                patch_txm=False, with_sep=True, tfp0=True, hybrid_ios27=True
+            )
+
+    def test_build_normal_boot_hybrid_ios27_selects_plan_and_records_manifest(self):
+        context = self._build_context()
+        with (
+            patch("boot_artifacts.Context.load", return_value=context),
+            patch("boot_artifacts.create_img4") as mock_create,
+            patch.dict(
+                os.environ,
+                {
+                    "LITER8_FRESH_TICKET": "1",
+                    "LITER8_WITH_SEP": "1",
+                    "LITER8_HYBRID_IOS27": "1",
+                },
+                clear=True,
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            build_normal_boot()
+
+        mock_create.assert_not_called()
+        self.assertIn(("devicetree", "normal-sep", ".DeviceTree.im4p"), context.apply_calls)
+        self.assertIn(("kernel", "boot-hybrid-sep", ".Kernelcache.im4p"), context.apply_calls)
+        manifest = json.loads((self.work / "Ramdisk" / "liter8-boot.json").read_text())
+        self.assertEqual(manifest["schema"], 2)
+        self.assertEqual(manifest["kernelPlan"], "boot-hybrid-sep")
+        self.assertIs(manifest["withSep"], True)
+        self.assertIs(manifest["hybridIos27"], True)
+
+    def test_build_normal_boot_hybrid_ios27_zero_preserves_sep_and_jit_plans(self):
+        context_sep = self._build_context()
+        with (
+            patch("boot_artifacts.Context.load", return_value=context_sep),
+            patch("boot_artifacts.create_img4"),
+            patch.dict(
+                os.environ,
+                {
+                    "LITER8_FRESH_TICKET": "1",
+                    "LITER8_WITH_SEP": "1",
+                    "LITER8_HYBRID_IOS27": "0",
+                },
+                clear=True,
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            build_normal_boot()
+
+        self.assertIn(("kernel", "boot-sep", ".Kernelcache.im4p"), context_sep.apply_calls)
+        manifest_sep = json.loads((self.work / "Ramdisk" / "liter8-boot.json").read_text())
+        self.assertEqual(manifest_sep["kernelPlan"], "boot-sep")
+        self.assertNotIn("hybridIos27", manifest_sep)
+
+        context_jit = self._build_context()
+        with (
+            patch("boot_artifacts.Context.load", return_value=context_jit),
+            patch("boot_artifacts.create_img4"),
+            patch.dict(
+                os.environ,
+                {"LITER8_FRESH_TICKET": "1", "LITER8_HYBRID_IOS27": "0"},
+                clear=True,
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            build_normal_boot()
+
+        self.assertIn(("kernel", "boot-jit", ".Kernelcache.im4p"), context_jit.apply_calls)
+        manifest_jit = json.loads((self.work / "Ramdisk" / "liter8-boot.json").read_text())
+        self.assertEqual(manifest_jit["kernelPlan"], "boot-jit")
+        self.assertNotIn("hybridIos27", manifest_jit)
+
+    def test_build_normal_boot_hybrid_ios27_fails_without_sep_or_with_tfp0(self):
+        context = self._build_context()
+        with (
+            patch("boot_artifacts.Context.load", return_value=context),
+            patch.dict(
+                os.environ,
+                {"LITER8_FRESH_TICKET": "1", "LITER8_HYBRID_IOS27": "1"},
+                clear=True,
+            ),
+            redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(WorkflowError, "LITER8_WITH_SEP=1"),
+        ):
+            build_normal_boot()
+
+        with (
+            patch("boot_artifacts.Context.load", return_value=context),
+            patch.dict(
+                os.environ,
+                {
+                    "LITER8_FRESH_TICKET": "1",
+                    "LITER8_WITH_SEP": "1",
+                    "LITER8_TFP0": "1",
+                    "LITER8_HYBRID_IOS27": "1",
+                },
+                clear=True,
+            ),
+            redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(WorkflowError, "LITER8_TFP0=1"),
+        ):
+            build_normal_boot()
+
+    def test_write_boot_manifest_rejects_invalid_hybrid_ios27(self):
+        context = self._build_context()
+        staging = self.work / "staging"
+        staging.mkdir()
+        (staging / "iBSS.raw").write_bytes(b"ibss")
+        with self.assertRaisesRegex(WorkflowError, "restore boot manifest cannot set hybridIos27"):
+            write_boot_manifest(
+                context,
+                staging,
+                "restore",
+                hybrid_ios27=True,
+                unsigned={"iBEC": "iBEC.im4p"},
+                signed_from_source={},
+            )
+        with self.assertRaisesRegex(WorkflowError, "hybridIos27 boot manifest requires withSep"):
+            write_boot_manifest(
+                context,
+                staging,
+                "normal",
+                with_sep=False,
+                hybrid_ios27=True,
+                unsigned={"iBEC": "iBEC.im4p"},
+                signed_from_source={},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,10 +23,10 @@ COMPONENTS AND PLANS:
               ibec-restore, ibss-ramdisk, ibss-skip-display-init,
               ibec-ignore-pinot-failure, ibec-force-pinot-id
   kernel      restore, ppl-trust-cache, boot-policy, aks, sep-silence, sep,
-              credential-manager, sandbox, sandbox-public, ppl-allow-invalid,
+              credential-manager, sandbox, sandbox-public, hybrid-sandbox, ppl-allow-invalid,
               vm-fault-cs-bypass, vm-map-protect, valeria, exception-port,
               mount-suid, tfp0, boot, boot-public, boot-jit, boot-tfp0, boot-sep,
-              boot-sep-tfp0,
+              boot-sep-tfp0, boot-hybrid-sep,
               diagnostic
   txm         restore, boot, debug-mapping, boot-debug, permissive-flags,
               boot-permissive

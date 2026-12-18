@@ -1,0 +1,1189 @@
+/*
+ * l8hybrid27.dylib - opt-in, marker-gated compatibility shim for booting an
+ * iOS 27 userland onto an A12 iOS 18.7.12 (22H390, xnu-11417) kernel.
+ *
+ * Strictly PPL-safe: pure C using __DATA,__interpose (DYLD_INTERPOSE) only,
+ * with zero MSHookFunction / inline code patching and zero Objective-C /
+ * Foundation linkage.
+ *
+ * Strictly opt-in & marker-gated:
+ *   Marker file: /private/var/jb/.liter8-hybrid27 (root-owned regular file,
+ *   no group/other write bits). When the marker is absent, unreadable, or
+ *   untrusted, every interposed entry point immediately forwards to stock with
+ *   zero side effects.
+ *
+ * Interposed surfaces (when marker is active):
+ *   1. sysctlbyname:
+ *      Calls stock sysctlbyname() first. Only if stock returns -1 with
+ *      errno == ENOENT:
+ *        - "hw.jetsam_properties_product_type" (read-only, newp == NULL):
+ *          synthesizes "iPhone12,5" (or valid bounded <= 63-byte ASCII string
+ *          from /private/var/jb/.liter8-hybrid27-product) honoring POSIX
+ *          sysctlbyname size/buffer semantics.
+ *        - "hw.mempath":
+ *          matches XNU CTLTYPE_STRING ("A") semantics verified in 24C69 XNU
+ *          and 24A446 /sbin/launchd (which writes the selected JetsamProperties
+ *          plist path via newp != NULL, newlen = strlen + 1, or aborts PID 1
+ *          via _abort_with_reason(7, 1, ...)). Read-only queries (newp == NULL)
+ *          synthesize NUL-terminated "1" (or the stored mempath if written
+ *          earlier in-process); valid writes (0 < newlen <= 1024) succeed and
+ *          store the string.
+ *        - All other sysctls return -1 with errno == ENOENT untouched.
+ *
+ *   2. IOConnectCallMethod / IOConnectCallScalarMethod:
+ *      Fixes iOS 26.6+/27 AppleKeyStore aks_unlock_bag scalarInputCount drift.
+ *      Disassembly of 24A446 AppleKeyStore.framework (__aks_unlock_bag) shows
+ *      selector 12 (0x0c) called via IOConnectCallMethod with scalarInputCount
+ *      == 5 (scalars[0..4] = handle, passcode, len, flags&1, flags), whereas
+ *      26.4 kernels accept 3 or 4 scalars and 22H390 AppleSEPKeyStore.kext
+ *      selector 12 checks `cmp w8, #3` (3 scalars).
+ *      Always calls stock first. Only when stock returns kIOReturnBadArgument
+ *      (0xe00002c2) AND selector == 12 AND inputCnt == 5 AND the connection
+ *      conforms to AppleKeyStoreUserClient / AppleKeyStore, retries with
+ *      inputCnt = 4 (and if 4 also returns kIOReturnBadArgument, retries once
+ *      with inputCnt = 3).
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/boolean.h>
+#include <mach/kern_return.h>
+#include <mach/port.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#ifndef LITER8_HYBRID27_TEST
+#include <IOKit/IOKitLib.h>
+#include <IOKit/IOReturn.h>
+#endif
+
+/* Overridable so host test harnesses can compile without __DATA,__interpose. */
+#ifndef DYLD_INTERPOSE
+#ifdef LITER8_HYBRID27_TEST
+#define DYLD_INTERPOSE(_replacement, _replacee)
+#else
+#define DYLD_INTERPOSE(_replacement, _replacee)                                      \
+    __attribute__((used)) static struct {                                            \
+        const void *replacement;                                                     \
+        const void *replacee;                                                        \
+    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = {      \
+        (const void *)(unsigned long)&_replacement,                                  \
+        (const void *)(unsigned long)&_replacee                                      \
+    };
+#endif
+#endif
+
+#define L8HYBRID27_DEFAULT_PRODUCT "iPhone12,5"
+#define L8HYBRID27_PRODUCT_MAX_LEN 63u
+#define L8HYBRID27_MEMPATH_MAX_LEN 1024u
+#define L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR 12u
+#define L8HYBRID27_AKS_INPUT_CNT_IOS27 5u
+#define L8HYBRID27_AKS_INPUT_CNT_IOS26 4u
+#define L8HYBRID27_AKS_INPUT_CNT_IOS18 3u
+
+#ifdef LITER8_HYBRID27_TEST
+
+typedef mach_port_t io_object_t;
+typedef io_object_t io_service_t;
+typedef io_object_t io_connect_t;
+typedef char io_name_t[128];
+
+#ifndef IO_OBJECT_NULL
+#define IO_OBJECT_NULL ((io_object_t)0)
+#endif
+#ifndef kIOReturnBadArgument
+#define kIOReturnBadArgument ((kern_return_t)0xe00002c2)
+#endif
+#ifndef kIOReturnNotFound
+#define kIOReturnNotFound ((kern_return_t)0xe00002f0)
+#endif
+
+typedef int (*l8_sysctlbyname_fn)(const char *, void *, size_t *, void *, size_t);
+typedef kern_return_t (*l8_ioconnect_method_fn)(
+    mach_port_t, uint32_t, const uint64_t *, uint32_t,
+    const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
+typedef kern_return_t (*l8_ioconnect_scalar_fn)(
+    mach_port_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
+typedef boolean_t (*l8_ioobject_conforms_fn)(io_object_t, const io_name_t);
+typedef kern_return_t (*l8_ioconnect_get_service_fn)(io_connect_t, io_service_t *);
+typedef kern_return_t (*l8_ioobject_release_fn)(io_object_t);
+
+static l8_sysctlbyname_fn l8_test_stock_sysctlbyname = NULL;
+static l8_ioconnect_method_fn l8_test_stock_IOConnectCallMethod = NULL;
+static l8_ioconnect_scalar_fn l8_test_stock_IOConnectCallScalarMethod = NULL;
+static l8_ioobject_conforms_fn l8_test_stock_IOObjectConformsTo = NULL;
+static l8_ioconnect_get_service_fn l8_test_stock_IOConnectGetService = NULL;
+static l8_ioobject_release_fn l8_test_stock_IOObjectRelease = NULL;
+
+static const char *l8hybrid27_marker_path(void)
+{
+    const char *env = getenv("LITER8_HYBRID27_MARKER_PATH");
+    if (env != NULL && env[0] != '\0') {
+        return env;
+    }
+#ifdef LITER8_HYBRID27_MARKER_PATH
+    return LITER8_HYBRID27_MARKER_PATH;
+#else
+    return "/private/var/jb/.liter8-hybrid27";
+#endif
+}
+
+static const char *l8hybrid27_product_path(void)
+{
+    const char *env = getenv("LITER8_HYBRID27_PRODUCT_PATH");
+    if (env != NULL && env[0] != '\0') {
+        return env;
+    }
+#ifdef LITER8_HYBRID27_PRODUCT_PATH
+    return LITER8_HYBRID27_PRODUCT_PATH;
+#else
+    return "/private/var/jb/.liter8-hybrid27-product";
+#endif
+}
+
+static bool l8hybrid27_uid_trusted(uid_t uid)
+{
+    return uid == 0 || uid == geteuid();
+}
+
+static int l8_stock_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                 void *newp, size_t newlen)
+{
+    if (l8_test_stock_sysctlbyname != NULL) {
+        return l8_test_stock_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+static kern_return_t l8_stock_IOConnectCallMethod(
+    mach_port_t connection, uint32_t selector,
+    const uint64_t *input, uint32_t inputCnt,
+    const void *inputStruct, size_t inputStructCnt,
+    uint64_t *output, uint32_t *outputCnt,
+    void *outputStruct, size_t *outputStructCnt)
+{
+    if (l8_test_stock_IOConnectCallMethod != NULL) {
+        return l8_test_stock_IOConnectCallMethod(
+            connection, selector, input, inputCnt,
+            inputStruct, inputStructCnt,
+            output, outputCnt, outputStruct, outputStructCnt);
+    }
+    return kIOReturnBadArgument;
+}
+
+static kern_return_t l8_stock_IOConnectCallScalarMethod(
+    mach_port_t connection, uint32_t selector,
+    const uint64_t *input, uint32_t inputCnt,
+    uint64_t *output, uint32_t *outputCnt)
+{
+    if (l8_test_stock_IOConnectCallScalarMethod != NULL) {
+        return l8_test_stock_IOConnectCallScalarMethod(
+            connection, selector, input, inputCnt, output, outputCnt);
+    }
+    return kIOReturnBadArgument;
+}
+
+static boolean_t l8_stock_IOObjectConformsTo(io_object_t object, const io_name_t className)
+{
+    if (l8_test_stock_IOObjectConformsTo != NULL) {
+        return l8_test_stock_IOObjectConformsTo(object, className);
+    }
+    return 0;
+}
+
+static kern_return_t l8_stock_IOConnectGetService(io_connect_t connect, io_service_t *service)
+{
+    if (l8_test_stock_IOConnectGetService != NULL) {
+        return l8_test_stock_IOConnectGetService(connect, service);
+    }
+    if (service != NULL) {
+        *service = IO_OBJECT_NULL;
+    }
+    return kIOReturnNotFound;
+}
+
+static kern_return_t l8_stock_IOObjectRelease(io_object_t object)
+{
+    if (l8_test_stock_IOObjectRelease != NULL) {
+        return l8_test_stock_IOObjectRelease(object);
+    }
+    return KERN_SUCCESS;
+}
+
+#else /* !LITER8_HYBRID27_TEST */
+
+static const char *l8hybrid27_marker_path(void)
+{
+    return "/private/var/jb/.liter8-hybrid27";
+}
+
+static const char *l8hybrid27_product_path(void)
+{
+    return "/private/var/jb/.liter8-hybrid27-product";
+}
+
+static bool l8hybrid27_uid_trusted(uid_t uid)
+{
+    return uid == 0;
+}
+
+static int l8_stock_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                 void *newp, size_t newlen)
+{
+    return sysctlbyname(name, oldp, oldlenp, newp, newlen);
+}
+
+static kern_return_t l8_stock_IOConnectCallMethod(
+    mach_port_t connection, uint32_t selector,
+    const uint64_t *input, uint32_t inputCnt,
+    const void *inputStruct, size_t inputStructCnt,
+    uint64_t *output, uint32_t *outputCnt,
+    void *outputStruct, size_t *outputStructCnt)
+{
+    return IOConnectCallMethod(
+        connection, selector, input, inputCnt,
+        inputStruct, inputStructCnt,
+        output, outputCnt, outputStruct, outputStructCnt);
+}
+
+static kern_return_t l8_stock_IOConnectCallScalarMethod(
+    mach_port_t connection, uint32_t selector,
+    const uint64_t *input, uint32_t inputCnt,
+    uint64_t *output, uint32_t *outputCnt)
+{
+    return IOConnectCallScalarMethod(
+        connection, selector, input, inputCnt, output, outputCnt);
+}
+
+static boolean_t l8_stock_IOObjectConformsTo(io_object_t object, const io_name_t className)
+{
+    return IOObjectConformsTo(object, className);
+}
+
+static kern_return_t l8_stock_IOConnectGetService(io_connect_t connect, io_service_t *service)
+{
+    return IOConnectGetService(connect, service);
+}
+
+static kern_return_t l8_stock_IOObjectRelease(io_object_t object)
+{
+    return IOObjectRelease(object);
+}
+
+#endif /* LITER8_HYBRID27_TEST */
+
+static pthread_mutex_t g_mempath_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_mempath_set = false;
+static char g_mempath_buf[L8HYBRID27_MEMPATH_MAX_LEN + 1];
+
+static __thread bool g_in_ioconnect = false;
+
+static bool l8hybrid27_marker_enabled(void)
+{
+    const char *path = l8hybrid27_marker_path();
+    if (path == NULL || access(path, F_OK) != 0) {
+        return false;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    if (!l8hybrid27_uid_trusted(st.st_uid)) {
+        return false;
+    }
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool l8hybrid27_product_string_valid(const char *s, size_t len)
+{
+    if (len == 0 || len > L8HYBRID27_PRODUCT_MAX_LEN) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        /* Require printable non-whitespace ASCII without path separators. */
+        if (c < 0x21u || c > 0x7eu || c == '/' || c == '\\') {
+            return false;
+        }
+        if (i + 1 < len && s[i] == '.' && s[i + 1] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void l8hybrid27_read_product(char *out, size_t out_cap)
+{
+    if (out == NULL || out_cap < sizeof(L8HYBRID27_DEFAULT_PRODUCT)) {
+        return;
+    }
+    memcpy(out, L8HYBRID27_DEFAULT_PRODUCT, sizeof(L8HYBRID27_DEFAULT_PRODUCT));
+
+    const char *path = l8hybrid27_product_path();
+    if (path == NULL) {
+        return;
+    }
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        !l8hybrid27_uid_trusted(st.st_uid) ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+        st.st_size <= 0 || st.st_size > 128) {
+        close(fd);
+        return;
+    }
+
+    char raw[129];
+    size_t total = 0;
+    while (total < sizeof(raw)) {
+        ssize_t n = read(fd, raw + total, sizeof(raw) - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+
+    if (total == 0 || total > 128 || memchr(raw, '\0', total) != NULL) {
+        return;
+    }
+
+    while (total > 0 && (raw[total - 1] == '\n' || raw[total - 1] == '\r')) {
+        total--;
+    }
+    if (!l8hybrid27_product_string_valid(raw, total) || total + 1 > out_cap) {
+        return;
+    }
+    memcpy(out, raw, total);
+    out[total] = '\0';
+}
+
+static int l8hybrid27_serve_string(const char *value, void *oldp, size_t *oldlenp)
+{
+    if (oldlenp == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t len_with_nul = strlen(value) + 1u;
+    if (oldp == NULL) {
+        *oldlenp = len_with_nul;
+        errno = 0;
+        return 0;
+    }
+    if (*oldlenp < len_with_nul) {
+        *oldlenp = len_with_nul;
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(oldp, value, len_with_nul);
+    *oldlenp = len_with_nul;
+    errno = 0;
+    return 0;
+}
+
+static void l8hybrid27_copy_mempath(char *out, size_t out_cap)
+{
+    pthread_mutex_lock(&g_mempath_lock);
+    const char *src = g_mempath_set ? g_mempath_buf : "1";
+    size_t len_with_nul = strlen(src) + 1u;
+    if (len_with_nul <= out_cap) {
+        memcpy(out, src, len_with_nul);
+    } else if (out_cap > 0) {
+        memcpy(out, src, out_cap - 1u);
+        out[out_cap - 1u] = '\0';
+    }
+    pthread_mutex_unlock(&g_mempath_lock);
+}
+
+static void l8hybrid27_store_mempath(const char *src, size_t newlen)
+{
+    if (newlen > L8HYBRID27_MEMPATH_MAX_LEN) {
+        return;
+    }
+    pthread_mutex_lock(&g_mempath_lock);
+    memcpy(g_mempath_buf, src, newlen);
+    g_mempath_buf[newlen] = '\0';
+    g_mempath_set = true;
+    pthread_mutex_unlock(&g_mempath_lock);
+}
+
+static int l8_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                           void *newp, size_t newlen)
+{
+    int rc = l8_stock_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    int saved_errno = errno;
+
+    if (rc == 0 || saved_errno != ENOENT || name == NULL) {
+        errno = saved_errno;
+        return rc;
+    }
+
+    bool is_product = (strcmp(name, "hw.jetsam_properties_product_type") == 0);
+    bool is_mempath = (!is_product && strcmp(name, "hw.mempath") == 0);
+    if (!is_product && !is_mempath) {
+        errno = saved_errno;
+        return -1;
+    }
+
+    if (!l8hybrid27_marker_enabled()) {
+        errno = saved_errno;
+        return -1;
+    }
+
+    if (is_product) {
+        if (newp != NULL) {
+            errno = saved_errno;
+            return -1;
+        }
+        char product[L8HYBRID27_PRODUCT_MAX_LEN + 1];
+        l8hybrid27_read_product(product, sizeof(product));
+        return l8hybrid27_serve_string(product, oldp, oldlenp);
+    }
+
+    /* hw.mempath (CTLTYPE_STRING, format "A"): launchd writes the chosen
+     * JetsamProperties plist path (newp != NULL, oldp == NULL, oldlenp == NULL),
+     * while read queries (newp == NULL) expect a NUL-terminated string. */
+    if (newp != NULL) {
+        if (newlen == 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (newlen > L8HYBRID27_MEMPATH_MAX_LEN) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        if (oldp != NULL || oldlenp != NULL) {
+            char prev[L8HYBRID27_MEMPATH_MAX_LEN + 1];
+            l8hybrid27_copy_mempath(prev, sizeof(prev));
+            if (l8hybrid27_serve_string(prev, oldp, oldlenp) != 0) {
+                return -1;
+            }
+        }
+        l8hybrid27_store_mempath((const char *)newp, newlen);
+        errno = 0;
+        return 0;
+    }
+
+    char cur[L8HYBRID27_MEMPATH_MAX_LEN + 1];
+    l8hybrid27_copy_mempath(cur, sizeof(cur));
+    return l8hybrid27_serve_string(cur, oldp, oldlenp);
+}
+
+static bool l8hybrid27_is_aks_connection(mach_port_t connection)
+{
+    if (connection == IO_OBJECT_NULL) {
+        return false;
+    }
+    if (l8_stock_IOObjectConformsTo(connection, "AppleKeyStoreUserClient")) {
+        return true;
+    }
+    io_service_t service = IO_OBJECT_NULL;
+    if (l8_stock_IOConnectGetService(connection, &service) == KERN_SUCCESS &&
+        service != IO_OBJECT_NULL) {
+        boolean_t conforms = l8_stock_IOObjectConformsTo(service, "AppleKeyStore");
+        (void)l8_stock_IOObjectRelease(service);
+        if (conforms) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static kern_return_t l8_IOConnectCallMethod(
+    mach_port_t connection,
+    uint32_t selector,
+    const uint64_t *input,
+    uint32_t inputCnt,
+    const void *inputStruct,
+    size_t inputStructCnt,
+    uint64_t *output,
+    uint32_t *outputCnt,
+    void *outputStruct,
+    size_t *outputStructCnt)
+{
+    uint32_t saved_out_cnt = (outputCnt != NULL) ? *outputCnt : 0u;
+    size_t saved_out_struct_cnt = (outputStructCnt != NULL) ? *outputStructCnt : 0u;
+
+    bool was_in = g_in_ioconnect;
+    g_in_ioconnect = true;
+    kern_return_t rc = l8_stock_IOConnectCallMethod(
+        connection, selector, input, inputCnt,
+        inputStruct, inputStructCnt,
+        output, outputCnt, outputStruct, outputStructCnt);
+    g_in_ioconnect = was_in;
+
+    if (was_in ||
+        (uint32_t)rc != (uint32_t)kIOReturnBadArgument ||
+        inputCnt != L8HYBRID27_AKS_INPUT_CNT_IOS27 ||
+        selector != L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR ||
+        input == NULL ||
+        inputStruct != NULL ||
+        inputStructCnt != 0u) {
+        return rc;
+    }
+
+    if (!l8hybrid27_marker_enabled() ||
+        !l8hybrid27_is_aks_connection(connection)) {
+        return rc;
+    }
+
+    if (outputCnt != NULL) {
+        *outputCnt = saved_out_cnt;
+    }
+    if (outputStructCnt != NULL) {
+        *outputStructCnt = saved_out_struct_cnt;
+    }
+
+    g_in_ioconnect = true;
+    rc = l8_stock_IOConnectCallMethod(
+        connection, selector, input, L8HYBRID27_AKS_INPUT_CNT_IOS26,
+        inputStruct, inputStructCnt,
+        output, outputCnt, outputStruct, outputStructCnt);
+    if ((uint32_t)rc == (uint32_t)kIOReturnBadArgument) {
+        if (outputCnt != NULL) {
+            *outputCnt = saved_out_cnt;
+        }
+        if (outputStructCnt != NULL) {
+            *outputStructCnt = saved_out_struct_cnt;
+        }
+        rc = l8_stock_IOConnectCallMethod(
+            connection, selector, input, L8HYBRID27_AKS_INPUT_CNT_IOS18,
+            inputStruct, inputStructCnt,
+            output, outputCnt, outputStruct, outputStructCnt);
+    }
+    g_in_ioconnect = was_in;
+    return rc;
+}
+
+static kern_return_t l8_IOConnectCallScalarMethod(
+    mach_port_t connection,
+    uint32_t selector,
+    const uint64_t *input,
+    uint32_t inputCnt,
+    uint64_t *output,
+    uint32_t *outputCnt)
+{
+    uint32_t saved_out_cnt = (outputCnt != NULL) ? *outputCnt : 0u;
+
+    bool was_in = g_in_ioconnect;
+    g_in_ioconnect = true;
+    kern_return_t rc = l8_stock_IOConnectCallScalarMethod(
+        connection, selector, input, inputCnt, output, outputCnt);
+    g_in_ioconnect = was_in;
+
+    if (was_in ||
+        (uint32_t)rc != (uint32_t)kIOReturnBadArgument ||
+        inputCnt != L8HYBRID27_AKS_INPUT_CNT_IOS27 ||
+        selector != L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR ||
+        input == NULL) {
+        return rc;
+    }
+
+    if (!l8hybrid27_marker_enabled() ||
+        !l8hybrid27_is_aks_connection(connection)) {
+        return rc;
+    }
+
+    if (outputCnt != NULL) {
+        *outputCnt = saved_out_cnt;
+    }
+
+    g_in_ioconnect = true;
+    rc = l8_stock_IOConnectCallScalarMethod(
+        connection, selector, input, L8HYBRID27_AKS_INPUT_CNT_IOS26,
+        output, outputCnt);
+    if ((uint32_t)rc == (uint32_t)kIOReturnBadArgument) {
+        if (outputCnt != NULL) {
+            *outputCnt = saved_out_cnt;
+        }
+        rc = l8_stock_IOConnectCallScalarMethod(
+            connection, selector, input, L8HYBRID27_AKS_INPUT_CNT_IOS18,
+            output, outputCnt);
+    }
+    g_in_ioconnect = was_in;
+    return rc;
+}
+
+#ifndef LITER8_HYBRID27_TEST
+DYLD_INTERPOSE(l8_sysctlbyname, sysctlbyname)
+DYLD_INTERPOSE(l8_IOConnectCallMethod, IOConnectCallMethod)
+DYLD_INTERPOSE(l8_IOConnectCallScalarMethod, IOConnectCallScalarMethod)
+#endif
+
+#ifdef LITER8_HYBRID27_TEST
+
+static int g_test_failures = 0;
+static int g_sysctl_calls = 0;
+static int g_io_method_calls = 0;
+static int g_io_scalar_calls = 0;
+static uint32_t g_last_io_input_cnt = 0;
+static uint32_t g_last_io_selector = 0;
+
+enum {
+    MOCK_STOCK_ENOENT = 0,
+    MOCK_STOCK_SUCCESS = 1,
+    MOCK_STOCK_EPERM = 2,
+};
+static int g_mock_sysctl_mode = MOCK_STOCK_ENOENT;
+
+enum {
+    MOCK_AKS_PORT = 0x101u,
+    MOCK_AKS_SERVICE = 0x201u,
+    MOCK_AKS_SVC_ONLY_PORT = 0x102u,
+    MOCK_NON_AKS_PORT = 0x103u,
+};
+
+enum {
+    MOCK_IO_ACCEPT_4 = 0,
+    MOCK_IO_ACCEPT_3 = 1,
+    MOCK_IO_NON_BADARG = 2,
+    MOCK_IO_ACCEPT_ALL = 3,
+    MOCK_IO_REJECT_ALL = 4,
+};
+static int g_mock_io_mode = MOCK_IO_ACCEPT_4;
+
+static void check(const char *label, bool cond)
+{
+    printf("%-68s %s\n", label, cond ? "ok" : "FAIL");
+    if (!cond) {
+        g_test_failures++;
+    }
+}
+
+static void reset_mempath_state(void)
+{
+    pthread_mutex_lock(&g_mempath_lock);
+    g_mempath_set = false;
+    memset(g_mempath_buf, 0, sizeof(g_mempath_buf));
+    pthread_mutex_unlock(&g_mempath_lock);
+}
+
+static void write_file_bytes(const char *path, const void *bytes, size_t len, mode_t mode)
+{
+    unlink(path);
+    rmdir(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
+    if (fd < 0) {
+        perror("open");
+        exit(1);
+    }
+    if (len > 0 && write(fd, bytes, len) != (ssize_t)len) {
+        perror("write");
+        close(fd);
+        exit(1);
+    }
+    close(fd);
+    if (chmod(path, mode) != 0) {
+        perror("chmod");
+        exit(1);
+    }
+}
+
+static int mock_stock_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                   void *newp, size_t newlen)
+{
+    (void)newp;
+    (void)newlen;
+    g_sysctl_calls++;
+
+    if (g_mock_sysctl_mode == MOCK_STOCK_EPERM) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_mock_sysctl_mode == MOCK_STOCK_SUCCESS) {
+        const char *val = "STOCK_VAL";
+        if (name != NULL && strcmp(name, "hw.jetsam_properties_product_type") == 0) {
+            val = "D331pAP";
+        } else if (name != NULL && strcmp(name, "hw.mempath") == 0) {
+            val = "/stock/jetsam.plist";
+        }
+        return l8hybrid27_serve_string(val, oldp, oldlenp);
+    }
+
+    errno = ENOENT;
+    return -1;
+}
+
+static kern_return_t mock_stock_ioconnect_common(uint32_t selector,
+                                                 const uint64_t *input,
+                                                 uint32_t inputCnt,
+                                                 uint64_t *output,
+                                                 uint32_t *outputCnt)
+{
+    g_last_io_selector = selector;
+    g_last_io_input_cnt = inputCnt;
+
+    if (g_mock_io_mode == MOCK_IO_ACCEPT_ALL) {
+        if (output != NULL && outputCnt != NULL && *outputCnt >= 1u) {
+            output[0] = 0x42u;
+            *outputCnt = 1u;
+        }
+        return KERN_SUCCESS;
+    }
+    if (g_mock_io_mode == MOCK_IO_NON_BADARG) {
+        return kIOReturnNotFound;
+    }
+    if (g_mock_io_mode == MOCK_IO_REJECT_ALL) {
+        if (outputCnt != NULL) {
+            *outputCnt = 0u;
+        }
+        return kIOReturnBadArgument;
+    }
+    if (selector == L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR && input != NULL) {
+        if (g_mock_io_mode == MOCK_IO_ACCEPT_4 && inputCnt == 4u) {
+            return KERN_SUCCESS;
+        }
+        if (g_mock_io_mode == MOCK_IO_ACCEPT_3 && inputCnt == 3u) {
+            if (outputCnt != NULL && output != NULL && *outputCnt >= 1u) {
+                output[0] = 0x77u;
+                *outputCnt = 1u;
+            }
+            return KERN_SUCCESS;
+        }
+    }
+    if (outputCnt != NULL) {
+        *outputCnt = 0u;
+    }
+    return kIOReturnBadArgument;
+}
+
+static kern_return_t mock_stock_IOConnectCallMethod(
+    mach_port_t connection, uint32_t selector,
+    const uint64_t *input, uint32_t inputCnt,
+    const void *inputStruct, size_t inputStructCnt,
+    uint64_t *output, uint32_t *outputCnt,
+    void *outputStruct, size_t *outputStructCnt)
+{
+    (void)connection;
+    (void)inputStruct;
+    (void)inputStructCnt;
+    (void)outputStruct;
+    (void)outputStructCnt;
+    g_io_method_calls++;
+    return mock_stock_ioconnect_common(selector, input, inputCnt, output, outputCnt);
+}
+
+static kern_return_t mock_stock_IOConnectCallScalarMethod(
+    mach_port_t connection, uint32_t selector,
+    const uint64_t *input, uint32_t inputCnt,
+    uint64_t *output, uint32_t *outputCnt)
+{
+    (void)connection;
+    g_io_scalar_calls++;
+    return mock_stock_ioconnect_common(selector, input, inputCnt, output, outputCnt);
+}
+
+static boolean_t mock_stock_IOObjectConformsTo(io_object_t object, const io_name_t className)
+{
+    if (object == MOCK_AKS_PORT && strcmp(className, "AppleKeyStoreUserClient") == 0) {
+        return 1;
+    }
+    if (object == MOCK_AKS_SERVICE && strcmp(className, "AppleKeyStore") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static kern_return_t mock_stock_IOConnectGetService(io_connect_t connect, io_service_t *service)
+{
+    if (service == NULL) {
+        return kIOReturnBadArgument;
+    }
+    if (connect == MOCK_AKS_SVC_ONLY_PORT) {
+        *service = MOCK_AKS_SERVICE;
+        return KERN_SUCCESS;
+    }
+    *service = IO_OBJECT_NULL;
+    return kIOReturnNotFound;
+}
+
+static kern_return_t mock_stock_IOObjectRelease(io_object_t object)
+{
+    (void)object;
+    return KERN_SUCCESS;
+}
+
+int main(void)
+{
+    l8_test_stock_sysctlbyname = mock_stock_sysctlbyname;
+    l8_test_stock_IOConnectCallMethod = mock_stock_IOConnectCallMethod;
+    l8_test_stock_IOConnectCallScalarMethod = mock_stock_IOConnectCallScalarMethod;
+    l8_test_stock_IOObjectConformsTo = mock_stock_IOObjectConformsTo;
+    l8_test_stock_IOConnectGetService = mock_stock_IOConnectGetService;
+    l8_test_stock_IOObjectRelease = mock_stock_IOObjectRelease;
+
+    const char *marker = l8hybrid27_marker_path();
+    const char *product_cfg = l8hybrid27_product_path();
+    unlink(marker);
+    unlink(product_cfg);
+    reset_mempath_state();
+
+    char buf[128];
+    size_t len = sizeof(buf);
+    uint64_t scalars[6] = { 1, 0, 0, 0, 0, 0 };
+
+    /* 1. Marker absent: pure stock pass-through across all interposed APIs. */
+    g_mock_sysctl_mode = MOCK_STOCK_ENOENT;
+    errno = 0;
+    len = sizeof(buf);
+    int rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("marker absent: product_type returns stock ENOENT",
+          rc == -1 && errno == ENOENT);
+
+    errno = 0;
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.mempath", buf, &len, NULL, 0);
+    check("marker absent: hw.mempath read returns stock ENOENT",
+          rc == -1 && errno == ENOENT);
+
+    char wr_path[] = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.N104.plist";
+    errno = 0;
+    rc = l8_sysctlbyname("hw.mempath", NULL, NULL, wr_path, sizeof(wr_path));
+    check("marker absent: hw.mempath write returns stock ENOENT",
+          rc == -1 && errno == ENOENT);
+
+    g_mock_io_mode = MOCK_IO_ACCEPT_4;
+    g_io_scalar_calls = 0;
+    kern_return_t krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5, NULL, NULL);
+    check("marker absent: IOConnectCallScalarMethod does not retry 5->4",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_scalar_calls == 1);
+
+    g_io_method_calls = 0;
+    krc = l8_IOConnectCallMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5,
+        NULL, 0, NULL, NULL, NULL, NULL);
+    check("marker absent: IOConnectCallMethod does not retry 5->4",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_method_calls == 1);
+
+    /* 2. Unsafe markers (world-writable, directory, symlink) stay dormant. */
+    write_file_bytes(marker, "", 0, 0666);
+    len = sizeof(buf);
+    errno = 0;
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("world-writable marker rejected (passes through ENOENT)",
+          rc == -1 && errno == ENOENT);
+
+    unlink(marker);
+    mkdir(marker, 0755);
+    len = sizeof(buf);
+    errno = 0;
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("directory marker rejected (passes through ENOENT)",
+          rc == -1 && errno == ENOENT);
+    rmdir(marker);
+
+    char sym_target[512];
+    snprintf(sym_target, sizeof(sym_target), "%s.target", marker);
+    write_file_bytes(sym_target, "", 0, 0644);
+    check("create symlink marker for negative test", symlink(sym_target, marker) == 0);
+    len = sizeof(buf);
+    errno = 0;
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("symlink marker rejected (passes through ENOENT)",
+          rc == -1 && errno == ENOENT);
+    unlink(marker);
+    unlink(sym_target);
+
+    /* 3. Enable valid marker. */
+    write_file_bytes(marker, "1\n", 2, 0644);
+
+    /* 3a. Stock succeeds -> never override kernel value. */
+    g_mock_sysctl_mode = MOCK_STOCK_SUCCESS;
+    memset(buf, 0, sizeof(buf));
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("stock succeeds: product_type untouched",
+          rc == 0 && len == 8 && strcmp(buf, "D331pAP") == 0);
+
+    memset(buf, 0, sizeof(buf));
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.mempath", buf, &len, NULL, 0);
+    check("stock succeeds: hw.mempath untouched",
+          rc == 0 && strcmp(buf, "/stock/jetsam.plist") == 0);
+
+    /* 3b. Stock fails with non-ENOENT -> preserve errno untouched. */
+    g_mock_sysctl_mode = MOCK_STOCK_EPERM;
+    errno = 0;
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("non-ENOENT error preserved untouched", rc == -1 && errno == EPERM);
+
+    /* 3c. Stock returns ENOENT for hw.jetsam_properties_product_type. */
+    g_mock_sysctl_mode = MOCK_STOCK_ENOENT;
+    errno = 0;
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, NULL, NULL, 0);
+    check("product_type oldlenp == NULL -> EINVAL", rc == -1 && errno == EINVAL);
+
+    len = 0;
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", NULL, &len, NULL, 0);
+    check("product_type size query (oldp == NULL) -> len 11",
+          rc == 0 && len == sizeof("iPhone12,5"));
+
+    len = 4;
+    memset(buf, 0x5A, sizeof(buf));
+    errno = 0;
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("product_type short buffer -> ENOMEM + required len 11",
+          rc == -1 && errno == ENOMEM && len == sizeof("iPhone12,5"));
+
+    len = sizeof(buf);
+    memset(buf, 0x5A, sizeof(buf));
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("product_type full buffer -> iPhone12,5 + NUL",
+          rc == 0 && len == sizeof("iPhone12,5") &&
+          memcmp(buf, "iPhone12,5\0", sizeof("iPhone12,5")) == 0);
+
+    errno = 0;
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", NULL, NULL, wr_path, sizeof(wr_path));
+    check("product_type write attempt (newp != NULL) stays ENOENT",
+          rc == -1 && errno == ENOENT);
+
+    /* 3d. Custom product override file + malformed/oversized fallback. */
+    write_file_bytes(product_cfg, "N104\n", 5, 0644);
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("custom product override N104 honored",
+          rc == 0 && len == 5 && strcmp(buf, "N104") == 0);
+
+    char max63[65];
+    memset(max63, 'A', 63);
+    max63[63] = '\n';
+    write_file_bytes(product_cfg, max63, 64, 0644);
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    max63[63] = '\0';
+    check("63-byte product override accepted at boundary",
+          rc == 0 && len == 64 && strcmp(buf, max63) == 0);
+
+    char over64[64];
+    memset(over64, 'B', 64);
+    write_file_bytes(product_cfg, over64, 64, 0644);
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("64-byte oversized product override falls back to iPhone12,5",
+          rc == 0 && len == sizeof("iPhone12,5") && strcmp(buf, "iPhone12,5") == 0);
+
+    write_file_bytes(product_cfg, "bad\x80str", 7, 0644);
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("non-ASCII product override falls back to iPhone12,5",
+          rc == 0 && strcmp(buf, "iPhone12,5") == 0);
+
+    write_file_bytes(product_cfg, "bad\0str", 7, 0644);
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("embedded-NUL product override falls back to iPhone12,5",
+          rc == 0 && strcmp(buf, "iPhone12,5") == 0);
+
+    write_file_bytes(product_cfg, "../evil", 7, 0644);
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("path-traversal product override falls back to iPhone12,5",
+          rc == 0 && strcmp(buf, "iPhone12,5") == 0);
+
+    write_file_bytes(product_cfg, "N104", 4, 0666);
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("world-writable product override falls back to iPhone12,5",
+          rc == 0 && strcmp(buf, "iPhone12,5") == 0);
+    unlink(product_cfg);
+
+    /* 3e. Stock returns ENOENT for hw.mempath. */
+    reset_mempath_state();
+    errno = 0;
+    rc = l8_sysctlbyname("hw.mempath", buf, NULL, NULL, 0);
+    check("hw.mempath oldlenp == NULL -> EINVAL", rc == -1 && errno == EINVAL);
+
+    len = 0;
+    rc = l8_sysctlbyname("hw.mempath", NULL, &len, NULL, 0);
+    check("hw.mempath size query -> len 2 (NUL-terminated string)",
+          rc == 0 && len == 2);
+
+    len = 1;
+    errno = 0;
+    rc = l8_sysctlbyname("hw.mempath", buf, &len, NULL, 0);
+    check("hw.mempath short buffer -> ENOMEM + len 2",
+          rc == -1 && errno == ENOMEM && len == 2);
+
+    len = sizeof(buf);
+    memset(buf, 0x5A, sizeof(buf));
+    rc = l8_sysctlbyname("hw.mempath", buf, &len, NULL, 0);
+    check("hw.mempath read-only synthesizes \"1\" (CTLTYPE_STRING)",
+          rc == 0 && len == 2 && buf[0] == '1' && buf[1] == '\0');
+
+    rc = l8_sysctlbyname("hw.mempath", NULL, NULL, wr_path, sizeof(wr_path));
+    check("hw.mempath write (24A446 launchd path) succeeds", rc == 0);
+
+    len = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    rc = l8_sysctlbyname("hw.mempath", buf, &len, NULL, 0);
+    check("hw.mempath readback matches written plist path",
+          rc == 0 && len == sizeof(wr_path) && strcmp(buf, wr_path) == 0);
+
+    char huge[1025];
+    memset(huge, 'x', sizeof(huge));
+    errno = 0;
+    rc = l8_sysctlbyname("hw.mempath", NULL, NULL, huge, sizeof(huge));
+    check("hw.mempath oversized write > 1024 -> EOVERFLOW",
+          rc == -1 && errno == EOVERFLOW);
+
+    /* 3f. Unrelated sysctl stays ENOENT untouched. */
+    errno = 0;
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.nonexistent", buf, &len, NULL, 0);
+    check("unrelated sysctl preserves ENOENT untouched",
+          rc == -1 && errno == ENOENT);
+
+    /* 4. IOConnectCallScalarMethod / IOConnectCallMethod with marker present. */
+    g_mock_io_mode = MOCK_IO_ACCEPT_4;
+    g_io_scalar_calls = 0;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5, NULL, NULL);
+    check("IOConnectCallScalarMethod AKS 5->4 retries once and succeeds",
+          krc == KERN_SUCCESS && g_io_scalar_calls == 2 && g_last_io_input_cnt == 4u);
+
+    g_io_method_calls = 0;
+    krc = l8_IOConnectCallMethod(
+        MOCK_AKS_SVC_ONLY_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5,
+        NULL, 0, NULL, NULL, NULL, NULL);
+    check("IOConnectCallMethod AKS service-conforms 5->4 retries and succeeds",
+          krc == KERN_SUCCESS && g_io_method_calls == 2 && g_last_io_input_cnt == 4u);
+
+    /* 22H390 xnu-11417 mode: selector 12 accepts 3 scalars (cmp w8, #3). */
+    g_mock_io_mode = MOCK_IO_ACCEPT_3;
+    g_io_method_calls = 0;
+    krc = l8_IOConnectCallMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5,
+        NULL, 0, NULL, NULL, NULL, NULL);
+    check("IOConnectCallMethod 22H390 mode 5->4->3 succeeds",
+          krc == KERN_SUCCESS && g_io_method_calls == 3 && g_last_io_input_cnt == 3u);
+
+    g_io_scalar_calls = 0;
+    uint64_t retry_out = 0;
+    uint32_t retry_out_cnt = 1;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5,
+        &retry_out, &retry_out_cnt);
+    check("IOConnectCallScalarMethod 22H390 mode 5->4->3 preserves outputCnt",
+          krc == KERN_SUCCESS && g_io_scalar_calls == 3 &&
+          g_last_io_input_cnt == 3u && retry_out == 0x77u && retry_out_cnt == 1u);
+
+    g_mock_io_mode = MOCK_IO_REJECT_ALL;
+    g_io_scalar_calls = 0;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5, NULL, NULL);
+    check("AKS all counts rejected returns kIOReturnBadArgument (bounded)",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_scalar_calls == 3);
+
+    /* Non-AKS user client must NEVER be retried. */
+    g_mock_io_mode = MOCK_IO_ACCEPT_4;
+    g_io_scalar_calls = 0;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_NON_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5, NULL, NULL);
+    check("non-AKS client is NOT retried",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_scalar_calls == 1);
+
+    g_io_method_calls = 0;
+    krc = l8_IOConnectCallMethod(
+        MOCK_NON_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5,
+        NULL, 0, NULL, NULL, NULL, NULL);
+    check("non-AKS client IOConnectCallMethod is NOT retried",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_method_calls == 1);
+
+    /* Wrong selector must NOT be retried. */
+    g_io_method_calls = 0;
+    krc = l8_IOConnectCallMethod(
+        MOCK_AKS_PORT, 7u, scalars, 5, NULL, 0, NULL, NULL, NULL, NULL);
+    check("AKS wrong selector (7) is NOT retried",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_method_calls == 1);
+
+    /* inputCnt != 5 must NOT be retried. */
+    g_io_scalar_calls = 0;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 4, NULL, NULL);
+    check("inputCnt != 5 (4 already succeeds or fails) no extra retry",
+          krc == KERN_SUCCESS && g_io_scalar_calls == 1);
+
+    g_io_scalar_calls = 0;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 6, NULL, NULL);
+    check("inputCnt == 6 is NOT retried",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_scalar_calls == 1);
+
+    /* Non-NULL inputStruct must NOT be retried. */
+    const uint8_t dummy_struct[4] = { 1, 2, 3, 4 };
+    g_io_method_calls = 0;
+    krc = l8_IOConnectCallMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5,
+        dummy_struct, sizeof(dummy_struct), NULL, NULL, NULL, NULL);
+    check("non-empty inputStruct is NOT retried",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_method_calls == 1);
+
+    /* Non-kIOReturnBadArgument error must NOT be retried. */
+    g_mock_io_mode = MOCK_IO_NON_BADARG;
+    g_io_scalar_calls = 0;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5, NULL, NULL);
+    check("non-kIOReturnBadArgument error is NOT retried",
+          (uint32_t)krc == (uint32_t)kIOReturnNotFound && g_io_scalar_calls == 1);
+
+    /* Stock success passes through untouched with outputCnt preserved. */
+    g_mock_io_mode = MOCK_IO_ACCEPT_ALL;
+    uint64_t out_val = 0;
+    uint32_t out_cnt = 1;
+    g_io_scalar_calls = 0;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5, &out_val, &out_cnt);
+    check("stock success passes through untouched",
+          krc == KERN_SUCCESS && g_io_scalar_calls == 1 && out_val == 0x42u && out_cnt == 1u);
+
+    /* 5. Removing marker immediately restores stock pass-through. */
+    unlink(marker);
+    g_mock_sysctl_mode = MOCK_STOCK_ENOENT;
+    errno = 0;
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("marker removed: immediate stock ENOENT pass-through",
+          rc == -1 && errno == ENOENT);
+
+    g_mock_io_mode = MOCK_IO_ACCEPT_4;
+    g_io_scalar_calls = 0;
+    krc = l8_IOConnectCallScalarMethod(
+        MOCK_AKS_PORT, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5, NULL, NULL);
+    check("marker removed: immediate IOKit pass-through",
+          (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_scalar_calls == 1);
+
+    reset_mempath_state();
+
+    if (g_test_failures != 0) {
+        printf("\nFAIL: %d l8hybrid27 host test(s) failed\n", g_test_failures);
+        return 1;
+    }
+    printf("\nPASS: all l8hybrid27 host tests passed\n");
+    return 0;
+}
+
+#endif /* LITER8_HYBRID27_TEST */

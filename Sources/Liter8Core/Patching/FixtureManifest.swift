@@ -196,6 +196,12 @@ public struct FixtureManifest: Codable, Sendable {
             return try KernelSandboxResolver().resolve(in: image)
         case KernelSandboxCompatibilityResolver.name:
             return try KernelSandboxCompatibilityResolver().resolve(in: image)
+        case KernelHybridSandboxResolver.name:
+            return try KernelHybridSandboxResolver().resolve(in: image)
+        case KernelHybridSharedRegionResolver.name:
+            return try KernelHybridSharedRegionResolver().resolve(in: image)
+        case KernelHybridMachMsgResolver.name:
+            return try KernelHybridMachMsgResolver().resolve(in: image)
         case KernelPPLAllowInvalidResolver.name:
             return try KernelPPLAllowInvalidResolver().resolve(in: image)
         case KernelVMFaultCSBypassResolver.name:
@@ -216,6 +222,8 @@ public struct FixtureManifest: Codable, Sendable {
             return try KernelBootCompatibilityResolver().resolve(in: image)
         case KernelBootJITResolver.name:
             return try KernelBootJITResolver().resolve(in: image)
+        case KernelBootHybridSEPResolver.name:
+            return try KernelBootHybridSEPResolver().resolve(in: image)
         case KernelDiagnosticResolver.name:
             return try KernelDiagnosticResolver().resolve(in: image)
         default:

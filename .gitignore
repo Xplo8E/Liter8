@@ -63,6 +63,8 @@ device/cdpfix/l8cdp.dylib
 device/sepctkd/l8ctkd.dylib
 device/sepctkd/l8sepbag
 device/realactfix/l8act.dylib
+# Built by device/hybrid27fix/build.sh, reproduced from source each run.
+device/hybrid27fix/l8hybrid27.dylib
 # Built by device/rebootui/build.sh, reproduced from source each run.
 device/rebootui/l8rebootui.dylib
 # Built by device/{roothidehooks,cfprefshook,libroot,roothide}/build.sh, reproduced from source each run.

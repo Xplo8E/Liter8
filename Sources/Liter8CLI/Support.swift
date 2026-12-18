@@ -49,6 +49,7 @@ let resolverGroups: [String: [String: String]] = [
         "credential-manager": KernelCredentialManagerResolver.name,
         "sandbox": KernelSandboxResolver.name,
         "sandbox-public": KernelSandboxCompatibilityResolver.name,
+        "hybrid-sandbox": KernelHybridSandboxResolver.name,
         "ppl-allow-invalid": KernelPPLAllowInvalidResolver.name,
         "vm-fault-cs-bypass": KernelVMFaultCSBypassResolver.name,
         "vm-map-protect": KernelVMMapProtectResolver.name,
@@ -61,6 +62,7 @@ let resolverGroups: [String: [String: String]] = [
         "boot-tfp0": KernelBootTFP0Resolver.name,
         "boot-sep": KernelBootWithSEPResolver.name,
         "boot-sep-tfp0": KernelBootWithSEPTFP0Resolver.name,
+        "boot-hybrid-sep": KernelBootHybridSEPResolver.name,
         // Keep the public CLI spelling stable while the Swift type describes
         // the plan's real cross-build compatibility contract.
         "boot-public": KernelBootCompatibilityResolver.name,
@@ -249,6 +251,9 @@ func resolveRecords(
     case KernelSandboxCompatibilityResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelSandboxCompatibilityResolver().resolve(in: image)
+    case KernelHybridSandboxResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSandboxResolver().resolve(in: image)
     case KernelPPLAllowInvalidResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelPPLAllowInvalidResolver().resolve(in: image)
@@ -288,6 +293,9 @@ func resolveRecords(
     case KernelBootWithSEPTFP0Resolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelBootWithSEPTFP0Resolver().resolve(in: image)
+    case KernelBootHybridSEPResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelBootHybridSEPResolver().resolve(in: image)
     case KernelDiagnosticResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelDiagnosticResolver().resolve(in: image)
@@ -411,4 +419,18 @@ func printProfile(_ profile: KernelResolverProfile) {
         guard let variants = profile.resolverVariants[resolver] else { continue }
         print("  \(resolver): signatures=\(variants.signature), payload=\(variants.payload), status=\(variants.support.rawValue)")
     }
+}
+
+func printHybridProfile(_ profile: HybridWorkflowProfile) {
+    print("\(profile.id):")
+    print("  bootProfileID: \(profile.bootProfileID)")
+    print("  userlandProfileID: \(profile.userlandProfileID)")
+    print("  validationState: \(profile.validationState.rawValue)")
+    print("  kernelPlanName: \(profile.kernelPlanName)")
+    print("  requiresCryptexPrebootStaging: \(profile.requiresCryptexPrebootStaging)")
+    print("  requiresDonorGraphicsOverlay: \(profile.requiresDonorGraphicsOverlay)")
+    let unverified = profile.unverifiedSubsystems.isEmpty
+        ? "none"
+        : profile.unverifiedSubsystems.joined(separator: ", ")
+    print("  unverifiedSubsystems: \(unverified)")
 }

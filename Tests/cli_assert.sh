@@ -123,6 +123,7 @@ expect_help "verify --help names manifest"           "manifest" verify --help
 expect_help "setup --help names --resource-dir"      "--resource-dir" setup --help
 expect_help "preflight --help works"                 "OVERVIEW" preflight --help
 expect_help "profiles --help works"                  "OVERVIEW" profiles --help
+expect_help "hybrid-profiles --help works"           "hybrid" hybrid-profiles --help
 expect_help "acm-probe --help works"                 "signature-variant" acm-probe --help
 expect_help "fw actions --help works"                "OVERVIEW" fw actions --help
 expect_help "fw make-cfw --help names --serial"      "--serial" fw make-cfw --help
@@ -132,6 +133,7 @@ expect_help "fw get-boot --tfp0 help covers iPhone 11" "iPhone 11" fw get-boot -
 expect_help "fw get-boot --tfp0 help covers iPhone XS Max/XS" "iPhone XS Max/XS" fw get-boot --help
 expect_help "fw get-boot --tfp0 help covers 22H390" "22H390" fw get-boot --help
 expect_help "fw get-boot --help names --with-sep"   "--with-sep" fw get-boot --help
+expect_help "fw get-boot --help names --hybrid-ios27" "--hybrid-ios27" fw get-boot --help
 expect_help "fw get-boot --help names --fresh-ticket" "--fresh-ticket" fw get-boot --help
 expect_help "fw restore-cfw --help names the option" "--idevicerestore" fw restore-cfw --help
 
@@ -149,6 +151,10 @@ expect_fail "fw boot rejects --idevicerestore"   fw boot --idevicerestore /bin/t
 expect_fail "fw prepare rejects --serial"        fw prepare --serial
 expect_fail "fw make-cfw rejects --demote-ap"    fw make-cfw --demote-ap
 expect_fail "fw boot rejects --demote-ap"        fw boot --demote-ap
+expect_fail "fw boot rejects --hybrid-ios27"     fw boot --hybrid-ios27
+expect_fail "fw get-boot --hybrid-ios27 requires --experimental" fw get-boot --hybrid-ios27 --with-sep
+expect_fail "fw get-boot --hybrid-ios27 requires --with-sep"     fw get-boot --hybrid-ios27 --experimental
+expect_fail "fw get-boot --hybrid-ios27 rejects --tfp0"          fw get-boot --hybrid-ios27 --experimental --with-sep --tfp0
 expect_fail "fw get-boot rejects --permissive-txm" fw get-boot --permissive-txm
 
 # --keep-baseband and --keep-fdr are gone: keeping the baseband predicates is
@@ -215,6 +221,13 @@ expect_fail "fw capture-ticket rejects --jb-mode"    fw capture-ticket --jb-mode
 
 print -r -- ""; print -r -- "== read-only commands still work =="
 expect_ok "profiles"                      profiles
+expect_ok "hybrid-profiles"               hybrid-profiles
+expect_contains "hybrid-profiles lists iPhone11,6 hybrid id" "iphone11,6-d331pap-22H390+24B156" hybrid-profiles
+expect_contains "hybrid-profiles lists bootProfileID" "bootProfileID: iphone11,6-d331pap-22H390" hybrid-profiles
+expect_contains "hybrid-profiles lists userlandProfileID" "userlandProfileID: iphone12,5-d431ap-24B156" hybrid-profiles
+expect_contains "hybrid-profiles lists validationState" "validationState: experimental" hybrid-profiles
+expect_contains "hybrid-profiles lists kernelPlanName" "kernelPlanName: boot-hybrid-sep" hybrid-profiles
+expect_contains "hybrid-profiles lists unverifiedSubsystems" "unverifiedSubsystems:" hybrid-profiles
 expect_ok "fw actions"                    fw actions
 expect_contains "fw actions lists userspace-reboot" "userspace-reboot" fw actions
 expect_contains "fw actions lists roothide" "roothide" fw actions
@@ -287,6 +300,8 @@ expect_contains "userland lists commcenter" "commcenter" resolve userland nope /
 expect_contains "kernel lists boot-sep" "boot-sep" resolve kernel nope /dev/null
 expect_contains "kernel lists boot-tfp0" "boot-tfp0" resolve kernel nope /dev/null
 expect_contains "kernel lists boot-sep-tfp0" "boot-sep-tfp0" resolve kernel nope /dev/null
+expect_contains "kernel lists hybrid-sandbox" "hybrid-sandbox" resolve kernel nope /dev/null
+expect_contains "kernel lists boot-hybrid-sep" "boot-hybrid-sep" resolve kernel nope /dev/null
 expect_contains "devicetree lists normal-sep" "normal-sep" resolve devicetree nope /dev/null
 expect_contains "apply devicetree lists normal-sep" "normal-sep" apply devicetree nope /dev/null /tmp/liter8-assert-dt.bin
 expect_fail "commcenter rejects a non-Mach-O" resolve userland commcenter /etc/hosts

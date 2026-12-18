@@ -32,7 +32,7 @@ TOOLS="$BASE/../tools"
 OSLOG="$BASE/oslog"
 [ -f "$OSLOG" ] || OSLOG="$BASE/../payloads/oslog"
 
-STEPS="mounts ticket setup userland pairing wifi keychain truststore cellular screentime injection tweaks cache jbtools logging sileo resolv apps verify"
+STEPS="mounts ticket setup userland pairing wifi keychain truststore cellular screentime injection tweaks cache jbtools logging sileo resolv apps hybrid27 verify"
 
 usage() {
     echo "steps: $STEPS"
@@ -56,6 +56,7 @@ usage() {
     # so it can be updated without another DFU trip. See COMMANDS.md.
     echo "  resolv   write /private/etc/resolv.conf so CLI DNS works"
     echo "  apps     copy the 50 removable system apps into /Applications"
+    echo "  hybrid27 stage optional marker-gated l8hybrid27.dylib (dormant without .liter8-hybrid27)"
     echo "  verify   check the end state"
     exit 0
 }
@@ -824,6 +825,41 @@ echo DONE_OK
     C_GOT=$(shasum -a 256 "$C_READBACK" | awk '{print $1}')
     [ "$C_GOT" = "$C_WANT" ] || die "l8coreauth.dylib readback hash mismatch"
     ok "l8coreauth.dylib deployed and read back ($C_WANT)"
+}
+
+deploy_hybrid27_library() {
+    H27_LOCAL="$PAYLOAD_DIR/l8hybrid27.dylib"
+    H27_DEVICE=/mnt1/usr/lib/l8hybrid27.dylib
+    H27_STAGED=$H27_DEVICE.liter8-new
+    H27_READBACK=payload/.work/userland/l8hybrid27.readback
+    mkdir -p payload/.work/userland
+
+    if [ ! -f "$H27_LOCAL" ]; then
+        skip "missing $H27_LOCAL; l8hybrid27.dylib remains omitted (dormant)"
+        return 0
+    fi
+    codesign -v "$H27_LOCAL" || die "l8hybrid27.dylib has an invalid CodeDirectory"
+    codesign -dv "$H27_LOCAL" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+        || die "l8hybrid27.dylib is not ad-hoc signed"
+    [ -z "$("$LDID" -e "$H27_LOCAL")" ] \
+        || die "l8hybrid27.dylib unexpectedly carries entitlements"
+    archs=$(lipo -archs "$H27_LOCAL")
+    case " $archs " in *" arm64 "*)  ;; *) die "l8hybrid27.dylib is missing arm64"  ;; esac
+    case " $archs " in *" arm64e "*) ;; *) die "l8hybrid27.dylib is missing arm64e" ;; esac
+
+    H27_WANT=$(shasum -a 256 "$H27_LOCAL" | awk '{print $1}')
+    put "$H27_LOCAL" "$H27_STAGED"
+    must_dev "
+[ -f '$H27_DEVICE' ] && [ ! -f '$H27_DEVICE.orig' ] && cp '$H27_DEVICE' '$H27_DEVICE.orig'
+chmod 0755 '$H27_STAGED'
+mv -f '$H27_STAGED' '$H27_DEVICE'
+echo DONE_OK
+" "could not activate l8hybrid27.dylib"
+    sh_dev "/bin/cat '$H27_DEVICE'" > "$H27_READBACK" \
+        || die "could not read back l8hybrid27.dylib"
+    H27_GOT=$(shasum -a 256 "$H27_READBACK" | awk '{print $1}')
+    [ "$H27_GOT" = "$H27_WANT" ] || die "l8hybrid27.dylib readback hash mismatch"
+    ok "l8hybrid27.dylib deployed and read back ($H27_WANT) (dormant without .liter8-hybrid27)"
 }
 
 deploy_wifi_library() {
@@ -1858,11 +1894,16 @@ echo CHECKED_OK') || { echo "could not read the tweak destinations"; return; }
 
 set_aside_tweak_markers() {
     must_dev "TWEAK_JBROOT='$TWEAK_JBROOT'; "'
-for m in .liter8-localauth .liter8-persona .liter8-files .liter8-lsrebuild .liter8-icloud .liter8-sep-ctkd .liter8-real-activate; do
+for m in .liter8-localauth .liter8-persona .liter8-files .liter8-lsrebuild .liter8-icloud .liter8-sep-ctkd .liter8-real-activate .liter8-hybrid27; do
     if [ -e "$TWEAK_JBROOT/$m" ] || [ -L "$TWEAK_JBROOT/$m" ]; then
         mv -f "$TWEAK_JBROOT/$m" "$TWEAK_JBROOT/$m.pre-provision"
     fi
 done
+if [ "$TWEAK_JBROOT" != /mnt2/jb ]; then
+    if [ -e /mnt2/jb/.liter8-hybrid27 ] || [ -L /mnt2/jb/.liter8-hybrid27 ]; then
+        mv -f /mnt2/jb/.liter8-hybrid27 /mnt2/jb/.liter8-hybrid27.pre-provision
+    fi
+fi
 echo DONE_OK
 ' "could not set aside an existing tweak marker"
 }
@@ -2522,6 +2563,21 @@ echo $n' | tr -d ' \r')
             || die "app archive extraction failed with status $?; /Applications may hold a partial copy"
         ok "extracted"
     fi
+fi
+
+# ---------------------------------------------------------------- hybrid27
+# Optional marker-gated iOS 27 hybrid userland compatibility shim. Installing
+# the dylib keeps stock iOS 27 and 22H390 boots 100% unchanged unless BOTH the
+# lhook session guard AND /private/var/jb/.liter8-hybrid27 are explicitly armed.
+if wants hybrid27 && [ "$CHECK_ONLY" = 0 ]; then
+    say "optional hybrid iOS 27 shim"
+    deploy_hybrid27_library
+    must_dev '
+if [ -e /mnt2/jb/.liter8-hybrid27 ] || [ -L /mnt2/jb/.liter8-hybrid27 ]; then
+    mv -f /mnt2/jb/.liter8-hybrid27 /mnt2/jb/.liter8-hybrid27.pre-provision
+fi
+echo DONE_OK
+' "could not set aside an existing .liter8-hybrid27 marker"
 fi
 
 # ------------------------------------------------------------------ verify
@@ -3419,6 +3475,25 @@ note "l8lsrebuild first boot" "$(tweak_marker "$V_JBROOT/.liter8-lsrebuild")"
 note "l8icloud/l8cdp first boot" "$(tweak_marker "$V_JBROOT/.liter8-icloud")"
 note "l8ctkd first boot" "$(tweak_marker "$V_JBROOT/.liter8-sep-ctkd")"
 note "l8act first boot" "$(tweak_marker "$V_JBROOT/.liter8-real-activate")"
+H27_LOCAL="$PAYLOAD_DIR/l8hybrid27.dylib"
+H27_DEVICE=/mnt1/usr/lib/l8hybrid27.dylib
+H27_DEV_PRESENT=$(sh_dev "if [ -e '$H27_DEVICE' ]; then echo yes; else echo no; fi" | tr -d ' \r')
+if [ -f "$H27_LOCAL" ] && [ "$H27_DEV_PRESENT" = yes ]; then
+    verify_system_dylib "l8hybrid27 dylib" "$H27_LOCAL" "$H27_DEVICE"
+elif [ "$H27_DEV_PRESENT" = yes ]; then
+    sh_dev "/bin/cat '$H27_DEVICE'" > payload/.work/verify.l8hybrid27.dylib 2>/dev/null || true
+    if [ -s payload/.work/verify.l8hybrid27.dylib ] && \
+       codesign -v payload/.work/verify.l8hybrid27.dylib >/dev/null 2>&1; then
+        report "l8hybrid27 dylib" "installed (dormant without .liter8-hybrid27; no host payload)"
+    else
+        note "l8hybrid27 dylib" "MISMATCH (invalid CodeDirectory)"
+    fi
+elif [ -f "$H27_LOCAL" ]; then
+    report "l8hybrid27 dylib" "not installed on device (dormant; staged locally)"
+else
+    report "l8hybrid27 dylib" "not staged (optional hybrid iOS 27 shim)"
+fi
+note "l8hybrid27 first boot" "$(tweak_marker /mnt2/jb/.liter8-hybrid27)"
 
 # The cache is the one file that can be the right SIZE and still be wrong, and
 # it is what provides SSH on a normal boot. Pull it back and check its contents.

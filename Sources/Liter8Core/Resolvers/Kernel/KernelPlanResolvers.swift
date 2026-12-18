@@ -150,6 +150,31 @@ public struct KernelBootWithSEPTFP0Resolver: Sendable {
     }
 }
 
+/// Opt-in normal-boot kernel plan combining live hardware SEPOS (`boot-sep`)
+/// with the hybrid-userland compatibility patches (`kernel-hybrid-sandbox`,
+/// `kernel-hybrid-shared-region`, and `kernel-hybrid-mach-msg` ABI verification)
+/// for booting iOS 27 userland on `22H390`.
+public struct KernelBootHybridSEPResolver: Sendable {
+    public static let name = "kernel-boot-hybrid-sep"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        var combined = try KernelBootWithSEPResolver().resolve(in: image)
+        let extensions = try KernelHybridSandboxResolver().resolve(in: image)
+            + KernelHybridSharedRegionResolver().resolve(in: image)
+            + KernelHybridMachMsgResolver().resolve(in: image)
+
+        var seenOffsets = Set(combined.map(\.offset))
+        for record in extensions {
+            guard seenOffsets.insert(record.offset).inserted else {
+                throw PatchfinderError.overlappingPatches(offset: record.offset)
+            }
+            combined.append(record)
+        }
+        return combined
+    }
+}
+
 /// Diagnostic kernel plan: retain the anti-hang AKS changes, but deliberately
 /// omit SEP panic silencing, CredentialManager suppression, USB restore-mode
 /// forcing, persona changes, and Sandbox relaxation. If SEP still fails, this

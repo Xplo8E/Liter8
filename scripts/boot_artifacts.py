@@ -90,7 +90,11 @@ def has_txm(components: dict[str, str], mode: str) -> bool:
 
 
 def normal_boot_plans(
-    *, patch_txm: bool, tfp0: bool = False, with_sep: bool = False
+    *,
+    patch_txm: bool,
+    tfp0: bool = False,
+    with_sep: bool = False,
+    hybrid_ios27: bool = False,
 ) -> tuple[str, str | None]:
     """Kernel and TXM plans for a normal boot, as (kernel_plan, txm_plan).
 
@@ -110,8 +114,20 @@ def normal_boot_plans(
     hardware SEPOS active by replacing full AKS stubbing with the handle-0-only
     selector 7/17/35 passthrough shim. Combining both selects boot-sep-tfp0
     (still gated on profile tfp0 support by the Swift runner and resolver).
+    `hybrid_ios27` selects `boot-hybrid-sep` (requiring `with_sep=True` and
+    incompatible with `tfp0=True`) for experimental hybrid userland boots.
     """
-    if tfp0 and with_sep:
+    if hybrid_ios27:
+        if not with_sep:
+            raise WorkflowError(
+                "LITER8_HYBRID_IOS27=1 requires LITER8_WITH_SEP=1 (--with-sep)"
+            )
+        if tfp0:
+            raise WorkflowError(
+                "LITER8_HYBRID_IOS27=1 cannot be combined with LITER8_TFP0=1 (--tfp0)"
+            )
+        kernel_plan = "boot-hybrid-sep"
+    elif tfp0 and with_sep:
         kernel_plan = "boot-sep-tfp0"
     elif with_sep:
         kernel_plan = "boot-sep"
@@ -217,6 +233,7 @@ def write_boot_manifest(
     kernel_plan: str | None = None,
     txm_plan: str | None = None,
     with_sep: bool = False,
+    hybrid_ios27: bool = False,
     unsigned: dict[str, str] | None = None,
     signed_from_source: dict[str, dict] | None = None,
     fresh_ticket: bool | None = None,
@@ -232,6 +249,10 @@ def write_boot_manifest(
         raise WorkflowError(f"unsupported boot manifest mode: {mode}")
     if with_sep and mode != "normal":
         raise WorkflowError("restore boot manifest cannot set withSep")
+    if hybrid_ios27 and mode != "normal":
+        raise WorkflowError("restore boot manifest cannot set hybridIos27")
+    if hybrid_ios27 and not with_sep:
+        raise WorkflowError("hybridIos27 boot manifest requires withSep")
     artifacts = {}
     for path in sorted(staging.iterdir()):
         if not path.is_file() or path.name.startswith("."):
@@ -259,6 +280,8 @@ def write_boot_manifest(
         document["txmPlan"] = txm_plan
     if with_sep:
         document["withSep"] = True
+    if hybrid_ios27:
+        document["hybridIos27"] = True
     if mode == "restore":
         if fresh_ticket is False:
             raise WorkflowError("a restore boot manifest always requires fresh-ticket signing")
@@ -309,10 +332,12 @@ def build_normal_boot() -> None:
     )
     patch_txm = has_txm(context.components, "normal")
     with_sep = os.environ.get("LITER8_WITH_SEP") == "1"
+    hybrid_ios27 = os.environ.get("LITER8_HYBRID_IOS27") == "1"
     kernel_plan, txm_plan = normal_boot_plans(
         patch_txm=patch_txm,
         tfp0=os.environ.get("LITER8_TFP0") == "1",
         with_sep=with_sep,
+        hybrid_ios27=hybrid_ios27,
     )
     dt_plan = devicetree_plan("normal", with_sep=with_sep)
     unsigned: dict[str, str] = {
@@ -433,7 +458,7 @@ def build_normal_boot() -> None:
             write_boot_manifest(
                 context, staging, "normal",
                 kernel_plan=kernel_plan, txm_plan=txm_plan,
-                with_sep=with_sep,
+                with_sep=with_sep, hybrid_ios27=hybrid_ios27,
                 unsigned=unsigned, signed_from_source=signed_from_source,
                 fresh_ticket=True,
             )
@@ -441,7 +466,7 @@ def build_normal_boot() -> None:
             write_boot_manifest(
                 context, staging, "normal",
                 kernel_plan=kernel_plan, txm_plan=txm_plan,
-                with_sep=with_sep,
+                with_sep=with_sep, hybrid_ios27=hybrid_ios27,
             )
         publish_directory(staging, context.work / "Ramdisk")
 

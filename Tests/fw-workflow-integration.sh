@@ -166,6 +166,7 @@ assert expected.parent == Path.cwd().resolve()
 assert expected.name in {
     "iPhone12,1_27.0_24A5390f_Restore",
     "iPhone12,1_27.0_24A435_Restore",
+    "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore",
 }
 assert Path(os.environ["LITER8_RESOURCE_DIR"]).resolve() == Path(__file__).resolve().parent.parent
 context = Path(os.environ["LITER8_CONTEXT"])
@@ -181,6 +182,7 @@ handoff = {
     "serial": os.environ.get("LITER8_SERIAL"),
     "with_sep": os.environ.get("LITER8_WITH_SEP"),
     "tfp0": os.environ.get("LITER8_TFP0"),
+    "hybrid_ios27": os.environ.get("LITER8_HYBRID_IOS27"),
     "has_jb_mode": "LITER8_JB_MODE" in os.environ,
     "jb_mode": os.environ.get("LITER8_JB_MODE"),
     "boot_arguments_normal": document["bootArguments"]["normal"],
@@ -310,6 +312,7 @@ if mode == "get-boot-default":
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "0"
     assert handoff["tfp0"] == "0"
+    assert handoff["hybrid_ios27"] == "0"
     assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
@@ -319,6 +322,7 @@ elif mode == "get-boot-with-sep-tfp0":
     assert handoff["fresh_ticket"] == "1"
     assert handoff["with_sep"] == "1"
     assert handoff["tfp0"] == "1"
+    assert handoff["hybrid_ios27"] == "0"
     assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is False
 elif mode == "get-boot-with-sep":
@@ -327,10 +331,20 @@ elif mode == "get-boot-with-sep":
     assert handoff["fresh_ticket"] == "0"
     assert handoff["with_sep"] == "1"
     assert handoff["tfp0"] == "0"
+    assert handoff["hybrid_ios27"] == "0"
     assert handoff["has_jb_mode"] is False
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
+elif mode == "get-boot-hybrid-ios27":
+    assert handoff["action"] == "get-boot"
+    assert handoff["fresh_ticket"] == "1"
+    assert handoff["with_sep"] == "1"
+    assert handoff["tfp0"] == "0"
+    assert handoff["hybrid_ios27"] == "1"
+    assert handoff["has_jb_mode"] is False
+    assert handoff["has_ap_ticket"] is False
+    assert context["profileID"] == "iphone11,6-d331pap-22H390"
 elif mode in ("provision-default", "provision-with-sep", "finalize-default", "finalize-with-sep"):
     want_action = "provision" if mode.startswith("provision-") else "finalize"
     want_sep = "1" if mode.endswith("-with-sep") else "0"
@@ -635,6 +649,24 @@ if grep -qE 'unknown plan|unknown resolver' "$TEST_ROOT/kernel-boot-sep-tfp0.log
     exit 1
 fi
 
+if "$PATCHER" resolve kernel hybrid-sandbox /dev/null > "$TEST_ROOT/kernel-hybrid-sandbox.log" 2>&1; then
+    echo "resolve kernel hybrid-sandbox /dev/null unexpectedly succeeded" >&2
+    exit 1
+fi
+if grep -qE 'unknown plan|unknown resolver' "$TEST_ROOT/kernel-hybrid-sandbox.log"; then
+    echo "kernel hybrid-sandbox was not dispatched to KernelHybridSandboxResolver" >&2
+    exit 1
+fi
+
+if "$PATCHER" resolve kernel boot-hybrid-sep /dev/null > "$TEST_ROOT/kernel-boot-hybrid-sep.log" 2>&1; then
+    echo "resolve kernel boot-hybrid-sep /dev/null unexpectedly succeeded" >&2
+    exit 1
+fi
+if grep -qE 'unknown plan|unknown resolver' "$TEST_ROOT/kernel-boot-hybrid-sep.log"; then
+    echo "kernel boot-hybrid-sep was not dispatched to KernelBootHybridSEPResolver" >&2
+    exit 1
+fi
+
 # 12. fw userspace-reboot dispatches to device_userspace_reboot.py without
 #    LITER8_CHECK_ONLY or rootfs-only LITER8_LAUNCHD_* variables.
 rm -f "$WORK_DIR/stub-handoff.json"
@@ -743,5 +775,73 @@ for jb_action in bootstrap provision finalize setup-shell setup-debugger userspa
         --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
     assert_handoff jb-mode "$jb_action" roothide
 done
+
+# 20. fw get-boot --hybrid-ios27 is strictly opt-in, scrubs inherited
+#     LITER8_HYBRID_IOS27=1, requires --experimental + --with-sep (no --tfp0),
+#     refuses non-hybrid profiles before Python, and forwards LITER8_HYBRID_IOS27=1
+#     only on an explicit registered hybrid boot profile (d331pap 22H390).
+rm -f "$WORK_DIR/stub-handoff.json" "$WORK_DIR/context.json"
+LITER8_HYBRID_IOS27=1 "$PATCHER" fw get-boot --work-dir "$WORK_DIR" \
+    --ticket "$REAL_TICKET" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff get-boot-default "$REAL_TICKET"
+
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
+if "$PATCHER" fw get-boot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
+    --with-sep --hybrid-ios27 --fresh-ticket \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/get-boot-hybrid-no-exp.log" 2>&1; then
+    echo "fw get-boot --hybrid-ios27 unexpectedly accepted without --experimental" >&2
+    exit 1
+fi
+grep -q 'requires --experimental' "$TEST_ROOT/get-boot-hybrid-no-exp.log"
+test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
+
+if "$PATCHER" fw get-boot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
+    --experimental --hybrid-ios27 --fresh-ticket \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/get-boot-hybrid-no-sep.log" 2>&1; then
+    echo "fw get-boot --hybrid-ios27 unexpectedly accepted without --with-sep" >&2
+    exit 1
+fi
+grep -q 'requires --with-sep' "$TEST_ROOT/get-boot-hybrid-no-sep.log"
+test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
+
+if "$PATCHER" fw get-boot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
+    --experimental --with-sep --tfp0 --hybrid-ios27 --fresh-ticket \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/get-boot-hybrid-tfp0.log" 2>&1; then
+    echo "fw get-boot --hybrid-ios27 unexpectedly accepted --tfp0" >&2
+    exit 1
+fi
+grep -q 'cannot be combined with --tfp0' "$TEST_ROOT/get-boot-hybrid-tfp0.log"
+test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
+
+rm -f "$WORK_DIR/stub-handoff.json" "$WORK_DIR/context.json"
+if "$PATCHER" fw get-boot --work-dir "$WORK_DIR" \
+    --experimental --with-sep --hybrid-ios27 --ticket "$REAL_TICKET" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/get-boot-hybrid-n104ap.log" 2>&1; then
+    echo "fw get-boot --hybrid-ios27 unexpectedly accepted non-hybrid n104ap profile" >&2
+    exit 1
+fi
+grep -q 'not supported for firmware profile' "$TEST_ROOT/get-boot-hybrid-n104ap.log"
+test ! -e "$WORK_DIR/stub-handoff.json"
+
+if "$PATCHER" fw get-boot --work-dir "$D331_DUAL_WORK_DIR" --board d331ap \
+    --experimental --with-sep --hybrid-ios27 --fresh-ticket \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
+    > "$TEST_ROOT/get-boot-hybrid-d331ap.log" 2>&1; then
+    echo "fw get-boot --hybrid-ios27 unexpectedly accepted non-hybrid d331ap board" >&2
+    exit 1
+fi
+grep -q 'not supported for firmware profile iphone11,4-d331ap-22H390' "$TEST_ROOT/get-boot-hybrid-d331ap.log"
+test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
+
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
+"$PATCHER" fw get-boot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
+    --experimental --with-sep --hybrid-ios27 --fresh-ticket \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" get-boot-hybrid-ios27
 
 echo "fw workflow integration: passed"

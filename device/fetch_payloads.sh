@@ -241,7 +241,7 @@ fetch_cached() {
     || die "ldid at $LDID cannot run on this host; brew install ldid-procursus"
 mkdir -p "$OUT" "$WORK"
 
-WANT="${*:-sileo helpers cache injection tweaks pairing wifi cellular keychain truststore}"
+WANT="${*:-sileo helpers cache injection tweaks pairing wifi cellular keychain truststore hybrid27}"
 wants() { case " $WANT " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # Assert the boot-critical profile values only for the components that use them.
@@ -992,6 +992,30 @@ if wants truststore; then
     ok "marker-gated trustd-only l8trustd.dylib ready"
 fi
 
+# ------------------------------------------------------ hybrid iOS 27 shim
+# Marker-gated interposer injected by lhook ONLY when
+# /private/var/jb/.liter8-hybrid27 exists as a trusted root-owned regular file
+# and the session injection marker is armed. Staging here leaves stock iOS 27
+# and 22H390 boots 100% unchanged unless both markers are explicitly armed.
+if wants hybrid27; then
+    say "hybrid iOS 27 shim"
+    H27_SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)}"
+    if [ -f hybrid27fix/build.sh ] && [ -n "$H27_SDK" ] && [ -d "$H27_SDK" ]; then
+        ( cd hybrid27fix && ./build.sh ) || die "l8hybrid27 build failed"
+        cp hybrid27fix/l8hybrid27.dylib "$OUT/l8hybrid27.dylib"
+        codesign -v "$OUT/l8hybrid27.dylib" \
+            || die "l8hybrid27 signature verification failed"
+        ok "marker-gated l8hybrid27.dylib ready"
+    elif [ -f hybrid27fix/l8hybrid27.dylib ]; then
+        cp hybrid27fix/l8hybrid27.dylib "$OUT/l8hybrid27.dylib"
+        codesign -v "$OUT/l8hybrid27.dylib" \
+            || die "l8hybrid27 signature verification failed"
+        ok "prebuilt marker-gated l8hybrid27.dylib staged"
+    else
+        skip "l8hybrid27.dylib skipped (requires hybrid27fix and iPhoneOS SDK)"
+    fi
+fi
+
 # ----------------------------------------------------------------- cellular
 if wants cellular; then
     say "baseband calibration FDR bypass"
@@ -1255,6 +1279,9 @@ SUMMARY_LIST="$SUMMARY_LIST $OUT/launchd.orig $OUT/launchd.hooked $OUT/lhook.dyl
     $OUT/systemhook.dylib $OUT/sbextissue $OUT/l8pair.dylib \
     $OUT/l8remotepairing.dylib $OUT/l8coreauth.dylib \
     $OUT/l8fdr.dylib $OUT/l8wifi.dylib"
+if [ -f "$OUT/l8hybrid27.dylib" ]; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/l8hybrid27.dylib"
+fi
 if [ "$JB_MODE" = rootless ]; then
     SUMMARY_LIST="$SUMMARY_LIST $OUT/uicache"
 fi

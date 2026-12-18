@@ -338,6 +338,20 @@ struct Profiles: ParsableCommand {
     }
 }
 
+struct HybridProfiles: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "hybrid-profiles",
+        abstract: "List every curated hybrid boot/userland workflow profile."
+    )
+
+    func run() throws {
+        for (index, profile) in HybridWorkflowRegistry.profiles.enumerated() {
+            if index > 0 { print("") }
+            printHybridProfile(profile)
+        }
+    }
+}
+
 struct PreflightCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "preflight",

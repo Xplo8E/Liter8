@@ -581,6 +581,52 @@ final class Release22H390FixtureTests: XCTestCase {
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
     }
 
+    /// The composed 22H390 hybrid plan (`boot-hybrid-sep`) composes `boot-sep`
+    /// with `KernelHybridSandboxResolver` (`eval-allow` and `skip-syscall-masks`),
+    /// `KernelHybridSharedRegionResolver` (`create-size` and `exception-bounds`),
+    /// and `KernelHybridMachMsgResolver` verification with strictly disjoint
+    /// patch sites and idempotent re-application.
+    func test22H390BootHybridSEPComposesAndAppliesAllRecords() async throws {
+        let kernelURL = binary("kernelcache.release.iphone11.bin", build: "22H390")
+        guard FileManager.default.fileExists(atPath: kernelURL.path) else {
+            throw XCTSkip("local 22H390 kernelcache fixture is absent")
+        }
+        let identity = KernelFixtureIdentity(
+            build: "22H390", board: "d331", binaryPath: kernelURL.path
+        )
+        let snapshot = try await KernelFixtureStore.shared.snapshot(for: identity)
+        let machMsgRecords = try KernelHybridMachMsgResolver().resolve(in: snapshot.image)
+        XCTAssertTrue(machMsgRecords.isEmpty)
+
+        let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
+        XCTAssertEqual(records.count, 201)
+        XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
+        XCTAssertEqual(
+            records.suffix(4).map(\.id), [
+                "kernel.hybrid-sandbox.eval-allow",
+                "kernel.hybrid-sandbox.skip-syscall-masks",
+                "kernel.hybrid-shared-region.create-size",
+                "kernel.hybrid-shared-region.exception-bounds",
+            ]
+        )
+        let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
+        XCTAssertEqual(applied.dispositions.count, 201)
+        XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
+
+        // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.
+        let createSizeRecord = try XCTUnwrap(
+            records.first(where: { $0.id == "kernel.hybrid-shared-region.create-size" })
+        )
+        let patchedImage = BinaryImage(data: applied.data)
+        XCTAssertEqual(try patchedImage.readUInt32(at: createSizeRecord.offset + 4) & 0xFFFF_FFE0, 0xB261_07E0)
+
+        let reapplied = try GuardedPatchApplier.apply(records, to: patchedImage)
+        XCTAssertEqual(reapplied.data, applied.data)
+        for record in records where record.originalBytes != record.replacementBytes {
+            XCTAssertEqual(reapplied.dispositions[record.id], .alreadyApplied, record.id)
+        }
+    }
+
     /// The DeviceTree plans have no `FixtureManifest` record model, so their
     /// oracle is the whole artifact.
     ///

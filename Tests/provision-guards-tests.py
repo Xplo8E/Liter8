@@ -1458,6 +1458,22 @@ class Finding4LaunchdCacheGuardTests(unittest.TestCase):
         self.assertIn("ENABLED", armed_res.stdout)
         marker.unlink()
 
+        # 5. Absent optional l8hybrid27.dylib is harmless on stock --check, whereas an
+        #    unexpectedly armed .liter8-hybrid27 marker fails --check on provision.
+        stock_res = self.h.run_script("sshrd_provision.sh", ["--check"])
+        self.assertEqual(stock_res.returncode, 0, stock_res.stdout + stock_res.stderr)
+        self.assertIn("l8hybrid27 dylib", stock_res.stdout)
+        self.assertIn("dormant", stock_res.stdout)
+
+        hybrid_marker = datavol / "jb/.liter8-hybrid27"
+        hybrid_marker.write_bytes(b"")
+        hybrid_marker.chmod(0o644)
+        hybrid_armed = self.h.run_script("sshrd_provision.sh", ["--check"])
+        self.assertNotEqual(hybrid_armed.returncode, 0)
+        self.assertIn("l8hybrid27 first boot", hybrid_armed.stdout)
+        self.assertIn("ENABLED", hybrid_armed.stdout)
+        hybrid_marker.unlink()
+
 
 class L8RebootProvisionGuardTests(unittest.TestCase):
     def setUp(self):
