@@ -95,6 +95,38 @@ URIs: https://roothide.github.io/procursus/
 Suites: iphoneos-arm64e/1900
 Components: main'
 
+# Matches Dopamine2-roothide 3.0.13-30 DOBootstrapper.m DEFAULT_SOURCES
+# (excluding roothide.github.io/procursus which lives in procursus.sources).
+ROOTHIDE_DEFAULT_SOURCES='Types: deb
+URIs: https://yourepo.com/
+Suites: ./
+Components:
+
+Types: deb
+URIs: https://repo.chariz.com/
+Suites: ./
+Components:
+
+Types: deb
+URIs: https://havoc.app/
+Suites: ./
+Components:
+
+Types: deb
+URIs: http://apt.thebigboss.org/repofiles/cydia/
+Suites: stable
+Components: main
+
+Types: deb
+URIs: https://roothide.github.io/
+Suites: ./
+Components:
+
+Types: deb
+URIs: https://github.com/roothide/roothide.github.io/releases/download/1900/
+Suites: ./
+Components:'
+
 # Rootless Procursus has no _apt sandbox account and runs apt as root, so
 # without APT::Sandbox::User "root"; apt either fails sandbox drop or tightens
 # archives/partial away from mobile (501).
@@ -1037,6 +1069,20 @@ if [[ "$JB_MODE" == "roothide" ]]; then
             /bin/chmod 0644 '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' && \
             /bin/mv -f '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' '$DEV_JB/etc/apt/sources.list.d/procursus.sources'" \
         || { print -u2 "[!] could not install procursus.sources"; exit 1; }
+
+    if ! sshdev "[ -f '$DEV_JB/etc/apt/sources.list.d/default.sources' ]" >/dev/null 2>&1; then
+        print "[*] installing Dopamine2-roothide default APT sources (default.sources)"
+        RH_DEF_FILE=$(mktemp) || exit 1
+        print -r -- "$ROOTHIDE_DEFAULT_SOURCES" > "$RH_DEF_FILE"
+        sshdev "/bin/rm -f '$DEV_JB/etc/apt/sources.list.d/default.sources.new'" >/dev/null 2>&1 || true
+        sshdev_send "$RH_DEF_FILE" "/bin/cat > '$DEV_JB/etc/apt/sources.list.d/default.sources.new'" \
+            || { rm -f "$RH_DEF_FILE"; print -u2 "[!] could not write default.sources"; exit 1; }
+        rm -f "$RH_DEF_FILE"
+        sshdev "/usr/sbin/chown 0:0 '$DEV_JB/etc/apt/sources.list.d/default.sources.new' && \
+                /bin/chmod 0644 '$DEV_JB/etc/apt/sources.list.d/default.sources.new' && \
+                /bin/mv -f '$DEV_JB/etc/apt/sources.list.d/default.sources.new' '$DEV_JB/etc/apt/sources.list.d/default.sources'" \
+            || { print -u2 "[!] could not install default.sources"; exit 1; }
+    fi
 fi
 
 # ---------------------------------------------------------------- verify

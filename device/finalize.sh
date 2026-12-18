@@ -787,6 +787,11 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
                 mkdir -p '$JBROOT/etc/apt/sources.list.d' &&
                 printf 'Types: deb\nURIs: https://roothide.github.io/procursus/\nSuites: iphoneos-arm64e/1900\nComponents: main\n' | tee \"\$src.new\" >/dev/null &&
                 chown 0:0 \"\$src.new\" && chmod 0644 \"\$src.new\" && mv -f \"\$src.new\" \"\$src\"
+            fi
+            def='$JBROOT/etc/apt/sources.list.d/default.sources'
+            if [ ! -f \"\$def\" ]; then
+                printf 'Types: deb\nURIs: https://yourepo.com/\nSuites: ./\nComponents:\n\nTypes: deb\nURIs: https://repo.chariz.com/\nSuites: ./\nComponents:\n\nTypes: deb\nURIs: https://havoc.app/\nSuites: ./\nComponents:\n\nTypes: deb\nURIs: http://apt.thebigboss.org/repofiles/cydia/\nSuites: stable\nComponents: main\n\nTypes: deb\nURIs: https://roothide.github.io/\nSuites: ./\nComponents:\n\nTypes: deb\nURIs: https://github.com/roothide/roothide.github.io/releases/download/1900/\nSuites: ./\nComponents:\n' | tee \"\$def.new\" >/dev/null &&
+                chown 0:0 \"\$def.new\" && chmod 0644 \"\$def.new\" && mv -f \"\$def.new\" \"\$def\"
             fi" < /dev/null >/dev/null 2>&1 || true
         if ! sh_dev "$RPATH; command -v ldid >/dev/null 2>&1" < /dev/null >/dev/null 2>&1; then
             if sh_dev "$RPATH; apt-get update -qq && apt-get install -y ldid" < /dev/null >/dev/null 2>&1; then
