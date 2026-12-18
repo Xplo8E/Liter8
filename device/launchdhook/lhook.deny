@@ -8,3 +8,6 @@ restored_external
 aslmanager
 # Traps in os_log_set_client_type at launch when injected (n104/24B5110a).
 GSSCred
+# ShopeeTW 3.87.12 terminated at launch on n104ap/24B156 (issue 54).
+# Exclude it while the role of the extra libraries is under investigation.
+ShopeeTW

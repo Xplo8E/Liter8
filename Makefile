@@ -55,6 +55,7 @@ integration: build test-host-files
 	# header's probe and exercises absent, legacy-empty, malformed, stale and
 	# current markers. Boot-critical and otherwise uncovered by any target.
 	python3 Tests/lhook-session-tests.py
+	python3 Tests/lhook-deny-tests.py
 	# The AirPort credential shim: compiles the real source for the host with
 	# redirected paths and checks which keychain item it claims, which it
 	# leaves alone, and that it stays inert without its marker.
