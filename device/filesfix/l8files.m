@@ -42,6 +42,7 @@
 #import <objc/runtime.h>
 
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <os/log.h>
@@ -64,6 +65,26 @@ extern void objc_addLoadImageFunc(void (*func)(const struct mach_header *header)
 #define L8_FILES_DEFAULT_MARKER "/private/var/jb/.liter8-files"
 #define L8_FILES_DEFAULT_FALLBACK_HOME @"/private/var/mobile"
 #define L8_FILES_FALLBACK_UUID @"FEEDEEEE-DDDD-CCCC-BBBB-550000000000"
+#define L8_FILES_PERSONA_INFO_V2 2U
+#define L8_FILES_PERSONA_DEFAULT 5
+#define L8_FILES_FALLBACK_UID 501U
+
+struct l8files_kpersona_info_v2 {
+    uint32_t persona_info_version;
+    uid_t persona_id;
+    int32_t persona_type;
+    gid_t persona_gid;
+    uint32_t persona_ngroups;
+    gid_t persona_groups[16];
+    uid_t persona_gmuid;
+    char persona_name[256];
+    uid_t persona_uid;
+};
+_Static_assert(sizeof(struct l8files_kpersona_info_v2) == 348,
+               "kpersona_info V2 layout must match XNU PERSONA_INFO_V2 (348 bytes)");
+
+typedef int (*l8files_kpersona_find_by_type_fn)(int persona_type, uid_t *id, size_t *idlen);
+typedef int (*l8files_kpersona_info_fn)(uid_t id, struct l8files_kpersona_info_v2 *info);
 
 #ifndef L8_FILES_ATTRS_CLASS
 #define L8_FILES_ATTRS_CLASS "UMUserPersonaAttributes"
@@ -77,6 +98,9 @@ extern void objc_addLoadImageFunc(void (*func)(const struct mach_header *header)
 #ifndef L8_FILES_URL_CLASS
 #define L8_FILES_URL_CLASS "NSURL"
 #endif
+#ifndef L8_FILES_HOST_CONFIG_CLASS
+#define L8_FILES_HOST_CONFIG_CLASS "_EXHostConfiguration"
+#endif
 
 #define L8FILES_LOAD_IMP(var) \
     ((IMP)__atomic_load_n((void *const *)&(var), __ATOMIC_ACQUIRE))
@@ -89,6 +113,7 @@ static atomic_bool gLoggedGenuine = ATOMIC_VAR_INIT(false);
 static atomic_bool gLoggedInvalidBase = ATOMIC_VAR_INIT(false);
 static atomic_bool gLoggedSynth = ATOMIC_VAR_INIT(false);
 static atomic_bool gLoggedFpDir = ATOMIC_VAR_INIT(false);
+static atomic_bool gLoggedDropLaunchPersona = ATOMIC_VAR_INIT(false);
 static atomic_bool gAllResolved = ATOMIC_VAR_INIT(false);
 
 static bool gAttemptedAttrs = false;
@@ -96,6 +121,7 @@ static bool gAttemptedManager = false;
 static bool gAttemptedPersona = false;
 static bool gAttemptedFpSharedDir = false;
 static bool gAttemptedFpHomeDir = false;
+static bool gAttemptedHostConfig = false;
 
 static IMP gOrigPersonaAttrsForType = NULL;
 static IMP gOrigPersonaAttrsForTypeWithErr = NULL;
@@ -119,6 +145,7 @@ static IMP gOrigCreateBgPersonaUnique = NULL;
 static IMP gOrigCreateBgPersonaIdentity = NULL;
 static IMP gOrigFpSharedDir = NULL;
 static IMP gOrigFpHomeDir = NULL;
+static IMP gOrigSetLaunchPersona = NULL;
 
 #define L8_FILES_SAVED_CTX_CAP 16
 typedef struct {
@@ -153,6 +180,9 @@ static const char *gTestAttrsClass = L8_FILES_ATTRS_CLASS;
 static const char *gTestPersonaClass = L8_FILES_PERSONA_CLASS;
 static const char *gTestManagerClass = L8_FILES_MANAGER_CLASS;
 static const char *gTestURLClass = L8_FILES_URL_CLASS;
+static const char *gTestHostConfigClass = L8_FILES_HOST_CONFIG_CLASS;
+static l8files_kpersona_find_by_type_fn gTestKPersonaFindByTypeFn = NULL;
+static l8files_kpersona_info_fn gTestKPersonaInfoFn = NULL;
 
 #define L8_FILES_TEST_SWAP_CAP 32
 typedef struct {
@@ -168,11 +198,13 @@ static const char *l8files_attrs_class_name(void) { return gTestAttrsClass; }
 static const char *l8files_persona_class_name(void) { return gTestPersonaClass; }
 static const char *l8files_manager_class_name(void) { return gTestManagerClass; }
 static const char *l8files_url_class_name(void) { return gTestURLClass; }
+static const char *l8files_host_config_class_name(void) { return gTestHostConfigClass; }
 #else
 static const char *l8files_attrs_class_name(void) { return L8_FILES_ATTRS_CLASS; }
 static const char *l8files_persona_class_name(void) { return L8_FILES_PERSONA_CLASS; }
 static const char *l8files_manager_class_name(void) { return L8_FILES_MANAGER_CLASS; }
 static const char *l8files_url_class_name(void) { return L8_FILES_URL_CLASS; }
+static const char *l8files_host_config_class_name(void) { return L8_FILES_HOST_CONFIG_CLASS; }
 #endif
 
 static const char *l8files_progname(void) {
@@ -505,6 +537,17 @@ static BOOL l8files_bool_property(id obj, const char *selName) {
     return ((signed char (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
 }
 
+static bool l8files_validate_void_obj_arg(Method m) {
+    char ret[64] = {0};
+    char arg2[64] = {0};
+    if (!l8files_check_method_header(m, 3, ret, sizeof(ret)) ||
+        strcmp(ret, "v") != 0) {
+        return false;
+    }
+    method_getArgumentType(m, 2, arg2, sizeof(arg2));
+    return l8files_is_obj_encoding(arg2);
+}
+
 static void l8files_call_obj_setter(id obj, const char *selName, id value) {
     if (obj == nil || selName == NULL) {
         return;
@@ -514,14 +557,7 @@ static void l8files_call_obj_setter(id obj, const char *selName, id value) {
         return;
     }
     Method m = class_getInstanceMethod(object_getClass(obj), sel);
-    char ret[64] = {0};
-    char arg2[64] = {0};
-    if (!l8files_check_method_header(m, 3, ret, sizeof(ret)) ||
-        strcmp(ret, "v") != 0) {
-        return;
-    }
-    method_getArgumentType(m, 2, arg2, sizeof(arg2));
-    if (!l8files_is_obj_encoding(arg2)) {
+    if (!l8files_validate_void_obj_arg(m)) {
         return;
     }
     ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, value);
@@ -678,9 +714,92 @@ static NSString *l8files_raw_persona_unique_string(id persona) {
     return [val isKindOfClass:[NSString class]] ? (NSString *)val : nil;
 }
 
+static NSString *l8files_kernel_default_persona_uuid(void) {
+    l8files_kpersona_find_by_type_fn findByType = NULL;
+    l8files_kpersona_info_fn getInfo = NULL;
+#ifdef LITER8_FILES_TEST
+    findByType = gTestKPersonaFindByTypeFn;
+    getInfo = gTestKPersonaInfoFn;
+#else
+    findByType = (l8files_kpersona_find_by_type_fn)dlsym(RTLD_DEFAULT, "kpersona_find_by_type");
+    getInfo = (l8files_kpersona_info_fn)dlsym(RTLD_DEFAULT, "kpersona_info");
+#endif
+    if (findByType == NULL || getInfo == NULL) {
+        return nil;
+    }
+
+    uid_t ids[16];
+    memset(ids, 0, sizeof(ids));
+    size_t idlen = sizeof(ids) / sizeof(ids[0]);
+    int rc = findByType(L8_FILES_PERSONA_DEFAULT, ids, &idlen);
+    if (rc <= 0 || idlen == 0) {
+        return nil;
+    }
+    size_t count = (size_t)rc;
+    if (count > idlen) {
+        count = idlen;
+    }
+    if (count > sizeof(ids) / sizeof(ids[0])) {
+        count = sizeof(ids) / sizeof(ids[0]);
+    }
+
+    uid_t effUid = l8files_effective_euid();
+    uid_t wantUid = (effUid != 0) ? effUid : L8_FILES_FALLBACK_UID;
+
+    for (size_t i = 0; i < count; i++) {
+        struct l8files_kpersona_info_v2 info;
+        memset(&info, 0, sizeof(info));
+        info.persona_info_version = L8_FILES_PERSONA_INFO_V2;
+        if (getInfo(ids[i], &info) != 0) {
+            continue;
+        }
+        if (info.persona_type != L8_FILES_PERSONA_DEFAULT ||
+            info.persona_uid != wantUid) {
+            continue;
+        }
+        info.persona_name[sizeof(info.persona_name) - 1] = '\0';
+        if (info.persona_name[0] == '\0') {
+            continue;
+        }
+        NSString *name = [[NSString alloc] initWithUTF8String:info.persona_name];
+        if (name == nil) {
+            continue;
+        }
+        NSUUID *parsed = [[NSUUID alloc] initWithUUIDString:name];
+        if (parsed != nil) {
+            NSString *canon = [[[parsed UUIDString] copy] autorelease];
+            [parsed release];
+            [name release];
+            return canon;
+        }
+        [name release];
+    }
+    return nil;
+}
+
+static NSString *l8files_active_fallback_uuid(void) {
+    NSString *kernelUUID = l8files_kernel_default_persona_uuid();
+    if (kernelUUID != nil && [kernelUUID length] > 0) {
+        return kernelUUID;
+    }
+    return L8_FILES_FALLBACK_UUID;
+}
+
+static BOOL l8files_is_fallback_uuid_string(id uniqueObj) {
+    if (uniqueObj == nil || ![uniqueObj isKindOfClass:[NSString class]]) {
+        return NO;
+    }
+    NSString *str = (NSString *)uniqueObj;
+    if ([str caseInsensitiveCompare:L8_FILES_FALLBACK_UUID] == NSOrderedSame) {
+        return YES;
+    }
+    NSString *kernelUUID = l8files_kernel_default_persona_uuid();
+    return kernelUUID != nil && [str caseInsensitiveCompare:kernelUUID] == NSOrderedSame;
+}
+
 static NSString *l8files_resolved_persona_unique_string(void) {
     if (t_adopted_synthetic_depth > 0) {
-        return L8_FILES_FALLBACK_UUID;
+        return l8files_active_fallback_uuid();
     }
     id persona = l8files_current_persona();
     if (persona != nil && !l8files_persona_is_genuine_specialized(persona)) {
@@ -689,7 +808,7 @@ static NSString *l8files_resolved_persona_unique_string(void) {
             return unique;
         }
     }
-    return L8_FILES_FALLBACK_UUID;
+    return l8files_active_fallback_uuid();
 }
 
 static id l8files_synthesize_persona_attrs_ex(id selfOrClass, NSString *forcedUnique,
@@ -834,12 +953,11 @@ static id l8files_finish_attrs_for_unique(id self, id orig, id uniqueString, NSE
         !l8files_is_allowed_process() || !l8files_marker_enabled()) {
         return nil;
     }
-    if (uniqueString == nil || ![uniqueString isKindOfClass:[NSString class]] ||
-        ![(NSString *)uniqueString isEqualToString:L8_FILES_FALLBACK_UUID]) {
+    if (!l8files_is_fallback_uuid_string(uniqueString)) {
         return nil;
     }
     t_in_attrs_hook = true;
-    id synth = l8files_synthesize_persona_attrs_ex(self, L8_FILES_FALLBACK_UUID, YES);
+    id synth = l8files_synthesize_persona_attrs_ex(self, (NSString *)uniqueString, YES);
     t_in_attrs_hook = false;
     if (synth != nil && hasErrorPtr && error != NULL) {
         *error = nil;
@@ -1010,7 +1128,7 @@ static id l8_userPersonaUniqueString(id self, SEL _cmd) {
         return orig;
     }
     if (t_adopted_synthetic_depth > 0) {
-        return L8_FILES_FALLBACK_UUID;
+        return l8files_active_fallback_uuid();
     }
     if (t_in_attrs_hook) {
         return orig;
@@ -1024,7 +1142,7 @@ static id l8_userPersonaUniqueString(id self, SEL _cmd) {
     if (specialized) {
         return orig;
     }
-    return L8_FILES_FALLBACK_UUID;
+    return l8files_active_fallback_uuid();
 }
 
 static unsigned long long l8files_user_persona_type_eval(id self, unsigned long long orig) {
@@ -1129,8 +1247,7 @@ static id l8files_adopt_persona_common(id self, SEL _cmd, id str, IMP *origSlot)
         !l8files_is_allowed_process() || !l8files_marker_enabled()) {
         return origFn(self, _cmd, str);
     }
-    if (str != nil && [str isKindOfClass:[NSString class]] &&
-        [(NSString *)str isEqualToString:L8_FILES_FALLBACK_UUID]) {
+    if (l8files_is_fallback_uuid_string(str)) {
         if (t_adopted_synthetic_depth < UINT32_MAX) {
             t_adopted_synthetic_depth++;
         }
@@ -1197,6 +1314,42 @@ static id l8_fp_personaSharedDirectory(id self, SEL _cmd) {
 
 static id l8_fp_homeDirectory(id self, SEL _cmd) {
     return l8files_fp_dir_common(self, _cmd, L8FILES_LOAD_IMP(gOrigFpHomeDir));
+}
+
+/*
+ * Pre-usermanagerd-patch ExtensionKit compatibility in fileproviderd: when
+ * runningboardd sees UserManagement return nil for type 0 during init,
+ * RBPersonaManager._personasSupported is NO and RBLaunchdJobManager rejects any
+ * ExtensionKit launch carrying a non-nil personaString with POSIX EINVAL
+ * ("could not get persona values for overlay"). Omitting a fallback launchPersona
+ * (mirroring FPDExtensionSession's nil launchPersona path on isSharedIPad) lets
+ * LocalStorageFileProvider launch cleanly while fp_* directory fallbacks resolve
+ * the mobile container. Dormant whenever gGenuinePresent is true or non-fallback.
+ */
+static void l8_setLaunchPersona(id self, SEL _cmd, id persona) {
+    typedef void (*Fn)(id, SEL, id);
+    Fn origFn = (Fn)L8FILES_LOAD_IMP(gOrigSetLaunchPersona);
+    const char *prog = l8files_progname();
+    if (atomic_load(&gGenuinePresent) || prog == NULL ||
+        strcmp(prog, "fileproviderd") != 0 || !l8files_marker_enabled()) {
+        origFn(self, _cmd, persona);
+        return;
+    }
+    if (persona == nil) {
+        origFn(self, _cmd, nil);
+        return;
+    }
+    id personaUnique = l8files_string_property(persona, "personaUniqueString");
+    if (l8files_is_fallback_uuid_string(personaUnique)) {
+        if (!atomic_exchange(&gLoggedDropLaunchPersona, true)) {
+            os_log(OS_LOG_DEFAULT,
+                   "l8files: omitting fallback launchPersona on _EXHostConfiguration in fileproviderd (pid %d)",
+                   getpid());
+        }
+        origFn(self, _cmd, nil);
+        return;
+    }
+    origFn(self, _cmd, persona);
 }
 
 static void l8files_swap_method(Method m, IMP replacement, IMP *outOriginal) {
@@ -1560,6 +1713,29 @@ static BOOL l8files_install_if_ready(void) {
         }
     }
 
+    const char *progNow = l8files_progname();
+    bool isFileProviderD = (progNow != NULL && strcmp(progNow, "fileproviderd") == 0);
+    if (isFileProviderD && !gAttemptedHostConfig) {
+        Class hostConfigCls = objc_lookUpClass(l8files_host_config_class_name());
+        if (hostConfigCls != Nil) {
+            SEL setLaunchPersonaSel = sel_registerName("setLaunchPersona:");
+            Method mSetLP = class_getInstanceMethod(hostConfigCls, setLaunchPersonaSel);
+            if (mSetLP != NULL) {
+                if (l8files_validate_void_obj_arg(mSetLP)) {
+                    l8files_swap_method(mSetLP, (IMP)l8_setLaunchPersona,
+                                        &gOrigSetLaunchPersona);
+                    installedMask |= (1U << 22);
+                } else {
+                    const char *enc = method_getTypeEncoding(mSetLP);
+                    os_log_error(OS_LOG_DEFAULT,
+                                 "l8files: -[_EXHostConfiguration setLaunchPersona:] rejected encoding %{public}s",
+                                 enc != NULL ? enc : "(null)");
+                }
+                gAttemptedHostConfig = true;
+            }
+        }
+    }
+
     if (installedMask != 0) {
         const char *prog = l8files_progname();
         os_log(OS_LOG_DEFAULT,
@@ -1569,7 +1745,8 @@ static BOOL l8files_install_if_ready(void) {
     }
 
     BOOL allDone = gAttemptedAttrs && gAttemptedManager && gAttemptedPersona &&
-                   gAttemptedFpSharedDir && gAttemptedFpHomeDir;
+                   gAttemptedFpSharedDir && gAttemptedFpHomeDir &&
+                   (!isFileProviderD || gAttemptedHostConfig);
     if (allDone) {
         atomic_store(&gAllResolved, true);
     }
@@ -1617,12 +1794,14 @@ static void l8files_reset_for_test(void) {
     gOrigCreateBgPersonaIdentity = NULL;
     gOrigFpSharedDir = NULL;
     gOrigFpHomeDir = NULL;
+    gOrigSetLaunchPersona = NULL;
 
     gAttemptedAttrs = false;
     gAttemptedManager = false;
     gAttemptedPersona = false;
     gAttemptedFpSharedDir = false;
     gAttemptedFpHomeDir = false;
+    gAttemptedHostConfig = false;
 
     t_in_attrs_hook = false;
     t_in_fp_hook = false;
@@ -1638,12 +1817,16 @@ static void l8files_reset_for_test(void) {
     atomic_store(&gLoggedInvalidBase, false);
     atomic_store(&gLoggedSynth, false);
     atomic_store(&gLoggedFpDir, false);
+    atomic_store(&gLoggedDropLaunchPersona, false);
     atomic_store(&gAllResolved, false);
 
     gTestAttrsClass = L8_FILES_ATTRS_CLASS;
     gTestPersonaClass = L8_FILES_PERSONA_CLASS;
     gTestManagerClass = L8_FILES_MANAGER_CLASS;
     gTestURLClass = L8_FILES_URL_CLASS;
+    gTestHostConfigClass = L8_FILES_HOST_CONFIG_CLASS;
+    gTestKPersonaFindByTypeFn = NULL;
+    gTestKPersonaInfoFn = NULL;
     pthread_mutex_unlock(&gInstallLock);
 }
 
@@ -1654,6 +1837,12 @@ static void l8files_set_test_classes(const char *attrs, const char *persona,
     gTestPersonaClass = persona != NULL ? persona : L8_FILES_PERSONA_CLASS;
     gTestManagerClass = manager != NULL ? manager : L8_FILES_MANAGER_CLASS;
     gTestURLClass = url != NULL ? url : L8_FILES_URL_CLASS;
+    pthread_mutex_unlock(&gInstallLock);
+}
+
+static void l8files_set_test_host_config_class(const char *hostConfig) {
+    pthread_mutex_lock(&gInstallLock);
+    gTestHostConfigClass = hostConfig != NULL ? hostConfig : L8_FILES_HOST_CONFIG_CLASS;
     pthread_mutex_unlock(&gInstallLock);
 }
 #endif
@@ -1688,7 +1877,9 @@ static bool l8files_is_target_image(const struct mach_header *header) {
                 size_t rem = command->cmdsize - off;
                 if (strnlen(name, rem) < rem) {
                     return strstr(name, "/UserManagement.framework/") != NULL ||
-                           strstr(name, "/FileProvider.framework/") != NULL;
+                           strstr(name, "/FileProvider.framework/") != NULL ||
+                           strstr(name, "/ExtensionFoundation.framework/") != NULL ||
+                           strstr(name, "/FileProviderDaemon.framework/") != NULL;
                 }
             }
             return false;

@@ -5851,6 +5851,7 @@ exit 0
         provisioner = (DEVICE / "sshrd_provision.sh").read_text(encoding="utf-8")
         self.assertIn('verify_system_dylib "l8keychain dylib" "$PAYLOAD_DIR/l8keychain.dylib"', provisioner)
         self.assertIn('verify_system_dylib "l8trustd dylib" "$PAYLOAD_DIR/l8trustd.dylib"', provisioner)
+        self.assertIn('verify_system_dylib "l8usermanager dylib" "$PAYLOAD_DIR/l8usermanager.dylib"', provisioner)
         self.assertIn('verify_jbtool_sha "jbboot.sh System"', provisioner)
         self.assertIn('verify_jbtool_sha "personaalloc System"', provisioner)
         self.assertIn('verify_jbtool_sha "pfwatch System"', provisioner)
@@ -6094,6 +6095,7 @@ exec /bin/sh -c "$translated"
             "l8fdr.dylib",
             "l8keychain.dylib",
             "l8trustd.dylib",
+            "l8usermanager.dylib",
         ):
             blob = f"dylib:{dylib}".encode()
             (work_dir / "payload" / dylib).write_bytes(blob)
@@ -6104,6 +6106,7 @@ exec /bin/sh -c "$translated"
             mnt1 / "usr/lib/.liter8-remotepairing-fallback",
             mnt1 / "usr/lib/.liter8-keychain",
             mnt1 / "usr/lib/.liter8-trustd",
+            mnt1 / "usr/lib/.liter8-usermanager",
             mnt2 / "root/Library/Lockdown/.liter8-pairing-fallback",
         ):
             m.write_bytes(b"")
@@ -6137,6 +6140,9 @@ exec /bin/sh -c "$translated"
         )
         (mnt1 / "usr/libexec/trustd").write_bytes(
             b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8trustd.dylib\x00"
+        )
+        (mnt1 / "usr/libexec/usermanagerd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8usermanager.dylib\x00"
         )
         (mnt1 / "private/etc/passwd").write_text("_securityd:*:0:0::/var/empty:/usr/bin/false\n", encoding="utf-8")
         master = mnt2 / "Keychains/l8keychain.master"
@@ -6240,6 +6246,7 @@ exec /bin/sh -c "$translated"
         targets = [
             ("l8keychain dylib", mnt1 / "usr/lib/l8keychain.dylib"),
             ("l8trustd dylib", mnt1 / "usr/lib/l8trustd.dylib"),
+            ("l8usermanager dylib", mnt1 / "usr/lib/l8usermanager.dylib"),
             ("jbboot.sh System", mnt1 / "usr/local/bin/jbboot.sh"),
             ("personaalloc System", mnt1 / "usr/local/bin/personaalloc"),
             ("pfwatch System", mnt1 / "usr/local/bin/pfwatch"),
@@ -6284,6 +6291,36 @@ exec /bin/sh -c "$translated"
         self.assertFalse(files_marker.exists())
         self.assertTrue((mnt2 / "jb/.liter8-lsrebuild.pre-provision").is_file())
         self.assertTrue((mnt2 / "jb/.liter8-files.pre-provision").is_file())
+
+        # 5. Missing l8usermanager marker and non-weak usermanagerd load command fail --check.
+        um_marker = mnt1 / "usr/lib/.liter8-usermanager"
+        um_marker.unlink()
+        res_no_um_marker = subprocess.run(
+            [str(work_dir / "sshrd_provision.sh"), "--check"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertNotEqual(res_no_um_marker.returncode, 0)
+        self.assertRegex(res_no_um_marker.stdout, r"l8usermanager enable marker\s+MISSING")
+        um_marker.write_bytes(b"")
+        um_marker.chmod(0o600)
+
+        um_bin = mnt1 / "usr/libexec/usermanagerd"
+        um_orig_bytes = um_bin.read_bytes()
+        try:
+            um_bin.write_bytes(
+                b"\x00" * 32 + b"\x0c\x00\x00\x00" + b"\x00" * 20 + b"/usr/lib/l8usermanager.dylib\x00"
+            )
+            res_non_weak = subprocess.run(
+                [str(work_dir / "sshrd_provision.sh"), "--check"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertNotEqual(res_non_weak.returncode, 0)
+            self.assertRegex(
+                res_non_weak.stdout,
+                r"usermanagerd weak load\s+MISSING:.*not LC_LOAD_WEAK_DYLIB",
+            )
+        finally:
+            um_bin.write_bytes(um_orig_bytes)
 
 
 if __name__ == "__main__":

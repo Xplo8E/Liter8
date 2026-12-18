@@ -16,6 +16,7 @@
 #define L8_FILES_PERSONA_CLASS "L8TestPersona"
 #define L8_FILES_MANAGER_CLASS "L8TestUserManager"
 #define L8_FILES_URL_CLASS     "L8TestURL"
+#define L8_FILES_HOST_CONFIG_CLASS "L8TestHostConfig"
 
 #include "l8files.m"
 
@@ -67,6 +68,9 @@ static NSURL *gStubFpSharedDir = nil;
 static NSURL *gStubFpHomeDir = nil;
 static int gStubFpSharedCalls = 0;
 static int gStubFpHomeCalls = 0;
+
+static int gStubSetLaunchPersonaCalls = 0;
+static id gStubLastLaunchPersona = nil;
 
 static char gSandboxDir[PATH_MAX];
 static char gMarkerPath[PATH_MAX];
@@ -340,6 +344,84 @@ static void create_regular_marker(mode_t mode) {
     return gStubFpHomeDir;
 }
 @end
+
+@interface L8TestEXPersona : NSObject
+@property (copy, nonatomic) NSString *personaUniqueString;
+@end
+
+@implementation L8TestEXPersona
+- (void)dealloc {
+    [_personaUniqueString release];
+    [super dealloc];
+}
+@end
+
+@interface L8TestHostConfig : NSObject
+- (void)setLaunchPersona:(id)persona;
+@end
+
+@implementation L8TestHostConfig
+- (void)setLaunchPersona:(id)persona {
+    gStubSetLaunchPersonaCalls++;
+    [gStubLastLaunchPersona release];
+    gStubLastLaunchPersona = [persona retain];
+}
+@end
+
+@interface L8TestBadHostConfig : NSObject
+- (id)setLaunchPersona:(id)persona;
+@end
+
+@implementation L8TestBadHostConfig
+- (id)setLaunchPersona:(id)persona {
+    return persona;
+}
+@end
+
+static int fake_kpersona_find_empty(int persona_type, uid_t *id, size_t *idlen) {
+    (void)persona_type; (void)id;
+    if (idlen != NULL) *idlen = 0;
+    return 0;
+}
+
+static int fake_kpersona_find_default_1000(int persona_type, uid_t *id, size_t *idlen) {
+    if (persona_type != 5 || id == NULL || idlen == NULL || *idlen < 1) {
+        return 0;
+    }
+    id[0] = 1000;
+    *idlen = 1;
+    return 1;
+}
+
+static int fake_kpersona_info_valid(uid_t id, struct l8files_kpersona_info_v2 *info) {
+    if (info == NULL || id != 1000) {
+        return -1;
+    }
+    info->persona_id = 1000;
+    info->persona_type = 5;
+    info->persona_uid = 501;
+    snprintf(info->persona_name, sizeof(info->persona_name), "%s",
+             "5D467AC3-A1A9-446E-887A-C52C104384B1");
+    return 0;
+}
+
+static int fake_kpersona_info_wrong_uid(uid_t id, struct l8files_kpersona_info_v2 *info) {
+    if (info == NULL || id != 1000) {
+        return -1;
+    }
+    info->persona_id = 1000;
+    info->persona_type = 5;
+    info->persona_uid = 0;
+    snprintf(info->persona_name, sizeof(info->persona_name), "%s",
+             "99999999-1111-2222-3333-444444444444");
+    return 0;
+}
+
+static int fake_kpersona_info_eperm(uid_t id, struct l8files_kpersona_info_v2 *info) {
+    (void)id; (void)info;
+    errno = EPERM;
+    return -1;
+}
 
 /* ------------------------------------------------------------------ */
 /* Helpers for dynamic class encoding / deferred-load tests           */
@@ -1334,6 +1416,115 @@ static void test_persona_adoption_and_fpperform_flow(void) {
     l8files_reset_for_test();
 }
 
+static void test_kernel_persona_uuid_and_host_config_launch_persona(void) {
+    create_regular_marker(0600);
+    setenv("L8_FILES_TEST_EUID", "501", 1);
+
+    /* 1. Kernel PERSONA_DEFAULT resolution */
+    gTestKPersonaFindByTypeFn = fake_kpersona_find_empty;
+    gTestKPersonaInfoFn = fake_kpersona_info_valid;
+    check("kernel persona absent -> active fallback uses FEEDEEEE UUID",
+          [l8files_active_fallback_uuid() isEqualToString:L8_FILES_FALLBACK_UUID]);
+
+    gTestKPersonaFindByTypeFn = fake_kpersona_find_default_1000;
+    gTestKPersonaInfoFn = fake_kpersona_info_wrong_uid;
+    check("kernel persona with mismatched uid ignored -> falls back to FEEDEEEE",
+          [l8files_active_fallback_uuid() isEqualToString:L8_FILES_FALLBACK_UUID]);
+
+    gTestKPersonaInfoFn = fake_kpersona_info_eperm;
+    check("kernel persona EPERM in unentitled daemon -> falls back to FEEDEEEE",
+          [l8files_active_fallback_uuid() isEqualToString:L8_FILES_FALLBACK_UUID]);
+
+    gTestKPersonaInfoFn = fake_kpersona_info_valid;
+    check("kernel PERSONA_DEFAULT uid=501 resolved cleanly & recognized as fallback UUID",
+          [l8files_active_fallback_uuid() isEqualToString:@"5D467AC3-A1A9-446E-887A-C52C104384B1"] &&
+          l8files_is_fallback_uuid_string(L8_FILES_FALLBACK_UUID) &&
+          l8files_is_fallback_uuid_string(@"5D467AC3-A1A9-446E-887A-C52C104384B1") &&
+          !l8files_is_fallback_uuid_string(@"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
+
+    L8TestEXPersona *fallbackPersona = [L8TestEXPersona new];
+    fallbackPersona.personaUniqueString = L8_FILES_FALLBACK_UUID;
+    L8TestEXPersona *kernelFallbackPersona = [L8TestEXPersona new];
+    kernelFallbackPersona.personaUniqueString = @"5D467AC3-A1A9-446E-887A-C52C104384B1";
+    L8TestEXPersona *enterprisePersona = [L8TestEXPersona new];
+    enterprisePersona.personaUniqueString = @"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    L8TestHostConfig *cfg = [L8TestHostConfig new];
+
+    /* 2. Non-fileproviderd processes never swizzle _EXHostConfiguration */
+    setenv("L8_FILES_TEST_PROGNAME", "Files", 1);
+    gStubGenuineType0Attrs = nil;
+    gStubSetLaunchPersonaCalls = 0;
+    [gStubLastLaunchPersona release];
+    gStubLastLaunchPersona = nil;
+    check("non-fileproviderd process installs without host config hook",
+          l8files_install_if_ready() && gOrigSetLaunchPersona == NULL);
+    [cfg setLaunchPersona:fallbackPersona];
+    check("non-fileproviderd setLaunchPersona passes fallback untouched",
+          gStubSetLaunchPersonaCalls == 1 && gStubLastLaunchPersona == fallbackPersona);
+    l8files_reset_for_test();
+
+    /* 3. Genuine personal persona present -> zero swizzling even in fileproviderd */
+    setenv("L8_FILES_TEST_PROGNAME", "fileproviderd", 1);
+    L8TestPersonaAttributes *realAttrs = [L8TestPersonaAttributes new];
+    realAttrs.userPersonaUniqueString = @"REAL-PERSONAL-UUID";
+    gStubGenuineType0Attrs = realAttrs;
+    gStubSetLaunchPersonaCalls = 0;
+    [gStubLastLaunchPersona release];
+    gStubLastLaunchPersona = nil;
+    check("fileproviderd with genuine type 0 does not swizzle setLaunchPersona:",
+          l8files_install_if_ready() && gOrigSetLaunchPersona == NULL);
+    [cfg setLaunchPersona:fallbackPersona];
+    check("fileproviderd with genuine type 0 forwards launchPersona untouched",
+          gStubSetLaunchPersonaCalls == 1 && gStubLastLaunchPersona == fallbackPersona);
+    gStubGenuineType0Attrs = nil;
+    [realAttrs release];
+    l8files_reset_for_test();
+
+    /* 4. fileproviderd missing type 0: omits fallback launchPersona, preserves genuine */
+    gStubSetLaunchPersonaCalls = 0;
+    [gStubLastLaunchPersona release];
+    gStubLastLaunchPersona = nil;
+    check("fileproviderd missing type 0 hooks _EXHostConfiguration setLaunchPersona:",
+          l8files_install_if_ready() && gOrigSetLaunchPersona != NULL);
+    [cfg setLaunchPersona:fallbackPersona];
+    check("fileproviderd setLaunchPersona drops FEEDEEEE fallback to nil",
+          gStubSetLaunchPersonaCalls == 1 && gStubLastLaunchPersona == nil);
+    gTestKPersonaFindByTypeFn = fake_kpersona_find_default_1000;
+    gTestKPersonaInfoFn = fake_kpersona_info_valid;
+    [cfg setLaunchPersona:kernelFallbackPersona];
+    check("fileproviderd setLaunchPersona drops kernel fallback to nil when type 0 absent",
+          gStubSetLaunchPersonaCalls == 2 && gStubLastLaunchPersona == nil);
+    [cfg setLaunchPersona:enterprisePersona];
+    check("fileproviderd setLaunchPersona preserves genuine non-fallback persona",
+          gStubSetLaunchPersonaCalls == 3 && gStubLastLaunchPersona == enterprisePersona);
+
+    clear_marker_path();
+    [cfg setLaunchPersona:fallbackPersona];
+    check("removing marker restores pass-through on setLaunchPersona:",
+          gStubSetLaunchPersonaCalls == 4 && gStubLastLaunchPersona == fallbackPersona);
+    l8files_reset_for_test();
+
+    /* 5. Bad encoding on setLaunchPersona: rejected safely */
+    create_regular_marker(0600);
+    l8files_set_test_host_config_class("L8TestBadHostConfig");
+    IMP badBefore = method_getImplementation(
+        class_getInstanceMethod([L8TestBadHostConfig class], @selector(setLaunchPersona:)));
+    check("bad setLaunchPersona: encoding rejected cleanly",
+          l8files_install_if_ready() &&
+          gOrigSetLaunchPersona == NULL &&
+          method_getImplementation(class_getInstanceMethod(
+              [L8TestBadHostConfig class], @selector(setLaunchPersona:))) == badBefore);
+
+    [gStubLastLaunchPersona release];
+    gStubLastLaunchPersona = nil;
+    [cfg release];
+    [enterprisePersona release];
+    [kernelFallbackPersona release];
+    [fallbackPersona release];
+    clear_marker_path();
+    l8files_reset_for_test();
+}
+
 int main(void) {
     @autoreleasepool {
         if (getenv("L8_FILES_MARKER_PATH") != NULL) {
@@ -1354,6 +1545,7 @@ int main(void) {
         test_encoding_rejections_and_variants();
         test_deferred_framework_loading();
         test_minimal_persona_without_optional_selectors();
+        test_kernel_persona_uuid_and_host_config_launch_persona();
 
         clear_marker_path();
         if (gSandboxDir[0] != '\0') {

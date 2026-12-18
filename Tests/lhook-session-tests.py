@@ -193,11 +193,13 @@ int main(int argc, char **argv) {
             check("kSetuidDeny tool denied", denied_at(setuid_tools[i], jbroot) == 1);
         }
 
-        /* FairPlay daemons must be denied by default (without etc/lhook.deny). */
+        /* FairPlay and os_log_set_client_type-trapping daemons must be denied by default. */
         check("fairplayd denied by default (kDefaultDeny)",
               denied_at("/usr/libexec/fairplayd", jbroot) == 1);
         check("fairplayd.H2 denied by default (kDefaultDeny)",
               denied_at("/usr/libexec/fairplayd.H2", jbroot) == 1);
+        check("usermanagerd denied by default (kDefaultDeny)",
+              denied_at("/usr/libexec/usermanagerd", jbroot) == 1);
 
         /* Custom setuid/setgid temp files (not in kSetuidDeny) must have inject=0 and strip env. */
         assert_stripped_spawn("chmod 04755 temp binary", TEST_SUID_BIN);
@@ -207,6 +209,7 @@ int main(int argc, char **argv) {
         assert_stripped_spawn("basename su", "su");
         assert_stripped_spawn("fairplayd default deny", "/usr/libexec/fairplayd");
         assert_stripped_spawn("fairplayd.H2 default deny", "/usr/libexec/fairplayd.H2");
+        assert_stripped_spawn("usermanagerd default deny", "/usr/libexec/usermanagerd");
 
         /* Regular non-setuid binary (zsh) still injects normally when session is active. */
         check("zsh is allowed", denied_at(TEST_ZSH_BIN, jbroot) == 0);
@@ -237,9 +240,18 @@ int main(int argc, char **argv) {
          * unconditionally denied via kSetuidDeny even though absent from lhook.deny. */
         check("fairplayd denied with lhook.deny", denied_at("/usr/libexec/fairplayd", TEST_JBROOT_PATH) == 1);
         check("fairplayd.H2 denied with lhook.deny", denied_at("/usr/libexec/fairplayd.H2", TEST_JBROOT_PATH) == 1);
+        check("usermanagerd denied with lhook.deny", denied_at("/usr/libexec/usermanagerd", TEST_JBROOT_PATH) == 1);
         check("sudo still denied despite lhook.deny override", denied_at("sudo", TEST_JBROOT_PATH) == 1);
         check("su still denied despite lhook.deny override", denied_at("su", TEST_JBROOT_PATH) == 1);
         check("zsh remains allowed with lhook.deny", denied_at(TEST_ZSH_BIN, TEST_JBROOT_PATH) == 0);
+        return failures ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "legacy_lhook_deny_without_usermanagerd") == 0) {
+        /* Even when a pre-upgrade etc/lhook.deny exists and omits usermanagerd,
+         * kHardDeny must still block usermanagerd unconditionally. */
+        check("usermanagerd hard-denied despite legacy lhook.deny", denied_at("/usr/libexec/usermanagerd", TEST_JBROOT_PATH) == 1);
+        check("zsh remains allowed with legacy lhook.deny", denied_at(TEST_ZSH_BIN, TEST_JBROOT_PATH) == 0);
         return failures ? 1 : 0;
     }
     return 2;
@@ -256,6 +268,7 @@ def test_setuid_and_fairplay_exclusions() -> None:
     ]
     assert "fairplayd" in deny_lines, f"fairplayd missing from lhook.deny: {deny_lines}"
     assert "fairplayd.H2" in deny_lines, f"fairplayd.H2 missing from lhook.deny: {deny_lines}"
+    assert "usermanagerd" in deny_lines, f"usermanagerd missing from lhook.deny: {deny_lines}"
 
     with tempfile.TemporaryDirectory(prefix="l8-lhook-suid-") as work:
         work = pathlib.Path(work).resolve()
@@ -326,6 +339,13 @@ def test_setuid_and_fairplay_exclusions() -> None:
         res2 = subprocess.run([str(harness_bin), "with_lhook_deny"], capture_output=True, text=True)
         assert res2.returncode == 0, res2.stdout + res2.stderr
         print(res2.stdout, end="")
+
+        # Verify kHardDeny still blocks usermanagerd even with a legacy lhook.deny omitting it
+        (var_jb / "etc/lhook.deny").write_text("launchd\nfairplayd\n", encoding="utf-8")
+        os.chmod(var_jb / "etc/lhook.deny", 0o644)
+        res2b = subprocess.run([str(harness_bin), "legacy_lhook_deny_without_usermanagerd"], capture_output=True, text=True)
+        assert res2b.returncode == 0, res2b.stdout + res2b.stderr
+        print(res2b.stdout, end="")
 
         # Verify liter8_load_tweaks() issetugid() belt-and-suspenders exit
         ugid_bin = work / "test_issetugid"
