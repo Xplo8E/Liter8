@@ -197,7 +197,7 @@ On iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`), also pass `--experimenta
 </details>
 
 <details>
-<summary><b>Optional</b>: domestic software passcode, debugger, and TrollStore</summary>
+<summary><b>Optional</b>: domestic software passcode, debugger, TrollStore, package manager, and RootHide</summary>
 
 <br>
 
@@ -235,7 +235,9 @@ lldb -o 'platform select remote-ios' -o 'process connect connect://127.0.0.1:123
 
 `-H` is not optional: software breakpoints are silently dropped on this platform. Attaching to a daemon also needs a DeviceSupport tree for your exact build, or lldb hangs on connect. Both are explained in [debugging platform daemons](docs/design/DEBUGGING_PLATFORM_DAEMONS.md).
 
-**RootHide mode (`--jb-mode roothide`, opt-in, hardware-unverified)**. Rootless (`/var/jb`) remains the default. Passing `--jb-mode roothide` to `fw bootstrap`, `fw provision`, `fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot` places the jailbreak inside a randomized dual-container `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>` + AppGroup `/var` split with no `/var/jb`, `/Applications/Sileo.app`, or `/tmp/bin` symlinks; preloads canonical `roothideinit.dylib` and mints `read`/`executable`/`read-write` Seatbelt grants in PID 1 `lhook`; adds pure-C `RootHideConfig.plist` + whitelist mode (`lhookctl blacklist`), pure-ObjC PPL-safe `SpringBoard`/`lsd` hiding hooks (`l8roothidehooks.dylib`), a `jbserver`-free `libroot.dylib` shim, optional sanitized `RootHide.app` & `Patcher.app`, `/usr/local/bin/l8roothide` (`status`, `varclean`, `rerandomize`), and host `liter8 fw roothide` management commands. Host-tested and compile-checked only; all on-device execution is **hardware-unverified**. See [RootHide mode](docs/ROOTHIDE_MODE.md).
+**Package manager (`--pkg-manager <sileo|irisin|both>`)**. Accepted on `fw bootstrap`, `fw provision`, `fw hybrid-provision`, and `fw finalize`. Defaults to `irisin` (`Lakr233/Irisin` `v5.1.11`, **hardware-unverified**) on **iOS 27** and **hybrid iOS 27** (`24B156` on `22H390`), and `sileo` on **homogeneous iOS 18** (`22H390`). Pass `--pkg-manager sileo` for Sileo only or `--pkg-manager both` to install both. On-device Irisin `v5.1.11` execution (`Applications/irisin.app`, Mach XPC `wiki.qaq.irisind`, and `irisin-install`) remains **hardware-unverified**; see [Irisin research](docs/research/IRISIN_PACKAGE_MANAGER.md).
+
+**RootHide mode (`--jb-mode roothide`, opt-in, hardware-unverified)**. Rootless (`/var/jb`) remains the default. Passing `--jb-mode roothide` to `fw bootstrap`, `fw provision`, `fw hybrid-provision` (requires `--experimental`), `fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot` (alongside `fw roothide`) places the jailbreak inside a randomized dual-container `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>` + AppGroup `/var` split with no `/var/jb`, `/Applications/Sileo.app`, or `/tmp/bin` symlinks; preloads canonical `roothideinit.dylib` and mints `read`/`executable`/`read-write` Seatbelt grants in PID 1 `lhook`; dynamically resolves `<jbroot>/.liter8-hybrid27` in `l8hybrid27.dylib` and `lhook` with zero `/var/jb` leaks (`fw hybrid-provision --rollback` disarms both System and `<jbroot>` markers); adds pure-C `RootHideConfig.plist` + whitelist mode (`lhookctl blacklist`), pure-ObjC PPL-safe `SpringBoard`/`lsd` hiding hooks (`l8roothidehooks.dylib`), a `jbserver`-free `libroot.dylib` shim, optional sanitized `RootHide.app` & `Patcher.app`, `/usr/local/bin/l8roothide` (`status`, `varclean`, `rerandomize`), and host `liter8 fw roothide` management commands. Host-tested and compile-checked only; all on-device RootHide and hybrid iOS 27 execution is **hardware-unverified**. See [RootHide mode](docs/ROOTHIDE_MODE.md) and [the hybrid iOS 27 runbook](docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md).
 
 </details>
 
@@ -273,6 +275,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 - [Cellular data blocker](docs/CELLULAR_DATA_BLOCKER.md): why data still doesn't flow, what's been ruled out, and what's worth researching next
 - [Baseband and cellular](docs/design/BASEBAND_AND_CELLULAR.md): how each problem was found, and what failed
 - [iPhone XS Max / XS iOS 18.7.12 (`22H390`) runbook](docs/runs/IPHONE11_6_22H390_RUNBOOK.md)
+- [iPhone XS Max hybrid iOS 27.2.1 (`22H390` + `24B156`) runbook](docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md) (operator-only; experimental, hardware-unverified)
 - [Userspace reboot runbook (iPhone XS Max d331pap 22H390)](docs/runs/UNTETHERED_RUNBOOK.md) (operator-only; experimental, hardware-unverified)
 - [iOS 27 `24A435` resolver and device evidence](docs/plans/IOS_27_24A435_RC_PATCHES.md)
 - [iPhone 11 beta 4 device run](docs/runs/IOS_27_BETA4_IPHONE11.md)

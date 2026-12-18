@@ -11,10 +11,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HYBRID_DIR = ROOT / "device/hybrid27fix"
+COMMON_DIR = ROOT / "device/common"
 SRC = HYBRID_DIR / "l8hybrid27.c"
 BUILD_SH = HYBRID_DIR / "build.sh"
 README = HYBRID_DIR / "README.md"
 TOOLS_LDID = ROOT / "tools/ldid_macosx_arm64"
+
+
+def c_str(val: str) -> str:
+    return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def resolve_ios_sdk() -> str | None:
@@ -118,9 +123,13 @@ class L8Hybrid27Tests(unittest.TestCase):
 
         self.assertIn("DYLD_INTERPOSE", no_comments)
         self.assertIn("__DATA,__interpose", no_comments)
-        self.assertIn('"/private/var/jb/.liter8-hybrid27"', no_comments)
+        self.assertIn("l8_jbroot.h", no_comments)
+        self.assertIn("l8_jbroot_discover", no_comments)
+        self.assertIn('".liter8-hybrid27"', no_comments)
         self.assertIn('"/usr/lib/.liter8-hybrid27-pid1"', no_comments)
-        self.assertIn('"/private/var/jb/.liter8-hybrid27-product"', no_comments)
+        self.assertIn('".liter8-hybrid27-product"', no_comments)
+        self.assertNotIn('"/private/var/jb/.liter8-hybrid27"', no_comments)
+        self.assertNotIn('"/private/var/jb/.liter8-hybrid27-product"', no_comments)
         self.assertIn('"iPhone12,5"', no_comments)
         self.assertIn('"hw.jetsam_properties_product_type"', no_comments)
         self.assertIn('"hw.mempath"', no_comments)
@@ -147,9 +156,11 @@ class L8Hybrid27Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="l8-hybrid27-sdk-") as tmp:
             stage = Path(tmp)
             stage_fix = stage / "device/hybrid27fix"
+            stage_common = stage / "device/common"
             stage_tools = stage / "tools"
             stage_fix.mkdir(parents=True)
             stage_tools.mkdir(parents=True)
+            shutil.copytree(COMMON_DIR, stage_common)
 
             for item in HYBRID_DIR.iterdir():
                 if item.name.endswith(".dylib"):
@@ -192,6 +203,8 @@ class L8Hybrid27Tests(unittest.TestCase):
             self.assertNotIn("LITER8_HYBRID27_MARKER_PATH", all_strings)
             self.assertNotIn("LITER8_HYBRID27_PRODUCT_PATH", all_strings)
             self.assertNotIn("LITER8_HYBRID27_TEST", all_strings)
+            self.assertNotIn("/private/var/jb/.liter8-hybrid27", all_strings)
+            self.assertNotIn("/private/var/jb/.liter8-hybrid27-product", all_strings)
 
             ldid = resolve_ldid()
             for arch in ("arm64", "arm64e"):
@@ -233,6 +246,280 @@ class L8Hybrid27Tests(unittest.TestCase):
                 )
                 for forbidden_imp in ("_getenv", "_MSHookFunction", "_EKHook", "_vm_protect", "_mach_vm_protect"):
                     self.assertNotIn(forbidden_imp, imports)
+
+    def test_04_dynamic_jbroot_discovery(self) -> None:
+        harness_c = r'''
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "l8hybrid27.c"
+
+static int g_dyn_failures = 0;
+static void dyn_check(const char *label, bool cond)
+{
+    printf("%-68s %s\n", label, cond ? "ok" : "FAIL");
+    if (!cond) {
+        g_dyn_failures++;
+    }
+}
+
+static int dyn_mock_sysctl(const char *name, void *oldp, size_t *oldlenp,
+                           void *newp, size_t newlen)
+{
+    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+
+static kern_return_t dyn_mock_scalar(
+    mach_port_t connection, uint32_t selector,
+    const uint64_t *input, uint32_t inputCnt,
+    uint64_t *output, uint32_t *outputCnt)
+{
+    (void)connection; (void)selector; (void)input; (void)output; (void)outputCnt;
+    if (inputCnt == 4u) {
+        return KERN_SUCCESS;
+    }
+    return kIOReturnBadArgument;
+}
+
+static boolean_t dyn_mock_conforms(io_object_t object, const io_name_t className)
+{
+    return object == 0x101u && strcmp(className, "AppleKeyStoreUserClient") == 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        return 2;
+    }
+    l8_test_stock_sysctlbyname = dyn_mock_sysctl;
+    l8_test_stock_IOConnectCallScalarMethod = dyn_mock_scalar;
+    l8_test_stock_IOObjectConformsTo = dyn_mock_conforms;
+
+    char path_buf[L8_JBROOT_SCRATCH_MAX];
+    char val_buf[128];
+    size_t vlen = sizeof(val_buf);
+    uint64_t scalars[5] = { 1, 0, 0, 0, 0 };
+
+    if (strcmp(argv[1], "roothide") == 0) {
+        dyn_check("roothide marker path resolves dynamically",
+                  l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) &&
+                  strcmp(path_buf, TEST_RH_MARKER) == 0);
+        dyn_check("roothide product path resolves dynamically",
+                  l8hybrid27_resolve_product_path(path_buf, sizeof(path_buf)) &&
+                  strcmp(path_buf, TEST_RH_PRODUCT) == 0);
+
+        vlen = sizeof(val_buf);
+        int rc = l8_sysctlbyname("hw.jetsam_properties_product_type", val_buf, &vlen, NULL, 0);
+        dyn_check("roothide marker enables custom product override",
+                  rc == 0 && strcmp(val_buf, "N104_RH") == 0);
+
+        kern_return_t krc = l8_IOConnectCallScalarMethod(
+            0x101u, L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR, scalars, 5, NULL, NULL);
+        dyn_check("roothide marker enables AKS 5->4 retry", krc == KERN_SUCCESS);
+        return g_dyn_failures ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "roothide_unarmed") == 0) {
+        dyn_check("roothide path resolves even when marker file absent",
+                  l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) &&
+                  strcmp(path_buf, TEST_RH_MARKER) == 0);
+        errno = 0;
+        vlen = sizeof(val_buf);
+        int rc = l8_sysctlbyname("hw.jetsam_properties_product_type", val_buf, &vlen, NULL, 0);
+        dyn_check("roothide without marker returns ENOENT", rc == -1 && errno == ENOENT);
+        return g_dyn_failures ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "rootless") == 0) {
+        dyn_check("rootless fallback resolves <var_jb>/.liter8-hybrid27",
+                  l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) &&
+                  strcmp(path_buf, TEST_RL_MARKER) == 0);
+        vlen = sizeof(val_buf);
+        int rc = l8_sysctlbyname("hw.jetsam_properties_product_type", val_buf, &vlen, NULL, 0);
+        dyn_check("rootless marker enables custom product override",
+                  rc == 0 && strcmp(val_buf, "N104_RL") == 0);
+        return g_dyn_failures ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "fail_eexist") == 0) {
+        errno = 0;
+        dyn_check("mixed/duplicate root fails resolve_marker_path with EEXIST",
+                  !l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) && errno == EEXIST);
+        errno = 0;
+        dyn_check("mixed/duplicate root fails resolve_product_path with EEXIST",
+                  !l8hybrid27_resolve_product_path(path_buf, sizeof(path_buf)) && errno == EEXIST);
+        errno = 0;
+        vlen = sizeof(val_buf);
+        int rc = l8_sysctlbyname("hw.jetsam_properties_product_type", val_buf, &vlen, NULL, 0);
+        dyn_check("mixed/duplicate root fails closed with stock ENOENT",
+                  rc == -1 && errno == ENOENT);
+        return g_dyn_failures ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "fail_enoent") == 0) {
+        errno = 0;
+        dyn_check("invalid/absent/symlink/non-root fails resolve_marker_path (ENOENT)",
+                  !l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) && errno == ENOENT);
+        errno = 0;
+        vlen = sizeof(val_buf);
+        int rc = l8_sysctlbyname("hw.jetsam_properties_product_type", val_buf, &vlen, NULL, 0);
+        dyn_check("invalid/absent/symlink/non-root returns stock ENOENT",
+                  rc == -1 && errno == ENOENT);
+        return g_dyn_failures ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "sys_only_enoent") == 0) {
+        errno = 0;
+        dyn_check("absent root leaves resolve_marker_path ENOENT",
+                  !l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) && errno == ENOENT);
+        vlen = sizeof(val_buf);
+        int rc = l8_sysctlbyname("hw.jetsam_properties_product_type", val_buf, &vlen, NULL, 0);
+        dyn_check("sys pid1 marker works during ENOENT before Data mounts",
+                  rc == 0 && strcmp(val_buf, "iPhone12,5") == 0);
+        return g_dyn_failures ? 1 : 0;
+    }
+
+    return 2;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="l8-hybrid27-dyn-") as tmp:
+            work = Path(tmp).resolve()
+            var_jb = work / "var/jb"
+            apps_dir = work / "apps"
+            apps_dir.mkdir(parents=True)
+            var_jb.parent.mkdir(parents=True)
+
+            rh1 = apps_dir / ".jbroot-A1B2C3D4E5F60710"
+            rh2 = apps_dir / ".jbroot-1122334455667700"
+            rh_bad = apps_dir / ".jbroot-A1B2C3D4E5F60711"
+            rh1_marker = rh1 / ".liter8-hybrid27"
+            rh1_product = rh1 / ".liter8-hybrid27-product"
+            rl_marker = var_jb / ".liter8-hybrid27"
+            rl_product = var_jb / ".liter8-hybrid27-product"
+
+            c_file = work / "dyn_test.c"
+            c_file.write_text(harness_c, encoding="utf-8")
+            bin_skip_uid = work / "dyn_test_skip_uid"
+            base_flags = [
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-O2",
+                "-DLITER8_HYBRID27_TEST",
+                "-DLITER8_HYBRID27_NO_MAIN",
+                "-I", str(HYBRID_DIR),
+                "-I", str(COMMON_DIR),
+                f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+                f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+                f"-DTEST_RH_MARKER={c_str(str(rh1_marker))}",
+                f"-DTEST_RH_PRODUCT={c_str(str(rh1_product))}",
+                f"-DTEST_RL_MARKER={c_str(str(rl_marker))}",
+            ]
+            subprocess.run(
+                ["xcrun", "clang", *base_flags, "-DL8_JBROOT_SKIP_UID_CHECK", str(c_file), "-o", str(bin_skip_uid)],
+                check=True,
+            )
+
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in (
+                    "LITER8_HYBRID27_MARKER_PATH",
+                    "LITER8_HYBRID27_PRODUCT_PATH",
+                    "LITER8_HYBRID27_SYS_MARKER_PATH",
+                )
+            }
+
+            def run_case(exe: Path, mode: str, env: dict[str, str] | None = None) -> None:
+                res = subprocess.run(
+                    [str(exe), mode],
+                    env=clean_env if env is None else env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{mode} failed:\n{res.stdout}\n{res.stderr}")
+
+            # 1. Absent root fails closed; sys marker still activates during early-boot ENOENT
+            run_case(bin_skip_uid, "fail_enoent")
+            early_sys = work / "early_sys_pid1"
+            early_sys.write_text("1\n", encoding="utf-8")
+            early_sys.chmod(0o644)
+            run_case(
+                bin_skip_uid,
+                "sys_only_enoent",
+                env={**clean_env, "LITER8_HYBRID27_SYS_MARKER_PATH": str(early_sys)},
+            )
+            early_sys.unlink()
+
+            # 2. RootHide dir without marker stays dormant
+            rh1.mkdir()
+            run_case(bin_skip_uid, "roothide_unarmed")
+
+            # 3. RootHide dir with marker + product override works (with no var/jb)
+            rh1_marker.write_text("1\n", encoding="utf-8")
+            rh1_marker.chmod(0o644)
+            rh1_product.write_text("N104_RH\n", encoding="utf-8")
+            rh1_product.chmod(0o644)
+            run_case(bin_skip_uid, "roothide")
+
+            # 4. Mixed-mode (var/jb + .jbroot-*) fails closed with EEXIST even if sys marker is set
+            var_jb.mkdir()
+            rl_marker.write_text("1\n", encoding="utf-8")
+            rl_marker.chmod(0o644)
+            sys_marker = work / "sys_pid1"
+            sys_marker.write_text("1\n", encoding="utf-8")
+            sys_marker.chmod(0o644)
+            run_case(
+                bin_skip_uid,
+                "fail_eexist",
+                env={**clean_env, "LITER8_HYBRID27_SYS_MARKER_PATH": str(sys_marker)},
+            )
+            shutil.rmtree(var_jb)
+
+            # 5. Duplicate valid .jbroot-* fails closed with EEXIST
+            rh2.mkdir()
+            (rh2 / ".liter8-hybrid27").write_text("1\n", encoding="utf-8")
+            run_case(bin_skip_uid, "fail_eexist")
+            shutil.rmtree(rh2)
+            shutil.rmtree(rh1)
+
+            # 6. Rootless /private/var/jb fallback via l8_jbroot_discover
+            var_jb.mkdir()
+            rl_marker.write_text("1\n", encoding="utf-8")
+            rl_marker.chmod(0o644)
+            rl_product.write_text("N104_RL\n", encoding="utf-8")
+            rl_product.chmod(0o644)
+            run_case(bin_skip_uid, "rootless")
+            shutil.rmtree(var_jb)
+
+            # 7. Invalid XOR checksum .jbroot-* refused
+            rh_bad.mkdir()
+            (rh_bad / ".liter8-hybrid27").write_text("1\n", encoding="utf-8")
+            (rh_bad / ".liter8-hybrid27").chmod(0o644)
+            run_case(bin_skip_uid, "fail_enoent")
+            shutil.rmtree(rh_bad)
+
+            # 8. Symlink .jbroot-* refused
+            target_dir = work / "real_target"
+            target_dir.mkdir()
+            (target_dir / ".liter8-hybrid27").write_text("1\n", encoding="utf-8")
+            (target_dir / ".liter8-hybrid27").chmod(0o644)
+            rh1.symlink_to(target_dir)
+            run_case(bin_skip_uid, "fail_enoent")
+            rh1.unlink()
+
+            # 9. Non-root UID .jbroot-* refused when compiled without L8_JBROOT_SKIP_UID_CHECK
+            if os.geteuid() != 0:
+                bin_strict_uid = work / "dyn_test_strict_uid"
+                subprocess.run(
+                    ["xcrun", "clang", *base_flags, str(c_file), "-o", str(bin_strict_uid)],
+                    check=True,
+                )
+                rh1.mkdir()
+                rh1_marker.write_text("1\n", encoding="utf-8")
+                rh1_marker.chmod(0o644)
+                run_case(bin_strict_uid, "fail_enoent")
 
 
 if __name__ == "__main__":

@@ -237,9 +237,9 @@ class RoothideWorkflowTests(unittest.TestCase):
 
     def _create_valid_rootfs(self) -> tuple[Path, dict[str, str]]:
         mount = self.root / "rootfs-mnt"
-        (mount / "sbin").mkdir(parents=True)
-        (mount / "System/Library/xpc").mkdir(parents=True)
-        (mount / "Applications/Setup.app").mkdir(parents=True)
+        (mount / "sbin").mkdir(parents=True, exist_ok=True)
+        (mount / "System/Library/xpc").mkdir(parents=True, exist_ok=True)
+        (mount / "Applications/Setup.app").mkdir(parents=True, exist_ok=True)
         (mount / "sbin/launchd").write_bytes(b"launchd-bytes")
         (mount / "System/Library/xpc/launchd.plist").write_bytes(b"plist-bytes")
         launchd_sha = hashlib.sha256(b"launchd-bytes").hexdigest()
@@ -429,6 +429,7 @@ class RoothideWorkflowTests(unittest.TestCase):
         )
         for c in prov_calls:
             self.assertEqual(c.kwargs["environment"]["LITER8_JB_MODE"], "roothide")
+            self.assertEqual(c.kwargs["environment"]["LITER8_PKG_MANAGER"], "sileo")
 
         for action, expected_scripts in (
             ("finalize", ["finalize.sh"]),
@@ -442,6 +443,51 @@ class RoothideWorkflowTests(unittest.TestCase):
                 self.assertEqual([c.args[0].name for c in calls], expected_scripts)
                 for c in calls:
                     self.assertEqual(c.kwargs["environment"]["LITER8_JB_MODE"], "roothide")
+                    self.assertEqual(c.kwargs["environment"]["LITER8_PKG_MANAGER"], "sileo")
+
+    def test_device_provision_roothide_forwards_and_validates_pkg_manager(self) -> None:
+        for pkg_manager in ("sileo", "irisin", "both"):
+            with self.subTest(pkg_manager=pkg_manager):
+                prov_calls = self._run_provision(
+                    action="provision",
+                    extra_env={"LITER8_JB_MODE": "roothide", "LITER8_PKG_MANAGER": pkg_manager},
+                    mock_rootfs=True,
+                )
+                self.assertEqual(
+                    [c.args[0].name for c in prov_calls],
+                    ["fetch_payloads.sh", "install_dropbear.sh", "sshrd_provision.sh"],
+                )
+                for c in prov_calls:
+                    self.assertEqual(c.kwargs["environment"]["LITER8_PKG_MANAGER"], pkg_manager)
+                fin_calls = self._run_provision(
+                    action="finalize",
+                    extra_env={"LITER8_JB_MODE": "roothide", "LITER8_PKG_MANAGER": pkg_manager},
+                )
+                self.assertEqual([c.args[0].name for c in fin_calls], ["finalize.sh"])
+                self.assertEqual(fin_calls[0].kwargs["environment"]["LITER8_PKG_MANAGER"], pkg_manager)
+
+        for bad_pm in ("bogus", "", "IRISIN", "irisin "):
+            with self.subTest(bad_pm=bad_pm):
+                previous_cwd = Path.cwd()
+                try:
+                    os.chdir(self.work)
+                    env = {
+                        **self.base_env,
+                        "LITER8_FW_ACTION": "finalize",
+                        "LITER8_JB_MODE": "roothide",
+                        "LITER8_PKG_MANAGER": bad_pm,
+                    }
+                    with (
+                        patch.dict(os.environ, env, clear=True),
+                        patch.object(device_provision, "prepare_runtime") as mock_runtime,
+                        patch.object(device_provision, "execute") as mock_execute,
+                    ):
+                        with self.assertRaisesRegex(WorkflowError, "LITER8_PKG_MANAGER"):
+                            device_provision.provision()
+                    mock_runtime.assert_not_called()
+                    mock_execute.assert_not_called()
+                finally:
+                    os.chdir(previous_cwd)
 
     def test_device_provision_roothide_rejects_corrupted_archive_and_accepts_pinned_hash(self) -> None:
         roothide_archive = self.resources / "device/bootstrap_roothide_1900.tar.zst"

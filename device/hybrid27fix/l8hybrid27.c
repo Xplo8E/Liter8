@@ -7,8 +7,9 @@
  * Foundation linkage.
  *
  * Strictly opt-in & marker-gated:
- *   Marker file: /private/var/jb/.liter8-hybrid27 (root-owned regular file,
- *   no group/other write bits). When the marker is absent, unreadable, or
+ *   Marker file: <jbroot>/.liter8-hybrid27 (root-owned regular file,
+ *   no group/other write bits), alongside System early-boot marker
+ *   /usr/lib/.liter8-hybrid27-pid1. When the marker is absent, unreadable, or
  *   untrusted, every interposed entry point immediately forwards to stock with
  *   zero side effects.
  *
@@ -18,7 +19,7 @@
  *      errno == ENOENT:
  *        - "hw.jetsam_properties_product_type" (read-only, newp == NULL):
  *          synthesizes "iPhone12,5" (or valid bounded <= 63-byte ASCII string
- *          from /private/var/jb/.liter8-hybrid27-product) honoring POSIX
+ *          from <jbroot>/.liter8-hybrid27-product) honoring POSIX
  *          sysctlbyname size/buffer semantics.
  *        - "hw.mempath":
  *          matches XNU CTLTYPE_STRING ("A") semantics verified in 24C69 XNU
@@ -58,6 +59,8 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "../common/l8_jbroot.h"
 
 #ifndef LITER8_HYBRID27_TEST
 #include <IOKit/IOKitLib.h>
@@ -105,6 +108,33 @@
 #define L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS27 0x52eu
 #define L8HYBRID27_IOMFB_LAYER_FLAGS_LEN 4u
 
+static bool l8hybrid27_resolve_jbroot_file(const char *rel_name, char *out, size_t out_cap)
+{
+    if (rel_name == NULL || out == NULL || out_cap == 0) {
+        errno = EINVAL;
+        return false;
+    }
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_roothide = 0;
+    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_roothide) != 0) {
+        int discover_errno = errno;
+        if (discover_errno != EPERM && discover_errno != EACCES) {
+            errno = discover_errno;
+            return false;
+        }
+        typedef const char *(*l8_jbroot_fn_t)(void);
+        l8_jbroot_fn_t fn = (l8_jbroot_fn_t)dlsym(RTLD_DEFAULT, "liter8_jbroot_path");
+        const char *in_proc = fn ? fn() : NULL;
+        if (!in_proc || in_proc[0] == '\0' || !l8_jbroot_is_valid_path(in_proc, &is_roothide) ||
+            l8_jbroot_copy_out(jbroot, sizeof(jbroot), in_proc, strlen(in_proc)) != 0) {
+            errno = discover_errno;
+            return false;
+        }
+    }
+    (void)is_roothide;
+    return l8_jbroot_join(out, out_cap, jbroot, rel_name) == 0;
+}
+
 #ifdef LITER8_HYBRID27_TEST
 
 typedef mach_port_t io_object_t;
@@ -145,17 +175,33 @@ static l8_ioobject_conforms_fn l8_test_stock_IOObjectConformsTo = NULL;
 static l8_ioconnect_get_service_fn l8_test_stock_IOConnectGetService = NULL;
 static l8_ioobject_release_fn l8_test_stock_IOObjectRelease = NULL;
 
-static const char *l8hybrid27_marker_path(void)
+static bool l8hybrid27_copy_path(char *out, size_t out_cap, const char *src)
+{
+    if (out == NULL || out_cap == 0 || src == NULL || src[0] == '\0') {
+        errno = EINVAL;
+        return false;
+    }
+    size_t len = strlen(src);
+    if (len >= out_cap) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    memcpy(out, src, len + 1u);
+    return true;
+}
+
+static bool l8hybrid27_resolve_marker_path(char *out, size_t out_cap)
 {
     const char *env = getenv("LITER8_HYBRID27_MARKER_PATH");
     if (env != NULL && env[0] != '\0') {
-        return env;
+        return l8hybrid27_copy_path(out, out_cap, env);
     }
 #ifdef LITER8_HYBRID27_MARKER_PATH
-    return LITER8_HYBRID27_MARKER_PATH;
-#else
-    return "/private/var/jb/.liter8-hybrid27";
+    if (LITER8_HYBRID27_MARKER_PATH[0] != '\0') {
+        return l8hybrid27_copy_path(out, out_cap, LITER8_HYBRID27_MARKER_PATH);
+    }
 #endif
+    return l8hybrid27_resolve_jbroot_file(".liter8-hybrid27", out, out_cap);
 }
 
 static const char *l8hybrid27_sys_marker_path(void)
@@ -167,17 +213,18 @@ static const char *l8hybrid27_sys_marker_path(void)
     return NULL;
 }
 
-static const char *l8hybrid27_product_path(void)
+static bool l8hybrid27_resolve_product_path(char *out, size_t out_cap)
 {
     const char *env = getenv("LITER8_HYBRID27_PRODUCT_PATH");
     if (env != NULL && env[0] != '\0') {
-        return env;
+        return l8hybrid27_copy_path(out, out_cap, env);
     }
 #ifdef LITER8_HYBRID27_PRODUCT_PATH
-    return LITER8_HYBRID27_PRODUCT_PATH;
-#else
-    return "/private/var/jb/.liter8-hybrid27-product";
+    if (LITER8_HYBRID27_PRODUCT_PATH[0] != '\0') {
+        return l8hybrid27_copy_path(out, out_cap, LITER8_HYBRID27_PRODUCT_PATH);
+    }
 #endif
+    return l8hybrid27_resolve_jbroot_file(".liter8-hybrid27-product", out, out_cap);
 }
 
 static bool l8hybrid27_uid_trusted(uid_t uid)
@@ -265,9 +312,9 @@ static kern_return_t l8_stock_IOObjectRelease(io_object_t object)
 
 #else /* !LITER8_HYBRID27_TEST */
 
-static const char *l8hybrid27_marker_path(void)
+static bool l8hybrid27_resolve_marker_path(char *out, size_t out_cap)
 {
-    return "/private/var/jb/.liter8-hybrid27";
+    return l8hybrid27_resolve_jbroot_file(".liter8-hybrid27", out, out_cap);
 }
 
 static const char *l8hybrid27_sys_marker_path(void)
@@ -275,9 +322,9 @@ static const char *l8hybrid27_sys_marker_path(void)
     return "/usr/lib/.liter8-hybrid27-pid1";
 }
 
-static const char *l8hybrid27_product_path(void)
+static bool l8hybrid27_resolve_product_path(char *out, size_t out_cap)
 {
-    return "/private/var/jb/.liter8-hybrid27-product";
+    return l8hybrid27_resolve_jbroot_file(".liter8-hybrid27-product", out, out_cap);
 }
 
 static bool l8hybrid27_uid_trusted(uid_t uid)
@@ -366,8 +413,16 @@ static bool l8hybrid27_trusted_marker_file(const char *path)
 
 static bool l8hybrid27_marker_enabled(void)
 {
-    return l8hybrid27_trusted_marker_file(l8hybrid27_marker_path()) ||
-           l8hybrid27_trusted_marker_file(l8hybrid27_sys_marker_path());
+    char marker_path[L8_JBROOT_SCRATCH_MAX];
+    errno = 0;
+    if (l8hybrid27_resolve_marker_path(marker_path, sizeof(marker_path))) {
+        if (l8hybrid27_trusted_marker_file(marker_path)) {
+            return true;
+        }
+    } else if (errno == EEXIST) {
+        return false;
+    }
+    return l8hybrid27_trusted_marker_file(l8hybrid27_sys_marker_path());
 }
 
 static bool l8hybrid27_product_string_valid(const char *s, size_t len)
@@ -395,8 +450,8 @@ static void l8hybrid27_read_product(char *out, size_t out_cap)
     }
     memcpy(out, L8HYBRID27_DEFAULT_PRODUCT, sizeof(L8HYBRID27_DEFAULT_PRODUCT));
 
-    const char *path = l8hybrid27_product_path();
-    if (path == NULL) {
+    char path[L8_JBROOT_SCRATCH_MAX];
+    if (!l8hybrid27_resolve_product_path(path, sizeof(path))) {
         return;
     }
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
@@ -1049,6 +1104,7 @@ static kern_return_t mock_stock_IOObjectRelease(io_object_t object)
     return KERN_SUCCESS;
 }
 
+#ifndef LITER8_HYBRID27_NO_MAIN
 int main(void)
 {
     l8_test_stock_sysctlbyname = mock_stock_sysctlbyname;
@@ -1059,8 +1115,13 @@ int main(void)
     l8_test_stock_IOConnectGetService = mock_stock_IOConnectGetService;
     l8_test_stock_IOObjectRelease = mock_stock_IOObjectRelease;
 
-    const char *marker = l8hybrid27_marker_path();
-    const char *product_cfg = l8hybrid27_product_path();
+    char marker[L8_JBROOT_SCRATCH_MAX];
+    char product_cfg[L8_JBROOT_SCRATCH_MAX];
+    if (!l8hybrid27_resolve_marker_path(marker, sizeof(marker)) ||
+        !l8hybrid27_resolve_product_path(product_cfg, sizeof(product_cfg))) {
+        fprintf(stderr, "failed to resolve hybrid27 test paths (errno=%d)\n", errno);
+        return 1;
+    }
     unlink(marker);
     unlink(product_cfg);
     reset_mempath_state();
@@ -1467,5 +1528,6 @@ int main(void)
     printf("\nPASS: all l8hybrid27 host tests passed\n");
     return 0;
 }
+#endif /* LITER8_HYBRID27_NO_MAIN */
 
 #endif /* LITER8_HYBRID27_TEST */

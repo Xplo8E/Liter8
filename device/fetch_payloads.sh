@@ -51,6 +51,13 @@ case "$JB_MODE" in
 esac
 export LITER8_JB_MODE="$JB_MODE"
 
+PKG_MANAGER="${LITER8_PKG_MANAGER-sileo}"
+case "$PKG_MANAGER" in
+    sileo|irisin|both) ;;
+    *) die "invalid LITER8_PKG_MANAGER '${PKG_MANAGER}' (expected sileo, irisin, or both)" ;;
+esac
+export LITER8_PKG_MANAGER="$PKG_MANAGER"
+
 # Host-side helper binaries. Where tools/ sits is the only thing that differs
 # between the repo and research copies, so it is resolved once here.
 TOOLS="$BASE/../tools"
@@ -242,7 +249,19 @@ fetch_cached() {
 mkdir -p "$OUT" "$WORK"
 
 WANT="${*:-sileo helpers cache injection tweaks pairing wifi cellular keychain truststore usermanager hybrid27}"
+if [ "$#" -eq 0 ]; then
+    case "$PKG_MANAGER" in
+        irisin) WANT="irisin helpers cache injection tweaks pairing wifi cellular keychain truststore usermanager hybrid27" ;;
+        both)   WANT="sileo irisin helpers cache injection tweaks pairing wifi cellular keychain truststore usermanager hybrid27" ;;
+    esac
+fi
 wants() { case " $WANT " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+if [ -f "$BASE/irisin.pin" ]; then
+    . "$BASE/irisin.pin"
+elif wants irisin; then
+    die "missing $BASE/irisin.pin"
+fi
 
 # Assert the boot-critical profile values only for the components that use them.
 if wants injection; then
@@ -474,7 +493,7 @@ PY
     fi
 fi
 
-if [ "$JB_MODE" = roothide ] && { wants sileo || wants libkrw0; }; then
+if [ "$JB_MODE" = roothide ] && { wants sileo || wants irisin || wants libkrw0; }; then
     say "libkrw0-dummy (RootHide offline dependency closure)"
     deb="$WORK/$LIBKRW0_DUMMY_DEB"
     fetch_cached "$deb" "$LIBKRW0_DUMMY_URL" || die "download failed: $LIBKRW0_DUMMY_URL"
@@ -488,7 +507,7 @@ if [ "$JB_MODE" = roothide ] && { wants sileo || wants libkrw0; }; then
     ok "$LIBKRW0_DUMMY_DEB hash-verified and staged"
 fi
 
-if [ "$JB_MODE" = roothide ] && { wants sileo || wants roothide-apps; }; then
+if [ "$JB_MODE" = roothide ] && { wants sileo || wants irisin || wants roothide-apps; }; then
     # Shared sanitized 8-entitlement profile (zero get-task-allow) for RootHide Manager & Patcher.
     cat > "$WORK/roothide-app.ent" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -575,6 +594,259 @@ EOF
     else
         skip "could not reach $ROOTHIDE_PATCHER_URL; skipping optional RootHide Patcher"
     fi
+fi
+
+# ------------------------------------------------------------------ irisin
+if wants irisin; then
+    say "Irisin $IRISIN_VER ($JB_MODE)"
+    deb="$WORK/$IRISIN_DEB"
+    fetch_cached "$deb" "$IRISIN_URL" || die "download failed: $IRISIN_URL"
+    got_size=$(wc -c < "$deb" | tr -d ' ')
+    [ "$got_size" = "$IRISIN_SIZE" ] || die "size mismatch for $IRISIN_DEB: got $got_size expected $IRISIN_SIZE"
+    got=$(shasum -a 256 "$deb" | awk '{print $1}')
+    [ "$got" = "$IRISIN_SHA" ] || die "sha256 mismatch for $IRISIN_DEB: got $got expected $IRISIN_SHA"
+    ok "downloaded, size-verified ($got_size B), and hash-verified"
+
+    rm -rf "$WORK/irisin" && mkdir -p "$WORK/irisin"
+    extract_deb_member "$deb" control "$WORK/irisin" || die "could not extract control from $IRISIN_DEB"
+    grep -q "^Package: ${IRISIN_PKG}\$" "$WORK/irisin/control" \
+        || die "unexpected package name in $IRISIN_DEB"
+    grep -q "^Version: ${IRISIN_VER}\$" "$WORK/irisin/control" \
+        || die "unexpected version in $IRISIN_DEB"
+    extract_deb_member "$deb" data "$WORK/irisin" || die "could not extract data from $IRISIN_DEB"
+
+    if [ "$JB_MODE" = roothide ]; then
+        [ ! -e "$WORK/irisin/var/jb" ] && [ ! -L "$WORK/irisin/var/jb" ] \
+            || die "unexpected /var/jb layout inside $IRISIN_DEB"
+        IRISIN_ROOT="$WORK/irisin"
+    else
+        IRISIN_ROOT="$WORK/irisin/var/jb"
+    fi
+    APP="$IRISIN_ROOT/Applications/$IRISIN_APP"
+    [ -d "$APP" ] && [ ! -L "$APP" ] && [ -f "$APP/$IRISIN_BIN" ] && [ ! -L "$APP/$IRISIN_BIN" ] \
+        || die "Applications/$IRISIN_APP not found in $IRISIN_DEB"
+    for helper_rel in usr/libexec/irisind usr/libexec/irisin-install usr/bin/irisin-cli; do
+        [ -f "$IRISIN_ROOT/$helper_rel" ] && [ ! -L "$IRISIN_ROOT/$helper_rel" ] \
+            || die "$helper_rel missing in $IRISIN_DEB"
+    done
+    python3 - "$APP/Info.plist" "$JB_MODE" "$IRISIN_PKG" "$IRISIN_BIN" <<'PY' \
+        || die "unexpected Info.plist metadata in $IRISIN_APP"
+import plistlib, sys
+
+plist_path, jb_mode, want_pkg, want_bin = sys.argv[1:]
+with open(plist_path, "rb") as f:
+    info = plistlib.load(f)
+want_arch = "iphoneos-arm64e" if jb_mode == "roothide" else "iphoneos-arm64"
+if info.get("CFBundleIdentifier") != want_pkg:
+    raise SystemExit(f"unexpected CFBundleIdentifier: {info.get('CFBundleIdentifier')!r}")
+if info.get("CFBundleExecutable") != want_bin:
+    raise SystemExit(f"unexpected CFBundleExecutable: {info.get('CFBundleExecutable')!r}")
+if info.get("IrisinCurrentArchitecture") != want_arch:
+    raise SystemExit(f"unexpected IrisinCurrentArchitecture: {info.get('IrisinCurrentArchitecture')!r}")
+PY
+
+    if [ "$JB_MODE" = roothide ]; then
+        python3 - "$APP/$IRISIN_BIN" <<'PY' || die "Irisin LC_RPATH patch/verification failed"
+import re, subprocess, sys
+
+binary = sys.argv[1]
+want_lib = "@loader_path/.jbroot/usr/lib"
+old_lib = "/var/jb/usr/lib"
+
+
+def read_rpaths(path: str) -> list[list[str]]:
+    out = subprocess.check_output(["otool", "-arch", "all", "-l", path], text=True)
+    slices: list[list[str]] = []
+    current: list[str] | None = None
+    in_rpath = False
+    for line in out.splitlines():
+        stripped = line.strip()
+        if stripped == "Load command 0":
+            if in_rpath:
+                raise SystemExit("malformed LC_RPATH block before new Mach-O slice")
+            current = []
+            slices.append(current)
+            in_rpath = False
+            continue
+        if stripped.startswith("Load command ") or stripped == "Section":
+            if in_rpath:
+                raise SystemExit("malformed LC_RPATH block without path")
+            in_rpath = False
+            continue
+        if stripped == "cmd LC_RPATH":
+            if current is None:
+                raise SystemExit("unexpected LC_RPATH before Load command 0")
+            in_rpath = True
+            continue
+        if in_rpath:
+            m = re.match(r"^\s*path\s+(.*?)\s+\(offset\s+\d+\)\s*$", line)
+            if m:
+                current.append(m.group(1))
+                in_rpath = False
+    if in_rpath:
+        raise SystemExit("truncated LC_RPATH block at end of otool output")
+    if not slices:
+        raise SystemExit(f"no Mach-O slices found in {path}")
+    return slices
+
+
+before = read_rpaths(binary)
+if any(old_lib in rpaths for rpaths in before):
+    subprocess.check_call(["install_name_tool", "-delete_rpath", old_lib, binary])
+
+after = read_rpaths(binary)
+for idx, rpaths in enumerate(after):
+    if want_lib not in rpaths:
+        raise SystemExit(f"slice {idx} missing LC_RPATH {want_lib}: {rpaths}")
+    leftover = [p for p in rpaths if "/var/jb" in p]
+    if leftover:
+        raise SystemExit(f"slice {idx} still contains /var/jb LC_RPATH(s): {leftover}")
+PY
+        python3 "$BASE/roothide_fixlinks.py" --allow-staging-name "$WORK/irisin" \
+            || die "roothide_fixlinks.py failed on $WORK/irisin"
+        python3 "$BASE/roothide_fixlinks.py" --allow-staging-name --check "$WORK/irisin" \
+            || die "roothide_fixlinks.py --check failed on $WORK/irisin"
+        ok "stripped /var/jb/usr/lib LC_RPATH and verified RootHide links"
+    fi
+
+    if [ -d "$APP/Frameworks" ]; then
+        for fw in "$APP/Frameworks"/*.framework; do
+            [ -d "$fw" ] || continue
+            fw_name=$(basename "$fw" .framework)
+            fw_bin="$fw/$fw_name"
+            [ -f "$fw_bin" ] && [ ! -L "$fw_bin" ] || die "framework binary missing: $fw_bin"
+            fw_ent="$WORK/irisin-fw-${fw_name}.ent"
+            "$LDID" -e "$fw_bin" > "$fw_ent" 2>/dev/null || rm -f "$fw_ent"
+            fw_id=$("$LDID" -h "$fw_bin" 2>/dev/null | sed -n 's/^Identifier=//p' | sed -n '1p')
+            [ -n "$fw_id" ] || fw_id="$fw_name"
+            if [ -s "$fw_ent" ]; then
+                python3 - "$fw_ent" "$fw_bin" <<'PY' || die "unsafe entitlements in $fw_bin"
+import plistlib, sys
+ent_path, bin_path = sys.argv[1:]
+with open(ent_path, "rb") as f:
+    ents = plistlib.load(f)
+for forbidden in ("get-task-allow", "task_for_pid-allow", "run-unsigned-code"):
+    if forbidden in ents:
+        raise SystemExit(f"{bin_path} unexpectedly contains {forbidden}")
+PY
+                "$LDID" -I"$fw_id" -S"$fw_ent" -Cadhoc "$fw_bin" || die "ldid re-sign failed for $fw_bin"
+                codesign --force --sign - --entitlements "$fw_ent" "$fw" || die "codesign failed for $fw"
+            else
+                "$LDID" -I"$fw_id" -S -Cadhoc "$fw_bin" || die "ldid re-sign failed for $fw_bin"
+                codesign --force --sign - "$fw" || die "codesign failed for $fw"
+                [ -z "$("$LDID" -e "$fw_bin")" ] || die "$fw_bin gained entitlements during re-sign"
+            fi
+            codesign -v "$fw" || die "codesign -v failed for $fw"
+            codesign -dv "$fw_bin" 2>&1 | grep -q 'flags=0x2(adhoc)' || die "$fw_bin is not ad-hoc signed"
+        done
+        for fw_dylib in "$APP/Frameworks"/*.dylib; do
+            [ -f "$fw_dylib" ] || continue
+            dylib_name=$(basename "$fw_dylib")
+            dylib_ent="$WORK/irisin-dylib-${dylib_name}.ent"
+            "$LDID" -e "$fw_dylib" > "$dylib_ent" 2>/dev/null || rm -f "$dylib_ent"
+            dylib_id=$("$LDID" -h "$fw_dylib" 2>/dev/null | sed -n 's/^Identifier=//p' | sed -n '1p')
+            [ -n "$dylib_id" ] || dylib_id="$dylib_name"
+            if [ -s "$dylib_ent" ]; then
+                python3 - "$dylib_ent" "$fw_dylib" <<'PY' || die "unsafe entitlements in $fw_dylib"
+import plistlib, sys
+ent_path, bin_path = sys.argv[1:]
+with open(ent_path, "rb") as f:
+    ents = plistlib.load(f)
+for forbidden in ("get-task-allow", "task_for_pid-allow", "run-unsigned-code"):
+    if forbidden in ents:
+        raise SystemExit(f"{bin_path} unexpectedly contains {forbidden}")
+PY
+                "$LDID" -I"$dylib_id" -S"$dylib_ent" -Cadhoc "$fw_dylib" || die "ldid re-sign failed for $fw_dylib"
+                codesign --force --sign - --entitlements "$dylib_ent" "$fw_dylib" || die "codesign failed for $fw_dylib"
+            else
+                "$LDID" -I"$dylib_id" -S -Cadhoc "$fw_dylib" || die "ldid re-sign failed for $fw_dylib"
+                codesign --force --sign - "$fw_dylib" || die "codesign failed for $fw_dylib"
+                [ -z "$("$LDID" -e "$fw_dylib")" ] || die "$fw_dylib gained entitlements during re-sign"
+            fi
+            codesign -v "$fw_dylib" || die "codesign -v failed for $fw_dylib"
+            codesign -dv "$fw_dylib" 2>&1 | grep -q 'flags=0x2(adhoc)' || die "$fw_dylib is not ad-hoc signed"
+        done
+    fi
+
+    "$LDID" -e "$APP/$IRISIN_BIN" > "$WORK/irisin.ent" \
+        || die "could not extract entitlements from $APP/$IRISIN_BIN"
+    [ -s "$WORK/irisin.ent" ] || die "$APP/$IRISIN_BIN has empty entitlements"
+    python3 - "$WORK/irisin.ent" <<'PY' || die "Irisin entitlement validation failed"
+import plistlib, sys
+
+with open(sys.argv[1], "rb") as f:
+    ents = plistlib.load(f)
+if not isinstance(ents, dict) or not ents:
+    raise SystemExit("entitlements plist is empty")
+for forbidden in ("get-task-allow", "task_for_pid-allow", "run-unsigned-code"):
+    if forbidden in ents:
+        raise SystemExit(f"forbidden entitlement present: {forbidden}")
+if ents.get("platform-application") is not True:
+    raise SystemExit("missing platform-application=true")
+if ents.get("wiki.qaq.irisin.client") is not True:
+    raise SystemExit("missing wiki.qaq.irisin.client=true")
+mach = ents.get("com.apple.security.exception.mach-lookup.global-name")
+if not isinstance(mach, list) or "wiki.qaq.irisin.service" not in mach:
+    raise SystemExit("missing wiki.qaq.irisin.service mach lookup entitlement")
+PY
+    "$LDID" -I"$IRISIN_PKG" -S"$WORK/irisin.ent" -Cadhoc "$APP/$IRISIN_BIN" \
+        || die "ldid re-sign failed for $APP/$IRISIN_BIN"
+    codesign --force --sign - --entitlements "$WORK/irisin.ent" "$APP" \
+        || die "codesign bundle seal failed for $APP"
+    codesign -v "$APP" || die "Irisin bundle signature verification failed"
+    codesign -v "$APP/$IRISIN_BIN" || die "Irisin binary signature verification failed"
+    codesign -dv "$APP/$IRISIN_BIN" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+        || die "Irisin binary is not ad-hoc signed"
+    python3 - "$LDID" "$APP/$IRISIN_BIN" "$WORK/irisin.ent" <<'PY'
+import pathlib, plistlib, subprocess, sys
+
+ldid, binary, source = sys.argv[1:]
+signed = plistlib.loads(subprocess.check_output([ldid, "-e", binary]))
+expected = plistlib.loads(pathlib.Path(source).read_bytes())
+if "get-task-allow" in signed:
+    raise SystemExit("Irisin unexpectedly retained get-task-allow")
+if signed != expected:
+    raise SystemExit("Irisin entitlements changed while signing the bundle")
+PY
+
+    for helper_rel in usr/libexec/irisind usr/libexec/irisin-install usr/bin/irisin-cli; do
+        helper_bin="$IRISIN_ROOT/$helper_rel"
+        helper_ent="$WORK/irisin-helper-$(basename "$helper_rel").ent"
+        "$LDID" -e "$helper_bin" > "$helper_ent" \
+            || die "could not extract entitlements from $helper_rel"
+        [ -s "$helper_ent" ] || die "$helper_rel has empty entitlements"
+        python3 - "$helper_ent" "$helper_rel" <<'PY' || die "entitlement check failed for $helper_rel"
+import plistlib, sys
+
+ent_path, rel = sys.argv[1:]
+with open(ent_path, "rb") as f:
+    ents = plistlib.load(f)
+for forbidden in ("get-task-allow", "task_for_pid-allow", "run-unsigned-code"):
+    if forbidden in ents:
+        raise SystemExit(f"{rel} unexpectedly contains {forbidden}")
+if ents.get("platform-application") is not True:
+    raise SystemExit(f"{rel} missing platform-application=true")
+PY
+        codesign -v "$helper_bin" || die "codesign -v failed for $helper_rel"
+        codesign -dv "$helper_bin" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+            || die "$helper_rel is not ad-hoc signed"
+    done
+
+    rm -rf "$OUT/$IRISIN_APP" && cp -RP "$APP" "$OUT/$IRISIN_APP"
+    if [ "$JB_MODE" = roothide ]; then
+        if [ ! -L "$OUT/$IRISIN_APP/.jbroot" ] || [ "$(readlink "$OUT/$IRISIN_APP/.jbroot")" != "../../.jbroot" ]; then
+            rm -f "$OUT/$IRISIN_APP/.jbroot"
+            ln -s ../../.jbroot "$OUT/$IRISIN_APP/.jbroot"
+        fi
+        python3 "$BASE/roothide_fixlinks.py" --allow-staging-name --check "$WORK/irisin" \
+            || die "roothide_fixlinks.py --check failed after signing"
+    fi
+    codesign -v "$OUT/$IRISIN_APP" || die "copied Irisin bundle signature verification failed"
+    codesign -dv "$OUT/$IRISIN_APP/$IRISIN_BIN" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+        || die "copied Irisin binary is not ad-hoc signed"
+    cp "$deb" "$OUT/$IRISIN_DEB"
+    cp "$deb" "$OUT/irisin.deb"
+    ok "staged $OUT/$IRISIN_APP and $OUT/$IRISIN_DEB ($(codesign -dv "$OUT/$IRISIN_APP/$IRISIN_BIN" 2>&1 | grep -o 'flags=0x[0-9a-f]*([a-z]*)'))"
 fi
 
 # --------------------------------------------------------------- injection
@@ -1287,9 +1559,18 @@ if wants trollstore; then
 fi
 
 say "summary"
-SUMMARY_LIST="$OUT/Sileo.app/Sileo $OUT/Sileo.app/giveMeRoot"
+SUMMARY_LIST=""
+if [ "$PKG_MANAGER" = sileo ] || [ "$PKG_MANAGER" = both ]; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/Sileo.app/Sileo $OUT/Sileo.app/giveMeRoot"
+    if [ "$JB_MODE" = roothide ]; then
+        SUMMARY_LIST="$SUMMARY_LIST $OUT/sileo-roothide.deb"
+    fi
+fi
+if [ "$PKG_MANAGER" = irisin ] || [ "$PKG_MANAGER" = both ] || wants irisin; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/$IRISIN_APP/$IRISIN_BIN $OUT/$IRISIN_DEB"
+fi
 if [ "$JB_MODE" = roothide ]; then
-    SUMMARY_LIST="$SUMMARY_LIST $OUT/sileo-roothide.deb $OUT/libkrw0-dummy.deb $OUT/RootHide.app/RootHide $OUT/Patcher.app/Patcher"
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/libkrw0-dummy.deb $OUT/RootHide.app/RootHide $OUT/Patcher.app/Patcher"
 fi
 SUMMARY_LIST="$SUMMARY_LIST $OUT/launchd.orig $OUT/launchd.hooked $OUT/lhook.dylib \
     $OUT/systemhook.dylib $OUT/sbextissue $OUT/l8pair.dylib \

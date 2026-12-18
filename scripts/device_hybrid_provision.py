@@ -8,6 +8,7 @@ missing manifests, traversal, or cryptex1 canary flags) and dispatches
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import os
 import subprocess
@@ -20,6 +21,21 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from liter8_workflow import WorkflowError  # noqa: E402
+
+VALID_JB_MODES = frozenset({"rootless", "roothide"})
+
+
+def resolve_jb_mode(environment: Mapping[str, str] | None = None) -> str:
+    """Validate and return the requested jailbreak layout mode."""
+    env = os.environ if environment is None else environment
+    if "LITER8_JB_MODE" not in env:
+        return "rootless"
+    mode = env["LITER8_JB_MODE"]
+    if mode not in VALID_JB_MODES:
+        raise WorkflowError(
+            f"unsupported LITER8_JB_MODE={mode!r}; expected 'rootless' or 'roothide'"
+        )
+    return mode
 
 
 def validate_hybrid_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
@@ -51,6 +67,7 @@ def validate_hybrid_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
 
 def run_hybrid_provision(env: dict[str, str] | None = None) -> int:
     run_env = dict(os.environ if env is None else env)
+    run_env["LITER8_JB_MODE"] = resolve_jb_mode(run_env)
     resource_dir = Path(run_env.get("LITER8_RESOURCE_DIR", str(_SCRIPT_DIR.parent)))
     transplant_sh = resource_dir / "device" / "sshrd_hybrid_transplant.sh"
     if not transplant_sh.is_file():

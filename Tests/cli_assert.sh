@@ -104,6 +104,11 @@ expect_help "fw finalize --help names --jb-mode"     "--jb-mode" fw finalize --h
 expect_help "fw setup-shell --help names --jb-mode"  "--jb-mode" fw setup-shell --help
 expect_help "fw setup-debugger --help names --jb-mode" "--jb-mode" fw setup-debugger --help
 expect_help "fw userspace-reboot --help names --jb-mode" "--jb-mode" fw userspace-reboot --help
+expect_help "fw hybrid-provision --help names --jb-mode" "--jb-mode" fw hybrid-provision --help
+expect_help "fw bootstrap --help names --pkg-manager"        "--pkg-manager" fw bootstrap --help
+expect_help "fw provision --help names --pkg-manager"        "--pkg-manager" fw provision --help
+expect_help "fw finalize --help names --pkg-manager"         "--pkg-manager" fw finalize --help
+expect_help "fw hybrid-provision --help names --pkg-manager" "--pkg-manager" fw hybrid-provision --help
 expect_help "fw prepare --help names --file"         "--file" fw prepare --help
 expect_help "fw setup-debugger --help names --check" "--check" fw setup-debugger --help
 expect_help "fw --help lists userspace-reboot"        "userspace-reboot" fw --help
@@ -218,6 +223,35 @@ expect_fail "fw verify-cfw rejects --jb-mode"        fw verify-cfw --jb-mode roo
 expect_fail "fw prepare-rootfs rejects --jb-mode"    fw prepare-rootfs --jb-mode roothide
 expect_fail "fw unmount-rootfs rejects --jb-mode"    fw unmount-rootfs --jb-mode roothide
 expect_fail "fw capture-ticket rejects --jb-mode"    fw capture-ticket --jb-mode roothide
+expect_ok "fw hybrid-provision accepts --jb-mode roothide"   fw hybrid-provision --jb-mode roothide --help
+expect_ok "fw bootstrap accepts --pkg-manager sileo"         fw bootstrap --pkg-manager sileo --help
+expect_ok "fw bootstrap accepts --pkg-manager irisin"        fw bootstrap --pkg-manager irisin --help
+expect_ok "fw bootstrap accepts --pkg-manager both"          fw bootstrap --pkg-manager both --help
+expect_ok "fw provision accepts --pkg-manager irisin"        fw provision --pkg-manager irisin --help
+expect_ok "fw finalize accepts --pkg-manager both"           fw finalize --pkg-manager both --help
+expect_ok "fw hybrid-provision accepts --pkg-manager irisin" fw hybrid-provision --pkg-manager irisin --help
+expect_fail "fw provision rejects invalid --pkg-manager"     fw provision --pkg-manager bogus
+expect_contains "fw provision --pkg-manager bogus fails at parse time" "is invalid for '--pkg-manager" fw provision --pkg-manager bogus
+expect_fail "fw get-boot rejects --pkg-manager"              fw get-boot --pkg-manager irisin
+expect_contains "fw get-boot --pkg-manager fails at parse time" "Unknown option '--pkg-manager'" fw get-boot --pkg-manager irisin
+expect_fail "fw boot rejects --pkg-manager"                  fw boot --pkg-manager irisin
+expect_contains "fw boot --pkg-manager fails at parse time" "Unknown option '--pkg-manager'" fw boot --pkg-manager irisin
+expect_fail "fw make-cfw rejects --pkg-manager"              fw make-cfw --pkg-manager irisin
+expect_contains "fw make-cfw --pkg-manager fails at parse time" "Unknown option '--pkg-manager'" fw make-cfw --pkg-manager irisin
+expect_fail "fw setup-shell rejects --pkg-manager"           fw setup-shell --pkg-manager irisin
+expect_contains "fw setup-shell --pkg-manager fails at parse time" "Unknown option '--pkg-manager'" fw setup-shell --pkg-manager irisin
+expect_fail "fw setup-debugger rejects --pkg-manager"        fw setup-debugger --pkg-manager irisin
+expect_fail "fw userspace-reboot rejects --pkg-manager"      fw userspace-reboot --pkg-manager irisin
+expect_contains "fw userspace-reboot --pkg-manager fails at parse time" "Unknown option '--pkg-manager'" fw userspace-reboot --pkg-manager irisin
+expect_fail "fw prepare rejects --pkg-manager"               fw prepare --pkg-manager irisin
+expect_fail "fw get-rd rejects --pkg-manager"                fw get-rd --pkg-manager irisin
+expect_fail "fw boot-rd rejects --pkg-manager"               fw boot-rd --pkg-manager irisin
+expect_fail "fw restore-cfw rejects --pkg-manager"           fw restore-cfw --pkg-manager irisin
+expect_fail "fw verify-cfw rejects --pkg-manager"            fw verify-cfw --pkg-manager irisin
+expect_fail "fw prepare-rootfs rejects --pkg-manager"        fw prepare-rootfs --pkg-manager irisin
+expect_fail "fw unmount-rootfs rejects --pkg-manager"        fw unmount-rootfs --pkg-manager irisin
+expect_fail "fw capture-ticket rejects --pkg-manager"        fw capture-ticket --pkg-manager irisin
+expect_fail "fw roothide status rejects --pkg-manager"       fw roothide status --pkg-manager irisin
 
 print -r -- ""; print -r -- "== read-only commands still work =="
 expect_ok "profiles"                      profiles

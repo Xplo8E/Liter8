@@ -59,17 +59,16 @@ static const char *kIcons = LHOOK_PAYLOAD_A;
 /* Opt-in hybrid iOS 27 userland compatibility interposer (l8hybrid27.c).
  * Unlike kIcons, kHybrid27 MUST remain un-inserted unless BOTH the lhook
  * session guard is active AND the trusted root-owned regular marker
- * /private/var/jb/.liter8-hybrid27 AND the readable dylib exist. Without the
+ * <jbroot>/.liter8-hybrid27 AND the readable dylib exist. Without the
  * marker, stock 22H390 and iOS 27 spawns see zero extra DYLD_INSERT_LIBRARIES
  * entries. */
 #ifndef LHOOK_HYBRID27_PATH
 #define LHOOK_HYBRID27_PATH "/usr/lib/l8hybrid27.dylib"
 #endif
-#ifndef LHOOK_HYBRID27_MARKER_PATH
-#define LHOOK_HYBRID27_MARKER_PATH "/private/var/jb/.liter8-hybrid27"
-#endif
 static const char *kHybrid27 = LHOOK_HYBRID27_PATH;
+#ifdef LHOOK_HYBRID27_MARKER_PATH
 static const char *kHybrid27Marker = LHOOK_HYBRID27_MARKER_PATH;
+#endif
 
 /* System-volume PID 1 early-boot marker (mounted before /private/var).
  * 24B156 /sbin/launchd has only 48 bytes of Mach-O header slack (fitting one
@@ -266,11 +265,43 @@ static int hybrid27_trusted_marker_at(const char *path) {
     return 1;
 }
 
-static int hybrid27_should_inject(void) {
+static int lhook_get_jbroot(char *out, size_t out_size, int *out_is_roothide);
+
+static int hybrid27_jbroot_marker_active(const char *jbroot) {
+#ifdef LHOOK_HYBRID27_MARKER_PATH
+    (void)jbroot;
+    return hybrid27_trusted_marker_at(kHybrid27Marker);
+#else
+    char discovered[L8_JBROOT_SCRATCH_MAX];
+    const char *root = jbroot;
+    if (!root || !root[0]) {
+        if (lhook_get_jbroot(discovered, sizeof(discovered), NULL) != 0) {
+            return 0;
+        }
+        root = discovered;
+    }
+    if (!l8_jbroot_is_valid_path(root, NULL)) {
+        return 0;
+    }
+    size_t root_len = l8_jbroot_trimmed_len(root);
+    char marker_path[L8_JBROOT_SCRATCH_MAX];
+    if (root_len == 0 || root_len >= sizeof(marker_path)) {
+        return 0;
+    }
+    int n = snprintf(marker_path, sizeof(marker_path), "%.*s/.liter8-hybrid27",
+                     (int)root_len, root);
+    if (n < 0 || (size_t)n >= sizeof(marker_path)) {
+        return 0;
+    }
+    return hybrid27_trusted_marker_at(marker_path);
+#endif
+}
+
+static int hybrid27_should_inject(const char *jbroot) {
     if (!kHybrid27 || !kHybrid27[0]) {
         return 0;
     }
-    if (!hybrid27_trusted_marker_at(kHybrid27Marker)) {
+    if (!hybrid27_jbroot_marker_active(jbroot)) {
         return 0;
     }
     if (access(kHybrid27, R_OK) != 0) {
@@ -418,7 +449,7 @@ static int any_payload_exists(const char *jbroot) {
     char loader[L8_JBROOT_SCRATCH_MAX];
     int has_loader = (jbroot && loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
                       file_exists(loader));
-    return has_loader || file_exists(kIcons) || hybrid27_should_inject();
+    return has_loader || file_exists(kIcons) || hybrid27_should_inject(jbroot);
 }
 
 static int name_in(const char **list, const char *name) {
@@ -714,7 +745,7 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
         if (g >= 0 && !inherited[g]) inherited[g] = v + strlen(kGrants[g].key);
     }
 
-    int add_hybrid27 = inject && hybrid27_should_inject();
+    int add_hybrid27 = inject && hybrid27_should_inject(jbroot);
     size_t capacity = strlen(kSelf) + strlen(kIcons)
         + (add_hybrid27 ? strlen(kHybrid27) + 1 : 0)
         + (existing ? strlen(existing) : 0) + 4;
@@ -947,7 +978,7 @@ static int my_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
         return -1;
     }
     if (!hybrid27_trusted_marker_at(kHybrid27Pid1Marker) &&
-        !hybrid27_trusted_marker_at(kHybrid27Marker)) {
+        !hybrid27_jbroot_marker_active(NULL)) {
         errno = saved_errno;
         return -1;
     }

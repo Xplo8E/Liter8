@@ -196,6 +196,7 @@ enum FirmwareWorkflowRunner {
         board: String?,
         withSEP: Bool = false,
         jbMode: JailbreakMode = .rootless,
+        pkgManager: PackageManager? = nil,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         // Scan the work directory once, then narrow. Keeping the unnarrowed
@@ -323,6 +324,13 @@ enum FirmwareWorkflowRunner {
         if profile.validationState == .experimental {
             selectedEnvironment["LITER8_EXPERIMENTAL_WORKFLOW"] = "1"
         }
+        let isHybridIOS27 = action == "hybrid-provision"
+            || workflowEnvironment["LITER8_HYBRID_IOS27"] == "1"
+            || bootManifestUsesHybridKernelPlan(in: workDirectory)
+        let resolvedPkgManager = pkgManager ?? PackageManager.defaultFor(
+            productVersion: profile.productVersion,
+            isHybridIOS27: isHybridIOS27
+        )
         try FirmwareScriptRunner.run(
             action: action,
             workDirectory: workDirectory,
@@ -334,7 +342,26 @@ enum FirmwareWorkflowRunner {
             sshrdPayload: sshrdPayload,
             withSEP: withSEP,
             jbMode: jbMode,
+            pkgManager: resolvedPkgManager,
             workflowEnvironment: selectedEnvironment
         )
+    }
+
+    /// Returns `true` when `workDirectory/Ramdisk/liter8-boot.json` exists as
+    /// a regular non-symlink JSON object with `"kernelPlan": "boot-hybrid-sep"`.
+    private static func bootManifestUsesHybridKernelPlan(in workDirectory: URL) -> Bool {
+        let manifestURL = workDirectory
+            .appendingPathComponent("Ramdisk", isDirectory: true)
+            .appendingPathComponent("liter8-boot.json", isDirectory: false)
+        guard let values = try? manifestURL.resourceValues(
+            forKeys: [.isSymbolicLinkKey, .isRegularFileKey]
+        ),
+              values.isSymbolicLink != true,
+              values.isRegularFile == true,
+              let data = try? Data(contentsOf: manifestURL),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return (object["kernelPlan"] as? String) == "boot-hybrid-sep"
     }
 }

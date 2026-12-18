@@ -136,6 +136,7 @@ assert os.environ.get("LITER8_FRESH_TICKET") == "0"
 assert os.environ.get("LITER8_WITH_SEP") == "0"
 assert "LITER8_AP_TICKET" not in os.environ
 assert "LITER8_JB_MODE" not in os.environ
+assert "LITER8_PKG_MANAGER" not in os.environ
 context = Path(os.environ["LITER8_CONTEXT"])
 assert context.resolve() == (Path.cwd() / "context.json").resolve()
 document = __import__("json").loads(context.read_text())
@@ -183,8 +184,13 @@ handoff = {
     "with_sep": os.environ.get("LITER8_WITH_SEP"),
     "tfp0": os.environ.get("LITER8_TFP0"),
     "hybrid_ios27": os.environ.get("LITER8_HYBRID_IOS27"),
+    "hybrid_bundle": os.environ.get("LITER8_HYBRID_BUNDLE"),
+    "hybrid_rollback": os.environ.get("LITER8_HYBRID_ROLLBACK"),
+    "check_only": os.environ.get("LITER8_CHECK_ONLY"),
     "has_jb_mode": "LITER8_JB_MODE" in os.environ,
     "jb_mode": os.environ.get("LITER8_JB_MODE"),
+    "has_pkg_manager": "LITER8_PKG_MANAGER" in os.environ,
+    "pkg_manager": os.environ.get("LITER8_PKG_MANAGER"),
     "boot_arguments_normal": document["bootArguments"]["normal"],
 }
 (Path.cwd() / "stub-handoff.json").write_text(json.dumps(handoff))
@@ -192,6 +198,7 @@ handoff = {
 (work.parent / "resources" / "scripts" / "get_boot.py").write_text(boot_stub)
 (work.parent / "resources" / "scripts" / "device_boot.py").write_text(boot_stub)
 (work.parent / "resources" / "scripts" / "device_provision.py").write_text(boot_stub)
+(work.parent / "resources" / "scripts" / "device_hybrid_provision.py").write_text(boot_stub)
 
 userspace_reboot_stub = '''
 import json
@@ -218,6 +225,8 @@ handoff = {
     "has_setup_methods": "LITER8_SETUP_METHODS" in os.environ,
     "has_jb_mode": "LITER8_JB_MODE" in os.environ,
     "jb_mode": os.environ.get("LITER8_JB_MODE"),
+    "has_pkg_manager": "LITER8_PKG_MANAGER" in os.environ,
+    "pkg_manager": os.environ.get("LITER8_PKG_MANAGER"),
 }
 (Path.cwd() / "stub-handoff.json").write_text(json.dumps(handoff))
 '''
@@ -283,8 +292,8 @@ fi
 test ! -e "$BAD_WORK_DIR/escaped"
 
 # The validated work tree must beat a stale legacy IPSW_SRC value, and
-# unrelated actions scrub inherited LITER8_FRESH_TICKET / LITER8_AP_TICKET / LITER8_WITH_SEP / LITER8_JB_MODE.
-IPSW_SRC=/deliberately/wrong-tree LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_JB_MODE=roothide \
+# unrelated actions scrub inherited LITER8_FRESH_TICKET / LITER8_AP_TICKET / LITER8_WITH_SEP / LITER8_JB_MODE / LITER8_PKG_MANAGER.
+IPSW_SRC=/deliberately/wrong-tree LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_JB_MODE=roothide LITER8_PKG_MANAGER=both \
     WORK_DIR="$WORK_DIR" \
     "$PATCHER" fw verify-cfw --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 
@@ -314,6 +323,7 @@ if mode == "get-boot-default":
     assert handoff["tfp0"] == "0"
     assert handoff["hybrid_ios27"] == "0"
     assert handoff["has_jb_mode"] is False
+    assert handoff["has_pkg_manager"] is False
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
@@ -324,6 +334,7 @@ elif mode == "get-boot-with-sep-tfp0":
     assert handoff["tfp0"] == "1"
     assert handoff["hybrid_ios27"] == "0"
     assert handoff["has_jb_mode"] is False
+    assert handoff["has_pkg_manager"] is False
     assert handoff["has_ap_ticket"] is False
 elif mode == "get-boot-with-sep":
     expected_ticket = Path(sys.argv[5]).resolve()
@@ -333,6 +344,7 @@ elif mode == "get-boot-with-sep":
     assert handoff["tfp0"] == "0"
     assert handoff["hybrid_ios27"] == "0"
     assert handoff["has_jb_mode"] is False
+    assert handoff["has_pkg_manager"] is False
     assert handoff["has_ap_ticket"] is True
     assert Path(handoff["ap_ticket"]).resolve() == expected_ticket
     assert handoff["serial"] == "0"
@@ -343,6 +355,7 @@ elif mode == "get-boot-hybrid-ios27":
     assert handoff["tfp0"] == "0"
     assert handoff["hybrid_ios27"] == "1"
     assert handoff["has_jb_mode"] is False
+    assert handoff["has_pkg_manager"] is False
     assert handoff["has_ap_ticket"] is False
     assert context["profileID"] == "iphone11,6-d331pap-22H390"
 elif mode in ("provision-default", "provision-with-sep", "finalize-default", "finalize-with-sep"):
@@ -353,17 +366,45 @@ elif mode in ("provision-default", "provision-with-sep", "finalize-default", "fi
     assert handoff["tfp0"] == "0"
     assert handoff["has_jb_mode"] is True
     assert handoff["jb_mode"] == "rootless"
+    assert handoff["has_pkg_manager"] is True
+    assert handoff["pkg_manager"] == "irisin"
 elif mode == "jb-mode":
     want_action = sys.argv[5]
     want_mode = sys.argv[6]
     assert handoff["action"] == want_action
     assert handoff["has_jb_mode"] is True
     assert handoff["jb_mode"] == want_mode
+    if want_action in ("bootstrap", "provision", "finalize", "hybrid-provision"):
+        assert handoff["has_pkg_manager"] is True
+        assert handoff["pkg_manager"] == "irisin"
+    else:
+        assert handoff["has_pkg_manager"] is False
+elif mode == "pkg-manager":
+    want_action = sys.argv[5]
+    want_pkg = sys.argv[6]
+    assert handoff["action"] == want_action
+    assert handoff["has_pkg_manager"] is True
+    assert handoff["pkg_manager"] == want_pkg
+elif mode == "pkg-manager-scrubbed":
+    want_action = sys.argv[5]
+    assert handoff["action"] == want_action
+    assert handoff["has_pkg_manager"] is False
+elif mode == "hybrid-provision":
+    want_jb = sys.argv[5]
+    want_pkg = sys.argv[6]
+    assert handoff["action"] == "hybrid-provision"
+    assert handoff["hybrid_ios27"] == "1"
+    assert handoff["has_jb_mode"] is True
+    assert handoff["jb_mode"] == want_jb
+    assert handoff["has_pkg_manager"] is True
+    assert handoff["pkg_manager"] == want_pkg
+    assert context["profileID"] == "iphone11,6-d331pap-22H390"
 elif mode == "get-boot-fresh":
     assert handoff["action"] == "get-boot"
     assert handoff["fresh_ticket"] == "1"
     assert handoff["with_sep"] == "0"
     assert handoff["tfp0"] == "0"
+    assert handoff["has_pkg_manager"] is False
     assert handoff["has_ap_ticket"] is False
     assert isinstance(context["bootArguments"]["normal"], str)
     assert context["bootArguments"]["normal"]
@@ -374,6 +415,7 @@ elif mode == "boot-default":
     assert handoff["with_sep"] == "0"
     assert handoff["tfp0"] == "0"
     assert handoff["has_jb_mode"] is False
+    assert handoff["has_pkg_manager"] is False
     assert handoff["has_ap_ticket"] is False
     assert handoff["serial"] == "0"
 elif mode == "boot-fresh-serial":
@@ -405,6 +447,7 @@ elif mode == "userspace-reboot-default":
     assert handoff["has_launchd_cache_sha"] is False
     assert handoff["has_launchd_cache_daemons"] is False
     assert handoff["has_setup_methods"] is False
+    assert handoff["has_pkg_manager"] is False
 elif mode == "userspace-reboot-check":
     expected_src = (work_dir / "iPhone12,1_27.0_24A5390f_Restore").resolve()
     assert handoff["action"] == "userspace-reboot"
@@ -418,6 +461,7 @@ elif mode == "userspace-reboot-check":
     assert handoff["has_launchd_cache_sha"] is False
     assert handoff["has_launchd_cache_daemons"] is False
     assert handoff["has_setup_methods"] is False
+    assert handoff["has_pkg_manager"] is False
 elif mode in ("userspace-reboot-d331pap-default", "userspace-reboot-d331pap-check"):
     expected_src = (work_dir / "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore").resolve()
     assert handoff["action"] == "userspace-reboot"
@@ -449,6 +493,7 @@ elif mode in ("userspace-reboot-d331pap-default", "userspace-reboot-d331pap-chec
     assert handoff["has_launchd_cache_sha"] is False
     assert handoff["has_launchd_cache_daemons"] is False
     assert handoff["has_setup_methods"] is False
+    assert handoff["has_pkg_manager"] is False
 else:
     raise AssertionError(f"unknown mode: {mode}")
 PY
@@ -459,9 +504,9 @@ assert_handoff() {
 }
 
 # 1. Default fw get-boot scrubs inherited LITER8_FRESH_TICKET=1, LITER8_WITH_SEP=1,
-#    LITER8_TFP0=1 and LITER8_JB_MODE=roothide, and passes --ticket.
+#    LITER8_TFP0=1, LITER8_JB_MODE=roothide, and LITER8_PKG_MANAGER=both, and passes --ticket.
 rm -f "$WORK_DIR/stub-handoff.json"
-LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_TFP0=1 LITER8_JB_MODE=roothide \
+LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_FRESH_TICKET=1 LITER8_WITH_SEP=1 LITER8_TFP0=1 LITER8_JB_MODE=roothide LITER8_PKG_MANAGER=both \
     "$PATCHER" fw get-boot --work-dir "$WORK_DIR" --ticket "$REAL_TICKET" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff get-boot-default "$REAL_TICKET"
@@ -474,9 +519,9 @@ LITER8_AP_TICKET=/deliberately/stale.im4m \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff get-boot-fresh
 
-# 3. Default fw boot scrubs inherited LITER8_FRESH_TICKET=1, LITER8_AP_TICKET, and LITER8_JB_MODE.
+# 3. Default fw boot scrubs inherited LITER8_FRESH_TICKET=1, LITER8_AP_TICKET, LITER8_JB_MODE, and LITER8_PKG_MANAGER.
 rm -f "$WORK_DIR/stub-handoff.json"
-LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_TFP0=1 LITER8_JB_MODE=roothide \
+LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_TFP0=1 LITER8_JB_MODE=roothide LITER8_PKG_MANAGER=both \
     "$PATCHER" fw boot --work-dir "$WORK_DIR" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff boot-default
@@ -668,9 +713,9 @@ if grep -qE 'unknown plan|unknown resolver' "$TEST_ROOT/kernel-boot-hybrid-sep.l
 fi
 
 # 12. fw userspace-reboot dispatches to device_userspace_reboot.py without
-#    LITER8_CHECK_ONLY or rootfs-only LITER8_LAUNCHD_* variables.
+#     LITER8_CHECK_ONLY, LITER8_PKG_MANAGER, or rootfs-only LITER8_LAUNCHD_* variables.
 rm -f "$WORK_DIR/stub-handoff.json"
-LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
+LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m LITER8_PKG_MANAGER=both \
     "$PATCHER" fw userspace-reboot --work-dir "$WORK_DIR" \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff userspace-reboot-default
@@ -759,9 +804,11 @@ assert_handoff_in "$D331_DUAL_WORK_DIR" userspace-reboot-d331pap-check
 
 # 19. --jb-mode defaults strictly to rootless (scrubbing inherited LITER8_JB_MODE=roothide)
 #     and forwards roothide when --jb-mode roothide is explicitly passed on all 6 commands.
+#     Inherited LITER8_PKG_MANAGER=both is simultaneously overridden to irisin on iOS 27
+#     package-manager actions and scrubbed on non-package-manager actions.
 for jb_action in bootstrap provision finalize setup-shell setup-debugger userspace-reboot; do
     rm -f "$WORK_DIR/stub-handoff.json"
-    LITER8_JB_MODE=roothide "$PATCHER" fw "$jb_action" --work-dir "$WORK_DIR" \
+    LITER8_JB_MODE=roothide LITER8_PKG_MANAGER=both "$PATCHER" fw "$jb_action" --work-dir "$WORK_DIR" \
         --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
     assert_handoff jb-mode "$jb_action" rootless
 
@@ -843,5 +890,107 @@ rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
     --experimental --with-sep --hybrid-ios27 --fresh-ticket \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff_in "$D331_DUAL_WORK_DIR" get-boot-hybrid-ios27
+
+# 21. --pkg-manager defaults, scrubbing, and explicit forwarding:
+#     - On iOS 27 (WORK_DIR), omitted --pkg-manager resolves to irisin (overriding inherited env),
+#       and explicit --pkg-manager sileo|irisin|both forwards the exact choice.
+for pkg_action in bootstrap provision finalize; do
+    rm -f "$WORK_DIR/stub-handoff.json"
+    LITER8_PKG_MANAGER=sileo "$PATCHER" fw "$pkg_action" --work-dir "$WORK_DIR" \
+        --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+    assert_handoff pkg-manager "$pkg_action" irisin
+
+    for pkg_val in sileo irisin both; do
+        rm -f "$WORK_DIR/stub-handoff.json"
+        "$PATCHER" fw "$pkg_action" --pkg-manager "$pkg_val" --work-dir "$WORK_DIR" \
+            --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+        assert_handoff pkg-manager "$pkg_action" "$pkg_val"
+    done
+done
+
+#     - On homogeneous iOS 18 22H390 (no hybrid boot manifest), omitted --pkg-manager
+#       resolves to sileo (overriding inherited LITER8_PKG_MANAGER=both), and explicit
+#       --pkg-manager forwards the exact choice.
+rm -rf "$D331_DUAL_WORK_DIR/Ramdisk"
+for pkg_action in bootstrap provision finalize; do
+    rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+    LITER8_PKG_MANAGER=both "$PATCHER" fw "$pkg_action" --work-dir "$D331_DUAL_WORK_DIR" \
+        --board d331pap --experimental \
+        --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+    assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager "$pkg_action" sileo
+
+    for pkg_val in irisin sileo both; do
+        rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+        "$PATCHER" fw "$pkg_action" --pkg-manager "$pkg_val" --work-dir "$D331_DUAL_WORK_DIR" \
+            --board d331pap --experimental \
+            --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+        assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager "$pkg_action" "$pkg_val"
+    done
+done
+
+#     - A non-hybrid Ramdisk/liter8-boot.json (kernelPlan: boot-sep) keeps iOS 18 default sileo.
+mkdir -p "$D331_DUAL_WORK_DIR/Ramdisk"
+printf '{"schema": 2, "kernelPlan": "boot-sep"}\n' > "$D331_DUAL_WORK_DIR/Ramdisk/liter8-boot.json"
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+LITER8_PKG_MANAGER=both "$PATCHER" fw provision --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager provision sileo
+
+#     - A hybrid Ramdisk/liter8-boot.json (kernelPlan: boot-hybrid-sep) flips the iOS 18
+#       boot-profile default for bootstrap/provision/finalize to irisin, while explicit
+#       --pkg-manager still wins and unrelated actions still scrub LITER8_PKG_MANAGER.
+printf '{"schema": 2, "kernelPlan": "boot-hybrid-sep"}\n' > "$D331_DUAL_WORK_DIR/Ramdisk/liter8-boot.json"
+for pkg_action in bootstrap provision finalize; do
+    rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+    LITER8_PKG_MANAGER=sileo "$PATCHER" fw "$pkg_action" --work-dir "$D331_DUAL_WORK_DIR" \
+        --board d331pap --experimental \
+        --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+    assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager "$pkg_action" irisin
+done
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+"$PATCHER" fw provision --pkg-manager both --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager provision both
+
+for non_pkg_action in setup-shell setup-debugger userspace-reboot; do
+    rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+    LITER8_PKG_MANAGER=both "$PATCHER" fw "$non_pkg_action" --work-dir "$D331_DUAL_WORK_DIR" \
+        --board d331pap --experimental \
+        --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+    assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager-scrubbed "$non_pkg_action"
+done
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+LITER8_PKG_MANAGER=both "$PATCHER" fw get-boot --fresh-ticket --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager-scrubbed get-boot
+
+# 22. fw hybrid-provision forwards --pkg-manager (defaulting to irisin) and
+#     --jb-mode (defaulting to rootless, scrubbing inherited LITER8_JB_MODE=roothide).
+rm -rf "$D331_DUAL_WORK_DIR/Ramdisk"
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+LITER8_JB_MODE=roothide LITER8_PKG_MANAGER=sileo \
+    "$PATCHER" fw hybrid-provision --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental --rollback \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" hybrid-provision rootless irisin
+
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+"$PATCHER" fw hybrid-provision --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental --hybrid-bundle "$TEST_ROOT/fake-hybrid-bundle" \
+    --jb-mode roothide \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" hybrid-provision roothide irisin
+
+for pkg_val in sileo irisin both; do
+    rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+    "$PATCHER" fw hybrid-provision --work-dir "$D331_DUAL_WORK_DIR" \
+        --board d331pap --experimental --rollback \
+        --jb-mode roothide --pkg-manager "$pkg_val" \
+        --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+    assert_handoff_in "$D331_DUAL_WORK_DIR" hybrid-provision roothide "$pkg_val"
+done
 
 echo "fw workflow integration: passed"

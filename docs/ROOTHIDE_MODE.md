@@ -1,9 +1,9 @@
 # RootHide Mode (`--jb-mode roothide`)
 
 > [!WARNING]
-> **Opt-in only and hardware-unverified.** Rootless (`/var/jb`) remains the default jailbreak layout across every `liter8 fw` subcommand. **All on-device RootHide execution — on both A13 / iOS 27 (`n104ap`) and A12 / iOS 18.7.12 (`22H390`, `d331pap`/`d331ap`) — is hardware-unverified** until an operator runs the flow on physical hardware. Current evidence is limited to Swift unit tests, host-compiled C/Objective-C tests, iPhoneOS SDK cross-compile checks, and mocked Python workflow/SSH tests.
+> **Opt-in only and hardware-unverified.** Rootless (`/var/jb`) remains the default jailbreak layout across every `liter8 fw` subcommand. **All on-device RootHide execution — on A13 / iOS 27 (`n104ap`), A12 / iOS 18.7.12 (`22H390`, `d331pap`/`d331ap`), and hybrid iOS 27 (`24B156` on `22H390`), including Irisin `v5.1.11` runtime execution — is hardware-unverified** until an operator runs the flow on physical hardware. Current evidence is limited to Swift unit tests, host-compiled C/Objective-C tests, iPhoneOS SDK cross-compile checks, and mocked Python workflow/SSH tests.
 
-RootHide mode places the Procursus bootstrap, ElleKit, tweaks, and Sileo inside a cryptographically randomized, XOR-checksummed directory under `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>`, eliminates static `/var/jb`, `/Applications/Sileo.app`, and `/tmp/bin` paths, and adds a pure-C per-app blacklist and injection environment cleanup inside PID 1 `lhook`.
+RootHide mode places the Procursus bootstrap, ElleKit, tweaks, and Sileo and/or Irisin (selectable via `--pkg-manager <sileo|irisin|both>`) inside a cryptographically randomized, XOR-checksummed directory under `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>`, eliminates static `/var/jb`, `/Applications/Sileo.app`, and `/tmp/bin` paths, and adds a pure-C per-app blacklist and injection environment cleanup inside PID 1 `lhook`.
 
 ---
 
@@ -15,7 +15,7 @@ When `--jb-mode roothide` is used:
 - **Dual-container `AppGroup` `/var` split:** Following upstream RootHide (`DOBootstrapper.m`), `install_bootstrap.sh --jb-mode roothide` relocates writable `<jbroot>/var` and `<jbroot>/tmp` into `/private/var/mobile/Containers/Shared/AppGroup/.jbroot-<16-UPPERCASE-HEX>/var` (with matching `jbrand`), linking `<jbroot>/private/var -> <secondary>/var`, `<jbroot>/var -> private/var`, `<jbroot>/tmp -> var/tmp`, and `<secondary>/.jbroot -> <jbroot>`. `lhook` mints a 3rd Seatbelt grant (`LITER8_SANDBOX_DATA_RW_TOKEN` / `com.apple.app-sandbox.read-write`) for `<secondary>` (with single-container `<jbroot>/var` fallback) so sandboxed processes such as `Preferences` can persist tweak settings and databases.
 - **No `/var/jb`, `/Applications/Sileo.app`, or `/tmp/bin` symlinks:**
   - `/var/jb` and `/private/var/jb` are absent.
-  - `Sileo.app` (and optional `RootHide.app` / `Patcher.app`) are installed inside `<jbroot>/Applications/`, never at `/Applications/` on the System volume.
+  - `Sileo.app` and/or `irisin.app` (and optional `RootHide.app` / `Patcher.app`) are installed inside `<jbroot>/Applications/`, never at `/Applications/` on the System volume.
   - `l8boot` does **not** create `/tmp/bin` or `/tmp/usr/bin` symlinks (and unlinks any pre-existing symlinks there) so `/tmp` never discloses `.jbroot-<16HEX>`.
 - **Fail-closed mixed-mode guards:** `l8_jbroot_discover()`, `l8_jbroot_discover_secondary()`, `l8boot`, `l8reboot`, `l8roothide`, `scripts/device_userspace_reboot.py`, `scripts/device_roothide.py`, and provisioning scripts fail closed (`EEXIST` / non-zero exit) if `/var/jb` (or `/private/var/jb`) coexists with a `.jbroot-*` directory, if more than one `.jbroot-*` directory exists, if AppGroup has a mismatched `.jbroot-*`, or if `.jbroot-*` is a symlink.
 - **Deliberate architecture boundaries (no kernel R/W `dyldhook` or `jbserver`):**
@@ -24,22 +24,42 @@ When `--jb-mode roothide` is used:
 
 ---
 
-## CLI usage and option scoping (`--jb-mode`)
+## CLI usage and option scoping (`--jb-mode` and `--pkg-manager`)
+
+### `--jb-mode <rootless|roothide>`
 
 `JailbreakMode` ([`Sources/Liter8Core/Firmware/JailbreakMode.swift`](../Sources/Liter8Core/Firmware/JailbreakMode.swift)) defines `.rootless` (default) and `.roothide`.
 
-In [`Sources/Liter8CLI/FirmwareCommands.swift`](../Sources/Liter8CLI/FirmwareCommands.swift), `--jb-mode <rootless|roothide>` is accepted **only** on the six device/bootstrap `fw` subcommands:
+In [`Sources/Liter8CLI/FirmwareCommands.swift`](../Sources/Liter8CLI/FirmwareCommands.swift), `--jb-mode <rootless|roothide>` is accepted on the seven `fw` subcommands below, while `fw roothide` implicitly runs in `.roothide` mode (`jailbreakModeActions` in `FirmwareScriptRunner.swift` covers all eight actions):
 
 - `fw bootstrap`
 - `fw provision`
+- `fw hybrid-provision` (requires `--experimental`)
 - `fw finalize`
 - `fw setup-shell`
 - `fw setup-debugger`
 - `fw userspace-reboot`
+- `fw roothide` (`status`, `blacklist`, `varclean`, `rerandomize` — inherently RootHide-only, no `--jb-mode` flag needed)
 
 All other commands (`fw prepare`, `fw make-cfw`, `fw restore-cfw`, `fw get-rd`, `fw boot-rd`, `fw get-boot`, `fw boot`, `fw verify-cfw`, `fw prepare-rootfs`, `fw unmount-rootfs`, `fw capture-ticket`, and non-`fw` subcommands) reject `--jb-mode` at parse time.
 
-[`Sources/Liter8CLI/FirmwareScriptRunner.swift`](../Sources/Liter8CLI/FirmwareScriptRunner.swift) unconditionally scrubs any inherited `LITER8_JB_MODE` variable from the parent environment before explicitly setting `LITER8_JB_MODE=rootless` or `LITER8_JB_MODE=roothide` for those six actions (and leaving it unset everywhere else).
+[`Sources/Liter8CLI/FirmwareScriptRunner.swift`](../Sources/Liter8CLI/FirmwareScriptRunner.swift) unconditionally scrubs any inherited `LITER8_JB_MODE` variable from the parent environment before explicitly setting `LITER8_JB_MODE=rootless` or `LITER8_JB_MODE=roothide` for those eight actions (and leaving it unset everywhere else).
+
+### `--pkg-manager <sileo|irisin|both>`
+
+`PackageManager` (`Sources/Liter8Core/Firmware/PackageManager.swift`, `LITER8_PKG_MANAGER`) defines `.sileo`, `.irisin`, and `.both`.
+
+In [`Sources/Liter8CLI/FirmwareCommands.swift`](../Sources/Liter8CLI/FirmwareCommands.swift), `--pkg-manager <sileo|irisin|both>` is accepted **only** on the four provisioning and finalization `fw` subcommands:
+
+- `fw bootstrap`
+- `fw provision`
+- `fw hybrid-provision` (requires `--experimental`)
+- `fw finalize`
+
+All other `fw` and non-`fw` subcommands reject `--pkg-manager` at parse time. [`Sources/Liter8CLI/FirmwareScriptRunner.swift`](../Sources/Liter8CLI/FirmwareScriptRunner.swift) unconditionally scrubs any inherited `LITER8_PKG_MANAGER` variable from the parent environment and forwards the resolved value only for those four actions. When `--pkg-manager` is omitted:
+
+- **iOS 27+ or hybrid iOS 27** (major product version `>= 27`, `action == "hybrid-provision"`, `LITER8_HYBRID_IOS27 == "1"`, or `Ramdisk/liter8-boot.json` declaring `kernelPlan == "boot-hybrid-sep"`): defaults to **`irisin`** (`Lakr233/Irisin` `v5.1.11`, **hardware-unverified**).
+- **Homogeneous iOS 18** (`22H390` without hybrid): defaults to **`sileo`** (pass `--pkg-manager irisin` or `--pkg-manager both` to opt in).
 
 ### Operator sequence (hardware-unverified)
 
@@ -64,7 +84,7 @@ All other commands (`fw prepare`, `fw make-cfw`, `fw restore-cfw`, `fw get-rd`, 
    .build/release/liter8 fw provision --jb-mode roothide
    .build/release/liter8 fw unmount-rootfs
    ```
-   Pass `--with-sep` to `fw provision --jb-mode roothide` (and `fw get-boot` / `fw finalize`) when using live hardware SEPOS.
+   Pass `--with-sep` to `fw provision --jb-mode roothide` (and `fw get-boot` / `fw finalize`) when using live hardware SEPOS. Pass `--pkg-manager <sileo|irisin|both>` to `fw bootstrap` / `fw provision` / `fw finalize` (or `fw hybrid-provision` on hybrid iOS 27 — see [the hybrid iOS 27 runbook](runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md)) to override the per-OS default (`irisin` on iOS 27 / hybrid, `sileo` on homogeneous iOS 18).
 3. **Normal boot and first-boot finalize:**
    ```sh
    .build/release/liter8 fw get-boot
@@ -100,7 +120,8 @@ All other commands (`fw prepare`, `fw make-cfw`, `fw restore-cfw`, `fw get-rd`, 
 
 A single pure-C99, Foundation-free header ([`device/common/l8_jbroot.h`](../device/common/l8_jbroot.h)) serves both System binaries and sandboxed shims:
 
-- **System helpers (`l8_jbroot_discover`):** Used by PID 1 `lhook`, `lhookctl`, `systemhook_icon`, `sbextissue`, `l8boot`, `l8reboot`, `ddiwatch`, and `l8sepbag`. Checks `/private/var/jb` (`is_roothide = 0`) and `/private/var/containers/Bundle/Application/.jbroot-<16HEX>` (`is_roothide = 1`), validating directory ownership (`uid == 0`), non-symlink status (`lstat` + `S_ISDIR`), and the 64-bit `jbrand` XOR checksum (`l8_jbroot_is_valid_name`), while ignoring 36-character app bundle UUID directories. Fails closed with `EEXIST` if both layouts or multiple `.jbroot-*` directories exist, and `ENOENT` if neither is present.
+- **System helpers (`l8_jbroot_discover`):** Used by PID 1 `lhook`, `lhookctl`, `systemhook_icon`, `sbextissue`, `l8boot`, `l8reboot`, `ddiwatch`, `l8sepbag`, and `l8hybrid27.dylib`. Checks `/private/var/jb` (`is_roothide = 0`) and `/private/var/containers/Bundle/Application/.jbroot-<16HEX>` (`is_roothide = 1`), validating directory ownership (`uid == 0`), non-symlink status (`lstat` + `S_ISDIR`), and the 64-bit `jbrand` XOR checksum (`l8_jbroot_is_valid_name`), while ignoring 36-character app bundle UUID directories. Fails closed with `EEXIST` if both layouts or multiple `.jbroot-*` directories exist, and `ENOENT` if neither is present.
+- **Hybrid iOS 27 RootHide markers (`l8hybrid27.dylib` & PID 1 `lhook`):** Both [`device/hybrid27fix/l8hybrid27.c`](../device/hybrid27fix/l8hybrid27.c) and [`device/launchdhook/lhook.c`](../device/launchdhook/lhook.c) (`hybrid27_should_inject(const char *jbroot)`) resolve `<jbroot>/.liter8-hybrid27` (and `<jbroot>/.liter8-hybrid27-product`) dynamically via `l8_jbroot.h` alongside System `/usr/lib/.liter8-hybrid27-pid1`, eliminating hardcoded `/private/var/jb` leaks in RootHide mode. In SSHRD, `fw hybrid-provision --experimental --jb-mode roothide` discovers the unique XOR-validated `.jbroot-<16HEX>` under `/mnt2/containers/Bundle/Application/` (failing closed on `/mnt2/jb`, symlinks, invalid checksums, or zero/multiple roots), arms `<jbroot>/.liter8-hybrid27` without creating `/mnt2/jb`, and `--rollback` disarms both System and `<jbroot>` markers.
 - **Sandboxed `TweakInject` shims (`l8_jbroot_from_dso`):** Used by `l8ctkd`, `l8act`, `l8icloud`, `l8cdp`, `l8localauth`, `l8persona`, and `l8acmuc` to locate `<jbroot>` (markers and `etc/l8sepbag.kb`) via `dladdr()` on an in-image address, stripping `/usr/lib/TweakInject/` (or `/usr/lib/ellekit/`, `/usr/lib/`) and validating with `l8_jbroot_is_valid_path()`. This performs zero directory scans and reads zero environment variables. When built with `LITER8_JB_MODE=roothide`, each shim's `build.sh` uses `-install_name @rpath/<name>.dylib`.
 
 ### PID 1 `lhook`, per-app blacklist, and `lhookctl blacklist`
@@ -145,7 +166,7 @@ Without kernel R/W `dyldhook`, stock `dyld` resolves `@loader_path/.jbroot/...` 
   - `roothide-fixlinks` runs as a `dpkg` post-invoke hook before `tweaksign`, normalizing newly installed `iphoneos-arm64e` packages and creating `.jbroot` links.
   - `tweaksign` derives `JBROOT` from `$0`; in RootHide mode it re-signs `flags=0x0` Mach-O files (`ldid -S -Cadhoc`, `flags=0x2`) across `usr/lib/TweakInject`, `usr/lib/ellekit`, `usr/lib/libellekit.dylib`, and `Library/PreferenceBundles`. This is required because upstream `ellekit_1.2-3` ships `flags=0x0` slices.
 
-### Pinned upstream payloads and `Sileo.app` placement/hold
+### Pinned upstream payloads and package-manager placement/hold
 
 All upstream RootHide artifacts are downloaded on demand and verified against pinned SHA-256 digests (never committed as multi-megabyte archives to git):
 
@@ -154,9 +175,13 @@ All upstream RootHide artifacts are downloaded on demand and verified against pi
 | Procursus RootHide bootstrap | `1900` (`roothide.github.io`) | `73beee2f377199b522dc5cb201c913119bd80be8aa481d8a7cb1ef4d5b417eb6` | Extracted into unique `.jbroot-<16HEX>` (`bootstrap_roothide_1900.tar.zst` verified in `scripts/device_provision.py` when present) |
 | ElleKit RootHide | `1.2-3` (`iphoneos-arm64e`, [`device/ellekit-roothide.pin`](../device/ellekit-roothide.pin)) | `741d3ffd332290c12b06a28f12e79443132203876d5539c7dd92ad18ab6a14d3` | Staged in `usr/lib/ellekit/` + `usr/lib/libellekit.dylib`, re-signed `flags=0x2`, installed via `dpkg -i` in `finalize`, verified by `dpkg-query` + `flags=0x2` |
 | RootHide Sileo | `2.5.1-14` (`Dopamine-roothide`) | `ba1e5c2f07e58aadba1acfcff946472de74eb8a7d34fcc79f54101e6c22ff636` | Placed at `<jbroot>/Applications/Sileo.app` (NOT `/Applications/Sileo.app`), re-signed with Liter8's 8-entitlement profile (`get-task-allow` stripped, `flags=0x2`, `giveMeRoot` `04755`), installed via `dpkg -i`, overlaid and pinned with `apt-mark hold org.coolstar.sileo`, registered via `uicache -p "$JBROOT/Applications/Sileo.app"` (retaining Procursus `uikittools 2.1.8` `uicache` plus guarded `uicache -a`) |
+| Irisin RootHide | `5.1.11` (`iphoneos-arm64e`, `Lakr233/Irisin`, [`device/irisin.pin`](../device/irisin.pin)) | `fc2ab90a57c713dae973bad016fd172b03c3637b37f3f70c309aefad24451740` | Placed at `<jbroot>/Applications/irisin.app` (plus `usr/libexec/{irisind,irisin-install}`, `usr/bin/irisin-cli`, `Library/LaunchDaemons/wiki.qaq.irisind.plist`); `/var/jb/usr/lib` stripped from `irisin` `LC_RPATH` (retaining `@loader_path/.jbroot/usr/lib`), zero `get-task-allow` verified across all 4 executables, ad-hoc signed (`flags=0x2`) preserving extracted entitlements, `roothide_fixlinks.py` applied, installed via `dpkg -i`, overlaid with `.jbroot -> ../../.jbroot`, held with `apt-mark hold wiki.qaq.irisin`, and registered once via `uicache -p "$JBROOT/Applications/irisin.app"` (guarded by `$JBROOT/.liter8-irisin-registered`) |
 | `libkrw0-dummy` | `roothide/Bootstrap` | `2e0054419a379ba3ca8d42f5769cbdcd1b85e5e753a73cf1204039472e0388b4` | Installed via `dpkg -i` during `finalize` to satisfy RootHide package dependencies |
 | RootHide Manager | `1.4.0` (`Dopamine-roothide`, optional) | `51c2b92260921908bd281bc06285196a2ae73e4d51258fe5f2db10dd5d21dca7` | Zero-`jbserver` GUI app (uses persona 99 + `RootHideConfig.plist`); host-sanitized to 8 entitlements (`flags=0x2`, `get-task-allow` stripped), installed & held in `<jbroot>/Applications/RootHide.app` when fetched |
 | RootHide Patcher | `2.1.4-1+debug` (`roothide.github.io`, optional) | `40b9aaddd4bd3a294337cc7694c57dbd3496714c3871c6c1c4646c72abc1ee86` | Rootless `.deb` converter app; host-sanitized to 8 entitlements (`flags=0x2`, `get-task-allow` stripped), installed & held in `<jbroot>/Applications/Patcher.app` when fetched |
+
+> [!NOTE]
+> Unlike `Sileo.app`, `RootHide.app`, and `Patcher.app` (which are re-signed with Liter8's 8-entitlement profile), Irisin `v5.1.11` retains its extracted upstream entitlements (with zero `get-task-allow`) because `Applications/irisin.app` authenticates over Mach XPC (`wiki.qaq.irisind`) to `usr/libexec/irisind` and `usr/libexec/irisin-install` (`IcliKit`). In rootless mode, `device/irisin.pin` separately pins `wiki.qaq.irisin_5.1.11_iphoneos-arm64.deb` (SHA-256 `46d8bc6d341799fbb62946481801cf091483d35e7ac4451c40f8d960e64308db`). All on-device Irisin runtime behavior remains **hardware-unverified**; see [`IRISIN_PACKAGE_MANAGER.md`](research/IRISIN_PACKAGE_MANAGER.md).
 
 ---
 
@@ -205,6 +230,11 @@ All upstream RootHide artifacts are downloaded on demand and verified against pi
    ssh -p 2222 root@localhost 'rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-roothide-hooks /private/var/containers/Bundle/Application/.jbroot-*/.liter8-cfprefsd-hook'
    ```
    (Both `l8roothidehooks.dylib` and `l8cfprefshook.dylib` check their markers per-call and revert immediately to 100% stock pass-through.)
+5. **Disable hybrid iOS 27 compatibility shims (`l8hybrid27.dylib`) immediately:**
+   ```sh
+   ssh -p 2222 root@localhost 'rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-hybrid27 /private/var/containers/Bundle/Application/.jbroot-*/.liter8-hybrid27-product'
+   ```
+   (Or run `fw hybrid-provision --experimental --jb-mode roothide --rollback` from SSHRD to disarm both System `/mnt1/usr/lib/.liter8-hybrid27-pid1` and `<jbroot>/.liter8-hybrid27`.)
 
 ---
 
@@ -215,6 +245,6 @@ All upstream RootHide artifacts are downloaded on demand and verified against pi
 | Swift core & CLI | **Host-verified** | `JailbreakMode` and `JBRand` checksum/validation (`Tests/Liter8CoreTests/Firmware/JailbreakModeTests.swift`), `--jb-mode` & `fw roothide` option scoping (`Tests/cli_assert.sh`), `LITER8_JB_MODE` scrubbing (`Tests/fw-workflow-integration.sh`) |
 | Shared C, `lhook`, `l8roothidehooks`, `l8cfprefshook`, `libroot`, `l8roothide` | **Host & SDK-compile verified** | `device/common/l8_jbroot.h` primary + AppGroup secondary (`Tests/l8-jbroot-tests.py`), `lhook_blacklist.h` XML/`bplist00` + `RootHideConfig.plist` + whitelist mode + `lhookctl` + `lhook.c` 3-grant/SafeMode/`roothideinit.dylib` preload + iPhoneOS SDK build (`Tests/lhook-roothide-tests.py`), `device/roothidehooks/build.sh`, `device/cfprefshook/build.sh`, `device/libroot/build.sh`, `device/roothide/build.sh`, `l8boot` & `l8reboot` dual-mode host tests (`Tests/l8boot-tests.py`, `Tests/l8reboot-tests.py`) |
 | Symlinks & Python workflow | **Host & mocked-SSH verified** | `roothide_fixlinks.py` (incl. dual-container AppGroup preservation & foreign-root rejection), `roothide-fixlinks.sh`, dynamic `tweaksign.sh`, `ellekit-roothide.pin` (`Tests/roothide-fixlinks-tests.py`), `device_provision.py`, `device_userspace_reboot.py`, and `device_roothide.py` probes/guards (`Tests/roothide-workflow-tests.py`, `Tests/provision-guards-tests.py`) |
-| On-device RootHide execution | **Hardware-unverified** | `fw bootstrap`, `fw provision`, `fw finalize`, `fw roothide`, dual-container AppGroup Seatbelt RW grant consumption in real iOS daemons and apps, canonical `roothideinit.dylib` + `Sileo.app`/`RootHide.app`/`Patcher.app` launch, `l8roothidehooks` in live `SpringBoard`/`lsd`, `l8roothide varclean`/`rerandomize`, `l8reboot`, `--with-sep`, and `l8localauth` in RootHide mode on A13 iOS 27 and A12 `22H390` |
+| On-device RootHide execution | **Hardware-unverified** | `fw bootstrap`, `fw provision`, `fw hybrid-provision --jb-mode roothide`, `fw finalize`, `fw roothide`, dual-container AppGroup Seatbelt RW grant consumption in real iOS daemons and apps, canonical `roothideinit.dylib` + `Sileo.app`/`irisin.app`/`RootHide.app`/`Patcher.app` launch, Irisin `v5.1.11` (`wiki.qaq.irisind` Mach XPC, `irisin-install` `IcliKit` registration, AMFI entitlement acceptance under A13 TXM & A12 `22H390` PPL), dynamic `<jbroot>/.liter8-hybrid27` resolution on device, `l8roothidehooks` in live `SpringBoard`/`lsd`, `l8roothide varclean`/`rerandomize`, `l8reboot`, `--with-sep`, and `l8localauth` in RootHide mode on A13 iOS 27, A12 `22H390`, and hybrid iOS 27 |
 
-See also: [RootHide design spec](superpowers/specs/2026-12-17-roothide-mode-design.md), [RootHide Phase 2 completion design spec](superpowers/specs/2026-12-17-roothide-phase2-design.md), [Using the tweak loader](USING_TWEAKS.md), [Device provisioning](../device/README.md), and [Codebase guide](../CODEBASE_GUIDE.md).
+See also: [RootHide design spec](superpowers/specs/2026-12-17-roothide-mode-design.md), [RootHide Phase 2 completion design spec](superpowers/specs/2026-12-17-roothide-phase2-design.md), [Hybrid iOS 27 RootHide + Irisin plan](plans/IOS27_ROOTHIDE_IRISIN_PLAN.md), [Irisin package manager research](research/IRISIN_PACKAGE_MANAGER.md), [iPhone XS Max hybrid iOS 27.2.1 bring-up runbook](runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md), [Using the tweak loader](USING_TWEAKS.md), [Device provisioning](../device/README.md), and [Codebase guide](../CODEBASE_GUIDE.md).

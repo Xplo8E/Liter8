@@ -814,7 +814,7 @@ int main(void) {
     pid_t pid = 0;
 
     /* 1. Session ON + dylib readable, marker absent -> stock DYLD_INSERT_LIBRARIES only */
-    check(hybrid27_should_inject() == 0, "hybrid27_should_inject is 0 when marker missing");
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0, "hybrid27_should_inject is 0 when marker missing");
     check(spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env) == 0,
           "spawn without marker succeeds");
     const char *ins = find_env_value("DYLD_INSERT_LIBRARIES=");
@@ -829,7 +829,7 @@ int main(void) {
         perror("symlink");
         return 2;
     }
-    check(hybrid27_should_inject() == 0, "symlink .liter8-hybrid27 marker rejected");
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0, "symlink .liter8-hybrid27 marker rejected");
     spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
     ins = find_env_value("DYLD_INSERT_LIBRARIES=");
     check(ins && strstr(ins, LHOOK_HYBRID27_PATH) == NULL,
@@ -837,16 +837,16 @@ int main(void) {
 
     /* 3. Group-writable and world-writable markers are rejected */
     write_file_mode(LHOOK_HYBRID27_MARKER_PATH, "", 0664);
-    check(hybrid27_should_inject() == 0, "group-writable 0664 marker rejected");
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0, "group-writable 0664 marker rejected");
     write_file_mode(LHOOK_HYBRID27_MARKER_PATH, "", 0646);
-    check(hybrid27_should_inject() == 0, "world-writable 0646 marker rejected");
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0, "world-writable 0646 marker rejected");
 
     /* 4. Trusted 0644 marker without readable dylib is rejected */
     write_file_mode(LHOOK_HYBRID27_MARKER_PATH, "", 0644);
     if (chmod(LHOOK_HYBRID27_PATH, 0000) != 0) { perror("chmod 0000"); return 2; }
-    check(hybrid27_should_inject() == 0, "unreadable l8hybrid27.dylib rejected");
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0, "unreadable l8hybrid27.dylib rejected");
     unlink(LHOOK_HYBRID27_PATH);
-    check(hybrid27_should_inject() == 0, "missing l8hybrid27.dylib rejected");
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0, "missing l8hybrid27.dylib rejected");
 
     /* 5. Restore readable dylib: session OFF -> zero injection and strips inherited hybrid27 */
     write_file_mode(LHOOK_HYBRID27_PATH, "", 0755);
@@ -866,7 +866,7 @@ int main(void) {
     char uuid_line[80];
     snprintf(uuid_line, sizeof(uuid_line), "%s\n", uuid);
     write_file_mode(TEST_ENABLE_PATH, uuid_line, 0644);
-    check(hybrid27_should_inject() == 1, "trusted marker + readable dylib enables injection");
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 1, "trusted marker + readable dylib enables injection");
     spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
     ins = find_env_value("DYLD_INSERT_LIBRARIES=");
     check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
@@ -991,8 +991,252 @@ def test_hybrid27_marker_gating() -> None:
         print("PASS: hybrid27 marker gating and stock pass-through verified cleanly")
 
 
+HYBRID27_ROOTHIDE_HARNESS_C = r'''
+#include <errno.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define LHOOK_NO_CONSTRUCTOR 1
+static int mock_22h390_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                    void *newp, size_t newlen) {
+    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+
+#define LHOOK_TEST_SYSCTLBYNAME mock_22h390_sysctlbyname
+#include "lhook.c"
+
+static int failures = 0;
+static void check(int cond, const char *what) {
+    printf("%-68s %s\n", what, cond ? "ok" : "FAIL");
+    if (!cond) failures++;
+}
+
+static char g_captured_env[64][4096];
+static int g_captured_env_count = 0;
+
+static int mock_real_spawn(pid_t *pid, const char *path,
+                           const posix_spawn_file_actions_t *actions,
+                           const posix_spawnattr_t *attr,
+                           char *const argv[], char *const envp[]) {
+    (void)path; (void)actions; (void)attr; (void)argv;
+    g_captured_env_count = 0;
+    for (int i = 0; envp && envp[i] && i < 64; i++) {
+        snprintf(g_captured_env[i], sizeof(g_captured_env[i]), "%s", envp[i]);
+        g_captured_env_count++;
+    }
+    if (pid) *pid = 5252;
+    return 0;
+}
+
+static const char *find_env_value(const char *key_eq) {
+    size_t len = strlen(key_eq);
+    for (int i = 0; i < g_captured_env_count; i++) {
+        if (strncmp(g_captured_env[i], key_eq, len) == 0) {
+            return g_captured_env[i] + len;
+        }
+    }
+    return NULL;
+}
+
+static void write_file_mode(const char *path, const char *body, mode_t mode) {
+    unlink(path);
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(2); }
+    if (body) fputs(body, f);
+    fclose(f);
+    if (chmod(path, mode) != 0) { perror("chmod"); exit(2); }
+}
+
+int main(int argc, char **argv) {
+    const char *uuid = TEST_BOOT_UUID;
+    snprintf(g_saved_session, sizeof(g_saved_session), "%s", uuid);
+
+    if (argc == 2 && strcmp(argv[1], "strict_uid") == 0) {
+        check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0,
+              "strict UID mode rejects non-root RootHide .liter8-hybrid27 marker");
+        char sbuf[64] = {0};
+        size_t slen = sizeof(sbuf);
+        errno = 0;
+        check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0) == -1 &&
+              errno == ENOENT,
+              "strict UID mode keeps PID 1 sysctlbyname disabled for non-root marker");
+        return failures ? 1 : 0;
+    }
+
+    char *argv_zsh[] = { TEST_ZSH_BIN, NULL };
+    char *clean_env[] = { "PATH=/usr/bin", NULL };
+    pid_t pid = 0;
+    char sbuf[128] = {0};
+    size_t slen = sizeof(sbuf);
+
+    /* 1. RootHide jbroot with NO /var/jb and NO .liter8-hybrid27 -> dormant */
+    unlink(TEST_RH_MARKER_PATH);
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0,
+          "roothide hybrid27_should_inject(jbroot) is 0 when marker absent");
+    check(hybrid27_should_inject(NULL) == 0,
+          "roothide hybrid27_should_inject(NULL) is 0 when marker absent");
+    check(spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env) == 0,
+          "roothide spawn without hybrid27 marker succeeds");
+    const char *ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A) == 0,
+          "roothide without hybrid27 marker does not inject l8hybrid27.dylib");
+    errno = 0;
+    slen = sizeof(sbuf);
+    check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0) == -1 &&
+          errno == ENOENT,
+          "roothide sysctlbyname returns ENOENT when both markers absent");
+
+    /* 2. Symlink and writable markers inside RootHide <jbroot> are rejected */
+    write_file_mode(TEST_REGULAR_TARGET, "marker\n", 0644);
+    if (symlink(TEST_REGULAR_TARGET, TEST_RH_MARKER_PATH) != 0) {
+        perror("symlink");
+        return 2;
+    }
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0,
+          "roothide symlink .liter8-hybrid27 rejected");
+    unlink(TEST_RH_MARKER_PATH);
+
+    write_file_mode(TEST_RH_MARKER_PATH, "1\n", 0664);
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0,
+          "roothide group-writable 0664 .liter8-hybrid27 rejected");
+    write_file_mode(TEST_RH_MARKER_PATH, "1\n", 0646);
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0,
+          "roothide world-writable 0646 .liter8-hybrid27 rejected");
+
+    /* 3. Foreign /private/var/jb path is rejected when absent / non-jbroot */
+    check(hybrid27_should_inject("/private/var/jb") == 0,
+          "foreign /private/var/jb rejected in roothide test layout");
+    check(hybrid27_should_inject(TEST_VAR_JB_PATH) == 0,
+          "absent var/jb path rejected");
+
+    /* 4. Valid 0644 marker inside RootHide <jbroot> (NO var/jb on disk) enables injection + sysctl */
+    write_file_mode(TEST_RH_MARKER_PATH, "1\n", 0644);
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 1,
+          "roothide hybrid27_should_inject(jbroot) is 1 with trusted marker");
+    check(hybrid27_should_inject(NULL) == 1,
+          "roothide hybrid27_should_inject(NULL) discovers <jbroot> dynamically");
+    check(spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env) == 0,
+          "roothide spawn with hybrid27 marker succeeds");
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
+          "roothide active session + <jbroot>/.liter8-hybrid27 injects l8hybrid27.dylib");
+    const char *got_root = find_env_value("__LHOOK_ROOT=");
+    check(got_root && strcmp(got_root, TEST_JBROOT_PATH) == 0,
+          "roothide spawn sets __LHOOK_ROOT to .jbroot-<16HEX>");
+
+    slen = sizeof(sbuf);
+    memset(sbuf, 0, sizeof(sbuf));
+    check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0) == 0 &&
+          strcmp(sbuf, "iPhone12,5") == 0,
+          "roothide sysctlbyname synthesizes iPhone12,5 via <jbroot>/.liter8-hybrid27");
+
+    /* 5. Removing <jbroot>/.liter8-hybrid27 disables injection & sysctl immediately */
+    unlink(TEST_RH_MARKER_PATH);
+    check(hybrid27_should_inject(TEST_JBROOT_PATH) == 0,
+          "removing <jbroot>/.liter8-hybrid27 disables hybrid27_should_inject");
+    spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A) == 0,
+          "removing <jbroot>/.liter8-hybrid27 stops l8hybrid27.dylib injection");
+    slen = sizeof(sbuf);
+    errno = 0;
+    check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0) == -1 &&
+          errno == ENOENT,
+          "removing <jbroot>/.liter8-hybrid27 restores ENOENT on sysctlbyname");
+
+    return failures ? 1 : 0;
+}
+'''
+
+
+def test_hybrid27_roothide_dynamic_marker() -> None:
+    with tempfile.TemporaryDirectory(prefix="l8-lhook-hybrid27-rh-") as work:
+        work = pathlib.Path(work).resolve()
+        apps_dir = work / "apps"
+        jbroot = apps_dir / ".jbroot-A1B2C3D4E5F60710"
+        var_jb = work / "var/jb"
+        (jbroot / "usr/lib").mkdir(parents=True)
+        (jbroot / "etc").mkdir(parents=True)
+        var_jb.parent.mkdir(parents=True)
+        # Deliberately do NOT create var_jb!
+
+        mock_self = work / "usr_lib_lhook"
+        mock_self.write_text("")
+        mock_icons = work / "usr_lib_systemhook.dylib"
+        mock_icons.write_text("")
+        mock_hybrid27 = work / "usr_lib_l8hybrid27.dylib"
+        mock_hybrid27.write_text("")
+        loader = jbroot / "usr/lib/TweakLoader.dylib"
+        loader.write_text("")
+
+        zsh_bin = work / "zsh"
+        zsh_bin.write_text("#!/bin/sh\n")
+        zsh_bin.chmod(0o755)
+        boot_uuid = subprocess.check_output(
+            ["sysctl", "-n", "kern.bootsessionuuid"], text=True
+        ).strip()
+        enable_file = jbroot / ".lhook_enabled"
+        enable_file.write_text(f"{boot_uuid}\n")
+        rh_marker_file = jbroot / ".liter8-hybrid27"
+        pid1_marker_file = work / "usr_lib_hybrid27_pid1_marker"
+        reg_target = work / "regular_target"
+
+        harness_c = work / "test_hybrid27_rh.c"
+        harness_c.write_text(HYBRID27_ROOTHIDE_HARNESS_C)
+        harness_bin = work / "test_hybrid27_rh"
+
+        base_flags = [
+            "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-I", str(SRC), "-I", str(COMMON),
+            f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+            f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+            f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+            f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+            f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+            f"-DLHOOK_HYBRID27_PATH={c_str(str(mock_hybrid27))}",
+            f"-DLHOOK_HYBRID27_PID1_MARKER_PATH={c_str(str(pid1_marker_file))}",
+            f"-DTEST_JBROOT_PATH={c_str(str(jbroot))}",
+            f"-DTEST_VAR_JB_PATH={c_str(str(var_jb))}",
+            f"-DTEST_RH_MARKER_PATH={c_str(str(rh_marker_file))}",
+            f"-DTEST_REGULAR_TARGET={c_str(str(reg_target))}",
+            f"-DTEST_ZSH_BIN={c_str(str(zsh_bin))}",
+            f"-DTEST_BOOT_UUID={c_str(boot_uuid)}",
+        ]
+        subprocess.run(
+            ["xcrun", "clang", *base_flags, "-DL8_JBROOT_SKIP_UID_CHECK", str(harness_c), "-o", str(harness_bin)],
+            check=True,
+        )
+        res = subprocess.run([str(harness_bin)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        print(res.stdout, end="")
+
+        if os.geteuid() != 0:
+            rh_marker_file.write_text("1\n")
+            rh_marker_file.chmod(0o644)
+            strict_bin = work / "test_hybrid27_rh_strict"
+            subprocess.run(
+                ["xcrun", "clang", *base_flags, str(harness_c), "-o", str(strict_bin)],
+                check=True,
+            )
+            res_strict = subprocess.run([str(strict_bin), "strict_uid"], capture_output=True, text=True)
+            assert res_strict.returncode == 0, res_strict.stdout + res_strict.stderr
+            print(res_strict.stdout, end="")
+            rh_marker_file.unlink()
+
+        print("PASS: RootHide dynamic <jbroot>/.liter8-hybrid27 gating verified cleanly")
+
+
 if __name__ == "__main__":
     test_session_flags()
     test_setuid_and_fairplay_exclusions()
     test_sandbox_boot_session_fallback()
     test_hybrid27_marker_gating()
+    test_hybrid27_roothide_dynamic_marker()

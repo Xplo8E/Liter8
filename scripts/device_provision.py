@@ -19,6 +19,7 @@ ROOTHIDE_BOOTSTRAP_SHA256 = "73beee2f377199b522dc5cb201c913119bd80be8aa481d8a7cb
 SSHRD_PAYLOAD_SHA256 = "ddfa230acd2789c7e61ddb0d2ec3df9a6c741f2ddcab58fc1a826d278be1d74d"
 OSLOG_SHA256 = "b15e0091dbf9d4276a2159d1f8f912425411c0b1516e8f0df873364ce909bbeb"
 VALID_JB_MODES = frozenset({"rootless", "roothide"})
+VALID_PKG_MANAGERS = frozenset({"sileo", "irisin", "both"})
 
 
 def resolve_jb_mode(environment: Mapping[str, str] | None = None) -> str:
@@ -32,6 +33,19 @@ def resolve_jb_mode(environment: Mapping[str, str] | None = None) -> str:
             f"unsupported LITER8_JB_MODE={mode!r}; expected 'rootless' or 'roothide'"
         )
     return mode
+
+
+def resolve_pkg_manager(environment: Mapping[str, str] | None = None) -> str:
+    """Validate and return the requested package manager selection."""
+    env = os.environ if environment is None else environment
+    if "LITER8_PKG_MANAGER" not in env:
+        return "sileo"
+    pkg_manager = env["LITER8_PKG_MANAGER"]
+    if pkg_manager not in VALID_PKG_MANAGERS:
+        raise WorkflowError(
+            f"unsupported LITER8_PKG_MANAGER={pkg_manager!r}; expected 'sileo', 'irisin', or 'both'"
+        )
+    return pkg_manager
 
 
 def _verify_roothide_bootstrap_if_present(path: Path, *, label: str) -> None:
@@ -81,7 +95,7 @@ def prepare_runtime(context: Context, *, jb_mode: str | None = None) -> Path:
 
     # Refresh source-controlled inputs on every invocation, while leaving
     # payload/, boot/work and other generated state intact for resumability.
-    shutil.copytree(source, workflow, dirs_exist_ok=True)
+    shutil.copytree(source, workflow, dirs_exist_ok=True, ignore_dangling_symlinks=True)
     if mode == "roothide":
         _verify_roothide_bootstrap_if_present(
             workflow / "bootstrap_roothide_1900.tar.zst",
@@ -215,7 +229,9 @@ def provision() -> None:
     check_only = os.environ.get("LITER8_CHECK_ONLY") == "1"
     environment = dict(os.environ)
     jb_mode = resolve_jb_mode(environment)
+    pkg_manager = resolve_pkg_manager(environment)
     environment["LITER8_JB_MODE"] = jb_mode
+    environment["LITER8_PKG_MANAGER"] = pkg_manager
 
     if action == "provision":
         # Swift owns firmware selection and exports the reviewed guards from the

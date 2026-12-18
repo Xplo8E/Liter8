@@ -35,10 +35,18 @@ enum FirmwareScriptRunner {
         "bootstrap",
         "provision",
         "finalize",
+        "hybrid-provision",
         "setup-shell",
         "setup-debugger",
         "userspace-reboot",
         "roothide",
+    ]
+
+    private static let packageManagerActions: Set<String> = [
+        "bootstrap",
+        "provision",
+        "finalize",
+        "hybrid-provision",
     ]
 
     static var actionNames: [String] { scripts.keys.sorted() }
@@ -54,6 +62,7 @@ enum FirmwareScriptRunner {
         sshrdPayload: URL? = nil,
         withSEP: Bool = false,
         jbMode: JailbreakMode = .rootless,
+        pkgManager: PackageManager? = nil,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         guard let scriptName = scripts[action] else {
@@ -159,10 +168,17 @@ enum FirmwareScriptRunner {
         environment["LITER8_WITH_SEP"] = withSEP ? "1" : "0"
         // Always scrub inherited LITER8_JB_MODE so an ancestor environment
         // variable can never promote a default rootless run to roothide, and
-        // only forward it explicitly for the six actions that accept --jb-mode.
+        // only forward it explicitly for actions in jailbreakModeActions.
         environment.removeValue(forKey: JailbreakMode.environmentKey)
         if jailbreakModeActions.contains(action) {
             environment[JailbreakMode.environmentKey] = jbMode.rawValue
+        }
+        // Always scrub inherited LITER8_PKG_MANAGER so an ancestor environment
+        // variable cannot leak into unrelated stages or override the resolved
+        // default; only forward it for actions in packageManagerActions.
+        environment.removeValue(forKey: PackageManager.environmentKey)
+        if packageManagerActions.contains(action) {
+            environment[PackageManager.environmentKey] = (pkgManager ?? .sileo).rawValue
         }
         process.environment = environment
 

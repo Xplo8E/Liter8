@@ -13,8 +13,9 @@
 
 This is an **operator-only bring-up runbook, NOT a run record**. Every hardware
 step below—boot chain, PID 1 `/sbin/launchd`, Preboot Cryptex mapping,
-`AGXMetalG11` / `IOMFB` graphics, live `--with-sep`, and Procursus/Sileo/ElleKit
-runtime—is **UNVERIFIED on device**, and nothing here is claimed as observed
+`AGXMetalG11` / `IOMFB` graphics, live `--with-sep`, and Procursus/Irisin/Sileo/ElleKit
+runtime (in both rootless and `--jb-mode roothide` layouts)—is **UNVERIFIED on device**,
+and nothing here is claimed as observed
 on hardware. [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md) is the form
 a completed run record takes, and
 [`IPHONE11_6_22H390_RUNBOOK.md`](IPHONE11_6_22H390_RUNBOOK.md) is the base
@@ -32,6 +33,9 @@ credentials in logs or run reports.
   [`IOS27_A12_PORT_PLAN.md`](../plans/IOS27_A12_PORT_PLAN.md),
   [`IOS27_A12_KERNEL_USERLAND_GAPS.md`](../research/IOS27_A12_KERNEL_USERLAND_GAPS.md),
   [`IOS27_A12_SEP_GFX_JB_COMPAT.md`](../research/IOS27_A12_SEP_GFX_JB_COMPAT.md),
+  [`IOS27_ROOTHIDE_IRISIN_PLAN.md`](../plans/IOS27_ROOTHIDE_IRISIN_PLAN.md),
+  [`IRISIN_PACKAGE_MANAGER.md`](../research/IRISIN_PACKAGE_MANAGER.md),
+  [`ROOTHIDE_MODE.md`](../ROOTHIDE_MODE.md),
   [`device/hybrid27fix/README.md`](../../device/hybrid27fix/README.md)
 
 ---
@@ -93,21 +97,32 @@ As verified in current source (`main`):
     transplant / `--check` / `--rollback` automation in
     [`device/sshrd_hybrid_transplant.sh`](../../device/sshrd_hybrid_transplant.sh),
     [`scripts/device_hybrid_provision.py`](../../scripts/device_hybrid_provision.py),
-    and `fw hybrid-provision --experimental --hybrid-bundle <dir>`.
+    and `fw hybrid-provision --experimental --hybrid-bundle <dir> [--jb-mode <rootless|roothide>] [--pkg-manager <sileo|irisin|both>]`:
+    - Default `--jb-mode rootless` arms `/mnt2/jb/.liter8-hybrid27`; opt-in `--jb-mode roothide` discovers the unique XOR-validated `.jbroot-<16HEX>` under `/mnt2/containers/Bundle/Application/` (failing closed on `/mnt2/jb` conflicts, symlinks, invalid checksums, or zero/multiple roots) and arms `<jbroot>/.liter8-hybrid27` with zero `/mnt2/jb` leaks.
+    - `--rollback` disarms both System (`/mnt1/usr/lib/.liter8-hybrid27-pid1`) and `<jbroot>/.liter8-hybrid27` markers.
+  - Selectable package manager (`--pkg-manager <sileo|irisin|both>`) wired into `fw bootstrap`, `fw provision`, `fw hybrid-provision`, and `fw finalize` (`PackageManager.swift`): defaults to `irisin` (`Lakr233/Irisin` `v5.1.11`) on iOS 27 and hybrid iOS 27 (`24B156` on `22H390`), and `sileo` on homogeneous iOS 18 (`22H390`).
   - Marker-gated, PPL-safe compatibility interposers:
     - [`device/hybrid27fix/l8hybrid27.c`](../../device/hybrid27fix/l8hybrid27.c)
       (`4` interposers: `sysctlbyname`, `IOConnectCallMethod`,
       `IOConnectCallScalarMethod`, `IOConnectCallStructMethod` — covering
       `hw.jetsam_properties_product_type`, `hw.mempath`, `AppleKeyStore`
       `aks_unlock_bag` `5 -> 4 -> 3`, and binary-verified
-      `IOMobileFramebuffer::_kern_SwapEnd` `0x6e0 -> 0x514` field translation).
+      `IOMobileFramebuffer::_kern_SwapEnd` `0x6e0 -> 0x514` field translation),
+      resolving `<jbroot>/.liter8-hybrid27` and `<jbroot>/.liter8-hybrid27-product`
+      dynamically via [`device/common/l8_jbroot.h`](../../device/common/l8_jbroot.h)
+      (pure C, PPL-safe, zero ObjC/CF/Foundation linkage, zero `/var/jb` leaks in
+      RootHide mode) alongside `/usr/lib/.liter8-hybrid27-pid1`.
     - [`device/launchdhook/lhook.c`](../../device/launchdhook/lhook.c)
       System-volume PID 1 marker (`/usr/lib/.liter8-hybrid27-pid1`) `sysctlbyname`
-      interposer solving `24B156` `/sbin/launchd`'s `48`-byte Mach-O header slack
-      and pre-`/private/var`-mount Jetsam boot ordering.
+      interposer and `hybrid27_should_inject(const char *jbroot)` resolving
+      `<jbroot>/.liter8-hybrid27` dynamically via `l8_jbroot.h` (zero `/var/jb`
+      leaks in RootHide mode), solving `24B156` `/sbin/launchd`'s `48`-byte
+      Mach-O header slack and pre-`/private/var`-mount Jetsam boot ordering.
 - **Hardware-unverified (Operator Bring-Up Required):**
   - First tethered boot to SSH, `IOMFB::SwapEnd` + `AGXMetalA12` SpringBoard
-    rendering, live `--with-sep` activation/iCloud, and Procursus/Sileo/ElleKit
+    rendering, live `--with-sep` activation/iCloud, on-device **RootHide hybrid
+    iOS 27 (`--jb-mode roothide`)**, **Irisin `v5.1.11`** execution (`Applications/irisin.app`,
+    Mach XPC `wiki.qaq.irisind`), and Procursus/Sileo/ElleKit
     on the physical `iPhone11,6` (`d331pap`).
 
 ---
@@ -358,7 +373,7 @@ As verified in current source (`main`):
       `jetsamProperties.aliases` if spoofing `D331p` vs `iPhone12,5`). Verify
       every copied file's SHA-256 against `hybrid-overlay-manifest.json`.
    5. **Install Procursus bootstrap + Dropbear + System/Userland hooks (with `24B156` guards):**
-      - Extract `device/bootstrap_1900.tar.zst` into `/mnt2/jb` and ensure the
+      - Extract `device/bootstrap_1900.tar.zst` into `/mnt2/jb` for default rootless, or run `fw bootstrap --jb-mode roothide --experimental --board d331pap` (plus `fw provision --jb-mode roothide --pkg-manager <sileo|irisin|both>`) to stage the RootHide Procursus bootstrap inside `/mnt2/containers/Bundle/Application/.jbroot-<16HEX>` with the AppGroup `/var` split and zero `/mnt2/jb` symlinks (`--pkg-manager` defaults to `irisin` on hybrid iOS 27 / iOS 27, vs `sileo` on homogeneous `22H390`). Ensure the
         iOS 26/27-compatible `device/launchctl` is staged (Procursus `1:1.1.1`
         aborts on iOS 27 `libxpc`).
       - Install Dropbear, `/bin/sh`, `ls`, `cat`, `/usr/libexec/sftp-server`,
@@ -379,12 +394,38 @@ As verified in current source (`main`):
         overrides, and `userland_fixups.py` (`coreauthd`, `mobileactivationd`,
         `ctkd`, `lockdownd`, `remotepairingdeviced`, `CommCenter`) + `--with-sep`
         `TweakInject` payloads (`l8ctkd`, `l8act`, `l8icloud`, `l8cdp`, `l8sepbag`).
-   6. **Arm the opt-in `l8hybrid27` marker:**
-      Create `/mnt2/jb/.liter8-hybrid27` as a root-owned regular file (`0644`,
-      `uid 0`, never a symlink, no group/other write bits). If matching a
-      specific `JetsamProperties` token other than the default `"iPhone12,5"`,
-      write that bounded ASCII token (e.g., `D431` or `D331p`) into root-owned
-      `0644` `/mnt2/jb/.liter8-hybrid27-product`.
+   6. **Arm the opt-in `l8hybrid27` marker (`fw hybrid-provision`, rootless or `--jb-mode roothide`):**
+      Run `fw hybrid-provision` against the live SSHRD session (or arm the exact
+      marker paths manually if staging step-by-step):
+
+      ```sh
+      # Rootless (default)
+      .build/release/liter8 fw hybrid-provision \
+        --work-dir work-d331pap-hybrid27 --board d331pap --experimental \
+        --hybrid-bundle work-d331pap-hybrid27/hybrid-bundle [--check]
+
+      # RootHide (opt-in, hardware-unverified; zero /var/jb leaks)
+      .build/release/liter8 fw hybrid-provision \
+        --work-dir work-d331pap-hybrid27 --board d331pap --experimental \
+        --jb-mode roothide \
+        --hybrid-bundle work-d331pap-hybrid27/hybrid-bundle [--check]
+      ```
+
+      - **Markers armed:** `/mnt1/usr/lib/.liter8-hybrid27-pid1` (System) plus
+        `<jbroot>/.liter8-hybrid27` (`/mnt2/jb/.liter8-hybrid27` in rootless, or
+        `/mnt2/containers/Bundle/Application/.jbroot-<16HEX>/.liter8-hybrid27` in
+        RootHide) as root-owned regular files (`0644`, `uid 0`, never a symlink,
+        no group/other write bits). Both `l8hybrid27.dylib` and `lhook` resolve
+        `<jbroot>/.liter8-hybrid27` and `<jbroot>/.liter8-hybrid27-product`
+        dynamically via `device/common/l8_jbroot.h` with zero `/var/jb` leaks in
+        RootHide mode.
+      - If matching a specific `JetsamProperties` token other than the default
+        `"iPhone12,5"`, write that bounded ASCII token (e.g., `D431` or `D331p`)
+        into root-owned `0644` `<jbroot>/.liter8-hybrid27-product`.
+      - In `--jb-mode roothide`, `fw hybrid-provision` fails closed if `/mnt2/jb`
+        exists, if `<jbroot>` is a symlink or fails the `jbrand` XOR checksum, or
+        if zero or multiple `.jbroot-*` directories exist; `--rollback` disarms
+        both System (`/mnt1/usr/lib/.liter8-hybrid27-pid1`) and `<jbroot>` markers.
    7. **Detach cleanly:** `sync` and unmount `/mnt1`, `/mnt2`, `/mnt6` cleanly
       before resetting to DFU.
 
@@ -417,28 +458,47 @@ As verified in current source (`main`):
    | --- | --- | --- |
    | **`vm_shared_region` / 6 GiB DSC overflow** (`ENOMEM` in `_shared_region_map_and_slide` / `shared_region_map_and_slide_2_np`; PID 1 cannot map `dyld_shared_cache_arm64e` or `libSystem.B.dylib`) | `22H390` `xnu-11417` sets `SHARED_REGION_SIZE_ARM64 = 0x180000000` (6 GiB); iOS 27 DSC + ASLR slide can exceed 6 GiB (`IOS27_A12_PRIOR_ART.md` §3.1). | Inspect `24B156` DSC header virtual span + `maxSlide`. If `> 0x180000000`, add a semantic `vm_shared_region_create` size expansion + `max_slide` clamp resolver in `Sources/Liter8Core/Resolvers/Kernel/` (Milestone M2). |
    | **`mach_msg2` policy bitfield rejection (`MACH64_POLICY_*`)** (`MACH_SEND_INVALID_OPTIONS` / `KERN_INVALID_ARGUMENT` from `mach_msg2_trap` `-47`, or `"could not set up inheritance port"`, MIG `-302`/`-303` in `4822`–`4829`, or BSD `ENOSYS`/`SIGSYS` on syscalls `148`/`149`/`164`/`214`/`215`/`246`/`247`/`249`/`352`) | `xnu-11417` encodes `MACH64_POLICY_*` at `<< 48` while Darwin 26/27 shifts them (`<< 32`), plus deferred-reclamation MIG `4822`–`4829` and 9 new BSD syscalls. | Check serial panic / early `dyld`/`libxpc` trap failure for `mach_msg2_trap` (`x16 = -0x2f`) or `SIGSYS`. If triggered before `DYLD_INTERPOSE` loads, add a semantic `mach_msg2_trap` option-bit translator / `sysent` cave resolver in `Sources/Liter8Core/Resolvers/Kernel/` (Milestone M2). |
-   | **PID 1 `/sbin/launchd` `_abort_with_reason(7, 1)`** (`"Attempted to kill init"` panic; serial string `"sysctl hw.jetsam_properties_product_type was not set"` or `"Failed to set hw.mempath"`) | Either `l8hybrid27.dylib` did not interpose PID 1, `/private/var/jb/.liter8-hybrid27` was not mounted/visible when early `launchd` Jetsam ran, or the product token did not match a staged `com.apple.jetsamproperties.*.plist`. | Verify via SSHRD that `/mnt1/sbin/launchd` weak-loads `/usr/lib/l8hybrid27.dylib` and `/mnt2/jb/.liter8-hybrid27` is root-owned `0644`. If Data `/private/var` mounts **after** `launchd` queries `hw.jetsam_properties_product_type` / `hw.mempath`, move those two OIDs into a `22H390` kernel `sysctl_register_oid` cave or early marker check. |
+   | **PID 1 `/sbin/launchd` `_abort_with_reason(7, 1)`** (`"Attempted to kill init"` panic; serial string `"sysctl hw.jetsam_properties_product_type was not set"` or `"Failed to set hw.mempath"`) | Either `l8hybrid27.dylib` did not interpose PID 1, `<jbroot>/.liter8-hybrid27` (`/private/var/jb/.liter8-hybrid27` in rootless or `/private/var/containers/Bundle/Application/.jbroot-*/.liter8-hybrid27` in RootHide) was not mounted/visible when early `launchd` Jetsam ran, or the product token did not match a staged `com.apple.jetsamproperties.*.plist`. | Verify via SSHRD that `/mnt1/sbin/launchd` weak-loads `/usr/lib/l8hybrid27.dylib` and `<jbroot>/.liter8-hybrid27` is root-owned `0644` (with `/mnt1/usr/lib/.liter8-hybrid27-pid1` armed for early PID 1). If Data `/private/var` mounts **after** `launchd` queries `hw.jetsam_properties_product_type` / `hw.mempath`, move those two OIDs into a `22H390` kernel `sysctl_register_oid` cave or early marker check. |
    | **`Sandbox.kext` Seatbelt denials** (`"failed to populate syscall masks"`, `Sandbox:` denials on `mach-lookup` / `file-read*` / `iokit-open-user-client`, `temporary-sandbox` autoboxing of platform apps, `containermanagerd` failures) | `22H390` (198 ops) vs `24B156` (209 ops) shifts every Seatbelt op ID `>= 2`; or `_hook_cred_label_update_execve` still makes a `HOST_CONTAINERD_PORT` MIG upcall removed in iOS 27. | Confirm `patch-records/boot-hybrid-sep.json` includes `kernel.hybrid-sandbox.eval-allow` and `kernel.hybrid-sandbox.skip-syscall-masks` (`199` total records). Compare `oslog` for `Sandbox:` or `temporary-sandbox`; if `_hook_cred_label_update_execve` autoboxes apps despite `eval-allow`, bypass its `HOST_CONTAINERD_PORT` upcall in `KernelHybridSandboxResolver`. |
    | **`backboardd` / `SpringBoard` black screen** (Dropbear SSH works, kernel healthy, but display dark or `backboardd` / `SpringBoard` crash-looping) | Missing/incompatible `AGXMetalG11` ABI inside iOS 27 `IOGPU`/`Metal`, `.metallib` AIR bitcode incompatibility (`RenderBox` / `QuartzCore` / `CoreUI`), `IOMFB::SwapEnd` (`0x46C+` vs `0x6E0+`) `kIOReturnBadArgument` (`0xe00002c2`), or `22H390` Summit OLED iBoot handoff. | Over SSH, inspect `/var/mobile/Library/Logs/CrashReporter/` and `tools/logdev` (`backboardd`, `SpringBoard`, `iconservicesagent`). No crash loop + SSH alive points to iBoot/Summit panel init; `MTLCreateSystemDefaultDevice() == nil`, `.metallib` compiler abort, or `IOMFB::SwapEnd` `0xe00002c2` isolates the exact Milestone M3 GPU/display bridge target (`IOS27_A12_SEP_GFX_JB_COMPAT.md` Domain 1). |
 
 ---
 
-### Phase D — `--with-sep`, Procursus, Sileo, and ElleKit verification (once Phase C reaches SSH)
+### Phase D — `--with-sep`, Procursus, Irisin / Sileo, and ElleKit verification (once Phase C reaches SSH)
+
+> [!NOTE]
+> **Package manager selection (`--pkg-manager <sileo|irisin|both>`) & hardware status:**
+> `fw bootstrap`, `fw provision`, `fw hybrid-provision`, and `fw finalize`
+> accept `--pkg-manager <sileo|irisin|both>`. On **iOS 27** and **hybrid iOS 27**
+> (`24B156` on `22H390`, where `Ramdisk/liter8-boot.json` declares
+> `kernelPlan == "boot-hybrid-sep"` or `LITER8_HYBRID_IOS27=1`), `--pkg-manager`
+> defaults to **`irisin`** (`Lakr233/Irisin` `v5.1.11`); homogeneous iOS 18
+> (`22H390` without hybrid) defaults to **`sileo`**. Pass `--pkg-manager sileo`
+> or `--pkg-manager both` if Sileo is desired on hybrid iOS 27. **On-device
+> RootHide hybrid iOS 27 (`--jb-mode roothide`) and Irisin `v5.1.11` execution
+> remain hardware-unverified.**
 
 1. **Run `fw finalize --with-sep` (check first, then apply, then re-check):**
 
    Ensure `/sbin/launchd` / `keybagd` / `ctkd` / `securityd` / `l8sepbag` can
-   load `/usr/lib/l8hybrid27.dylib` (with `/private/var/jb/.liter8-hybrid27`
-   present) before testing live SEP keybags:
+   load `/usr/lib/l8hybrid27.dylib` (with `<jbroot>/.liter8-hybrid27` present —
+   `/private/var/jb/.liter8-hybrid27` in rootless or
+   `/private/var/containers/Bundle/Application/.jbroot-*/.liter8-hybrid27` in
+   RootHide) before testing live SEP keybags:
 
    ```sh
+   # Rootless hybrid (defaults to --pkg-manager irisin; pass --pkg-manager both or sileo as needed)
    .build/release/liter8 fw finalize --work-dir work-d331pap-hybrid27 --board d331pap --experimental --with-sep --check
    .build/release/liter8 fw finalize --work-dir work-d331pap-hybrid27 --board d331pap --experimental --with-sep
    .build/release/liter8 fw finalize --work-dir work-d331pap-hybrid27 --board d331pap --experimental --with-sep --check
+
+   # RootHide hybrid (opt-in, hardware-unverified)
+   .build/release/liter8 fw finalize --work-dir work-d331pap-hybrid27 --board d331pap --experimental --with-sep --jb-mode roothide [--pkg-manager <sileo|irisin|both>] --check
+   .build/release/liter8 fw finalize --work-dir work-d331pap-hybrid27 --board d331pap --experimental --with-sep --jb-mode roothide [--pkg-manager <sileo|irisin|both>]
    ```
 
    *(Note: until Milestone M2 wires dual-profile `fw finalize`, verify manually
-   over SSH that `/var/jb/bin/sh`, `l8sepbag`, `uicache27`, `Sileo`, and
+   over SSH that `<jbroot>/bin/sh`, `l8sepbag`, `uicache27`/`uicache`, `Irisin`/`Sileo`, and
    `pfwatch` execute against the `24B156` userland rather than tripping a
    `22H390` guard.)*
 
@@ -463,13 +523,16 @@ As verified in current source (`main`):
      `-[CDPContext encodeWithCoder:]`) still resolve on `24B156` `CoreCDP` and
      do not fail with `MKBDeviceLockAssertion` `EINVAL` (`CDPStateError -5300`).
 
-3. **Verify Procursus, Dropbear SSH, Sileo, and PPL-safe tweak injection:**
+3. **Verify Procursus, Dropbear SSH, Irisin `v5.1.11` / Sileo, and PPL-safe tweak injection:**
 
-   - Run `.build/release/liter8 fw setup-shell --work-dir work-d331pap-hybrid27 --board d331pap --experimental` (or verify root shell/PATH over Dropbear SSH).
-   - Confirm `/var/mobile/jbboot.log` records `sbextissue`, `persona 99 created`,
-     `l8boot`, and `pfwatch` startup; test Sileo installation (`spawnAsRoot` /
-     `persona 99` + `dpkg` + `tweaksign.sh`) and `fw userspace-reboot --check`
-     (noting `l8reboot` remains hardware-unverified on `22H390`).
+   - Run `.build/release/liter8 fw setup-shell --work-dir work-d331pap-hybrid27 --board d331pap --experimental [--jb-mode roothide]` (or verify root shell/PATH over Dropbear SSH; use `tools/sshdev` in RootHide mode so `$JBROOT` is resolved dynamically).
+   - Confirm `/var/mobile/jbboot.log` records `sbextissue` (and `persona 99 created` when Sileo/RootHide Manager is used), `l8boot`, and `pfwatch` startup, and verify `fw userspace-reboot [--jb-mode roothide] --check` (noting `l8reboot` remains hardware-unverified on `22H390`).
+   - **Irisin `v5.1.11` (`Lakr233/Irisin`, `wiki.qaq.irisin`, hardware-unverified):**
+     - When `--pkg-manager` resolves to `irisin` (default on hybrid iOS 27 and iOS 27) or `both`, `device/fetch_payloads.sh` verifies `device/irisin.pin` (`wiki.qaq.irisin_5.1.11_iphoneos-arm64.deb` for rootless, `wiki.qaq.irisin_5.1.11_iphoneos-arm64e.deb` for RootHide), confirms zero `get-task-allow` across `irisin`, `irisind`, `irisin-install`, and `irisin-cli`, preserves extracted entitlements with ad-hoc `flags=0x2`, and in RootHide mode strips `/var/jb/usr/lib` from `irisin`'s `LC_RPATH` (keeping `@loader_path/.jbroot/usr/lib`) and applies `roothide_fixlinks.py`.
+     - `device/finalize.sh` installs `irisin.deb` via `dpkg -i`, overlays the host-sanitized `<jbroot>/Applications/irisin.app` (with `.jbroot -> ../../.jbroot` and `apt-mark hold wiki.qaq.irisin` in RootHide mode), registers once via `uicache -p "$JBROOT/Applications/irisin.app"` (guarded by `$JBROOT/.liter8-irisin-registered`), and checks `wiki.qaq.irisin` / `wiki.qaq.irisind` state.
+     - **Runtime model & hardware-unverified checks:** Unlike Sileo (`giveMeRoot` `04755` + persona 99), `Applications/irisin.app` escalates over Mach XPC (`wiki.qaq.irisind` LaunchDaemon / Mach service `wiki.qaq.irisin.service`) to `<jbroot>/usr/libexec/irisind`, which validates `audit_token_t` and dispatches package and `IcliKit` registration tasks to `usr/libexec/irisin-install`. On-device execution—specifically AMFI/PPL entitlement acceptance on `22H390` (`25` keys on `irisin`, `143` on `irisin-install`), `wiki.qaq.irisind` XPC activation, LaunchServices registration, post-reboot LaunchDaemon persistence, and the fact that `irisin-install` bypasses `/etc/dpkg/dpkg.cfg.d/` hooks (`liter8-roothide-fixlinks` / `liter8-tweaksign`)—remains **hardware-unverified** (see [`IRISIN_PACKAGE_MANAGER.md`](../research/IRISIN_PACKAGE_MANAGER.md)).
+   - **Sileo (`org.coolstar.SileoStore`, when `--pkg-manager sileo` or `both`):**
+     Test Sileo installation (`giveMeRoot` / `persona 99` + `dpkg` + `tweaksign.sh`) and confirm LaunchServices registration (`uicache -p "$JBROOT/Applications/Sileo.app"` in RootHide mode, or System `/Applications/Sileo.app` in rootless).
    - **PPL code-signing constraint (MANDATORY):** Verify only pure Objective-C
      (`MSHookMessageEx` / `method_setImplementation`) and `__DATA,__interpose`
      (`DYLD_INTERPOSE`) tweaks—and confirm `finalize.sh` keeps `l8cfprefshook`
@@ -488,21 +551,38 @@ As verified in current source (`main`):
   interposed call with zero edits to `/usr/lib`):
 
   ```sh
+  # Rootless (default)
   rm -f /private/var/jb/.liter8-hybrid27 /private/var/jb/.liter8-hybrid27-product
+
+  # RootHide (--jb-mode roothide)
+  rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-hybrid27 \
+        /private/var/containers/Bundle/Application/.jbroot-*/.liter8-hybrid27-product
   ```
 
 - **Disable `TweakInject` without cutting off SSH** (`dropbear`/`sshd` are in
   `lhook`'s compiled-in `kHardDeny` list):
 
   ```sh
+  # Rootless (default)
   /var/jb/usr/bin/lhookctl disable && killall SpringBoard
+
+  # RootHide (--jb-mode roothide)
+  tools/sshdev 'lhookctl disable && killall SpringBoard'
+  # or directly on device:
+  /private/var/containers/Bundle/Application/.jbroot-*/usr/bin/lhookctl disable && killall SpringBoard
   ```
 
 - **Disable `--with-sep` activation/iCloud shims cleanly** (reverts `mobileactivationd`
   to hactivation and halts `l8ctkd`/`l8icloud`/`l8cdp` overrides):
 
   ```sh
+  # Rootless (default)
   rm -f /private/var/jb/.liter8-real-activate /private/var/jb/.liter8-icloud /private/var/jb/.liter8-sep-ctkd
+
+  # RootHide (--jb-mode roothide)
+  rm -f /private/var/containers/Bundle/Application/.jbroot-*/.liter8-real-activate \
+        /private/var/containers/Bundle/Application/.jbroot-*/.liter8-icloud \
+        /private/var/containers/Bundle/Application/.jbroot-*/.liter8-sep-ctkd
   ```
 
 ### 2. Recovery via `22H390` SSHRD (when hybrid normal boot panics or fails before SSH)
@@ -522,9 +602,21 @@ As verified in current source (`main`):
      --serial --irecovery /usr/local/bin/irecovery
    ```
 
-2. Mount `System`, `Data`, and `Preboot` via `apfs_role.py` to:
-   - Remove `/mnt2/jb/.liter8-hybrid27` (or `/mnt2/jb/.lhook_enabled`) to test
-     whether the shim caused a crash;
+2. Run `fw hybrid-provision --rollback` (which disarms both System
+   `/mnt1/usr/lib/.liter8-hybrid27-pid1` and `<jbroot>/.liter8-hybrid27`), or
+   mount `System`, `Data`, and `Preboot` via `apfs_role.py` to:
+   - Run automated rollback in SSHRD:
+
+     ```sh
+     .build/release/liter8 fw hybrid-provision \
+       --work-dir work-d331pap-hybrid27 --board d331pap --experimental \
+       [--jb-mode roothide] --rollback
+     ```
+
+   - Or manually remove `/mnt1/usr/lib/.liter8-hybrid27-pid1` and
+     `/mnt2/jb/.liter8-hybrid27` (rootless) or
+     `/mnt2/containers/Bundle/Application/.jbroot-*/.liter8-hybrid27` (RootHide),
+     alongside `.lhook_enabled`, to test whether the shim caused a crash;
    - Restore `/mnt1/sbin/launchd` from `/mnt1/sbin/launchd.bak` if PID 1
      failed due to a load-command / CodeDirectory issue;
    - Or remove the transplanted `24B156` System/Preboot Cryptex trees and

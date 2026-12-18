@@ -149,6 +149,21 @@ struct JailbreakModeOption: ParsableArguments {
     var jbMode: JailbreakMode = .rootless
 }
 
+extension PackageManager: ExpressibleByArgument {}
+
+/// `--pkg-manager` selects the package manager(s) installed for device
+/// bootstrap, provision, finalize, and hybrid-provision stages.
+struct PackageManagerOption: ParsableArguments {
+    @Option(
+        name: .customLong("pkg-manager"),
+        help: ArgumentHelp(
+            "Package manager to install: 'sileo', 'irisin', or 'both'. Defaults to 'irisin' on iOS 27 / hybrid iOS 27, and 'sileo' on iOS 18.",
+            valueName: "sileo|irisin|both"
+        )
+    )
+    var pkgManager: PackageManager?
+}
+
 /// Shared execution path for the prepared actions.
 func runPreparedFirmwareAction(
     _ action: String,
@@ -158,6 +173,7 @@ func runPreparedFirmwareAction(
     sshrdPayload: String? = nil,
     withSEP: Bool = false,
     jbMode: JailbreakMode = .rootless,
+    pkgManager: PackageManager? = nil,
     environment: [String: String] = [:]
 ) throws {
     try FirmwareWorkflowRunner.runPreparedAction(
@@ -173,6 +189,7 @@ func runPreparedFirmwareAction(
         board: common.board,
         withSEP: withSEP,
         jbMode: jbMode,
+        pkgManager: pkgManager,
         workflowEnvironment: environment
     )
 }
@@ -608,11 +625,13 @@ struct Firmware: ParsableCommand {
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
         @OptionGroup var jailbreakMode: JailbreakModeOption
+        @OptionGroup var packageManager: PackageManagerOption
 
         func run() throws {
             try runPreparedFirmwareAction(
                 "bootstrap", common: common, prepared: prepared,
                 jbMode: jailbreakMode.jbMode,
+                pkgManager: packageManager.pkgManager,
                 environment: check.environment
             )
         }
@@ -645,6 +664,7 @@ struct Firmware: ParsableCommand {
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
         @OptionGroup var jailbreakMode: JailbreakModeOption
+        @OptionGroup var packageManager: PackageManagerOption
 
         func run() throws {
             var environment = check.environment
@@ -653,6 +673,7 @@ struct Firmware: ParsableCommand {
                 "provision", common: common, prepared: prepared,
                 withSEP: withSEP,
                 jbMode: jailbreakMode.jbMode,
+                pkgManager: packageManager.pkgManager,
                 environment: environment
             )
         }
@@ -682,6 +703,8 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
+        @OptionGroup var packageManager: PackageManagerOption
 
         func validate() throws {
             if !common.experimental {
@@ -706,6 +729,8 @@ struct Firmware: ParsableCommand {
             }
             try runPreparedFirmwareAction(
                 "hybrid-provision", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                pkgManager: packageManager.pkgManager,
                 environment: environment
             )
         }
@@ -730,12 +755,14 @@ struct Firmware: ParsableCommand {
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
         @OptionGroup var jailbreakMode: JailbreakModeOption
+        @OptionGroup var packageManager: PackageManagerOption
 
         func run() throws {
             try runPreparedFirmwareAction(
                 "finalize", common: common, prepared: prepared,
                 withSEP: withSEP,
                 jbMode: jailbreakMode.jbMode,
+                pkgManager: packageManager.pkgManager,
                 environment: check.environment
             )
         }

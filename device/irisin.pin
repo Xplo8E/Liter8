@@ -1,0 +1,47 @@
+# The pinned Irisin package manager (https://github.com/Lakr233/Irisin, MIT),
+# named once and read by both fetch_payloads.sh and finalize.sh.
+#
+# Upstream distributes separate .deb archives per bootstrap layout:
+#   - rootless (iphoneos-arm64):  files under /var/jb/
+#   - roothide (iphoneos-arm64e): files under / (dpkg vroot relocates into .jbroot)
+#
+# Upstream binaries ship ad-hoc ldid-signed (flags=0x2(adhoc)) with zero
+# get-task-allow and _CodeSignature/ removed. fetch_payloads.sh preserves each
+# binary's full extracted entitlements (never stripping to Sileo's 8-key profile)
+# and strips /var/jb/usr/lib from LC_RPATH on RootHide builds before re-signing.
+IRISIN_PKG="wiki.qaq.irisin"
+IRISIN_VER="5.1.11"
+IRISIN_APP="irisin.app"
+IRISIN_BIN="irisin"
+IRISIN_DAEMON_LABEL="wiki.qaq.irisind"
+
+IRISIN_ROOTLESS_DEB="wiki.qaq.irisin_5.1.11_iphoneos-arm64.deb"
+IRISIN_ROOTLESS_URL="https://github.com/Lakr233/Irisin/releases/download/v5.1.11/wiki.qaq.irisin_5.1.11_iphoneos-arm64.deb"
+IRISIN_ROOTLESS_SHA="46d8bc6d341799fbb62946481801cf091483d35e7ac4451c40f8d960e64308db"
+IRISIN_ROOTLESS_SIZE=5232192
+
+IRISIN_ROOTHIDE_DEB="wiki.qaq.irisin_5.1.11_iphoneos-arm64e.deb"
+IRISIN_ROOTHIDE_URL="https://github.com/Lakr233/Irisin/releases/download/v5.1.11/wiki.qaq.irisin_5.1.11_iphoneos-arm64e.deb"
+IRISIN_ROOTHIDE_SHA="fc2ab90a57c713dae973bad016fd172b03c3637b37f3f70c309aefad24451740"
+IRISIN_ROOTHIDE_SIZE=5232736
+
+case "${JB_MODE:-${LITER8_JB_MODE:-rootless}}" in
+    roothide)
+        IRISIN_ARCH="iphoneos-arm64e"
+        IRISIN_DEB="$IRISIN_ROOTHIDE_DEB"
+        IRISIN_URL="$IRISIN_ROOTHIDE_URL"
+        IRISIN_SHA="$IRISIN_ROOTHIDE_SHA"
+        IRISIN_SIZE="$IRISIN_ROOTHIDE_SIZE"
+        ;;
+    rootless)
+        IRISIN_ARCH="iphoneos-arm64"
+        IRISIN_DEB="$IRISIN_ROOTLESS_DEB"
+        IRISIN_URL="$IRISIN_ROOTLESS_URL"
+        IRISIN_SHA="$IRISIN_ROOTLESS_SHA"
+        IRISIN_SIZE="$IRISIN_ROOTLESS_SIZE"
+        ;;
+    *)
+        printf '    [!] unsupported jailbreak mode in irisin.pin: %s\n' "${JB_MODE:-${LITER8_JB_MODE:-rootless}}" >&2
+        return 1 2>/dev/null || exit 1
+        ;;
+esac
