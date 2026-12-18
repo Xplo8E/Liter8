@@ -191,7 +191,7 @@ EOF
 # The harness includes l8keychain.m with the override macros active: sandbox
 # paths, host test target name, and interpose-as-nothing (the harness calls
 # the replacements directly).
-xcrun clang -arch arm64 \
+xcrun clang -arch "$(uname -m)" \
     -D'DYLD_INTERPOSE(r,a)=' \
     "-DL8KEYCHAIN_MARKER_UID=$(id -u)" \
     -DL8KEYCHAIN_TARGET_PROGRAM='"securityd-host-test"' \
