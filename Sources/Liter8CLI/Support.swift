@@ -56,6 +56,7 @@ let resolverGroups: [String: [String: String]] = [
         "valeria": KernelValeriaResolver.name,
         "exception-port": KernelExceptionPortResolver.name,
         "mount-suid": KernelMountSuidResolver.name,
+        "exec-setuid": KernelExecSetuidResolver.name,
         "tfp0": KernelTFP0Resolver.variantKey,
         "boot": KernelBootResolver.name,
         "boot-jit": KernelBootJITResolver.name,
@@ -272,6 +273,9 @@ func resolveRecords(
     case KernelMountSuidResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelMountSuidResolver().resolve(in: image)
+    case KernelExecSetuidResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelExecSetuidResolver().resolve(in: image)
     case KernelTFP0Resolver.variantKey:
         try options.requireNoTuning(resolver: name)
         return try KernelTFP0Resolver().resolve(in: image)

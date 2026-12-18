@@ -52,6 +52,8 @@ public enum KernelOptInResolvers {
             return KernelPPLTrustCacheResolver.name
         case KernelMountSuidResolver.name:
             return KernelMountSuidResolver.name
+        case KernelExecSetuidResolver.name:
+            return KernelExecSetuidResolver.name
         case KernelPPLAllowInvalidResolver.name, KernelVMFaultCSBypassResolver.name,
              KernelVMMapProtectResolver.name:
             return KernelCodeSigningResolver.variantKey

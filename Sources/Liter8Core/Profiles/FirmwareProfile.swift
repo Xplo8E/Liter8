@@ -161,6 +161,13 @@ public enum KernelResolverProfileRegistry {
                     signature: KernelMountSuidResolver.supportedSignatureVariant,
                     payload: KernelMountSuidResolver.supportedPayloadVariant
                 ),
+                // Release arm64 XNU (SECURITY_RELEASE) compiles out CONFIG_SETUID
+                // in exec_handle_sugid(), leaving P_SUGID set without updating
+                // euid/svuid/egid/svgid even after /private/var clears MNT_NOSUID.
+                KernelExecSetuidResolver.name: ResolverVariantProfile(
+                    signature: KernelExecSetuidResolver.supportedSignatureVariant,
+                    payload: KernelExecSetuidResolver.supportedPayloadVariant
+                ),
                 // Twenty-five methods, not twenty-six: `updateAnalytics` was
                 // added to AppleSEPCredentialManager after 18.7.12 and is
                 // recorded absent, which the resolver re-proves against the

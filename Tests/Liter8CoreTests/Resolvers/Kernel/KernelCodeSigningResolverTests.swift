@@ -432,6 +432,8 @@ final class KernelCodeSigningResolverTests: XCTestCase {
                        KernelPPLTrustCacheResolver.name)
         XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: KernelMountSuidResolver.name),
                        KernelMountSuidResolver.name)
+        XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: KernelExecSetuidResolver.name),
+                       KernelExecSetuidResolver.name)
         for name in [KernelPPLAllowInvalidResolver.name, KernelVMFaultCSBypassResolver.name,
                      KernelVMMapProtectResolver.name] {
             XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: name), KernelCodeSigningResolver.variantKey)
@@ -467,6 +469,8 @@ final class KernelCodeSigningResolverTests: XCTestCase {
         })
         XCTAssertTrue(KernelOptInResolvers.isUnused(resolver: KernelMountSuidResolver.name, by: mountSuidNotOptedIn))
         XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelMountSuidResolver.name, by: mountSuidOptedIn))
+        XCTAssertTrue(KernelOptInResolvers.isUnused(resolver: KernelExecSetuidResolver.name, by: mountSuidNotOptedIn))
+        XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelExecSetuidResolver.name, by: mountSuidOptedIn))
         XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelExceptionPortResolver.name, by: notOptedIn))
     }
 

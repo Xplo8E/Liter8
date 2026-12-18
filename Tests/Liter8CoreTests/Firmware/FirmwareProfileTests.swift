@@ -699,6 +699,7 @@ final class FirmwareProfileTests: XCTestCase {
                 KernelPPLTrustCacheResolver.name,
                 KernelPPLRestrictedEntitlementsResolver.name,
                 KernelMountSuidResolver.name,
+                KernelExecSetuidResolver.name,
                 KernelTFP0Resolver.variantKey,
             ]
         )
@@ -730,6 +731,13 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(mountSuid.signature, KernelMountSuidResolver.supportedSignatureVariant)
         XCTAssertEqual(mountSuid.payload, KernelMountSuidResolver.supportedPayloadVariant)
         XCTAssertEqual(mountSuid.support, .supported)
+
+        let execSetuid = try XCTUnwrap(
+            profile.variants(for: KernelExecSetuidResolver.name)
+        )
+        XCTAssertEqual(execSetuid.signature, KernelExecSetuidResolver.supportedSignatureVariant)
+        XCTAssertEqual(execSetuid.payload, KernelExecSetuidResolver.supportedPayloadVariant)
+        XCTAssertEqual(execSetuid.support, .supported)
 
         // Selected by the fingerprint alone, surrounded by unrelated bytes as
         // in a real kernelcache.
