@@ -6,9 +6,10 @@ usbmuxd
 mobile_obliterator
 restored_external
 aslmanager
-# Traps in os_log_set_client_type at launch when injected (n104/24B5110a).
+# Traps in os_log_set_client_type at launch when injected (n104/24B5110a; usermanagerd 22H390 brk #1).
 GSSCred
 logd_helper
+usermanagerd
 # FairPlay DRM daemons use strict sandboxes; no tweaks target them.
 fairplayd
 fairplayd.H2

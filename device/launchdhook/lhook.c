@@ -117,9 +117,15 @@ static const unsigned kRetryMicroseconds = 500000;
  *
  * Nothing tunable belongs in this list. If an entry here turns out to be wrong it costs a
  * DFU trip to change, which is exactly the problem lhook.deny exists to solve. */
+/* Hard-denied daemons that must NEVER receive DYLD_INSERT_LIBRARIES regardless of
+ * etc/lhook.deny. usermanagerd main() calls os_log_set_client_type(1, 0) which traps
+ * with brk #1 if any os_log executes before main() via lhook or libinjector.dylib
+ * (measured 22H390), so it must remain unconditionally denied even on selective
+ * upgrades where etc/lhook.deny predates this list. */
 static const char *kHardDeny[] = {
     "launchd", "amfid", "trustd", "securityd", "configd",
     "notifyd", "logd", "opendirectoryd", "keybagd", "watchdogd",
+    "usermanagerd",
     "dropbear", "sshd",
     NULL
 };
@@ -133,8 +139,7 @@ static const char *kSetuidDeny[] = {
 };
 
 /* Conservative fallback for services unrelated to tweak loading. GSSCred traps in
- * os_log_set_client_type at launch when injected, and launchd relaunches it every
- * few seconds (measured on n104/24B5110a; denying it stopped the crashes). */
+ * os_log_set_client_type at launch when injected (n104/24B5110a). */
 static const char *kDefaultDeny[] = {
     "diskarbitrationd", "syslogd", "usbmuxd",
     "mobile_obliterator", "restored_external", "aslmanager",

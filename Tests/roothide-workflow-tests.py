@@ -1480,6 +1480,7 @@ class ProvisionHelperEntitlementTests(unittest.TestCase):
             "l8wifi.dylib",
             "l8keychain.dylib",
             "l8trustd.dylib",
+            "l8usermanager.dylib",
         ):
             self._sign_copy("dylib", payload_dir / dylib, f"com.liter8.{dylib}", None)
             shutil.copy2(payload_dir / dylib, mnt1 / "usr/lib" / dylib)
@@ -1490,6 +1491,7 @@ class ProvisionHelperEntitlementTests(unittest.TestCase):
             mnt1 / "usr/lib/.liter8-wifi-credentials",
             mnt1 / "usr/lib/.liter8-keychain",
             mnt1 / "usr/lib/.liter8-trustd",
+            mnt1 / "usr/lib/.liter8-usermanager",
             mnt2 / "root/Library/Lockdown/.liter8-pairing-fallback",
         ):
             marker.parent.mkdir(parents=True, exist_ok=True)
@@ -1503,6 +1505,9 @@ class ProvisionHelperEntitlementTests(unittest.TestCase):
         )
         (mnt1 / "usr/libexec/trustd").write_bytes(
             b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8trustd.dylib\x00"
+        )
+        (mnt1 / "usr/libexec/usermanagerd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8usermanager.dylib\x00"
         )
         (mnt1 / "private/etc").mkdir(parents=True, exist_ok=True)
         (mnt1 / "private/etc/passwd").write_text("_securityd:*:0:0::/var/empty:/usr/bin/false\n", encoding="utf-8")

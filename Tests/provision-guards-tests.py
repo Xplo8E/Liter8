@@ -792,6 +792,7 @@ class WorkspaceHarness:
             "l8wifi.dylib",
             "l8keychain.dylib",
             "l8trustd.dylib",
+            "l8usermanager.dylib",
         ):
             data = f"dylib:{name}".encode()
             (payload / name).write_bytes(data)
@@ -803,6 +804,7 @@ class WorkspaceHarness:
             sysvol / "usr/lib/.liter8-wifi-credentials",
             sysvol / "usr/lib/.liter8-keychain",
             sysvol / "usr/lib/.liter8-trustd",
+            sysvol / "usr/lib/.liter8-usermanager",
             datavol / "root/Library/Lockdown/.liter8-pairing-fallback",
         ):
             marker.parent.mkdir(parents=True, exist_ok=True)
@@ -811,13 +813,16 @@ class WorkspaceHarness:
 
         (datavol / "root/Library/Lockdown/liter8_pairing_key.der").write_bytes(b"der")
 
-        # securityd & trustd weak-load checks
+        # securityd, trustd & usermanagerd weak-load checks
         (sysvol / "usr/libexec").mkdir(parents=True, exist_ok=True)
         (sysvol / "usr/libexec/securityd").write_bytes(
             b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8keychain.dylib\x00"
         )
         (sysvol / "usr/libexec/trustd").write_bytes(
             b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8trustd.dylib\x00"
+        )
+        (sysvol / "usr/libexec/usermanagerd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8usermanager.dylib\x00"
         )
 
         # passwd & keychain master
@@ -1663,6 +1668,7 @@ class RootHideProvisionGuardTests(unittest.TestCase):
             "l8wifi.dylib",
             "l8keychain.dylib",
             "l8trustd.dylib",
+            "l8usermanager.dylib",
         ):
             data = f"dylib:{name}".encode()
             (payload / name).write_bytes(data)
@@ -1674,6 +1680,7 @@ class RootHideProvisionGuardTests(unittest.TestCase):
             sysvol / "usr/lib/.liter8-wifi-credentials",
             sysvol / "usr/lib/.liter8-keychain",
             sysvol / "usr/lib/.liter8-trustd",
+            sysvol / "usr/lib/.liter8-usermanager",
             datavol / "root/Library/Lockdown/.liter8-pairing-fallback",
         ):
             marker.parent.mkdir(parents=True, exist_ok=True)
@@ -1682,13 +1689,16 @@ class RootHideProvisionGuardTests(unittest.TestCase):
 
         (datavol / "root/Library/Lockdown/liter8_pairing_key.der").write_bytes(b"der")
 
-        # securityd & trustd weak-load checks
+        # securityd, trustd & usermanagerd weak-load checks
         (sysvol / "usr/libexec").mkdir(parents=True, exist_ok=True)
         (sysvol / "usr/libexec/securityd").write_bytes(
             b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8keychain.dylib\x00"
         )
         (sysvol / "usr/libexec/trustd").write_bytes(
             b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8trustd.dylib\x00"
+        )
+        (sysvol / "usr/libexec/usermanagerd").write_bytes(
+            b"\x00" * 32 + b"\x18\x00\x00\x80" + b"\x00" * 20 + b"/usr/lib/l8usermanager.dylib\x00"
         )
 
         # passwd & keychain master

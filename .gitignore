@@ -57,6 +57,8 @@ device/filesfix/l8files.dylib
 device/lsrebuildfix/l8lsrebuild.dylib
 # Built by device/trustdfix/build.sh, reproduced from source each run.
 device/trustdfix/l8trustd.dylib
+# Built by device/usermanagerfix/build.sh, reproduced from source each run.
+device/usermanagerfix/l8usermanager.dylib
 # Built by device/{icloudfix,cdpfix,sepctkd,realactfix}/build.sh, reproduced from source each run.
 device/icloudfix/l8icloud.dylib
 device/cdpfix/l8cdp.dylib

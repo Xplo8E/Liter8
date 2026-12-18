@@ -241,7 +241,7 @@ fetch_cached() {
     || die "ldid at $LDID cannot run on this host; brew install ldid-procursus"
 mkdir -p "$OUT" "$WORK"
 
-WANT="${*:-sileo helpers cache injection tweaks pairing wifi cellular keychain truststore hybrid27}"
+WANT="${*:-sileo helpers cache injection tweaks pairing wifi cellular keychain truststore usermanager hybrid27}"
 wants() { case " $WANT " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # Assert the boot-critical profile values only for the components that use them.
@@ -992,6 +992,22 @@ if wants truststore; then
     ok "marker-gated trustd-only l8trustd.dylib ready"
 fi
 
+# ------------------------------------------------------ usermanager personal persona
+# Personal persona bootstrap: usermanagerd skips type 0 (Personal) persona
+# initialization when os_variant_uses_ephemeral_storage("com.apple.mobile.keybagd")
+# returns true (true globally on SEP-less boots). l8usermanager pre-populates
+# /private/var/keybags/persona.kb + kernel PERSONA_DEFAULT (uid 501, id >= 1000)
+# and flips that one os_variant answer inside usermanagerd after main(), while
+# lhook's kDefaultDeny keeps usermanagerd free of pre-main os_log injections.
+if wants usermanager; then
+    say "personal persona (usermanagerd)"
+    ( cd usermanagerfix && ./build.sh ) || die "l8usermanager build failed"
+    cp usermanagerfix/l8usermanager.dylib "$OUT/l8usermanager.dylib"
+    codesign -v "$OUT/l8usermanager.dylib" \
+        || die "l8usermanager signature verification failed"
+    ok "marker-gated usermanagerd-only l8usermanager.dylib ready"
+fi
+
 # ------------------------------------------------------ hybrid iOS 27 shim
 # Marker-gated interposer injected by lhook ONLY when
 # /private/var/jb/.liter8-hybrid27 exists as a trusted root-owned regular file
@@ -1279,6 +1295,12 @@ SUMMARY_LIST="$SUMMARY_LIST $OUT/launchd.orig $OUT/launchd.hooked $OUT/lhook.dyl
     $OUT/systemhook.dylib $OUT/sbextissue $OUT/l8pair.dylib \
     $OUT/l8remotepairing.dylib $OUT/l8coreauth.dylib \
     $OUT/l8fdr.dylib $OUT/l8wifi.dylib"
+if [ -f "$OUT/l8trustd.dylib" ]; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/l8trustd.dylib"
+fi
+if [ -f "$OUT/l8usermanager.dylib" ]; then
+    SUMMARY_LIST="$SUMMARY_LIST $OUT/l8usermanager.dylib"
+fi
 if [ -f "$OUT/l8hybrid27.dylib" ]; then
     SUMMARY_LIST="$SUMMARY_LIST $OUT/l8hybrid27.dylib"
 fi
