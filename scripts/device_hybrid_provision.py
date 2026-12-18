@@ -65,9 +65,22 @@ def validate_hybrid_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
     return data
 
 
+def resolve_pkg_manager(env: dict[str, str]) -> str:
+    """Return validated LITER8_PKG_MANAGER ('sileo', 'irisin', or 'both'), defaulting to 'irisin'."""
+    if "LITER8_PKG_MANAGER" not in env:
+        return "irisin"
+    mgr = env["LITER8_PKG_MANAGER"]
+    if mgr not in ("sileo", "irisin", "both"):
+        raise WorkflowError(
+            f"unsupported LITER8_PKG_MANAGER={mgr!r}; expected 'sileo', 'irisin', or 'both'"
+        )
+    return mgr
+
+
 def run_hybrid_provision(env: dict[str, str] | None = None) -> int:
     run_env = dict(os.environ if env is None else env)
     run_env["LITER8_JB_MODE"] = resolve_jb_mode(run_env)
+    run_env["LITER8_PKG_MANAGER"] = resolve_pkg_manager(run_env)
     resource_dir = Path(run_env.get("LITER8_RESOURCE_DIR", str(_SCRIPT_DIR.parent)))
     transplant_sh = resource_dir / "device" / "sshrd_hybrid_transplant.sh"
     if not transplant_sh.is_file():

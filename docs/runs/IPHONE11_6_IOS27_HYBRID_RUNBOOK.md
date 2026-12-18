@@ -147,7 +147,7 @@ As verified in current source (`main`):
      [`Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift`](../../Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift)
      and run host unit verification (`swift test --filter HybridWorkflowProfileTests`
      and `swift test --filter KernelHybridSandboxResolverTests`).
-   - *(Once M2 CLI registration lands)*: run `.build/release/liter8 hybrid-profiles`
+   - Run `.build/release/liter8 hybrid-profiles`
      to list registered hybrid profiles and unverified subsystems from the CLI.
 
 3. **Extract both IPSWs into separate directories (`fw prepare`):**
@@ -178,9 +178,9 @@ As verified in current source (`main`):
      work-d331pap-hybrid27/iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore/<kernelcache>
    ```
 
-   Confirm it resolves **199 records** (`boot-sep` 197 +
-   `kernel.hybrid-sandbox.eval-allow` +
-   `kernel.hybrid-sandbox.skip-syscall-masks`) with zero collisions.
+   Confirm `boot-hybrid-sep` resolves cleanly with zero collisions (including
+   `kernel.hybrid-sandbox.eval-allow`, `kernel.hybrid-sandbox.skip-syscall-masks`,
+   and `kernel.hybrid-shared-region.*`).
 
 5. **Decrypt and mount `22H390` `OS.dmg` and `24B156` `OS.dmg` + `Cryptex1` images read-only on the host:**
 
@@ -260,49 +260,22 @@ As verified in current source (`main`):
 
    Verify output reports universal `arm64 arm64e`, install name
    `/usr/lib/l8hybrid27.dylib`, `Identifier=com.liter8.l8hybrid27`, ad-hoc
-   signing (`flags=0x2(adhoc)`), zero entitlements, and `3` interposers (`0x30`
+   signing (`flags=0x2(adhoc)`), zero entitlements, and `4` interposers (`0x40`
    bytes in `__DATA,__interpose`).
 
-8. **Build the normal-boot artifact set (`fw get-boot`):**
+8. **Build the normal-boot artifact set (`fw get-boot --hybrid-ios27`):**
 
-   - **Target Milestone M2 CLI command (once `--hybrid-ios27` is wired in `FirmwareCommands.swift` and `boot_artifacts.py`):**
+   ```sh
+   .build/release/liter8 fw get-boot \
+     --work-dir work-d331pap-hybrid27 \
+     --board d331pap --experimental \
+     --with-sep --hybrid-ios27 --serial --fresh-ticket
+   ```
 
-     ```sh
-     # NOTE: --hybrid-ios27 is NOT yet implemented in FirmwareCommands.swift (M2 target).
-     .build/release/liter8 fw get-boot \
-       --work-dir work-d331pap-hybrid27 \
-       --board d331pap --experimental \
-       --with-sep --hybrid-ios27 --serial --fresh-ticket
-     ```
-
-   - **Current M1 host preparation path (until `--hybrid-ios27` lands in `fw get-boot`):**
-     1. Build the base `--with-sep --serial --fresh-ticket` boot set (`iBSS.raw`,
-        `iBEC.im4p`, `DeviceTree.im4p` with `normal-sep`, `StaticTrustCache`,
-        `SEP`, `GFX`, etc.):
-
-        ```sh
-        .build/release/liter8 fw get-boot \
-          --work-dir work-d331pap-hybrid27 \
-          --board d331pap --experimental \
-          --with-sep --serial --fresh-ticket
-        ```
-
-     2. Replace `Ramdisk/Kernelcache.im4p` with the `boot-hybrid-sep` patched
-        kernelcache (keeping `preservesIM4PCompression: true`):
-
-        ```sh
-        mkdir -p work-d331pap-hybrid27/patch-records
-        .build/release/liter8 apply kernel boot-hybrid-sep \
-          work-d331pap-hybrid27/iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore/<KernelCache> \
-          work-d331pap-hybrid27/Ramdisk/Kernelcache.im4p \
-          --preserve-compression \
-          --records-out work-d331pap-hybrid27/patch-records/boot-hybrid-sep.json
-        ```
-
-     3. Update `work-d331pap-hybrid27/Ramdisk/liter8-boot.json` (`kernelPlan` ->
-        `"boot-hybrid-sep"`, plus exact `bytes` and `sha256` of the newly
-        written `Ramdisk/Kernelcache.im4p`) so `validate_boot_set()` in
-        `scripts/device_boot.py` accepts the container.
+   This builds the `normal-sep` DeviceTree, `iBSS.raw`, `iBEC.im4p`,
+   `StaticTrustCache`, `SEP`, `GFX`, and the `boot-hybrid-sep`-patched
+   `Ramdisk/Kernelcache.im4p`, recording `"kernelPlan": "boot-hybrid-sep"` in
+   `work-d331pap-hybrid27/Ramdisk/liter8-boot.json`.
 
 ---
 

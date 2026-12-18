@@ -347,21 +347,43 @@ enum FirmwareWorkflowRunner {
         )
     }
 
-    /// Returns `true` when `workDirectory/Ramdisk/liter8-boot.json` exists as
-    /// a regular non-symlink JSON object with `"kernelPlan": "boot-hybrid-sep"`.
+    /// Returns `true` when `workDirectory` holds a hybrid iOS 27 boot manifest
+    /// (`Ramdisk/liter8-boot.json` with `"kernelPlan": "boot-hybrid-sep"`) or a
+    /// prepared hybrid userland manifest (`hybrid-bundle.json`,
+    /// `hybrid-overlay-manifest.json`, or `preboot-stage/hybrid-cryptex-manifest.json`).
+    /// Checking the prepared hybrid manifests in addition to `liter8-boot.json`
+    /// keeps the hybrid default stable even after `fw get-rd` overwrites
+    /// `Ramdisk/liter8-boot.json` with a restore-mode manifest.
     private static func bootManifestUsesHybridKernelPlan(in workDirectory: URL) -> Bool {
         let manifestURL = workDirectory
             .appendingPathComponent("Ramdisk", isDirectory: true)
             .appendingPathComponent("liter8-boot.json", isDirectory: false)
-        guard let values = try? manifestURL.resourceValues(
+        if let values = try? manifestURL.resourceValues(
             forKeys: [.isSymbolicLinkKey, .isRegularFileKey]
         ),
-              values.isSymbolicLink != true,
-              values.isRegularFile == true,
-              let data = try? Data(contentsOf: manifestURL),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return false
+           values.isSymbolicLink != true,
+           values.isRegularFile == true,
+           let data = try? Data(contentsOf: manifestURL),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (object["kernelPlan"] as? String) == "boot-hybrid-sep" {
+            return true
         }
-        return (object["kernelPlan"] as? String) == "boot-hybrid-sep"
+        let hybridArtifacts = [
+            workDirectory.appendingPathComponent("hybrid-bundle.json", isDirectory: false),
+            workDirectory.appendingPathComponent("hybrid-overlay-manifest.json", isDirectory: false),
+            workDirectory
+                .appendingPathComponent("preboot-stage", isDirectory: true)
+                .appendingPathComponent("hybrid-cryptex-manifest.json", isDirectory: false),
+        ]
+        for artifactURL in hybridArtifacts {
+            if let values = try? artifactURL.resourceValues(
+                forKeys: [.isSymbolicLinkKey, .isRegularFileKey]
+            ),
+               values.isSymbolicLink != true,
+               values.isRegularFile == true {
+                return true
+            }
+        }
+        return false
     }
 }

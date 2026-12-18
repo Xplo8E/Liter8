@@ -118,7 +118,7 @@ static bool l8hybrid27_resolve_jbroot_file(const char *rel_name, char *out, size
     int is_roothide = 0;
     if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_roothide) != 0) {
         int discover_errno = errno;
-        if (discover_errno != EPERM && discover_errno != EACCES) {
+        if (discover_errno != EPERM && discover_errno != EACCES && discover_errno != ENOENT) {
             errno = discover_errno;
             return false;
         }

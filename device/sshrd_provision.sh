@@ -66,6 +66,16 @@ usage() {
 CHECK_ONLY=0
 WITH_SEP=0
 [ "${LITER8_WITH_SEP:-0}" = 1 ] && WITH_SEP=1
+PKG_MANAGER="${LITER8_PKG_MANAGER-sileo}"
+case "$PKG_MANAGER" in
+    sileo|irisin|both) ;;
+    *)
+        printf '    [!] unsupported LITER8_PKG_MANAGER=%s (expected sileo, irisin, or both)\n' "$PKG_MANAGER" >&2
+        exit 1
+        ;;
+esac
+want_sileo()  { [ "$PKG_MANAGER" = sileo ] || [ "$PKG_MANAGER" = both ]; }
+want_irisin() { [ "$PKG_MANAGER" = irisin ] || [ "$PKG_MANAGER" = both ]; }
 case "${1:-}" in
     --list|-h|--help) usage ;;
     --check) CHECK_ONLY=1; WANT="mounts verify" ;;
@@ -2399,6 +2409,10 @@ fi
 for pair in "Sileo.app:sileo"; do
     bundle=${pair%%:*}; step=${pair#*:}
     wants "$step" || continue
+    if [ "$step" = sileo ] && ! want_sileo; then
+        skip "Sileo.app skipped (LITER8_PKG_MANAGER=$PKG_MANAGER)"
+        continue
+    fi
     [ "$CHECK_ONLY" = 0 ] || continue
     say "$bundle"
     if [ ! -d "$PAYLOAD_DIR/$bundle" ]; then
@@ -2826,16 +2840,24 @@ if [ "$JB_MODE" = roothide ]; then
     note "RootHide .jbroot link" "$(check_jbroot_symlink "$JBROOT/.jbroot" ".")"
     note "rootless /var/jb absent" "$(sh_dev '[ ! -e /mnt2/jb ] && [ ! -L /mnt2/jb ] && echo OK || echo UNSAFE_VAR_JB_EXISTS' | tr -d '\r')"
     note "System Sileo absent" "$(sh_dev '[ ! -e /mnt1/Applications/Sileo.app ] && [ ! -L /mnt1/Applications/Sileo.app ] && echo OK || echo UNSAFE_SYSTEM_SILEO_PRESENT' | tr -d '\r')"
-    note "Sileo.app" "$(sh_dev "[ -d '$JBROOT/Applications/Sileo.app' ] && [ ! -L '$JBROOT/Applications/Sileo.app' ] && echo present || echo ABSENT" | tr -d '\r')"
-    note "Sileo .jbroot link" "$(check_jbroot_symlink "$JBROOT/Applications/Sileo.app/.jbroot" "../../.jbroot")"
-    note "giveMeRoot setuid" "$(sh_dev "[ -u '$JBROOT/Applications/Sileo.app/giveMeRoot' ] && echo OK || echo LOST" | tr -d '\r')"
-    note "Sileo private marker" "$(sh_dev "[ -f '$JBROOT/.installed_usbl8r' ] && echo present || echo ABSENT" | tr -d '\r')"
+    if want_sileo; then
+        note "Sileo.app" "$(sh_dev "[ -d '$JBROOT/Applications/Sileo.app' ] && [ ! -L '$JBROOT/Applications/Sileo.app' ] && echo present || echo ABSENT" | tr -d '\r')"
+        note "Sileo .jbroot link" "$(check_jbroot_symlink "$JBROOT/Applications/Sileo.app/.jbroot" "../../.jbroot")"
+        note "giveMeRoot setuid" "$(sh_dev "[ -u '$JBROOT/Applications/Sileo.app/giveMeRoot' ] && echo OK || echo LOST" | tr -d '\r')"
+        note "Sileo private marker" "$(sh_dev "[ -f '$JBROOT/.installed_usbl8r' ] && echo present || echo ABSENT" | tr -d '\r')"
+    else
+        report "Sileo.app" "skipped (LITER8_PKG_MANAGER=$PKG_MANAGER; Irisin installs in finalize)"
+    fi
 else
-    for b in Sileo.app; do
-        note "$b" "$(sh_dev "[ -d /mnt1/Applications/$b ] && echo present || echo ABSENT" | tr -d '\r')"
-    done
-    note "giveMeRoot setuid" "$(sh_dev '[ -u /mnt1/Applications/Sileo.app/giveMeRoot ] && echo OK || echo LOST' | tr -d '\r')"
-    note "Sileo private marker" "$(sh_dev '[ -f /mnt2/jb/.installed_usbl8r ] && echo present || echo ABSENT' | tr -d '\r')"
+    if want_sileo; then
+        for b in Sileo.app; do
+            note "$b" "$(sh_dev "[ -d /mnt1/Applications/$b ] && echo present || echo ABSENT" | tr -d '\r')"
+        done
+        note "giveMeRoot setuid" "$(sh_dev '[ -u /mnt1/Applications/Sileo.app/giveMeRoot ] && echo OK || echo LOST' | tr -d '\r')"
+        note "Sileo private marker" "$(sh_dev '[ -f /mnt2/jb/.installed_usbl8r ] && echo present || echo ABSENT' | tr -d '\r')"
+    else
+        report "Sileo.app" "skipped (LITER8_PKG_MANAGER=$PKG_MANAGER; Irisin installs in finalize)"
+    fi
 fi
 sh_dev '/bin/cat /mnt1/Applications/Setup.app/Setup' > payload/.work/verify.Setup 2>/dev/null || true
 sh_dev '/bin/cat /mnt1/Applications/Setup.app/Setup.orig' > payload/.work/verify.Setup.orig 2>/dev/null || true
@@ -3541,7 +3563,7 @@ elif [ -f "$H27_LOCAL" ]; then
 else
     report "l8hybrid27 dylib" "not staged (optional hybrid iOS 27 shim)"
 fi
-note "l8hybrid27 first boot" "$(tweak_marker /mnt2/jb/.liter8-hybrid27)"
+note "l8hybrid27 first boot" "$(tweak_marker "$V_JBROOT/.liter8-hybrid27")"
 
 # The cache is the one file that can be the right SIZE and still be wrong, and
 # it is what provides SSH on a normal boot. Pull it back and check its contents.
