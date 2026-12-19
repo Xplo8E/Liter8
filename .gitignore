@@ -74,8 +74,14 @@ device/roothidehooks/l8roothidehooks.dylib
 device/cfprefshook/l8cfprefshook.dylib
 device/libroot/libroot.dylib
 device/roothide/l8roothide
+# Built by device/spawnprobe/build.sh, reproduced from source each run.
+device/spawnprobe/personaalloc
 # Host-built/downloaded device payloads; always reproduced by fetch_payloads.sh.
 device/payload/
+device/payload-roothide/
+device/boot/work/
+device/*.img4
+device/*apticket*.der
 .run-ios272b4/
 .ios272r/
 
