@@ -1334,6 +1334,268 @@ int main(int argc, char **argv) {
     print("Phase 2 RootHideConfig.plist + RW grant + SafeMode + roothideinit ok")
 
 
+def test_round6_isolation_scoping(work: pathlib.Path) -> None:
+    """Exercise Round 6 isolation guards:
+    - kIcons (systemhook.dylib) scoped strictly to iconservicesagent
+    - add_hybrid27 excluded from containerized <UUID>/*.app & PlugIns/*.appex
+    - add_hybrid27 preserved for boot-critical daemons on DISABLE_TWEAKS=1,
+      dropped for non-boot-critical targets on DISABLE_TWEAKS=1
+    - whitelistMode fails closed on missing/malformed Info.plist
+    - write_to(..., 0600) creates and tightens pre-existing 0644 lhook.log
+    """
+    iso = work / "iso"
+    apps_dir = iso / "apps"
+    ag_dir = iso / "appgroup"
+    var_jb = iso / "var_jb"
+    jbroot = apps_dir / ".jbroot-A1B2C3D4E5F60710"
+    (jbroot / "usr/lib").mkdir(parents=True)
+    (jbroot / "etc").mkdir(parents=True)
+    (jbroot / "var/mobile/Library/RootHide").mkdir(parents=True)
+    ag_dir.mkdir(parents=True)
+    (jbroot / "usr/lib/TweakLoader.dylib").write_bytes(b"")
+
+    mock_self = iso / "lhook"
+    mock_icons = iso / "systemhook.dylib"
+    mock_h27 = iso / "l8hybrid27.dylib"
+    pid1_marker = iso / "h27_pid1_marker"
+    for p in (mock_self, mock_icons, mock_h27):
+        p.write_bytes(b"")
+        p.chmod(0o755)
+    pid1_marker.write_text("1\n")
+    pid1_marker.chmod(0o644)
+
+    bad_uuid = "11111111-2222-3333-4444-555555555555"
+    bad_app = apps_dir / bad_uuid / "Unreadable.app"
+    bad_app.mkdir(parents=True)
+    bad_exe = bad_app / "Unreadable"
+    bad_exe.write_bytes(b"")
+    bad_ext = bad_app / "PlugIns/Share.appex/Share"
+    bad_ext.parent.mkdir(parents=True)
+    bad_ext.write_bytes(b"")
+    # Malformed Info.plist
+    (bad_app / "Info.plist").write_text("not-a-valid-plist")
+
+    good_uuid = "66666666-7777-8888-9999-AAAAAAAAAAAA"
+    good_app = apps_dir / good_uuid / "Allowed.app"
+    good_app.mkdir(parents=True)
+    good_exe = good_app / "Allowed"
+    good_exe.write_bytes(b"")
+    (good_app / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": "com.example.allowed"}, fmt=plistlib.FMT_XML)
+    )
+
+    cfg_path = jbroot / "var/mobile/Library/RootHide/RootHideConfig.plist"
+    log_0600 = iso / "lhook_0600.log"
+    log_0600.write_text("old\n")
+    log_0600.chmod(0o644)
+    log_0644 = iso / "lhook_0644.log"
+
+    driver = iso / "iso_driver.c"
+    driver.write_text(r"""
+#define LHOOK_NO_CONSTRUCTOR 1
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include "lhook.c"
+
+static char g_captured[4096];
+static int g_has_ins = 0;
+static int g_has_root = 0;
+static int g_has_tokens = 0;
+
+static int capture_spawn(pid_t *pid, const char *path,
+                         const posix_spawn_file_actions_t *a,
+                         const posix_spawnattr_t *attr,
+                         char *const argv[], char *const envp[]) {
+    (void)pid; (void)path; (void)a; (void)attr; (void)argv;
+    g_captured[0] = '\0';
+    g_has_ins = 0;
+    g_has_root = 0;
+    g_has_tokens = 0;
+    for (int i = 0; envp && envp[i]; i++) {
+        if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+            snprintf(g_captured, sizeof(g_captured), "%s", envp[i] + 22);
+            g_has_ins = 1;
+        } else if (strncmp(envp[i], "__LHOOK_ROOT=", 13) == 0) {
+            g_has_root = 1;
+        } else if (strncmp(envp[i], "LITER8_SANDBOX_", 15) == 0) {
+            g_has_tokens = 1;
+        }
+    }
+    return 0;
+}
+
+static int fail_count = 0;
+static void check(const char *label, int cond) {
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s (ins=%s has=%d)\n", label, g_captured, g_has_ins);
+        fail_count++;
+    }
+}
+
+int main(void) {
+    char enable[L8_JBROOT_SCRATCH_MAX];
+    l8_jbroot_join(enable, sizeof(enable), TEST_JBROOT_PATH, ".lhook_enabled");
+    if (lhook_session_write_at(enable) != 0) return 3;
+
+    /* 1. whitelistMode=true fails closed on malformed/missing Info.plist */
+    check("whitelistMode fails closed on malformed Info.plist",
+          lhook_is_blacklisted(TEST_BAD_EXE, TEST_JBROOT_PATH) == 1);
+    check("whitelistMode fails closed on appex with malformed Info.plist",
+          lhook_is_blacklisted(TEST_BAD_EXT, TEST_JBROOT_PATH) == 1);
+    check("whitelistMode allows explicitly opted-in app",
+          lhook_is_blacklisted(TEST_GOOD_EXE, TEST_JBROOT_PATH) == 0);
+
+    pid_t pid = 0;
+    char *argv_dummy[] = { "proc", NULL };
+    char *clean_env[] = { "PATH=/usr/bin", NULL };
+    char *dt_env[] = { "PATH=/usr/bin", "DISABLE_TWEAKS=1", NULL };
+
+    /* 2. kIcons (systemhook.dylib) scoped strictly to iconservicesagent */
+    spawn_common(capture_spawn, &pid, "/System/Library/CoreServices/iconservicesagent", NULL, NULL, argv_dummy, clean_env);
+    check("iconservicesagent receives kSelf:kIcons:kHybrid27",
+          g_has_ins && strcmp(g_captured, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0);
+
+    spawn_common(capture_spawn, &pid, "/System/Library/CoreServices/SpringBoard.app/SpringBoard", NULL, NULL, argv_dummy, clean_env);
+    check("SpringBoard omits kIcons (gets kSelf:kHybrid27)",
+          g_has_ins && strcmp(g_captured, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0);
+
+    spawn_common(capture_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_dummy, clean_env);
+    check("backboardd omits kIcons (gets kSelf:kHybrid27)",
+          g_has_ins && strcmp(g_captured, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0);
+
+    /* 3. Opted-in containerized app omits both kIcons and kHybrid27 (kSelf only) */
+    spawn_common(capture_spawn, &pid, TEST_GOOD_EXE, NULL, NULL, argv_dummy, clean_env);
+    check("opted-in <UUID>/*.app omits kIcons and kHybrid27",
+          g_has_ins && strcmp(g_captured, LHOOK_SELF_PATH) == 0);
+
+    /* Malformed containerized app under whitelistMode gets zero injection */
+    spawn_common(capture_spawn, &pid, TEST_BAD_EXE, NULL, NULL, argv_dummy, clean_env);
+    check("unreadable <UUID>/*.app under whitelistMode gets zero DYLD_INSERT_LIBRARIES",
+          !g_has_ins);
+
+    /* 4. DISABLE_TWEAKS=1 preserves l8hybrid27.dylib only for boot-critical daemons */
+    const char *const critical[] = {
+        "/usr/libexec/backboardd",
+        "/usr/libexec/audiomxd",
+        "/usr/libexec/hapticd",
+        "/usr/libexec/videocodecd",
+        "/usr/libexec/mediaplaybackd",
+        "/usr/libexec/replayd",
+        "/usr/libexec/cameracaptured",
+    };
+    for (size_t i = 0; i < sizeof(critical) / sizeof(critical[0]); i++) {
+        spawn_common(capture_spawn, &pid, critical[i], NULL, NULL, argv_dummy, dt_env);
+        check(critical[i], g_has_ins && strcmp(g_captured, LHOOK_HYBRID27_PATH) == 0);
+    }
+
+    spawn_common(capture_spawn, &pid, "/usr/libexec/somehelper", NULL, NULL, argv_dummy, dt_env);
+    check("DISABLE_TWEAKS=1 drops kHybrid27 for non-boot-critical helper", !g_has_ins);
+
+    spawn_common(capture_spawn, &pid, "/Applications/IrisinChild.app/IrisinChild", NULL, NULL, argv_dummy, dt_env);
+    check("DISABLE_TWEAKS=1 drops kHybrid27 for non-boot-critical app", !g_has_ins);
+
+    /* 4b. xpcproxy with DISABLE_TWEAKS=1 co-inserts kSelf:kHybrid27 (no kIcons, no root, no tokens) */
+    spawn_common(capture_spawn, &pid, "/usr/libexec/xpcproxy", NULL, NULL, argv_dummy, dt_env);
+    check("DISABLE_TWEAKS=1 xpcproxy gets kSelf:kHybrid27 without root/tokens",
+          g_has_ins && strcmp(g_captured, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0 &&
+          !g_has_root && !g_has_tokens);
+
+    /* 4c. Early-boot (session OFF, pid1 marker ON): xpcproxy propagates kSelf:kHybrid27;
+     * boot-critical daemons receive kHybrid27; containerized apps get nothing. */
+    unlink(enable);
+    spawn_common(capture_spawn, &pid, "/usr/libexec/xpcproxy", NULL, NULL, argv_dummy, clean_env);
+    check("early-boot xpcproxy gets kSelf:kHybrid27 without kIcons/root/tokens",
+          g_has_ins && strcmp(g_captured, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0 &&
+          !g_has_root && !g_has_tokens);
+
+    for (size_t i = 0; i < sizeof(critical) / sizeof(critical[0]); i++) {
+        spawn_common(capture_spawn, &pid, critical[i], NULL, NULL, argv_dummy, clean_env);
+        check(critical[i], g_has_ins && strcmp(g_captured, LHOOK_HYBRID27_PATH) == 0 &&
+              !g_has_root && !g_has_tokens);
+    }
+
+    spawn_common(capture_spawn, &pid, TEST_GOOD_EXE, NULL, NULL, argv_dummy, clean_env);
+    check("early-boot xpcproxy strips/omits everything on containerized app",
+          !g_has_ins && !g_has_root && !g_has_tokens);
+
+    spawn_common(capture_spawn, &pid, TEST_BAD_EXE, NULL, NULL, argv_dummy, clean_env);
+    check("early-boot xpcproxy strips/omits everything on unreadable containerized app",
+          !g_has_ins && !g_has_root && !g_has_tokens);
+
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+    spawn_common(capture_spawn, &pid, "/usr/libexec/xpcproxy", NULL, NULL, argv_dummy, clean_env);
+    check("session OFF + no pid1 marker leaves xpcproxy untouched", !g_has_ins);
+
+    /* 5. write_to(..., 0600) tightens pre-existing 0644 file; 0644 stays 0644 */
+    check("write_to 0600 succeeds", write_to(TEST_LOG_0600, "new\n", 4, 0600) == 1);
+    struct stat st;
+    check("write_to 0600 tightened mode to 0600",
+          stat(TEST_LOG_0600, &st) == 0 && (st.st_mode & 0777) == 0600);
+    check("write_to 0644 succeeds", write_to(TEST_LOG_0644, "dbg\n", 4, 0644) == 1);
+    check("write_to 0644 preserves mode 0644",
+          stat(TEST_LOG_0644, &st) == 0 && (st.st_mode & 0777) == 0644);
+
+    return fail_count ? 1 : 0;
+}
+""")
+    cfg_path.write_bytes(plistlib.dumps({
+        "blacklistDisabled": False,
+        "settings": {"whitelistMode": True},
+        "appconfig": {"com.example.allowed": False},
+    }, fmt=plistlib.FMT_XML))
+
+    driver_bin = iso / "iso_driver"
+    flags = [
+        "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        "-I", str(LAUNCHDHOOK_DIR), "-I", str(COMMON_DIR),
+        "-DL8_JBROOT_SKIP_UID_CHECK",
+        f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+        f"-DL8_JBROOT_APPGROUP_DIR={c_str(str(ag_dir))}",
+        f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+        f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+        f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+        f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+        f"-DLHOOK_HYBRID27_PATH={c_str(str(mock_h27))}",
+        f"-DLHOOK_HYBRID27_PID1_MARKER_PATH={c_str(str(pid1_marker))}",
+        f"-DTEST_JBROOT_PATH={c_str(str(jbroot))}",
+        f"-DTEST_BAD_EXE={c_str(str(bad_exe))}",
+        f"-DTEST_BAD_EXT={c_str(str(bad_ext))}",
+        f"-DTEST_GOOD_EXE={c_str(str(good_exe))}",
+        f"-DTEST_LOG_0600={c_str(str(log_0600))}",
+        f"-DTEST_LOG_0644={c_str(str(log_0644))}",
+    ]
+    run_checked(["xcrun", "clang", *flags, str(driver), "-o", str(driver_bin)])
+    run_checked([str(driver_bin)])
+
+    # Also verify blacklist mode & blacklistDisabled=true still return 0 on unreadable plist
+    cfg_path.write_bytes(plistlib.dumps({
+        "blacklistDisabled": False,
+        "settings": {"whitelistMode": False},
+        "appconfig": {"com.example.other": True},
+    }, fmt=plistlib.FMT_XML))
+    bl_driver = iso / "bl_driver.c"
+    bl_driver.write_text(r"""
+#include <stdio.h>
+#include "lhook_blacklist.h"
+int main(void) {
+    return lhook_is_blacklisted(TEST_BAD_EXE, TEST_JBROOT_PATH) == 0 ? 0 : 1;
+}
+""")
+    bl_bin = iso / "bl_driver"
+    run_checked(["xcrun", "clang", *flags, str(bl_driver), "-o", str(bl_bin)])
+    run_checked([str(bl_bin)])
+
+    cfg_path.write_bytes(plistlib.dumps({
+        "blacklistDisabled": True,
+        "settings": {"whitelistMode": True},
+        "appconfig": {},
+    }, fmt=plistlib.FMT_XML))
+    run_checked([str(bl_bin)])
+    print("Round 6 isolation scoping (kIcons, hybrid27, whitelist fail-closed, 0600 log) ok")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="l8-lhook-roothide-") as work_str:
         work = pathlib.Path(work_str).resolve()
@@ -1341,6 +1603,7 @@ def main() -> None:
         test_lhookctl_roothide(work)
         test_lhook_c_host(work)
         test_phase2_rhcfg_grants_safemode_roothideinit(work)
+        test_round6_isolation_scoping(work)
         test_sbext_and_systemhook_icon(work)
         test_ios_sdk_build(work)
     print("PASS: all lhook RootHide tests and iPhoneOS SDK checks passed")

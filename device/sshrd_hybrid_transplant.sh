@@ -1004,7 +1004,7 @@ else
     other="RUNTIME_RESTORE:$P"
 fi
 if [ ! -f "$STATE" ] || { ! grep -Fx "$tag" "$STATE" >/dev/null 2>&1 && ! grep -Fx "$other" "$STATE" >/dev/null 2>&1; }; then
-    printf "%s\n" "$tag" >> "$STATE" && chmod 0644 "$STATE" && chown -h 0:0 "$STATE"
+    printf "%s\n" "$tag" >> "$STATE" && chmod 0600 "$STATE" && chown -h 0:0 "$STATE"
 fi'
         r_rb="$WORK_TMP/rt_live_${r_count}.bin"
         ssh_run "/bin/cat '$r_dst' 2>/dev/null || cat '$r_dst'" > "$r_rb"
@@ -1303,7 +1303,7 @@ $RMDIRS"
                 ;;
         esac
     done < "$STATE"
-    chmod 0644 "$STATE_KEEP" && chown -h 0:0 "$STATE_KEEP" && mv -f "$STATE_KEEP" "$STATE"
+    chmod 0600 "$STATE_KEEP" && chown -h 0:0 "$STATE_KEEP" && mv -f "$STATE_KEEP" "$STATE"
 fi
 ' < "$WORK_TMP/donor_relpaths.txt"
 
@@ -1421,7 +1421,7 @@ while IFS= read -r item || [ -n "$item" ]; do
             ;;
     esac
 done
-chmod 0644 "$STATE_NEW" && chown -h 0:0 "$STATE_NEW" && mv -f "$STATE_NEW" "$STATE"
+chmod 0600 "$STATE_NEW" && chown -h 0:0 "$STATE_NEW" && mv -f "$STATE_NEW" "$STATE"
 ' < "$WORK_TMP/donor_prep.txt"
 
     echo "==> deploying donor overlay files to /mnt1"
@@ -1507,7 +1507,7 @@ else
     tag="DYLIB_REMOVE"
 fi
 if [ ! -f "$STATE" ] || { ! grep -Fx "DYLIB_RESTORE" "$STATE" >/dev/null 2>&1 && ! grep -Fx "DYLIB_REMOVE" "$STATE" >/dev/null 2>&1; }; then
-    printf "%s\n" "$tag" >> "$STATE" && chmod 0644 "$STATE" && chown -h 0:0 "$STATE"
+    printf "%s\n" "$tag" >> "$STATE" && chmod 0600 "$STATE" && chown -h 0:0 "$STATE"
 fi
 '
 fi

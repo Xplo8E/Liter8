@@ -14,11 +14,6 @@
 		<string>Any</string>
 		<key>Bundles</key>
 		<array>
-			<string>com.apple.FileProvider</string>
-			<string>com.apple.CloudDocs</string>
-			<string>com.apple.DocumentManagerCore</string>
-			<string>com.apple.BrowserEngineKit</string>
-			<string>com.apple.CloudKitDaemon</string>
 			<string>com.apple.mobilesafari</string>
 			<string>com.apple.DocumentsApp</string>
 		</array>

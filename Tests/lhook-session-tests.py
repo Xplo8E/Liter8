@@ -238,9 +238,9 @@ int main(int argc, char **argv) {
               spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, zsh_argv, clean_env) == 0 &&
               g_spawn_calls == before + 1);
         int idx_ins = find_captured_env("DYLD_INSERT_LIBRARIES=");
-        check("zsh gets DYLD_INSERT_LIBRARIES with kSelf and kIcons",
+        check("zsh gets DYLD_INSERT_LIBRARIES with kSelf only (kIcons scoped to iconservicesagent)",
               idx_ins >= 0 &&
-              strcmp(g_captured_env[idx_ins], "DYLD_INSERT_LIBRARIES=" LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A) == 0);
+              strcmp(g_captured_env[idx_ins], "DYLD_INSERT_LIBRARIES=" LHOOK_SELF_PATH) == 0);
         int idx_root = find_captured_env("__LHOOK_ROOT=");
         check("zsh gets __LHOOK_ROOT",
               idx_root >= 0 && strcmp(g_captured_env[idx_root], "__LHOOK_ROOT=" TEST_JBROOT_PATH) == 0);
@@ -856,9 +856,9 @@ int main(void) {
     check(spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env) == 0,
           "spawn without marker succeeds");
     const char *ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A) == 0 &&
+    check(ins && strcmp(ins, LHOOK_SELF_PATH) == 0 &&
           strstr(ins, LHOOK_HYBRID27_PATH) == NULL,
-          "without marker, DYLD_INSERT_LIBRARIES matches stock kSelf:kIcons");
+          "without marker, DYLD_INSERT_LIBRARIES matches stock kSelf (no kIcons on zsh)");
 
     /* 2. Marker symlink is rejected */
     write_file_mode(TEST_REGULAR_TARGET, "marker\n", 0644);
@@ -907,7 +907,7 @@ int main(void) {
     check(hybrid27_should_inject(TEST_JBROOT_PATH) == 1, "trusted marker + readable dylib enables injection");
     spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
     ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0,
           "active session + trusted marker appends l8hybrid27.dylib");
 
     /* 7. Denied spawn strips both custom and production l8hybrid27 paths */
@@ -920,7 +920,7 @@ int main(void) {
     unlink(TEST_LOADER_PATH);
     spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
     ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0,
           "trusted marker still injects kHybrid27 without TweakLoader.dylib");
 
     /* 9. scrub_child_env strips l8hybrid27 paths from current process env */
@@ -1124,7 +1124,7 @@ int main(int argc, char **argv) {
     check(spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env) == 0,
           "roothide spawn without hybrid27 marker succeeds");
     const char *ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A) == 0,
+    check(ins && strcmp(ins, LHOOK_SELF_PATH) == 0,
           "roothide without hybrid27 marker does not inject l8hybrid27.dylib");
     errno = 0;
     slen = sizeof(sbuf);
@@ -1164,7 +1164,7 @@ int main(int argc, char **argv) {
     check(spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env) == 0,
           "roothide spawn with hybrid27 marker succeeds");
     ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0,
           "roothide active session + <jbroot>/.liter8-hybrid27 injects l8hybrid27.dylib");
     const char *got_root = find_env_value("__LHOOK_ROOT=");
     check(got_root && strcmp(got_root, TEST_JBROOT_PATH) == 0,
@@ -1182,7 +1182,7 @@ int main(int argc, char **argv) {
           "removing <jbroot>/.liter8-hybrid27 disables hybrid27_should_inject");
     spawn_common(mock_real_spawn, &pid, TEST_ZSH_BIN, NULL, NULL, argv_zsh, clean_env);
     ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A) == 0,
+    check(ins && strcmp(ins, LHOOK_SELF_PATH) == 0,
           "removing <jbroot>/.liter8-hybrid27 stops l8hybrid27.dylib injection");
     slen = sizeof(sbuf);
     errno = 0;
@@ -1597,7 +1597,7 @@ int main(int argc, char **argv) {
           "symlink .liter8-hybrid27-pid1 rejected");
     unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
 
-    /* 8. With Data mounted + .lhook_enabled active + pid1 marker armed, backboardd gets kSelf:kIcons:kHybrid27 */
+    /* 8. With Data mounted + .lhook_enabled active + pid1 marker armed, backboardd gets kSelf:kHybrid27 (kIcons scoped to iconservicesagent) */
     if (mkdir(TEST_JBROOT_PATH, 0755) != 0) return 2;
     char jb_usr_lib[512];
     snprintf(jb_usr_lib, sizeof(jb_usr_lib), "%s/usr", TEST_JBROOT_PATH);
@@ -1614,8 +1614,8 @@ int main(int argc, char **argv) {
 
     spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env);
     ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
-          "active session + pid1 marker injects kSelf:kIcons:l8hybrid27.dylib");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0,
+          "active session + pid1 marker injects kSelf:l8hybrid27.dylib on backboardd");
 
     return failures ? 1 : 0;
 }
@@ -1811,7 +1811,7 @@ int main(void) {
     pid_t pid = 0;
     char *app_argv[] = { "/Applications/IrisinChild.app/IrisinChild", NULL };
 
-    /* 1. DISABLE_TWEAKS=1 suppresses kSelf/systemhook tweak injection while preserving l8hybrid27.dylib + DISABLE_TWEAKS=1 */
+    /* 1. DISABLE_TWEAKS=1 suppresses all injection on non-boot-critical apps while keeping l8hybrid27.dylib on boot-critical daemons */
     write_file_mode(LHOOK_HYBRID27_PATH, "", 0755);
     write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
     write_file_mode(TEST_ENABLE_PATH, TEST_BOOT_UUID "\n", 0644);
@@ -1822,13 +1822,21 @@ int main(void) {
                        NULL, NULL, app_argv, disable_env) == 0,
           "spawn with DISABLE_TWEAKS=1 succeeds");
     const char *ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_HYBRID27_PATH) == 0,
-          "DISABLE_TWEAKS=1 injects only l8hybrid27.dylib (no kSelf/systemhook)");
+    check(ins == NULL,
+          "DISABLE_TWEAKS=1 omits kSelf/systemhook/l8hybrid27 on non-boot-critical app");
     check(find_env_value("__LHOOK_ROOT=") == NULL,
           "DISABLE_TWEAKS=1 skips __LHOOK_ROOT tweak env");
     const char *dt_val = find_env_value("DISABLE_TWEAKS=");
     check(dt_val && strcmp(dt_val, "1") == 0,
           "DISABLE_TWEAKS=1 preserved in child env");
+
+    char *bb_argv[] = { "/usr/libexec/backboardd", NULL };
+    check(spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd",
+                       NULL, NULL, bb_argv, disable_env) == 0,
+          "boot-critical backboardd spawn with DISABLE_TWEAKS=1 succeeds");
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_HYBRID27_PATH) == 0,
+          "DISABLE_TWEAKS=1 preserves l8hybrid27.dylib on boot-critical backboardd");
 
     /* Without hybrid27 pid1 marker, DISABLE_TWEAKS=1 leaves DYLD_INSERT_LIBRARIES completely unset */
     unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
@@ -1838,15 +1846,15 @@ int main(void) {
     check(find_env_value("DYLD_INSERT_LIBRARIES=") == NULL,
           "DISABLE_TWEAKS=1 without h27 marker leaves DYLD_INSERT_LIBRARIES unset");
 
-    /* DISABLE_TWEAKS=0 behaves normally */
+    /* DISABLE_TWEAKS=0 behaves normally (kIcons omitted for non-iconservicesagent) */
     write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
     char *zero_env[] = { "PATH=/usr/bin", "DISABLE_TWEAKS=0", NULL };
     check(spawn_common(mock_real_spawn, &pid, "/Applications/IrisinChild.app/IrisinChild",
                        NULL, NULL, app_argv, zero_env) == 0,
           "spawn with DISABLE_TWEAKS=0 succeeds");
     ins = find_env_value("DYLD_INSERT_LIBRARIES=");
-    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
-          "DISABLE_TWEAKS=0 injects full tweak + hybrid27 stack");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_HYBRID27_PATH) == 0,
+          "DISABLE_TWEAKS=0 injects kSelf:l8hybrid27.dylib (no kIcons)");
 
     /* 2. my_fchownat PID 1 socket EINVAL fallback & fail-closed boundaries */
     /* 2a. Stock success passes through in 1 call */

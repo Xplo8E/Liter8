@@ -523,6 +523,33 @@ static int denied_by_file_at(const char *name, const char *deny_path) {
     return result;
 }
 
+static const char *kHybrid27BootCritical[] = {
+    "xpcproxy",
+    "backboardd", "SpringBoard",
+    "audiomxd", "hapticd", "mediaserverd",
+    "videocodecd", "mediaplaybackd", "replayd", "cameracaptured",
+    "coreauthd",
+    NULL
+};
+
+static const char *path_basename(const char *path) {
+    if (!path || !path[0]) return "";
+    const char *base = strrchr(path, '/');
+    return base ? base + 1 : path;
+}
+
+static int path_is_iconservicesagent(const char *path) {
+    return path && strcmp(path_basename(path), "iconservicesagent") == 0;
+}
+
+static int path_is_xpcproxy(const char *path) {
+    return path && strcmp(path_basename(path), "xpcproxy") == 0;
+}
+
+static int hybrid27_is_boot_critical(const char *path) {
+    return path && name_in(kHybrid27BootCritical, path_basename(path));
+}
+
 static int denied_at(const char *path, const char *jbroot) {
     if (!path) return 1;
     const char *base = strrchr(path, '/');
@@ -593,13 +620,16 @@ static void write_console(const char *message, int length) {
     close(fd);
 }
 
-static int write_to(const char *path, const char *message, int length) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+static int write_to(const char *path, const char *message, int length, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) return 0;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
         return 0;
+    }
+    if (mode == 0600 && (st.st_mode & 0777) != 0600) {
+        (void)fchmod(fd, 0600);
     }
     (void)write(fd, message, (size_t)length);
     close(fd);
@@ -629,6 +659,7 @@ static int try_write_marker(const char *message, int length) {
     if (getpid() != 1 && !debug_enabled()) return 0;
 
     int wrote = 0;
+    mode_t log_mode = (getpid() == 1) ? 0600 : 0644;
 
     const char *tmpdir = getenv("TMPDIR");
     if (tmpdir && *tmpdir) {
@@ -637,7 +668,7 @@ static int try_write_marker(const char *message, int length) {
         if (n + sizeof("/lhook.log") < sizeof local) {
             memcpy(local, tmpdir, n);
             memcpy(local + n, "/lhook.log", sizeof("/lhook.log"));
-            wrote |= write_to(local, message, length);
+            wrote |= write_to(local, message, length, log_mode);
         }
     }
 
@@ -645,13 +676,13 @@ static int try_write_marker(const char *message, int length) {
     if (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0) {
         char jb_log[L8_JBROOT_SCRATCH_MAX];
         if (l8_jbroot_join(jb_log, sizeof(jb_log), jbroot, "tmp/lhook.log") == 0 &&
-            write_to(jb_log, message, length)) {
+            write_to(jb_log, message, length, log_mode)) {
             return 1;
         }
     }
 
     for (int i = 0; i < kMarkerPathCount; i++)
-        if (write_to(kMarkerPaths[i], message, length)) { wrote = 1; break; }
+        if (write_to(kMarkerPaths[i], message, length, log_mode)) { wrote = 1; break; }
 
     return wrote;
 }
@@ -779,7 +810,8 @@ static void free_child_env(struct child_env *env) {
     free(env->values);
 }
 
-static int make_child_env_opts(char *const input[], int inject, int add_hybrid27,
+static int make_child_env_opts(char *const input[], int inject, int add_icons,
+                               int add_proxy_self, int add_hybrid27,
                                const char *jbroot, struct child_env *out) {
     if (inject && (!jbroot || jbroot[0] == '\0')) {
         return EINVAL;
@@ -796,6 +828,7 @@ static int make_child_env_opts(char *const input[], int inject, int add_hybrid27
     }
 
     size_t capacity = (inject ? (strlen(kSelf) + strlen(kIcons)) : 0)
+        + ((!inject && add_hybrid27 && add_proxy_self) ? (strlen(kSelf) + 1) : 0)
         + (add_hybrid27 ? (strlen(kHybrid27) + 1) : 0)
         + (existing ? strlen(existing) : 0) + 4;
     char *libraries = calloc(1, capacity);
@@ -810,13 +843,22 @@ static int make_child_env_opts(char *const input[], int inject, int add_hybrid27
          * is actually present: handing dyld a path that does not resolve is the
          * one mistake here that breaks every spawn on the system. */
         strcpy(libraries, kSelf);
-        if (file_exists(kIcons)) { strcat(libraries, ":"); strcat(libraries, kIcons); }
+        if (add_icons && file_exists(kIcons)) { strcat(libraries, ":"); strcat(libraries, kIcons); }
         if (add_hybrid27) { strcat(libraries, ":"); strcat(libraries, kHybrid27); }
     } else if (add_hybrid27) {
-        /* Early-boot / session-independent hybrid27 injection (e.g. backboardd
-         * spawned before Data mounts or before l8boot enables .lhook_enabled).
-         * Insert ONLY kHybrid27; kSelf and TweakLoader stay gated on inject. */
-        strcpy(libraries, kHybrid27);
+        /* Early-boot / session-independent hybrid27 injection (e.g. backboardd,
+         * audiomxd, videocodecd spawned before Data mounts or before l8boot
+         * enables .lhook_enabled). For xpcproxy, co-insert kSelf (still with
+         * inject == 0, so zero tokens and zero tweak loading) because xpcproxy
+         * rebuilds environ on posix_spawn(SETEXEC) and would otherwise drop
+         * l8hybrid27.dylib before execing the target system daemon. */
+        if (add_proxy_self && file_exists(kSelf)) {
+            strcpy(libraries, kSelf);
+            strcat(libraries, ":");
+            strcat(libraries, kHybrid27);
+        } else {
+            strcpy(libraries, kHybrid27);
+        }
     }
     char *cursor = NULL;
     for (char *part = copy ? strtok_r(copy, ":", &cursor) : NULL;
@@ -940,7 +982,8 @@ static void hybrid27_pid1_console(const char *fmt, const char *arg) {
 
 static __attribute__((unused)) int make_child_env(char *const input[], int inject,
                                                   const char *jbroot, struct child_env *out) {
-    return make_child_env_opts(input, inject, inject && hybrid27_should_inject(jbroot),
+    return make_child_env_opts(input, inject, inject, 0,
+                               inject && hybrid27_should_inject(jbroot),
                                jbroot, out);
 }
 
@@ -1054,8 +1097,14 @@ static int spawn_common(int (*real)(pid_t *, const char *,
     }
     int disable_tweaks = envp_flag_truthy(envp, "DISABLE_TWEAKS=");
     int inject = session_on && !target_denied && !disable_tweaks && any_payload_exists(jbroot);
-    int add_hybrid27 = !jbroot_conflict && !target_denied && hybrid27_dylib_trusted() &&
+    int add_icons = inject && path_is_iconservicesagent(path);
+    int is_user_container_app = (path && lhook_extract_app_bundle(path, NULL, 0, NULL, 0) == 0);
+    int h27_allowed_target = !is_user_container_app &&
+                             (!disable_tweaks || hybrid27_is_boot_critical(path));
+    int add_hybrid27 = !jbroot_conflict && !target_denied && h27_allowed_target &&
+                       hybrid27_dylib_trusted() &&
                        (hybrid27_pid1_active || (session_on && hybrid27_should_inject(jbroot)));
+    int add_proxy_self = !inject && add_hybrid27 && path_is_xpcproxy(path);
 
     if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_enter(path, argv, inject, add_hybrid27, target_denied);
 
@@ -1070,7 +1119,7 @@ static int spawn_common(int (*real)(pid_t *, const char *,
     }
 
     struct child_env child = {0};
-    if (make_child_env_opts(envp, inject, add_hybrid27,
+    if (make_child_env_opts(envp, inject, add_icons, add_proxy_self, add_hybrid27,
                             have_root ? jbroot : NULL, &child) != 0) {
         /* Allocation failed. Spawn with the caller's unmodified environment
          * rather than failing the spawn: a failed spawn in PID 1 is far worse

@@ -279,15 +279,16 @@ static bool l8files_is_allowed_process(void) {
     }
 #ifndef LITER8_FILES_TEST
     /*
-     * Framework-scoped match: when ElleKit loads l8files.dylib via the
-     * Bundles filter into any other Apple FileProvider/CloudDocs/DocumentManager/
-     * BrowserEngineKit app or XPC extension, activate only if one of those
-     * frameworks is actually loaded in this process.
+     * Framework-scoped fallback: guard strictly to com.apple.* bundles so
+     * third-party apps that link FileProvider/CloudDocs/DocumentManager/
+     * BrowserEngineKit never activate l8files.
      */
-    if (objc_getClass("FPItem") != Nil ||
-        objc_getClass("BRContainer") != Nil ||
-        objc_getClass("DOCDownloadImportManager") != Nil ||
-        objc_getClass("BEDownloadMonitor") != Nil) {
+    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+    if (bundleID != nil && [bundleID hasPrefix:@"com.apple."] &&
+        (objc_getClass("FPItem") != Nil ||
+         objc_getClass("BRContainer") != Nil ||
+         objc_getClass("DOCDownloadImportManager") != Nil ||
+         objc_getClass("BEDownloadMonitor") != Nil)) {
         return true;
     }
 #endif

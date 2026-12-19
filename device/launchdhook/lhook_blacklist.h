@@ -1599,6 +1599,9 @@ static inline int lhook_is_blacklisted(const char *exec_path, const char *jbroot
         }
     }
 
+    int whitelist_active = (g_lhook_rhcfg_cache.valid && g_lhook_rhcfg_cache.present &&
+                            !g_lhook_rhcfg_cache.blacklist_disabled &&
+                            g_lhook_rhcfg_cache.whitelist_mode);
     int need_plist_id = (g_lhook_bl_cache.valid && g_lhook_bl_cache.has_bundle_id_entries) ||
                         (g_lhook_rhcfg_cache.valid && g_lhook_rhcfg_cache.present &&
                          !g_lhook_rhcfg_cache.blacklist_disabled &&
@@ -1612,7 +1615,9 @@ static inline int lhook_is_blacklisted(const char *exec_path, const char *jbroot
 
     char bundle_id[256];
     if (lhook_read_bundle_id(bundle_path, bundle_id, sizeof(bundle_id)) != 0) {
-        return 0;
+        /* Fail closed in whitelist mode so an unreadable/oversized Info.plist
+         * on a containerized app bundle never silently gets injected. */
+        return whitelist_active ? 1 : 0;
     }
 
     pthread_mutex_lock(&g_lhook_bl_mutex);

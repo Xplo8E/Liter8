@@ -1083,6 +1083,45 @@ if [[ "$JB_MODE" == "roothide" ]]; then
                 /bin/mv -f '$DEV_JB/etc/apt/sources.list.d/default.sources.new' '$DEV_JB/etc/apt/sources.list.d/default.sources'" \
             || { print -u2 "[!] could not install default.sources"; exit 1; }
     fi
+
+    # Seed RootHideConfig.plist with whitelistMode=true on fresh RootHide installs
+    # so containerized third-party App Store apps stay clean/uninjected by default
+    # while com.apple.* and builtin jailbreak apps remain unaffected. Never overwrite
+    # an existing user or RootHideManagerApp config.
+    RH_CFG_DIR="$DEV_VAR/mobile/Library/RootHide"
+    RH_CFG_PATH="$RH_CFG_DIR/RootHideConfig.plist"
+    if ! sshdev "[ -e '$RH_CFG_PATH' ] || [ -L '$RH_CFG_PATH' ]" >/dev/null 2>&1; then
+        print "[*] seeding RootHideConfig.plist (settings.whitelistMode = true)"
+        RH_CFG_FILE=$(mktemp) || exit 1
+        cat > "$RH_CFG_FILE" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>blacklistDisabled</key>
+	<false/>
+	<key>settings</key>
+	<dict>
+		<key>whitelistMode</key>
+		<true/>
+	</dict>
+	<key>appconfig</key>
+	<dict>
+	</dict>
+</dict>
+</plist>
+EOF
+        sshdev "/bin/mkdir -p '$RH_CFG_DIR' && /bin/rm -f '$RH_CFG_PATH.new'" >/dev/null 2>&1 || { rm -f "$RH_CFG_FILE"; print -u2 "[!] could not create RootHide config dir"; exit 1; }
+        sshdev_send "$RH_CFG_FILE" "/bin/cat > '$RH_CFG_PATH.new'" \
+            || { rm -f "$RH_CFG_FILE"; print -u2 "[!] could not write RootHideConfig.plist"; exit 1; }
+        rm -f "$RH_CFG_FILE"
+        sshdev "/usr/sbin/chown 501:501 '$RH_CFG_DIR' '$RH_CFG_PATH.new' && \
+                /bin/chmod 0755 '$RH_CFG_DIR' && \
+                /bin/chmod 0644 '$RH_CFG_PATH.new' && \
+                { [ -e '$RH_CFG_PATH' ] || [ -L '$RH_CFG_PATH' ] || /bin/mv '$RH_CFG_PATH.new' '$RH_CFG_PATH'; } && \
+                /bin/rm -f '$RH_CFG_PATH.new'" \
+            || { print -u2 "[!] could not install RootHideConfig.plist"; exit 1; }
+    fi
 fi
 
 # ---------------------------------------------------------------- verify
@@ -1102,6 +1141,7 @@ if [[ "$JB_MODE" == "roothide" ]]; then
     chk "AppGroup secondary dir"      "[ -d '$DEV_SECONDARY/var' ] && [ ! -L '$DEV_SECONDARY' ] && [ -O '$DEV_SECONDARY' ] && echo ok || echo bad" "ok"
     chk "dual-container var bridge"   "[ -L '$DEV_JB/private/var' ] && [ -L '$DEV_JB/var' ] && [ -L '$DEV_JB/tmp' ] && [ -L '$DEV_SECONDARY/.jbroot' ] && echo ok || echo bad" "ok"
     chk "secondary .thebootstrapped"  "[ -f '$DEV_SECONDARY/.thebootstrapped' ] && cat '$DEV_SECONDARY/.thebootstrapped' || echo no" "5"
+    chk "RootHideConfig.plist exists" "[ -f '$DEV_VAR/mobile/Library/RootHide/RootHideConfig.plist' ] && [ ! -L '$DEV_VAR/mobile/Library/RootHide/RootHideConfig.plist' ] && echo yes || echo no" "yes"
 fi
 chk ".procursus_strapped present" "[ -f '$DEV_JB/.procursus_strapped' ] && echo yes || echo no" "yes"
 chk "Sileo private marker present" "[ -f '$DEV_JB/.installed_usbl8r' ] && echo yes || echo no"   "yes"
