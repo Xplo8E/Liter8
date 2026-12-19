@@ -8,8 +8,8 @@ final class KernelHybridPrivGrantResolverTests: XCTestCase {
         let resolver = KernelHybridPrivGrantResolver()
 
         let records = try resolver.resolve(in: image)
-        // 35 code words + (7 priv entries) * 2 + 1 hook = 50 (trailing {0,0} sentinel verified implicitly)
-        XCTAssertEqual(records.count, 50)
+        // 36 code words + (7 priv entries) * 2 + 1 hook = 51 (trailing {0,0} sentinel verified implicitly)
+        XCTAssertEqual(records.count, 51)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
 
         let expectedCave = builder.zeroRunStart + 1536 * 4
@@ -28,13 +28,20 @@ final class KernelHybridPrivGrantResolverTests: XCTestCase {
             ),
             expectedCave
         )
-        // Verify sentinel {0, 0} sits at word 35 + 7*2 = 49
-        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(49 * 4)), 0)
+        // Verify sorted-table early-out: b.lo L_deny (w7), adr L_table (w10), b.hi L_deny (w15), b L_loop (w17)
+        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(7 * 4)), 0x5400_0303)
+        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(10 * 4)), 0x1000_0355)
+        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(12 * 4)), 0x3400_0268)
+        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(14 * 4)), 0x5400_0080)
+        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(15 * 4)), 0x5400_0208)
+        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(17 * 4)), 0x17FF_FFFA)
+        // Verify sentinel {0, 0} sits at word 36 + 7*2 = 50
         XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(50 * 4)), 0)
+        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(51 * 4)), 0)
         // Verify table starts with sorted privID 1000 and points to "com.apple.adjtime\0"
-        let firstPriv = try patched.readUInt32(at: expectedCave + UInt64(35 * 4))
-        let firstRel = Int32(bitPattern: try patched.readUInt32(at: expectedCave + UInt64(36 * 4)))
-        let entryAddr = Int64(expectedCave + UInt64(35 * 4))
+        let firstPriv = try patched.readUInt32(at: expectedCave + UInt64(36 * 4))
+        let firstRel = Int32(bitPattern: try patched.readUInt32(at: expectedCave + UInt64(37 * 4)))
+        let entryAddr = Int64(expectedCave + UInt64(36 * 4))
         let strAddr = UInt64(entryAddr + Int64(firstRel))
         XCTAssertEqual(firstPriv, 1000)
         XCTAssertEqual(
@@ -42,7 +49,7 @@ final class KernelHybridPrivGrantResolverTests: XCTestCase {
             "com.apple.adjtime"
         )
         // Verify branch to SB_GRANT = movz x0, #0x2, lsl #32
-        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(28 * 4)), 0xD2C0_0040)
+        XCTAssertEqual(try patched.readUInt32(at: expectedCave + UInt64(29 * 4)), 0xD2C0_0040)
 
         // Idempotent re-resolve and re-apply
         let reresolved = try resolver.resolve(in: patched)
@@ -92,7 +99,7 @@ final class KernelHybridPrivGrantResolverTests: XCTestCase {
         let applied = try GuardedPatchApplier.apply(try resolver.resolve(in: clean), to: clean)
         var damaged = applied.data
         let builder = SyntheticPrivGrantKernel()
-        let corruptOff = Int(builder.zeroRunStart + 1536 * 4 + 28 * 4)
+        let corruptOff = Int(builder.zeroRunStart + 1536 * 4 + 29 * 4)
         damaged[corruptOff] ^= 0x01
         XCTAssertThrowsError(try resolver.resolve(in: BinaryImage(data: damaged))) { err in
             guard case PatchfinderError.noCandidate = err else {
@@ -109,8 +116,8 @@ final class KernelHybridPrivGrantResolverTests: XCTestCase {
         let image = try BinaryImage(contentsOf: URL(fileURLWithPath: kcPath))
         let privRecords = try KernelHybridPrivGrantResolver().resolve(in: image)
 
-        // 35 code words + (43 entries) * 2 + 1 hook = 122 (trailing {0,0} sentinel verified implicitly)
-        XCTAssertEqual(privRecords.count, 122)
+        // 36 code words + (43 entries) * 2 + 1 hook = 123 (trailing {0,0} sentinel verified implicitly)
+        XCTAssertEqual(privRecords.count, 123)
         XCTAssertEqual(Set(privRecords.map(\.offset)).count, privRecords.count)
 
         let hybridPlan = try KernelBootHybridSEPResolver().resolve(in: image)

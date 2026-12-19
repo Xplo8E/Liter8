@@ -24,7 +24,7 @@ COMPONENTS AND PLANS:
               ibec-ignore-pinot-failure, ibec-force-pinot-id
   kernel      restore, ppl-trust-cache, boot-policy, aks, sep-silence, sep,
               credential-manager, sandbox, sandbox-public, hybrid-sandbox,
-              hybrid-shared-region, hybrid-mach-port-guard, hybrid-sysctl,
+              hybrid-shared-region, hybrid-mach-msg, hybrid-mach-port-guard, hybrid-sysctl,
               hybrid-aks-passthrough, hybrid-iomfb, hybrid-corecapture,
               hybrid-hid-event, hybrid-iogpu, hybrid-posix-spawn,
               hybrid-skywalk-schema, hybrid-skywalk-metadata,
@@ -32,14 +32,18 @@ COMPONENTS AND PLANS:
               hybrid-priv-grant, hybrid-iosurface, hybrid-iosurface-shared,
               hybrid-iosurface-transaction, hybrid-battery-pack,
               hybrid-haptics, hybrid-workloop-flag, hybrid-devmotion,
-              hybrid-vm-flags, ppl-allow-invalid, vm-fault-cs-bypass,
+              hybrid-vm-flags, hybrid-sandbox-builtin-profile,
+              ppl-allow-invalid, vm-fault-cs-bypass,
               vm-map-protect, valeria, exception-port, mount-suid,
               exec-setuid, tfp0, boot, boot-public, boot-jit, boot-tfp0,
               boot-sep, boot-sep-tfp0, boot-hybrid-sep, diagnostic
   txm         restore, boot, debug-mapping, boot-debug, permissive-flags,
               boot-permissive
   userland    restored-fdr, asr, coreauthd, ctkd, mobileactivationd,
-              commcenter, dsc-a12-va-mask, dsc-a12-baseband-boot-strategy
+              commcenter, dsc-a12-va-mask, dsc-a12-baseband-boot-strategy,
+              dsc-a12-telephony-capabilities, dsc-a12-camera-caps-data,
+              dsc-a12-camera-caps-avf, dsc-a12-camera-caps-cm,
+              dsc-unencrypted-splashboard-protclass
   devicetree  restore, normal, normal-sep, normal-hybrid-sep
 """
 
@@ -73,7 +77,8 @@ struct Resolve: ParsableCommand {
         let resolver = try requireResolver(component: component, plan: plan)
         var options = tuning.resolverOptions
         options.json = json
-        let artifact = try FirmwareArtifact(contentsOf: URL(fileURLWithPath: input))
+        let inputURL = URL(fileURLWithPath: input).standardizedFileURL
+        let artifact = try FirmwareArtifact(contentsOf: inputURL)
 
         if let plan = deviceTreePlan(named: resolver) {
             guard !json else {
@@ -90,7 +95,7 @@ struct Resolve: ParsableCommand {
 
         let image = BinaryImage(data: artifact.payload)
         reportProfile(for: image, resolver: resolver)
-        let records = try resolveRecords(named: resolver, in: image, options: options)
+        let records = try resolveRecords(named: resolver, in: image, inputURL: inputURL, options: options)
         try printRecords(records, json: json)
     }
 }
@@ -178,7 +183,7 @@ struct Apply: ParsableCommand {
 
         let image = BinaryImage(data: artifact.payload)
         reportProfile(for: image, resolver: resolver)
-        let records = try resolveRecords(named: resolver, in: image, options: options)
+        let records = try resolveRecords(named: resolver, in: image, inputURL: inputURL, options: options)
         let result = try GuardedPatchApplier.apply(records, to: image)
         let encoded = try artifact.encoded(
             replacingPayloadWith: result.data,
@@ -253,7 +258,7 @@ struct Fixture: ParsableCommand {
         let artifact = try FirmwareArtifact(contentsOf: inputURL)
         let image = BinaryImage(data: artifact.payload)
         let records = try resolveRecords(
-            named: resolver, in: image, options: tuning.resolverOptions
+            named: resolver, in: image, inputURL: inputURL, options: tuning.resolverOptions
         )
         let patched = try GuardedPatchApplier.apply(records, to: image)
 

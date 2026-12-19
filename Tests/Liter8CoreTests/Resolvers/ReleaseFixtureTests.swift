@@ -604,7 +604,7 @@ final class Release22H390FixtureTests: XCTestCase {
         XCTAssertTrue(machMsgRecords.isEmpty)
 
         let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
-        XCTAssertEqual(records.count, 2051)
+        XCTAssertEqual(records.count, 2211)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -624,6 +624,7 @@ final class Release22H390FixtureTests: XCTestCase {
             "kernel.hybrid-iosurface-transaction.external-method-hook",
             "kernel.hybrid-iosurface-transaction.get-trap-hook",
             "kernel.hybrid-iosurface-transaction.surface-free-hook",
+            "kernel.hybrid-battery-pack.aba-metaclass-ctor",
             "kernel.hybrid-battery-pack.batterydata-virtualtemp",
             "kernel.hybrid-haptics.temp-reporter-metaclass-ctor",
             "kernel.hybrid-workloop-flag.shim.0",
@@ -633,7 +634,7 @@ final class Release22H390FixtureTests: XCTestCase {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2051)
+        XCTAssertEqual(applied.dispositions.count, 2211)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

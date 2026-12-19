@@ -50,7 +50,7 @@ public struct KernelHybridPrivGrantResolver: Sendable {
     /// caves (`exec-handle-sugid`).
     private static let headSlackWords: UInt64 = 1536
     private static let tailReserveWords: UInt64 = 1024
-    private static let codeWordCount = 35
+    private static let codeWordCount = 36
 
     private static let systemPrivilegeOpID: UInt32 = 0xB3
     private static let sbGrantBitmaskWord: UInt32 = 0xD2C0_0040 // movz x0, #0x2, lsl #32
@@ -851,7 +851,7 @@ public struct KernelHybridPrivGrantResolver: Sendable {
 
     // MARK: - Trampoline emission & cave selection
 
-    /// Emits the 35-word ARM64 trampoline followed by `table.count + 1`
+    /// Emits the 36-word ARM64 trampoline followed by `table.count + 1`
     /// 8-byte `(privID: UInt32, strRel: Int32)` entries ending with `{0, 0}`.
     ///
     /// ### Entry contract (called via `BL` from `mpo_priv_grant`)
@@ -885,34 +885,35 @@ public struct KernelHybridPrivGrantResolver: Sendable {
         words.append(0x9100_83FD)                     // 4:  add x29, sp, #0x20
         words.append(0x9100_0408)                     // 5:  add x8, x0, #0x1
         words.append(0xF100_091F)                     // 6:  cmp x8, #0x2
-        words.append(0x5400_02E3)                     // 7:  b.lo L_deny (word 30)
+        words.append(0x5400_0303)                     // 7:  b.lo L_deny (word 31)
         words.append(0xAA00_03F3)                     // 8:  mov x19, x0
         words.append(0xB940_F054)                     // 9:  ldr w20, [x2, #0xf0]
-        words.append(0x1000_0335)                     // 10: adr x21, L_table (word 35, +100 bytes)
+        words.append(0x1000_0355)                     // 10: adr x21, L_table (word 36, +104 bytes)
         words.append(0x2940_26A8)                     // 11: L_loop: ldp w8, w9, [x21]
-        words.append(0x3400_0248)                     // 12: cbz w8, L_deny (word 30)
+        words.append(0x3400_0268)                     // 12: cbz w8, L_deny (word 31)
         words.append(0x6B14_011F)                     // 13: cmp w8, w20
-        words.append(0x5400_0060)                     // 14: b.eq L_found (word 17)
-        words.append(0x9100_22B5)                     // 15: add x21, x21, #0x8
-        words.append(0x17FF_FFFB)                     // 16: b L_loop (word 11)
-        words.append(0x8B29_C2A1)                     // 17: L_found: add x1, x21, w9, sxtw
-        words.append(0xAA13_03E0)                     // 18: mov x0, x19
-        words.append(try bl(fromWord: 19, to: helpers.copyEntitlementOffset, name: "copyEntitlement"))
-        words.append(0xB400_0140)                     // 20: cbz x0, L_deny (word 30)
-        words.append(0xAA00_03F5)                     // 21: mov x21, x0
-        words.append(0xAA1F_03E1)                     // 22: mov x1, xzr
-        words.append(try bl(fromWord: 23, to: helpers.isOSBooleanTrueOffset, name: "isOSBooleanTrue"))
-        words.append(0x2A00_03F6)                     // 24: mov w22, w0
-        words.append(0xAA15_03E0)                     // 25: mov x0, x21
-        words.append(try bl(fromWord: 26, to: helpers.releaseOSObjectOffset, name: "releaseOSObject"))
-        words.append(0x3400_0076)                     // 27: cbz w22, L_deny (word 30)
-        words.append(Self.sbGrantBitmaskWord)         // 28: movz x0, #0x2, lsl #32 (SB_GRANT)
-        words.append(0x1400_0002)                     // 29: b L_ret (word 31)
-        words.append(0xAA1F_03E0)                     // 30: L_deny: mov x0, xzr
-        words.append(0xA942_7BFD)                     // 31: L_ret: ldp x29, x30, [sp, #0x20]
-        words.append(0xA941_4FF4)                     // 32: ldp x20, x19, [sp, #0x10]
-        words.append(0xA8C3_57F6)                     // 33: ldp x22, x21, [sp], #0x30
-        words.append(0xD65F_0FFF)                     // 34: retab
+        words.append(0x5400_0080)                     // 14: b.eq L_found (word 18)
+        words.append(0x5400_0208)                     // 15: b.hi L_deny (word 31; table sorted ascending)
+        words.append(0x9100_22B5)                     // 16: add x21, x21, #0x8
+        words.append(0x17FF_FFFA)                     // 17: b L_loop (word 11)
+        words.append(0x8B29_C2A1)                     // 18: L_found: add x1, x21, w9, sxtw
+        words.append(0xAA13_03E0)                     // 19: mov x0, x19
+        words.append(try bl(fromWord: 20, to: helpers.copyEntitlementOffset, name: "copyEntitlement"))
+        words.append(0xB400_0140)                     // 21: cbz x0, L_deny (word 31)
+        words.append(0xAA00_03F5)                     // 22: mov x21, x0
+        words.append(0xAA1F_03E1)                     // 23: mov x1, xzr
+        words.append(try bl(fromWord: 24, to: helpers.isOSBooleanTrueOffset, name: "isOSBooleanTrue"))
+        words.append(0x2A00_03F6)                     // 25: mov w22, w0
+        words.append(0xAA15_03E0)                     // 26: mov x0, x21
+        words.append(try bl(fromWord: 27, to: helpers.releaseOSObjectOffset, name: "releaseOSObject"))
+        words.append(0x3400_0076)                     // 28: cbz w22, L_deny (word 31)
+        words.append(Self.sbGrantBitmaskWord)         // 29: movz x0, #0x2, lsl #32 (SB_GRANT)
+        words.append(0x1400_0002)                     // 30: b L_ret (word 32)
+        words.append(0xAA1F_03E0)                     // 31: L_deny: mov x0, xzr
+        words.append(0xA942_7BFD)                     // 32: L_ret: ldp x29, x30, [sp, #0x20]
+        words.append(0xA941_4FF4)                     // 33: ldp x20, x19, [sp, #0x10]
+        words.append(0xA8C3_57F6)                     // 34: ldp x22, x21, [sp], #0x30
+        words.append(0xD65F_0FFF)                     // 35: retab
 
         precondition(words.count == Self.codeWordCount)
 
@@ -1122,7 +1123,7 @@ public struct KernelHybridPrivGrantResolver: Sendable {
             0x9100_83FD, // add x29, sp, #0x20
             0x9100_0408, // add x8, x0, #0x1
             0xF100_091F, // cmp x8, #0x2
-            0x5400_02E3, // b.lo L_deny
+            0x5400_0303, // b.lo L_deny
         ]
         for (i, word) in expected.enumerated() {
             if (try image.readUInt32(at: offset + UInt64(i * 4))) != word {

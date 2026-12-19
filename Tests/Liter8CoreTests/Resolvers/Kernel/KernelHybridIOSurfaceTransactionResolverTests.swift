@@ -46,11 +46,14 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
         dataInitProt: UInt32 = 3,
         dirtyDataGap: Bool = false,
         duplicateFreeSite: Bool = false,
-        breakCave: Bool = false
+        breakCave: Bool = false,
+        includeMigSubsystem: Bool = true,
+        includeTaskItkSpacePAC: Bool = true
     ) -> Data {
         // Layout:
         //   0x0000..0x1000: Top-level MH_FILESET header (2 LC_SEGMENT_64 + 2 LC_FILESET_ENTRY)
-        //   0x1000..0x2000: com.apple.kernel Mach-O header (__TEXT)
+        //   0x1000..0x1800: com.apple.kernel Mach-O header (__TEXT)
+        //   0x1800..0x2000: com.apple.kernel __DATA_CONST (mach_port MIG subsystem 3200)
         //   0x2000..0x7000: com.apple.kernel __TEXT_EXEC,__text (external helpers [0x2000..0x2200), cave [0x3000..0x7000) = 4096w)
         //   0x7000..0xB000: com.apple.kernel __DATA (__lock_grp [0x7000..0x7200), gap [0x7200..0xA000), __percpu [0xA000..0xA200))
         //   0xB000..0xC000: com.apple.iokit.IOSurface Mach-O header (__TEXT)
@@ -58,6 +61,8 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
         //   0xE000..0xF000: com.apple.iokit.IOSurface __TEXT_EXEC
         let imgBaseVM: UInt64 = 0xFFFF_FFF0_0700_0000
         let kHdrFO: UInt64 = 0x1000
+        let kDataConstFO: UInt64 = 0x1800
+        let kDataConstSize: UInt64 = 0x0800
         let kExecFO: UInt64 = 0x2000
         let kExecSize: UInt64 = 0x5000
         let kDataFO: UInt64 = 0x7000
@@ -138,7 +143,8 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
 
         // com.apple.kernel Mach-O header
         var kCmd = kHdrFO + 32
-        writeSeg(at: &kCmd, name: "__TEXT", fo: kHdrFO, size: 0x1000, prot: 1)
+        writeSeg(at: &kCmd, name: "__TEXT", fo: kHdrFO, size: 0x0800, prot: 1)
+        writeSeg(at: &kCmd, name: "__DATA_CONST", fo: kDataConstFO, size: kDataConstSize, prot: 1)
         writeSeg(
             at: &kCmd,
             name: "__TEXT_EXEC",
@@ -158,7 +164,7 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
                 ("__percpu", kDataFO + 0x3000, 0x200, 0),
             ]
         )
-        writeMachHeader(at: kHdrFO, fileType: 2, ncmds: 3, sizeofcmds: UInt32(kCmd - (kHdrFO + 32)))
+        writeMachHeader(at: kHdrFO, fileType: 2, ncmds: 4, sizeofcmds: UInt32(kCmd - (kHdrFO + 32)))
 
         // com.apple.iokit.IOSurface Mach-O header
         var ioCmd = ioHdrFO + 32
@@ -177,10 +183,42 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
         let copyout = kExecFO + 0x070
         let ioLockAlloc = kExecFO + 0x080
         let ioLockFree = kExecFO + 0x0C0
+        let makeSendRightHelper = kExecFO + 0x100
+        let migStubDealloc = kExecFO + 0x140
+        let machPortDealloc = kExecFO + 0x180
 
-        for fn in [superExt, lckLock, lckUnlock, lookupPort, makeSendRight, safeMetaCast, copyout, ioLockFree] {
+        for fn in [superExt, lckLock, lckUnlock, lookupPort, safeMetaCast, copyout, ioLockFree] {
             writeUInt32(&data, at: fn, 0xD65F_03C0) // ret
         }
+        // iokit_make_send_right -> helper with task->itk_space PAC auth (0x318, disc 0x8280)
+        writeUInt32(&data, at: makeSendRight + 0, 0xD503_237F)
+        writeUInt32(&data, at: makeSendRight + 4, encodeB(from: makeSendRight + 4, to: makeSendRightHelper, link: true))
+        writeUInt32(&data, at: makeSendRight + 8, 0xD65F_0FFF)
+        if includeTaskItkSpacePAC {
+            writeUInt32(&data, at: makeSendRightHelper + 0, 0xF941_8E90)  // ldr x16, [x20, #0x318]
+            writeUInt32(&data, at: makeSendRightHelper + 4, 0xB400_0050)  // cbz x16, +8
+            writeUInt32(&data, at: makeSendRightHelper + 8, 0x910C_6288)  // add x8, x20, #0x318
+            writeUInt32(&data, at: makeSendRightHelper + 12, 0xAA08_03F1) // mov x17, x8
+            writeUInt32(&data, at: makeSendRightHelper + 16, 0xF2F0_5011) // movk x17, #0x8280, lsl #48
+            writeUInt32(&data, at: makeSendRightHelper + 20, 0xDAC1_1A30) // autda x16, x17
+        }
+        writeUInt32(&data, at: makeSendRightHelper + 24, 0xD65F_03C0)
+
+        // mach_port MIG subsystem (start=3200, end=3243, maxSize=0x240, routine[6]=3206)
+        if includeMigSubsystem {
+            let migBase = kDataConstFO + 0x100
+            writeUInt32(&data, at: migBase + 0, 3200)
+            writeUInt32(&data, at: migBase + 4, 3243)
+            writeUInt32(&data, at: migBase + 8, 0x240)
+            writeUInt64(&data, at: migBase + 0x20 + 6 * 32, fvm(migStubDealloc))
+        }
+        writeUInt32(&data, at: migStubDealloc + 0, 0x7100_B11F) // cmp w8, #0x2c
+        writeUInt32(&data, at: migStubDealloc + 4, 0xB940_0AA1) // ldr w1, [x21, #0x8]
+        writeUInt32(&data, at: migStubDealloc + 8, encodeB(from: migStubDealloc + 8, to: machPortDealloc, link: true))
+        writeUInt32(&data, at: migStubDealloc + 12, 0xD65F_0FFF)
+        writeUInt32(&data, at: machPortDealloc + 0, 0x5100_0428) // sub w8, w1, #1
+        writeUInt32(&data, at: machPortDealloc + 4, 0x3100_0D1F) // cmn w8, #3
+        writeUInt32(&data, at: machPortDealloc + 8, 0xD65F_03C0)
         // IOLockAlloc body verification signature
         writeUInt32(&data, at: ioLockAlloc + 0, 0xD503_237F) // pacibsp
         writeUInt32(&data, at: ioLockAlloc + 4, 0x52A4_4008) // mov w8, #0x22000000
@@ -406,6 +444,28 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
         #expect(disA.count == blockARecs.count, "Every word in Block A must decode to a valid ARM64 instruction")
         #expect(disB.count == blockBRecs.count, "Every word in Block B must decode to a valid ARM64 instruction")
 
+        // Verify IOSurface::free() starts with lock-free acquire load of gActiveCount before locking.
+        let freeEntry = 203
+        #expect(disA[freeEntry].mnemonic == "adrp")
+        #expect(disA[freeEntry + 1].mnemonic == "add")
+        #expect(disA[freeEntry + 2].mnemonic == "ldar")
+        #expect(disA[freeEntry + 3].mnemonic == "cbnz")
+        #expect(disA[freeEntry + 4].mnemonic == "b")
+
+        // Verify sel[58] checks copyout return (cbz w0, ...), calls mach_port_deallocate,
+        // zeroes scalarOut[0] (mov w26, #0), and sets kIOReturnVMError (0xe00002c0).
+        let copyoutCheck = disB.enumerated().contains { idx, insn in
+            insn.mnemonic == "bl" && idx + 1 < disB.count && disB[idx + 1].mnemonic == "cbz" && disB[idx + 1].operandString.hasPrefix("w0,")
+        }
+        #expect(copyoutCheck, "sel[58] must check copyout return value w0")
+        let setsVMError = disB.enumerated().contains { idx, insn in
+            insn.mnemonic == "mov" && insn.operandString == "w23, #0x2c0"
+                && idx + 1 < disB.count && disB[idx + 1].mnemonic == "movk" && disB[idx + 1].operandString == "w23, #0xe000, lsl #16"
+        }
+        #expect(setsVMError, "sel[58] must return kIOReturnVMError (0xe00002c0) on copyout failure")
+        let zerosNumWritten = disB.contains { $0.mnemonic == "mov" && $0.operandString == "w26, #0" }
+        #expect(zerosNumWritten, "sel[58] must zero scalarOut[0] on copyout failure")
+
         // Apply + idempotent re-resolve + re-apply.
         let patched = try GuardedPatchApplier.apply(records, to: image).data
         let patchedImage = BinaryImage(data: patched)
@@ -445,6 +505,14 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
         // 7. Insufficient __TEXT_EXEC,__text cave rejected.
         #expect(throws: (any Error).self) {
             try resolver.resolve(in: BinaryImage(data: Self.buildSyntheticFileset(breakCave: true)))
+        }
+        // 7b. Missing mach_port MIG subsystem (mach_port_deallocate) rejected.
+        #expect(throws: (any Error).self) {
+            try resolver.resolve(in: BinaryImage(data: Self.buildSyntheticFileset(includeMigSubsystem: false)))
+        }
+        // 7c. Missing task->itk_space PAC auth inside iokit_make_send_right helper rejected.
+        #expect(throws: (any Error).self) {
+            try resolver.resolve(in: BinaryImage(data: Self.buildSyntheticFileset(includeTaskItkSpacePAC: false)))
         }
 
         // Mixed / partially patched states & tampered already-applied cave words.
@@ -504,9 +572,9 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
 
         let blockARecs = records.filter { $0.id.hasPrefix("kernel.hybrid-iosurface-transaction.shim-a.") }
         let blockBRecs = records.filter { $0.id.hasPrefix("kernel.hybrid-iosurface-transaction.shim-b.") }
-        #expect(records.count == 634) // 290 blockA + 341 blockB + 3 hooks
-        #expect(blockARecs.count == 290)
-        #expect(blockBRecs.count == 341)
+        #expect(records.count == 678) // 299 blockA + 376 blockB + 3 hooks
+        #expect(blockARecs.count == 299)
+        #expect(blockBRecs.count == 376)
         #expect(UInt64(blockARecs.count) <= KernelHybridIOSurfaceTransactionResolver.maxBlockAWords)
         #expect(UInt64(blockBRecs.count) <= KernelHybridIOSurfaceTransactionResolver.maxBlockBWords)
         #expect(blockARecs.first?.offset == 0xE4_8B98 + KernelHybridIOSurfaceTransactionResolver.headSlackWordsA * 4)
@@ -524,11 +592,14 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
         #expect(disA.count == blockARecs.count)
         #expect(disB.count == blockBRecs.count)
         // Verify key verified entry/helper opcodes in Block A & Block B:
-        #expect(disA[133].mnemonic == "b" && disA[133].operandString == "0xfffffff00858fd58")
-        #expect(disA[194].mnemonic == "pacia" && disA[194].operandString == "x16, x17")
-        #expect(disA[241].mnemonic == "bti" && disA[241].operandString == "c")
+        #expect(disA[139].mnemonic == "b" && disA[139].operandString == "0xfffffff00858fd58")
+        #expect(disA[200].mnemonic == "pacia" && disA[200].operandString == "x16, x17")
+        #expect(disA[205].mnemonic == "ldar" && disA[205].operandString == "x9, [x8]")
+        #expect(disA[207].mnemonic == "b" && disA[207].operandString == "0xfffffff009cedca8")
+        #expect(disA[250].mnemonic == "bti" && disA[250].operandString == "c")
         #expect(disB[0].mnemonic == "bti" && disB[0].operandString == "c")
-        #expect(disB[300].mnemonic == "bti" && disB[300].operandString == "c")
+        #expect(disB[312].mnemonic == "bl" && disB[312].operandString == "0xfffffff007e84660")
+        #expect(disB[335].mnemonic == "bti" && disB[335].operandString == "c")
 
         // Verify strict byte-range disjointness against EVERY sibling hybrid resolver on real 22H390.
         let siblings: [(String, [PatchRecord])] = [
@@ -569,6 +640,10 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
             let rawList = ((obj as? [String: Any])?["records"] as? [[String: Any]]) ?? (obj as? [[String: Any]]) ?? []
             var occupied = Set<UInt64>()
             for entry in rawList {
+                // Skip prior-build records of this resolver; fresh sibling non-overlap is checked above.
+                if let id = entry["id"] as? String, id.hasPrefix("kernel.hybrid-iosurface-transaction.") {
+                    continue
+                }
                 let offVal: UInt64
                 if let n = entry["offset"] as? UInt64 {
                     offVal = n

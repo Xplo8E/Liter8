@@ -43,9 +43,10 @@ import Foundation
 /// - **Runtime RW state (`0x2480` = `9,344` bytes, zero patch records):**
 ///   Placed inside the verified zero-filled inter-section alignment gap in
 ///   `com.apple.kernel.__DATA` (`__lock_grp` end .. `__percpu` start, 64-byte aligned,
-///   `prot = RW`). Holds `IOLock* gLock` (lazily initialized once via `IOLockAlloc` +
-///   `casal` + `IOLockFree` on race), three runtime-PAC-signed `IOExternalTrap` structs
-///   (`pacia #0x705d`), and a bounded `384`-entry transaction pool (`32` max per surface).
+///   `prot = RW`). Holds `IOLock* gLock` (`+0x00`), lock-free `uint64_t gActiveCount`
+///   (`+0x08`, acquire-read on `IOSurface::free()` fast-path and release-written under
+///   `gLock`), three runtime-PAC-signed `IOExternalTrap` structs (`pacia #0x705d`), and
+///   a bounded `384`-entry transaction pool (`32` max per surface).
 ///   Stock `IOSurfaceRootUserClient` dispatch (`0..56`) and trap (`0..9`) tables in
 ///   `__DATA_CONST` remain 100% untouched.
 public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
@@ -79,6 +80,7 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
 
     // Runtime RW state layout inside com.apple.kernel.__DATA inter-section gap.
     static let dataGuardHeadBytes: UInt64 = 0x40
+    static let dataActiveCountOffset: UInt64 = 0x08
     static let dataTrapsOffset: UInt64 = 0x10
     static let dataNodesOffset: UInt64 = 0x80
     static let poolCapacity: UInt32 = 384
@@ -118,6 +120,11 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
     private static let sharedEventSignaledPACDisc: UInt16 = 0xCBEB
     private static let sharedSurfacePACDisc: UInt16 = 0xA39B
     private static let vtableAuthPACDisc: UInt16 = 0xCDA1
+    private static let migMachPortSubsystemStart: UInt32 = 3200
+    private static let migMachPortDeallocateIndex: UInt64 = 6 // 3206
+    private static let migMachPortEntryStride: UInt64 = 32
+    private static let migMachPortHeaderSize: UInt64 = 32
+    private static let migMachPortMaxSize: UInt32 = 0x240
 
     public init() {}
 
@@ -306,6 +313,7 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         let ioSurfaceDataConst: [Range<UInt64>]
         let ioSurfaceTextExec: [Range<UInt64>]
         let kernelTextExec: [Range<UInt64>]
+        let kernelDataConst: [Range<UInt64>]
         let dataGapFileOffset: UInt64
         let dataGapVA: UInt64
     }
@@ -375,6 +383,12 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
             throw PatchfinderError.missingAnchor("\(Self.kernelKextName) __TEXT_EXEC,__text")
         }
 
+        let kernelDataConst = kSegments.filter { $0.name == "__DATA_CONST" && $0.fileSize > 0 }
+            .map { $0.fileOffset..<min($0.fileOffset + $0.fileSize, UInt64(image.count)) }
+        guard !kernelDataConst.isEmpty else {
+            throw PatchfinderError.missingAnchor("\(Self.kernelKextName) __DATA_CONST")
+        }
+
         let dataGap = try locateWritableDataGap(in: kSegments, image: image)
 
         return ResolvedSegments(
@@ -382,6 +396,7 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
             ioSurfaceDataConst: ioDataConst,
             ioSurfaceTextExec: ioTextExec,
             kernelTextExec: kernelTextRanges,
+            kernelDataConst: kernelDataConst,
             dataGapFileOffset: dataGap.fileOffset,
             dataGapVA: dataGap.vmAddr
         )
@@ -530,6 +545,9 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         let lckMtxUnlockOffset: UInt64
         let lookupPortOffset: UInt64
         let makeSendRightOffset: UInt64
+        let taskItkSpaceOffset: UInt32
+        let taskItkSpacePACDisc: UInt16
+        let machPortDeallocateOffset: UInt64
         let safeMetaCastOffset: UInt64
         let eventRefMetaClassSlotVA: UInt64
         let signalEventImplOffset: UInt64
@@ -600,6 +618,18 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
             layout: layout,
             ioTextExec: segments.ioSurfaceTextExec
         )
+        let (taskItkSpaceOffset, taskItkSpacePACDisc) = try locateTaskItkSpace(
+            fromMakeSendRight: makeSendRightOffset,
+            in: image,
+            layout: layout,
+            kernelTextExec: segments.kernelTextExec
+        )
+        let machPortDeallocateOffset = try locateMachPortDeallocate(
+            in: image,
+            layout: layout,
+            kernelTextExec: segments.kernelTextExec,
+            kernelDataConst: segments.kernelDataConst
+        )
         let signalHelpers = try locateSignalEventHelpers(
             fromSel37: sel37Stub,
             in: image,
@@ -663,6 +693,9 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
             lckMtxUnlockOffset: lckMtxUnlockOffset,
             lookupPortOffset: signalHelpers.lookupPortOffset,
             makeSendRightOffset: makeSendRightOffset,
+            taskItkSpaceOffset: taskItkSpaceOffset,
+            taskItkSpacePACDisc: taskItkSpacePACDisc,
+            machPortDeallocateOffset: machPortDeallocateOffset,
             safeMetaCastOffset: signalHelpers.safeMetaCastOffset,
             eventRefMetaClassSlotVA: signalHelpers.eventRefMetaClassSlotVA,
             signalEventImplOffset: signalHelpers.signalEventImplOffset,
@@ -1103,6 +1136,141 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
             throw PatchfinderError.noCandidate("expected unique iokit_make_send_right call in sel[36], found \(unique.count)")
         }
         return target
+    }
+
+    /// Extracts `task->itk_space` offset and PAC discriminator directly from
+    /// `iokit_make_send_right`'s kernel helper (`ldr x16, [x20, #off]; cbz x16;
+    /// add x8, x20, #off; mov x17, x8; movk x17, #disc, lsl #48; autda x16, x17`).
+    private func locateTaskItkSpace(
+        fromMakeSendRight makeSendRightOffset: UInt64,
+        in image: BinaryImage,
+        layout: MachOLayout,
+        kernelTextExec: [Range<UInt64>]
+    ) throws -> (offset: UInt32, pacDisc: UInt16) {
+        var helperTargets: Set<UInt64> = []
+        for step in 0..<16 {
+            let off = makeSendRightOffset + UInt64(step * 4)
+            let w = try image.readUInt32(at: off)
+            if let tgt = Self.decodeBranchTarget(word: w, link: true, at: off, layout: layout),
+               Self.contains(tgt, in: kernelTextExec)
+            {
+                helperTargets.insert(tgt)
+            }
+            if w == Self.retabWord || w == Self.retWord { break }
+        }
+        guard helperTargets.count == 1, let helper = helperTargets.first else {
+            throw PatchfinderError.missingAnchor("iokit_make_send_right internal helper")
+        }
+
+        var found: Set<UInt64> = []
+        var result: (UInt32, UInt16)?
+        for step in 0..<64 {
+            let off = helper + UInt64(step * 4)
+            guard off + 24 <= UInt64(image.count) else { break }
+            let w0 = try image.readUInt32(at: off)
+            let w1 = try image.readUInt32(at: off + 4)
+            let w2 = try image.readUInt32(at: off + 8)
+            let w3 = try image.readUInt32(at: off + 12)
+            let w4 = try image.readUInt32(at: off + 16)
+            let w5 = try image.readUInt32(at: off + 20)
+            if (w0 & 0xFFC0_03FF) == 0xF940_0290, // ldr x16, [x20, #imm12*8]
+               (w1 & 0xFF00_001F) == 0xB400_0010, // cbz x16, ...
+               (w2 & 0xFFC0_03FF) == 0x9100_0288, // add x8, x20, #imm12
+               w3 == 0xAA08_03F1,                 // mov x17, x8
+               (w4 & 0xFFE0_001F) == 0xF2E0_0011, // movk x17, #disc, lsl #48
+               w5 == 0xDAC1_1A30                  // autda x16, x17
+            {
+                let ldrByteOff = ((w0 >> 10) & 0xFFF) * 8
+                let addByteOff = (w2 >> 10) & 0xFFF
+                let disc = UInt16((w4 >> 5) & 0xFFFF)
+                if ldrByteOff == addByteOff, ldrByteOff > 0, ldrByteOff < 0x1000, (ldrByteOff & 7) == 0 {
+                    let key = (UInt64(disc) << 32) | UInt64(ldrByteOff)
+                    if found.insert(key).inserted {
+                        result = (ldrByteOff, disc)
+                    }
+                }
+            }
+            if w0 == Self.retabWord || w0 == Self.retWord { break }
+        }
+        guard found.count == 1, let resolved = result else {
+            throw PatchfinderError.noCandidate("expected unique task->itk_space PAC auth in iokit_make_send_right helper, found \(found.count)")
+        }
+        return resolved
+    }
+
+    /// Semantically resolves `mach_port_deallocate(ipc_space_t, mach_port_name_t)`
+    /// via the `mach_port` MIG subsystem (`start = 3200`, `routine[6]` = `3206`).
+    private func locateMachPortDeallocate(
+        in image: BinaryImage,
+        layout: MachOLayout,
+        kernelTextExec: [Range<UInt64>],
+        kernelDataConst: [Range<UInt64>]
+    ) throws -> UInt64 {
+        var migHeaders: [UInt64] = []
+        for range in kernelDataConst {
+            let minBytes = Self.migMachPortHeaderSize + (Self.migMachPortDeallocateIndex + 1) * Self.migMachPortEntryStride
+            guard range.upperBound >= range.lowerBound + minBytes else { continue }
+            var off = (range.lowerBound + 3) & ~UInt64(3)
+            let last = range.upperBound - minBytes
+            while off <= last {
+                if try image.readUInt32(at: off) == Self.migMachPortSubsystemStart {
+                    let end = try image.readUInt32(at: off + 4)
+                    let maxSize = try image.readUInt32(at: off + 8)
+                    if (3220...3270).contains(end), maxSize == Self.migMachPortMaxSize {
+                        migHeaders.append(off)
+                    }
+                }
+                off += 4
+            }
+        }
+        guard migHeaders.count == 1, let migBase = migHeaders.first else {
+            throw PatchfinderError.noCandidate("expected unique mach_port MIG subsystem (3200), found \(migHeaders.count)")
+        }
+        let routinePtrOff = migBase + Self.migMachPortHeaderSize + Self.migMachPortDeallocateIndex * Self.migMachPortEntryStride
+        let stubOff = try decodeChainedTargetOffset(at: routinePtrOff, in: image, layout: layout)
+        guard Self.contains(stubOff, in: kernelTextExec) else {
+            throw PatchfinderError.noCandidate("_Xmach_port_deallocate stub \(stubOff.hex) outside kernel __text")
+        }
+
+        // Verify `_Xmach_port_deallocate`: checks request size 0x2c, calls convert_port_to_space,
+        // loads `w1 = req->name` (`[xN, #8]`), and calls `mach_port_deallocate(space, name)`.
+        var sawSize2C = false
+        var candidates: Set<UInt64> = []
+        for step in 0..<24 {
+            let off = stubOff + UInt64(step * 4)
+            let w = try image.readUInt32(at: off)
+            if w == 0x7100_B11F { // cmp w8, #0x2c
+                sawSize2C = true
+            }
+            if step >= 1,
+               let tgt = Self.decodeBranchTarget(word: w, link: true, at: off, layout: layout),
+               Self.contains(tgt, in: kernelTextExec),
+               (try image.readUInt32(at: off - 4) & 0xFFFF_FC1F) == 0xB940_0801 // ldr w1, [xN, #0x8]
+            {
+                candidates.insert(tgt)
+            }
+            if w == Self.retabWord || w == Self.retWord { break }
+        }
+        guard sawSize2C, candidates.count == 1, let deallocOff = candidates.first else {
+            throw PatchfinderError.noCandidate("expected unique mach_port_deallocate call inside _Xmach_port_deallocate (size2c=\(sawSize2C), count=\(candidates.count))")
+        }
+
+        // Verify MACH_PORT_VALID guard (`sub w8, w1, #1; cmn w8, #3`) inside mach_port_deallocate.
+        var sawValidGuard = false
+        for step in 0..<16 {
+            let off = deallocOff + UInt64(step * 4)
+            guard off + 8 <= UInt64(image.count) else { break }
+            if try image.readUInt32(at: off) == 0x5100_0428,     // sub w8, w1, #1
+               try image.readUInt32(at: off + 4) == 0x3100_0D1F  // cmn w8, #3
+            {
+                sawValidGuard = true
+                break
+            }
+        }
+        guard sawValidGuard else {
+            throw PatchfinderError.noCandidate("mach_port_deallocate body missing MACH_PORT_VALID check at \(deallocOff.hex)")
+        }
+        return deallocOff
     }
 
     private struct SignalEventHelpers {
@@ -1571,13 +1739,13 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
     //   [20..42]   ensureLock (23w)
     //   [43..70]   lookupEventRef (28w)
     //   [71..85]   releaseList (15w)
-    //   [86..129]  pruneUnderLock (44w)
-    //   [130..171] externalMethodShim (42w; `b trap11_append` at +23w)
-    //   [172..196] getTrapShim (25w)
-    //   [197..]    freeCleanupShim + trap10_signal
-    private static let blockAExternalMethodWordOffset = 130
+    //   [86..135]  pruneUnderLock (50w; decrements gActiveCount under gLock via stlr)
+    //   [136..177] externalMethodShim (42w; `b trap11_append` at +23w)
+    //   [178..202] getTrapShim (25w)
+    //   [203..]    freeCleanupShim (gActiveCount fast-path) + trap10_signal
+    private static let blockAExternalMethodWordOffset = 136
     private static let externalMethodAppendBranchWordDelta = 23
-    private static let blockAFreeCleanupWordOffset = 197
+    private static let blockAFreeCleanupWordOffset = 203
 
     private func buildShims(
         site: ResolvedSite,
@@ -1588,6 +1756,7 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         let caveAVA = try requireVA(forFileOffset: caveA, layout: layout, label: "caveA")
         let caveBVA = try requireVA(forFileOffset: caveB, layout: layout, label: "caveB")
         let dataVA = site.dataGapVA
+        let activeCountVA = dataVA + Self.dataActiveCountOffset
         let trapsVA = dataVA + Self.dataTrapsOffset
         let nodesVA = dataVA + Self.dataNodesOffset
 
@@ -1604,6 +1773,7 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         let signalEventImplVA = try requireVA(forFileOffset: site.signalEventImplOffset, layout: layout, label: "signalEventImpl")
         let getSignaledValueVA = try requireVA(forFileOffset: site.getSignaledValueOffset, layout: layout, label: "getSignaledValue")
         let copyoutVA = try requireVA(forFileOffset: site.copyoutOffset, layout: layout, label: "copyout")
+        let machPortDeallocVA = try requireVA(forFileOffset: site.machPortDeallocateOffset, layout: layout, label: "mach_port_deallocate")
         let ioLockAllocVA = try requireVA(forFileOffset: site.ioLockAllocOffset, layout: layout, label: "IOLockAlloc")
         let ioLockFreeVA = try requireVA(forFileOffset: site.ioLockFreeOffset, layout: layout, label: "IOLockFree")
         let removeSurfaceVA = try requireVA(forFileOffset: site.removeSurfaceOffset, layout: layout, label: "removeSurface")
@@ -1770,6 +1940,12 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         a.subsImm32(rd: 25, rn: 25, imm: 1)
         a.bCond(.ne, label: "pul_loop")
         a.label("pul_done")
+        a.cbz32(rt: 24, label: "pul_ret")
+        a.adrpAdd(rd: 8, targetVA: activeCountVA)
+        a.ldr64(rt: 9, rn: 8, byteOffset: 0)
+        a.subReg64(rd: 9, rn: 9, rm: 24)
+        a.stlr64(rt: 9, rn: 8)
+        a.label("pul_ret")
         a.movReg32(rd: 0, rm: 24)
         a.ldp(rt1: 29, rt2: 30, rn: 31, byteOffset: 0x40)
         a.ldp(rt1: 20, rt2: 19, rn: 31, byteOffset: 0x30)
@@ -1931,6 +2107,13 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         b.b(label: "a_rel_both")
 
         b.label("a_store_new")
+        b.ldr32(rt: 12, rn: 9, byteOffset: 0)      // 0 = free slot, != 0 = evicted slot (count unchanged)
+        b.cbnz32(rt: 12, label: "a_store_fields")
+        b.adrpAdd(rd: 12, targetVA: activeCountVA)
+        b.ldr64(rt: 13, rn: 12, byteOffset: 0)
+        b.addImm64(rd: 13, rn: 13, imm: 1)
+        b.stlr64(rt: 13, rn: 12)
+        b.label("a_store_fields")
         b.str32(rt: 20, rn: 9, byteOffset: 0)
         b.str32(rt: 23, rn: 9, byteOffset: 4)
         b.str64(rt: 26, rn: 9, byteOffset: 8)
@@ -2122,14 +2305,49 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         b.addShifted64(rd: 2, rn: 26, rm: 26, lsl: 1)
         b.lsl64(rd: 2, rn: 2, shift: 3)
         b.bl(toVA: copyoutVA)
+        b.cbz32(rt: 0, label: "q_write_out")
+
+        // copyout failed: deallocate minted send rights in uc->fOwningTask->itk_space,
+        // zero scalarOut[0], and return kIOReturnVMError (0xe00002c0).
+        b.ldr64(rt: 20, rn: 19, byteOffset: 0xF8) // uc->fOwningTask
+        b.cbz64(rt: 20, label: "q_copyout_fail")
+        b.ldr64(rt: 16, rn: 20, byteOffset: site.taskItkSpaceOffset)
+        b.cbz64(rt: 16, label: "q_copyout_fail")
+        b.addImm64(rd: 17, rn: 20, imm: site.taskItkSpaceOffset)
+        b.movk64Shift48(rd: 17, imm: site.taskItkSpacePACDisc)
+        b.emit(0xDAC1_1A30) // autda x16, x17
+        b.movReg64(rd: 17, rm: 16)
+        b.emit(0xDAC1_47F1) // xpacd x17
+        b.cmpReg64(rn: 16, rm: 17)
+        b.bCond(.eq, label: "q_space_ok")
+        b.emit(0xD438_8E40) // brk #0xc472
+        b.label("q_space_ok")
+        b.movReg64(rd: 20, rm: 16) // authenticated ipc_space_t
+        b.addImm64(rd: 27, rn: 31, imm: 0)
+        b.movReg32(rd: 28, rm: 26)
+        b.label("q_dealloc_loop")
+        b.ldr32(rt: 1, rn: 27, byteOffset: 0)
+        b.cbz32(rt: 1, label: "q_dealloc_next")
+        b.movReg64(rd: 0, rm: 20)
+        b.bl(toVA: machPortDeallocVA)
+        b.label("q_dealloc_next")
+        b.addImm64(rd: 27, rn: 27, imm: Self.nodeByteSize)
+        b.subsImm32(rd: 28, rn: 28, imm: 1)
+        b.bCond(.ne, label: "q_dealloc_loop")
+        b.label("q_copyout_fail")
+        b.movImm32(rd: 26, imm: 0)
+        b.movIOReturn(rd: 23, low16: 0x02C0) // kIOReturnVMError
+        b.b(label: "q_write_out_status")
 
         b.label("q_write_out")
+        b.movImm32(rd: 23, imm: 0)
+        b.label("q_write_out_status")
         b.ldr64(rt: 8, rn: 31, byteOffset: 0x410) // scalarOut
         b.stp(rt1: 26, rt2: 24, rn: 8, byteOffset: 0) // scalarOut[0]=numWritten, scalarOut[1]=totalAll
         b.str64(rt: 25, rn: 8, byteOffset: 0x10)      // scalarOut[2]=totalMatching
         b.movReg64(rd: 0, rm: 22)
         b.bl(toVA: releaseObjVA)
-        b.movImm32(rd: 0, imm: 0)
+        b.movReg32(rd: 0, rm: 23)
         b.label("q_epilogue")
         b.addImm64(rd: 31, rn: 31, imm: 0x420)
         b.ldp(rt1: 29, rt2: 30, rn: 31, byteOffset: 0x50)
@@ -2292,11 +2510,15 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
             )
         }
         a.label("freeCleanupShim")
-        a.adrpAdd(rd: 8, targetVA: dataVA)
+        a.adrpAdd(rd: 8, targetVA: activeCountVA)
         a.ldar64(rt: 9, rn: 8)
-        a.cbnz64(rt: 9, label: "fc_has_lock")
-        a.bExternal(toVA: removeSurfaceVA)
-        a.label("fc_has_lock")
+        a.cbnz64(rt: 9, label: "fc_has_entries")
+        a.label("fc_fast")
+        a.bExternal(toVA: removeSurfaceVA) // +0x10: recovered by locateSurfaceFreeSite
+        a.label("fc_has_entries")
+        a.subImm64(rd: 8, rn: 8, imm: 8)   // &gLock (dataVA)
+        a.ldar64(rt: 9, rn: 8)
+        a.cbz64(rt: 9, label: "fc_fast")
         a.emit(Self.pacibsp)
         a.stpPre(rt1: 24, rt2: 23, rn: 31, byteOffset: -0x40)
         a.stp(rt1: 22, rt2: 21, rn: 31, byteOffset: 0x10)
@@ -2581,6 +2803,10 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         mutating func addShifted64(rd: UInt32, rn: UInt32, rm: UInt32, lsl shift: UInt32) {
             precondition(shift < 64)
             emit(0x8B00_0000 | ((rm & 31) << 16) | (shift << 10) | ((rn & 31) << 5) | (rd & 31))
+        }
+
+        mutating func subReg64(rd: UInt32, rn: UInt32, rm: UInt32) {
+            emit(0xCB00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
         }
 
         mutating func addExtSp64(rd: UInt32, rm: UInt32) {

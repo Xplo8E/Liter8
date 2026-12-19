@@ -13,23 +13,26 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let resolver = KernelHybridBatteryPackResolver()
 
         let records = try resolver.resolve(in: image)
-        XCTAssertEqual(records.count, Int(KernelHybridBatteryPackResolver.shimWordCount) + 4)
+        XCTAssertEqual(records.count, 249)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
 
         let expectedCave = builder.longCaveOffset + KernelHybridBatteryPackResolver.headSlackWords * 4
         XCTAssertEqual(records[0].offset, expectedCave)
         XCTAssertEqual(records[0].id, "kernel.hybrid-battery-pack.shim.0")
-        XCTAssertEqual(records[130].id, "kernel.hybrid-battery-pack.asb-metaclass-ctor")
-        XCTAssertEqual(records[131].id, "kernel.hybrid-battery-pack.asb-start-id")
-        XCTAssertEqual(records[132].id, "kernel.hybrid-battery-pack.aba-start-packindex")
-        XCTAssertEqual(records[133].id, "kernel.hybrid-battery-pack.batterydata-virtualtemp")
+        let shimCount = records.filter { $0.id.hasPrefix("kernel.hybrid-battery-pack.shim.") }.count
+        XCTAssertEqual(shimCount, 244)
+        XCTAssertLessThanOrEqual(UInt64(shimCount), KernelHybridBatteryPackResolver.maxShimWords)
+        XCTAssertEqual(records[244].id, "kernel.hybrid-battery-pack.asb-metaclass-ctor")
+        XCTAssertEqual(records[245].id, "kernel.hybrid-battery-pack.aba-metaclass-ctor")
+        XCTAssertEqual(records[246].id, "kernel.hybrid-battery-pack.asb-start-id")
+        XCTAssertEqual(records[247].id, "kernel.hybrid-battery-pack.aba-start-packindex")
+        XCTAssertEqual(records[248].id, "kernel.hybrid-battery-pack.batterydata-virtualtemp")
 
         // Verify inline NUL-terminated strings in the cave.
-        let packBytes = (73..<79).reduce(into: Data()) { $0.append(records[$1].replacementBytes) }
-        XCTAssertTrue(packBytes.starts(with: Data("AppleSmartBatteryPack\0".utf8)))
-        XCTAssertEqual(records[79].replacementBytes, Data("ID\0\0".utf8))
-        let packIdxBytes = (80..<83).reduce(into: Data()) { $0.append(records[$1].replacementBytes) }
-        XCTAssertTrue(packIdxBytes.starts(with: Data("PackIndex\0".utf8)))
+        let stringBytes = (221..<244).reduce(into: Data()) { $0.append(records[$1].replacementBytes) }
+        for expected in ["AppleSmartBatteryPack\0", "AppleSmartBatteryBank\0", "ID\0", "PackIndex\0", "BankCount\0", "PackID\0", "BankID\0"] {
+            XCTAssertNotNil(stringBytes.range(of: Data(expected.utf8)), "missing \(expected) in cave strings")
+        }
 
         // Guarded apply succeeds.
         let first = try GuardedPatchApplier.apply(records, to: image)
@@ -75,9 +78,18 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let records = try resolver.resolve(in: image)
         let applied = try GuardedPatchApplier.apply(records, to: image)
 
+        // Partial patch (revert only the ABA MetaClass hook).
+        var partialAbaMeta = applied.data
+        let abaMetaRec = try XCTUnwrap(records.first { $0.id == "kernel.hybrid-battery-pack.aba-metaclass-ctor" })
+        partialAbaMeta.replaceSubrange(
+            Int(abaMetaRec.offset)..<Int(abaMetaRec.offset + 4),
+            with: abaMetaRec.originalBytes
+        )
+        XCTAssertThrowsError(try resolver.resolve(in: BinaryImage(data: partialAbaMeta)))
+
         // Partial patch (revert only the ABA hook).
         var partial = applied.data
-        let abaRec = records[132]
+        let abaRec = try XCTUnwrap(records.first { $0.id == "kernel.hybrid-battery-pack.aba-start-packindex" })
         partial.replaceSubrange(
             Int(abaRec.offset)..<Int(abaRec.offset + 4),
             with: abaRec.originalBytes
@@ -86,7 +98,7 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
 
         // Partial patch (revert only the BatteryData VirtualTemperature hook).
         var partialBD = applied.data
-        let bdRec = records[133]
+        let bdRec = try XCTUnwrap(records.first { $0.id == "kernel.hybrid-battery-pack.batterydata-virtualtemp" })
         partialBD.replaceSubrange(
             Int(bdRec.offset)..<Int(bdRec.offset + 4),
             with: bdRec.originalBytes
@@ -114,6 +126,14 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         var dupSymLoad = SyntheticBatteryKernel()
         dupSymLoad.duplicateLoadedVirtualTempGlobal = true
         XCTAssertThrowsError(try resolver.resolve(in: dupSymLoad.buildImage()))
+
+        var noPlane = SyntheticBatteryKernel()
+        noPlane.includeIOServicePlane = false
+        XCTAssertThrowsError(try resolver.resolve(in: noPlane.buildImage()))
+
+        var noMetaCast = SyntheticBatteryKernel()
+        noMetaCast.includeMetaCast = false
+        XCTAssertThrowsError(try resolver.resolve(in: noMetaCast.buildImage()))
     }
 
     func testReal22H390Kernelcache() throws {
@@ -123,8 +143,8 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let image = try BinaryImage(contentsOf: URL(fileURLWithPath: Self.real22H390Path))
         let resolver = KernelHybridBatteryPackResolver()
         let records = try resolver.resolve(in: image)
-        XCTAssertEqual(records.count, 134)
-        XCTAssertEqual(Set(records.map(\.offset)).count, 134)
+        XCTAssertEqual(records.count, 249)
+        XCTAssertEqual(Set(records.map(\.offset)).count, 249)
 
         // Guarded apply + idempotent re-resolve/re-apply.
         let first = try GuardedPatchApplier.apply(records, to: image)
@@ -177,10 +197,14 @@ private struct SyntheticBatteryKernel {
     var includeVirtualTemperature = true
     var corruptSetPropertyPrologue = false
     var duplicateLoadedVirtualTempGlobal = false
+    var includeIOServicePlane = true
+    var includeMetaCast = true
     var kallocViewSize: UInt32 = 0xE8
     var caveWords = 3354
 
     private let baseVA: UInt64 = 0xFFFF_FFF0_0700_0000
+    private let kernelCStrOff: UInt64 = 0x0C00
+    private let kernelCStrSize: UInt64 = 0x0200
     private let kernelExecOff: UInt64 = 0x1000
     private let kernelExecSize: UInt64 = 0x8000
     let longCaveOffset: UInt64 = 0x1800
@@ -188,6 +212,9 @@ private struct SyntheticBatteryKernel {
     private let osObjectNewOff: UInt64 = 0x1200
     private let setPropertySymOff: UInt64 = 0x1300
     private let internSymOff: UInt64 = 0x1400
+    private let makePlaneOff: UInt64 = 0x1440
+    private let ioSvcInitOff: UInt64 = 0x1580
+    private let metaCastCStrOff: UInt64 = 0x1600
 
     private let kextCStrOff: UInt64 = 0xA000
     private let kextCStrSize: UInt64 = 0x200
@@ -218,17 +245,22 @@ private struct SyntheticBatteryKernel {
         }
         func va(_ off: UInt64) -> UInt64 { baseVA + off }
 
-        // Top-level MH_FILESET header (ncmds = 3 or 4).
+        // Top-level MH_FILESET header (3 segments + 1 or 2 LC_FILESET_ENTRY).
         let filesetCount: UInt32 = includeBatteryKext ? 2 : 1
-        let topNcmds: UInt32 = 2 + filesetCount
+        let topNcmds: UInt32 = 3 + filesetCount
         writeU32(0, 0xFEED_FACF)
         writeU32(4, 0x0100_000C)
         writeU32(12, 0x0000_000C) // MH_FILESET
         writeU32(16, topNcmds)
         var cmdOff: UInt64 = 32
 
-        // Segment covering __TEXT_EXEC (0x1000..0x9000) and __TEXT (0xA000..0xC000) and __DATA (0xC000..0xD000).
-        // Use 2 segments: 0x0..0xD000? Keep clean: __TEXT_EXEC = 0x1000..0xC000, __DATA = 0xC000..0xD000.
+        // Segments covering __TEXT (0x0C00..0x1000), __TEXT_EXEC (0x1000..0xC000), and __DATA (0xC000..0xD000).
+        writeU32(cmdOff, 0x19); writeU32(cmdOff + 4, 72)
+        writeFixed16(cmdOff + 8, "__TEXT")
+        writeU64(cmdOff + 24, va(0x0C00)); writeU64(cmdOff + 32, 0x0400)
+        writeU64(cmdOff + 40, 0x0C00); writeU64(cmdOff + 48, 0x0400)
+        cmdOff += 72
+
         writeU32(cmdOff, 0x19); writeU32(cmdOff + 4, 72)
         writeFixed16(cmdOff + 8, "__TEXT_EXEC")
         writeU64(cmdOff + 24, va(0x1000)); writeU64(cmdOff + 32, 0xB000)
@@ -261,9 +293,17 @@ private struct SyntheticBatteryKernel {
         }
         writeU32(20, UInt32(cmdOff - 32))
 
-        // Inner com.apple.kernel Mach-O header with __TEXT_EXEC,__text covering 0x1000..0x9000.
-        writeU32(kernHdrOff, 0xFEED_FACF); writeU32(kernHdrOff + 16, 1); writeU32(kernHdrOff + 20, 152)
-        let ks = kernHdrOff + 32
+        // Inner com.apple.kernel Mach-O header with __TEXT,__cstring and __TEXT_EXEC,__text.
+        writeU32(kernHdrOff, 0xFEED_FACF); writeU32(kernHdrOff + 16, 2); writeU32(kernHdrOff + 20, 304)
+        var ks = kernHdrOff + 32
+        writeU32(ks, 0x19); writeU32(ks + 4, 152); writeFixed16(ks + 8, "__TEXT")
+        writeU64(ks + 24, va(kernelCStrOff)); writeU64(ks + 32, kernelCStrSize)
+        writeU64(ks + 40, kernelCStrOff); writeU64(ks + 48, kernelCStrSize)
+        writeU32(ks + 64, 1)
+        writeFixed16(ks + 72, "__cstring"); writeFixed16(ks + 88, "__TEXT")
+        writeU64(ks + 104, va(kernelCStrOff)); writeU64(ks + 112, kernelCStrSize)
+        writeU32(ks + 120, UInt32(kernelCStrOff))
+        ks += 152
         writeU32(ks, 0x19); writeU32(ks + 4, 152); writeFixed16(ks + 8, "__TEXT_EXEC")
         writeU64(ks + 24, va(kernelExecOff)); writeU64(ks + 32, kernelExecSize)
         writeU64(ks + 40, kernelExecOff); writeU64(ks + 48, kernelExecSize)
@@ -271,6 +311,13 @@ private struct SyntheticBatteryKernel {
         writeFixed16(ks + 72, "__text"); writeFixed16(ks + 88, "__TEXT_EXEC")
         writeU64(ks + 104, va(kernelExecOff)); writeU64(ks + 112, kernelExecSize)
         writeU32(ks + 120, UInt32(kernelExecOff))
+
+        let kIoSvcStrOff = kernelCStrOff + 0x00
+        let kParentLinksOff = kernelCStrOff + 0x20
+        let kChildLinksOff = kernelCStrOff + 0x40
+        writeCStr(kIoSvcStrOff, "IOService")
+        writeCStr(kParentLinksOff, "ParentLinks")
+        writeCStr(kChildLinksOff, "ChildLinks")
 
         // Fill kernel __text outside the zero run with NOPs so the exact cave starts at longCaveOffset.
         for o in stride(from: kernelExecOff, to: kernelExecOff + kernelExecSize, by: 4) {
@@ -288,6 +335,33 @@ private struct SyntheticBatteryKernel {
         writeU32(setPropertySymOff + 20, 0xB400_0061) // cbz x1, ...
         writeU32(setPropertySymOff + 24, 0xAA02_03F3) // mov x19, x2
         writeU32(setPropertySymOff + 28, 0xB400_0022) // cbz x2, ...
+
+        // makePlane("IOService") -> gIOServicePlane global
+        let ioServicePlaneGlobal = dataOff + 0x940
+        writeU32(makePlaneOff + 0, 0xD503_237F)
+        writeU32(makePlaneOff + 4, ARM64.encodeADRP(register: 1, instructionOffset: va(makePlaneOff + 4), target: va(kParentLinksOff))!)
+        writeU32(makePlaneOff + 8, ARM64.encodeAddImmediate(destination: 1, source: 1, immediate: UInt32(va(kParentLinksOff) & 0xFFF))!)
+        writeU32(makePlaneOff + 12, ARM64.encodeADRP(register: 1, instructionOffset: va(makePlaneOff + 12), target: va(kChildLinksOff))!)
+        writeU32(makePlaneOff + 16, ARM64.encodeAddImmediate(destination: 1, source: 1, immediate: UInt32(va(kChildLinksOff) & 0xFFF))!)
+        writeU32(makePlaneOff + 20, 0xD65F_0FFF)
+        if includeIOServicePlane {
+            writeU32(ioSvcInitOff + 0, ARM64.encodeADRP(register: 0, instructionOffset: va(ioSvcInitOff + 0), target: va(kIoSvcStrOff))!)
+            writeU32(ioSvcInitOff + 4, ARM64.encodeAddImmediate(destination: 0, source: 0, immediate: UInt32(va(kIoSvcStrOff) & 0xFFF))!)
+            writeU32(ioSvcInitOff + 8, ARM64.encodeDirectBranch(link: true, instructionOffset: va(ioSvcInitOff + 8), target: va(makePlaneOff))!)
+            writeU32(ioSvcInitOff + 12, ARM64.encodeADRP(register: 8, instructionOffset: va(ioSvcInitOff + 12), target: va(ioServicePlaneGlobal))!)
+            let gStrImm = UInt32((va(ioServicePlaneGlobal) & 0xFFF) / 8)
+            writeU32(ioSvcInitOff + 16, 0xF900_0100 | (gStrImm << 10))
+        }
+
+        // OSMetaClassBase::metaCast(const char*) signature in kernel __text
+        if includeMetaCast {
+            writeU32(metaCastCStrOff + 0, 0xD503_237F)
+            writeU32(metaCastCStrOff + 24, 0xAA00_03F4) // mov x20, x0
+            writeU32(metaCastCStrOff + 28, 0xAA01_03E0) // mov x0, x1
+            writeU32(metaCastCStrOff + 32, ARM64.encodeDirectBranch(link: true, instructionOffset: va(metaCastCStrOff + 32), target: va(internSymOff))!)
+            writeU32(metaCastCStrOff + 100, 0xF2EB_06F1) // movk x17, #0x5837, lsl #48
+            writeU32(metaCastCStrOff + 180, 0xF2FF_FF91) // movk x17, #0xfffc, lsl #48
+        }
 
         guard includeBatteryKext else {
             return BinaryImage(data: buf)
@@ -468,6 +542,13 @@ private struct SyntheticBatteryKernel {
         writeU32(bdCallOff + 4, 0xAA14_03E0) // mov x0, x20
         writeU32(bdCallOff + 8, 0xAA13_03E2) // mov x2, x19
         writeU32(bdCallOff + 12, ARM64.encodeDirectBranch(link: true, instructionOffset: va(bdCallOff + 12), target: va(setPropertySymOff))!)
+
+        // Single callsite in battery kext targeting OSMetaClassBase::metaCast(const char*).
+        let mcCallOff = kextTextOff + 0x7A0
+        writeU32(mcCallOff + 0, ARM64.encodeADRP(register: 1, instructionOffset: va(mcCallOff + 0), target: va(asbStrOff))!)
+        writeU32(mcCallOff + 4, ARM64.encodeAddImmediate(destination: 1, source: 1, immediate: UInt32(va(asbStrOff) & 0xFFF))!)
+        writeU32(mcCallOff + 8, 0xAA02_03E0)
+        writeU32(mcCallOff + 12, ARM64.encodeDirectBranch(link: true, instructionOffset: va(mcCallOff + 12), target: va(metaCastCStrOff))!)
 
         return BinaryImage(data: buf)
     }

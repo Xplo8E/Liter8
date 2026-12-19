@@ -51,6 +51,7 @@ let resolverGroups: [String: [String: String]] = [
         "sandbox-public": KernelSandboxCompatibilityResolver.name,
         "hybrid-sandbox": KernelHybridSandboxResolver.name,
         "hybrid-shared-region": KernelHybridSharedRegionResolver.name,
+        "hybrid-mach-msg": KernelHybridMachMsgResolver.name,
         "hybrid-mach-port-guard": KernelHybridMachPortGuardResolver.name,
         "hybrid-sysctl": KernelHybridSysctlResolver.name,
         "hybrid-aks-passthrough": KernelHybridAKSPassthroughResolver.name,
@@ -72,6 +73,7 @@ let resolverGroups: [String: [String: String]] = [
         "hybrid-workloop-flag": KernelHybridWorkloopFlagResolver.name,
         "hybrid-devmotion": KernelHybridDevMotionResolver.name,
         "hybrid-vm-flags": KernelHybridVMFlagsResolver.name,
+        "hybrid-sandbox-builtin-profile": KernelHybridSandboxBuiltinProfileResolver.name,
         "ppl-allow-invalid": KernelPPLAllowInvalidResolver.name,
         "vm-fault-cs-bypass": KernelVMFaultCSBypassResolver.name,
         "vm-map-protect": KernelVMMapProtectResolver.name,
@@ -108,6 +110,11 @@ let resolverGroups: [String: [String: String]] = [
         "commcenter": CommCenterDataActivationResolver.name,
         "dsc-a12-va-mask": DyldSharedCacheA12VAMaskResolver.name,
         "dsc-a12-baseband-boot-strategy": DyldSharedCacheA12BasebandBootStrategyResolver.name,
+        "dsc-a12-telephony-capabilities": DyldSharedCacheA12TelephonyCapabilitiesResolver.name,
+        "dsc-a12-camera-caps-data": DyldSharedCacheA12CameraCapsResolver.dataPlanName,
+        "dsc-a12-camera-caps-avf": DyldSharedCacheA12CameraCapsResolver.avfPlanName,
+        "dsc-a12-camera-caps-cm": DyldSharedCacheA12CameraCapsResolver.cmPlanName,
+        "dsc-unencrypted-splashboard-protclass": DyldSharedCacheSplashBoardProtClassResolver.name,
     ],
     "devicetree": [
         "restore": DeviceTreePatchPlan.restore.rawValue,
@@ -175,6 +182,7 @@ struct ResolverTuningOptions: ParsableArguments {
 func resolveRecords(
     named name: String,
     in image: BinaryImage,
+    inputURL: URL? = nil,
     options: ResolverOptions
 ) throws -> [PatchRecord] {
     switch name {
@@ -242,6 +250,41 @@ func resolveRecords(
     case DyldSharedCacheA12BasebandBootStrategyResolver.name:
         try options.requireNoTuning(resolver: name)
         return try DyldSharedCacheA12BasebandBootStrategyResolver().resolve(in: image)
+    case DyldSharedCacheA12TelephonyCapabilitiesResolver.name:
+        try options.requireNoTuning(resolver: name)
+        if let inputURL {
+            return try DyldSharedCacheA12TelephonyCapabilitiesResolver().resolve(
+                in: image,
+                subcacheURL: inputURL
+            )
+        }
+        return try DyldSharedCacheA12TelephonyCapabilitiesResolver().resolve(in: image)
+    case DyldSharedCacheA12CameraCapsResolver.dataPlanName:
+        try options.requireNoTuning(resolver: name)
+        return try DyldSharedCacheA12CameraCapsResolver().resolveData(in: image).records
+    case DyldSharedCacheA12CameraCapsResolver.avfPlanName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CameraCapsResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CameraCapsResolver.resolveCode(
+            in: image,
+            siblingOf: inputURL,
+            target: .avf
+        )
+    case DyldSharedCacheA12CameraCapsResolver.cmPlanName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CameraCapsResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CameraCapsResolver.resolveCode(
+            in: image,
+            siblingOf: inputURL,
+            target: .cm
+        )
+    case DyldSharedCacheSplashBoardProtClassResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try DyldSharedCacheSplashBoardProtClassResolver().resolve(in: image)
     case IBSSSkipDisplayInitResolver.name:
         try options.requireNoTuning(resolver: name)
         return try IBSSSkipDisplayInitResolver().resolve(in: image)
@@ -289,6 +332,9 @@ func resolveRecords(
     case KernelHybridSharedRegionResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridSharedRegionResolver().resolve(in: image)
+    case KernelHybridMachMsgResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridMachMsgResolver().resolve(in: image)
     case KernelHybridMachPortGuardResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridMachPortGuardResolver().resolve(in: image)
@@ -352,6 +398,9 @@ func resolveRecords(
     case KernelHybridVMFlagsResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridVMFlagsResolver().resolve(in: image)
+    case KernelHybridSandboxBuiltinProfileResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSandboxBuiltinProfileResolver().resolve(in: image)
     case KernelPPLAllowInvalidResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelPPLAllowInvalidResolver().resolve(in: image)
