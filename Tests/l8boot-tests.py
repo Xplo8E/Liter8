@@ -986,12 +986,170 @@ def test_ios_sdk_compile() -> None:
         assert "arm64" in archs and "arm64e" in archs, archs
 
 
+def test_post_install_hooks_roothide_and_rootless() -> None:
+    """Verify l8boot runs trusted roothide-fixlinks + tweaksign post-mount in
+    order with DISABLE_TWEAKS=1 before irisin-install, skips roothide-fixlinks
+    in rootless mode, rejects symlinks/writable scripts/parent dirs/wrong uid,
+    and remains fail-soft on non-zero exits."""
+    with tempfile.TemporaryDirectory(prefix="l8-boot-hooks-") as work:
+        work = pathlib.Path(work).resolve()
+        tmp = work / "tmp"
+        var_jb = work / "var/jb"
+        apps = work / "apps"
+        jbroot = apps / VALID_JBROOT_1
+        for d in (tmp, jbroot / "usr/bin", jbroot / "usr/sbin",
+                  jbroot / "usr/libexec/liter8", jbroot / "Library/LaunchDaemons"):
+            d.mkdir(parents=True)
+        var_jb.parent.mkdir(parents=True, exist_ok=True)
+
+        binary = work / "l8boot_hooks"
+        defines = {
+            "L8BOOT_TMP": str(tmp),
+            "L8_JBROOT_VAR_JB_PATH": str(var_jb),
+            "L8_JBROOT_APPS_DIR": str(apps),
+            "L8BOOT_SB_NAME": "launchd",
+        }
+        flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0",
+                 "-DL8_JBROOT_SKIP_UID_CHECK"]
+        flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
+        subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
+
+        def run(bin_path: pathlib.Path = binary) -> subprocess.CompletedProcess:
+            return subprocess.run([str(bin_path), "auto"], capture_output=True, text=True)
+
+        # 1. Absent hooks -> quiet no-op
+        res_absent = run()
+        assert res_absent.returncode == 0, res_absent.stdout + res_absent.stderr
+        assert "roothide-fixlinks" not in res_absent.stdout
+        assert "tweaksign" not in res_absent.stdout
+
+        # 2. RootHide: trusted roothide-fixlinks -> tweaksign -> irisin-install, all DISABLE_TWEAKS=1
+        trace = work / "hooks-trace.log"
+        rf = jbroot / "usr/libexec/liter8/roothide-fixlinks"
+        ts = jbroot / "usr/libexec/liter8/tweaksign"
+        plist = jbroot / "Library/LaunchDaemons/wiki.qaq.irisind.plist"
+        installer = jbroot / "usr/libexec/irisin-install"
+        rf.write_text(f"#!/bin/sh\necho \"fixlinks:$DISABLE_TWEAKS\" >> '{trace}'\n")
+        rf.chmod(0o755)
+        ts.write_text(f"#!/bin/sh\necho \"tweaksign:$DISABLE_TWEAKS\" >> '{trace}'\n")
+        ts.chmod(0o755)
+        plist.write_text("<plist/>")
+        plist.chmod(0o644)
+        installer.write_text(f"#!/bin/sh\ncat >/dev/null\necho \"irisin:$DISABLE_TWEAKS\" >> '{trace}'\n")
+        installer.chmod(0o755)
+
+        res_ok = run()
+        assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+        assert "ran roothide-fixlinks" in res_ok.stdout, res_ok.stdout
+        assert "ran tweaksign" in res_ok.stdout, res_ok.stdout
+        assert trace.read_text().splitlines() == [
+            "fixlinks:1",
+            "tweaksign:1",
+            "irisin:1",
+        ], trace.read_text()
+
+        # 3. Symlinked roothide-fixlinks and group-writable tweaksign rejected
+        trace.unlink()
+        evil = work / "evil-hook"
+        evil.write_text(f"#!/bin/sh\necho EVIL >> '{trace}'\n")
+        evil.chmod(0o755)
+        rf.unlink()
+        rf.symlink_to(evil)
+        ts.chmod(0o775)
+        res_bad = run()
+        assert res_bad.returncode == 0, res_bad.stdout + res_bad.stderr
+        assert "untrusted" in res_bad.stdout, res_bad.stdout
+        assert not trace.exists() or "EVIL" not in trace.read_text()
+        assert "tweaksign:" not in (trace.read_text() if trace.exists() else "")
+
+        # 4. Group-writable parent directory (usr/libexec/liter8) rejected
+        rf.unlink()
+        rf.write_text(f"#!/bin/sh\necho \"fixlinks:$DISABLE_TWEAKS\" >> '{trace}'\n")
+        rf.chmod(0o755)
+        ts.chmod(0o755)
+        rf.parent.chmod(0o775)
+        trace.unlink(missing_ok=True)
+        res_dir = run()
+        assert res_dir.returncode == 0, res_dir.stdout + res_dir.stderr
+        assert "untrusted" in res_dir.stdout, res_dir.stdout
+        lines_dir = trace.read_text().splitlines()
+        assert lines_dir == ["irisin:1"], lines_dir
+        rf.parent.chmod(0o755)
+
+        # 5. Non-zero hook exits remain fail-soft and auto-enable still completes
+        rf.write_text("#!/bin/sh\nexit 19\n")
+        rf.chmod(0o755)
+        ts.write_text("#!/bin/sh\nexit 23\n")
+        ts.chmod(0o755)
+        auto_marker = jbroot / ".lhook_autoenable"
+        auto_marker.write_text("")
+        auto_marker.chmod(0o644)
+        res_fail = run()
+        assert res_fail.returncode == 0, res_fail.stdout + res_fail.stderr
+        assert "roothide-fixlinks exited with status 19 (non-fatal)" in res_fail.stdout, res_fail.stdout
+        assert "tweaksign exited with status 23 (non-fatal)" in res_fail.stdout, res_fail.stdout
+        assert "injection enabled for this boot" in res_fail.stdout, res_fail.stdout
+        assert (jbroot / ".lhook_enabled").is_file()
+
+        # 6. Strict root-ownership check rejects uid != 0
+        if os.geteuid() != 0:
+            trace.unlink(missing_ok=True)
+            rf.write_text(f"#!/bin/sh\necho PWN_RF >> '{trace}'\n")
+            rf.chmod(0o755)
+            ts.write_text(f"#!/bin/sh\necho PWN_TS >> '{trace}'\n")
+            ts.chmod(0o755)
+            strict_bin = work / "l8boot_hooks_strict"
+            strict_flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
+                            "-DL8BOOT_OWNER_UID=0", "-DL8BOOT_RESPRING=0",
+                            "-DL8_JBROOT_SKIP_UID_CHECK"]
+            strict_flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
+            subprocess.run(["xcrun", "clang", *strict_flags, str(SRC), "-o", str(strict_bin)], check=True)
+            res_strict = run(strict_bin)
+            assert res_strict.returncode == 0, res_strict.stdout + res_strict.stderr
+            assert not trace.exists(), trace.read_text()
+
+    # 7. Rootless mode skips roothide-fixlinks and runs tweaksign only
+    with tempfile.TemporaryDirectory(prefix="l8-boot-hooks-rl-") as work:
+        work = pathlib.Path(work).resolve()
+        tmp = work / "tmp"
+        var_jb = work / "var/jb"
+        apps = work / "apps"
+        for d in (tmp, apps, var_jb / "usr/bin", var_jb / "usr/sbin", var_jb / "usr/libexec/liter8"):
+            d.mkdir(parents=True)
+        trace = work / "rl-trace.log"
+        rf = var_jb / "usr/libexec/liter8/roothide-fixlinks"
+        ts = var_jb / "usr/libexec/liter8/tweaksign"
+        rf.write_text(f"#!/bin/sh\necho \"fixlinks:$DISABLE_TWEAKS\" >> '{trace}'\n")
+        rf.chmod(0o755)
+        ts.write_text(f"#!/bin/sh\necho \"tweaksign:$DISABLE_TWEAKS\" >> '{trace}'\n")
+        ts.chmod(0o755)
+        binary = work / "l8boot_hooks_rl"
+        defines = {
+            "L8BOOT_TMP": str(tmp),
+            "L8_JBROOT_VAR_JB_PATH": str(var_jb),
+            "L8_JBROOT_APPS_DIR": str(apps),
+            "L8BOOT_SB_NAME": "launchd",
+        }
+        flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0",
+                 "-DL8_JBROOT_SKIP_UID_CHECK"]
+        flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
+        subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
+        res_rl = subprocess.run([str(binary), "auto"], capture_output=True, text=True)
+        assert res_rl.returncode == 0, res_rl.stdout + res_rl.stderr
+        assert "roothide-fixlinks" not in res_rl.stdout, res_rl.stdout
+        assert "ran tweaksign" in res_rl.stdout, res_rl.stdout
+        assert trace.read_text().splitlines() == ["tweaksign:1"], trace.read_text()
+
+
 if __name__ == "__main__":
     test_static_rootless_overrides()
     test_dynamic_dual_mode_roothide_and_rootless()
     test_ensure_var_suid()
     test_irisin_daemon_bootstrap()
     test_jbroot_launchdaemons_bootstrap()
+    test_post_install_hooks_roothide_and_rootless()
     test_ios_sdk_compile()
     print("PASS: PATH links fresh, idempotent and replacing planted entries; "
           "auto-enable, opt-in SEP/iCloud/localauth/persona/files + iconservicesagent restarts, "

@@ -143,6 +143,63 @@ struct FirmwareWorkflowRunnerTests {
         #expect(hybridContext.hybridUserland?.launchdSHA256 == pair.userland.launchdSHA256)
     }
 
+    @Test func hybridMachMsgIsWiredIntoCLISupportAndHelpText() throws {
+        #expect(resolverName(component: "kernel", plan: "hybrid-mach-msg") == KernelHybridMachMsgResolver.name)
+        let discussion = Resolve.configuration.discussion ?? ""
+        #expect(discussion.contains("hybrid-mach-msg"))
+
+        // Dispatch reaches KernelHybridMachMsgResolver rather than throwing "unknown resolver".
+        let emptyImage = BinaryImage(data: Data(count: 0x100))
+        do {
+            _ = try resolveRecords(
+                named: KernelHybridMachMsgResolver.name,
+                in: emptyImage,
+                options: ResolverOptions()
+            )
+            Issue.record("expected empty image to fail closed in KernelHybridMachMsgResolver")
+        } catch let error as PatchfinderError {
+            guard case .invalidFixture = error else {
+                Issue.record("expected PatchfinderError.invalidFixture, got \(error)")
+                return
+            }
+        }
+
+        // A valid Mach-O with no executable segment hits KernelHybridMachMsgResolver's exact guard.
+        var nonExecMachO = Data(count: 0x100)
+        func writeU32(_ off: Int, _ val: UInt32) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { nonExecMachO.replaceSubrange(off..<(off + 4), with: $0) }
+        }
+        func writeU64(_ off: Int, _ val: UInt64) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { nonExecMachO.replaceSubrange(off..<(off + 8), with: $0) }
+        }
+        writeU32(0, 0xFEED_FACF) // MH_MAGIC_64
+        writeU32(16, 1)          // ncmds = 1
+        writeU32(20, 72)         // sizeofcmds = 72
+        writeU32(32, 0x19)       // LC_SEGMENT_64
+        writeU32(36, 72)         // cmdsize = 72
+        writeU64(56, 0x1000)     // vmaddr
+        writeU64(64, 0x100)      // vmsize
+        writeU64(72, 0)          // fileoff
+        writeU64(80, 0x100)      // filesize
+        writeU32(92, 0x1)        // initprot = VM_PROT_READ (non-executable)
+        do {
+            _ = try resolveRecords(
+                named: KernelHybridMachMsgResolver.name,
+                in: BinaryImage(data: nonExecMachO),
+                options: ResolverOptions()
+            )
+            Issue.record("expected non-executable Mach-O to fail closed in KernelHybridMachMsgResolver")
+        } catch let error as PatchfinderError {
+            guard case .missingAnchor(let anchor) = error else {
+                Issue.record("expected PatchfinderError.missingAnchor, got \(error)")
+                return
+            }
+            #expect(anchor == "executable text ranges")
+        }
+    }
+
     private func makeTempWorkDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("liter8-cli-runner-\(UUID().uuidString)", isDirectory: true)

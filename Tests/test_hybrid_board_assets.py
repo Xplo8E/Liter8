@@ -17,12 +17,23 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import hybrid_board_assets as hba  # noqa: E402
 
 
+_FILE_SUFFIXES = (
+    ".plist",
+    ".afpp",
+    ".metallib",
+    ".hwx",
+    ".net",
+    ".precompilation_info",
+    ".shape",
+)
+
+
 def _populate_synthetic_donor(root: Path, board: str = "D331p") -> list[str]:
     profile = hba.SUPPORTED_BOARDS[board]
     created: list[str] = []
     for _, rel in hba.asset_roots_for_board(profile):
         p = root / rel
-        if rel.endswith(".plist") or rel.endswith(".afpp") or rel.endswith(".metallib"):
+        if rel.endswith(_FILE_SUFFIXES):
             p.parent.mkdir(parents=True, exist_ok=True)
             payload = f"donor:{rel}".encode("utf-8")
             p.write_bytes(payload)
@@ -53,6 +64,8 @@ class HybridBoardAssetsTests(unittest.TestCase):
 
             plan = hba.plan_board_assets(donor, target, "D331pAP")
             self.assertEqual(plan["board"], "D331p")
+            self.assertEqual(plan["aneArch"], "h11")
+            self.assertEqual(plan["categories"], ["ane", "audio", "camera", "platform"])
             self.assertEqual(plan["alreadyPresentCount"], 1)
             self.assertEqual(plan["missingCount"], len(expected) - 1)
             planned_paths = [item["path"] for item in plan["files"]]  # type: ignore[index]
@@ -124,6 +137,68 @@ class HybridBoardAssetsTests(unittest.TestCase):
                 self.assertNotIn(f"{prefix}/Info.plist", planned_paths)
                 self.assertNotIn(f"{prefix}/default.metallib", planned_paths)
                 self.assertNotIn(f"{prefix}/_CodeSignature/sample.bin", planned_paths)
+
+    def test_ane_category_includes_h11_scene_intelligence_and_imaging_networks_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+
+            # Add excluded A13+ deep_fusion H12/H11 files and verify neither is staged.
+            for unused in (
+                "System/Library/ImagingNetworks/deep_fusion.H11.espresso.hwx",
+                "System/Library/ImagingNetworks/deep_fusion_lowlight.H11.espresso.hwx",
+                "System/Library/ImagingNetworks/deep_fusion.H12.espresso.hwx",
+                "System/Library/PrivateFrameworks/SceneIntelligence.framework/h12/SceneSegmentationV9G_h12.bundle/H12.bundle/H12.e5",
+            ):
+                up = donor / unused
+                up.parent.mkdir(parents=True, exist_ok=True)
+                up.write_bytes(b"excluded")
+
+            plan = hba.plan_board_assets(donor, target, "D331p", categories=["ane"])
+            self.assertEqual(plan["aneArch"], "h11")
+            self.assertEqual(plan["categories"], ["ane"])
+            self.assertEqual(plan["missingCount"], 32)  # 1 SceneIntelligence/h11 dir + 7*4 espresso + 3 E5 bundles
+            self.assertTrue(all(f["category"] == "ane" for f in plan["files"]))  # type: ignore[index]
+            planned_paths = {f["path"] for f in plan["files"]}  # type: ignore[index]
+            self.assertIn(
+                "System/Library/PrivateFrameworks/SceneIntelligence.framework/h11/sample.bin",
+                planned_paths,
+            )
+            self.assertIn(
+                "System/Library/ImagingNetworks/hairnet-v1.H11.espresso.hwx",
+                planned_paths,
+            )
+            self.assertIn(
+                "System/Library/ImagingNetworks/smartcam_5_2_0.H11.E5.espresso.bundle/sample.bin",
+                planned_paths,
+            )
+            self.assertNotIn("System/Library/ImagingNetworks/deep_fusion.H11.espresso.hwx", planned_paths)
+            self.assertNotIn("System/Library/ImagingNetworks/deep_fusion_lowlight.H11.espresso.hwx", planned_paths)
+            self.assertNotIn("System/Library/ImagingNetworks/deep_fusion.H12.espresso.hwx", planned_paths)
+            self.assertNotIn(
+                "System/Library/PrivateFrameworks/SceneIntelligence.framework/h12/SceneSegmentationV9G_h12.bundle/H12.bundle/H12.e5",
+                planned_paths,
+            )
+
+    def test_ane_category_rejects_missing_h11_donor_and_unknown_category(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+
+            with self.assertRaises(hba.BoardAssetError):
+                hba.plan_board_assets(donor, target, "D331p", categories=["nonexistent"])
+
+            (donor / "System/Library/ImagingNetworks/hairnet-v1.H11.espresso.hwx").unlink()
+            with self.assertRaises(hba.BoardAssetError):
+                hba.plan_board_assets(donor, target, "D331p", categories=["ane"])
 
     def test_rejects_unknown_board_missing_donor_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as td:

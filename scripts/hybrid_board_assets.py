@@ -35,6 +35,7 @@ class BoardProfile:
     lower_tag: str      # e.g. "d331p"
     gpu_tag: str        # e.g. "g11p"
     soc_kpep: str       # e.g. "a12"
+    ane_arch: str = "h11"
     has_battery_model: bool = True
 
 
@@ -66,6 +67,33 @@ _GPU_ONLY_VIDEO_PROCESSOR_BUNDLES: Tuple[str, ...] = (
 _VIDEO_PROCESSOR_BUNDLES: Tuple[str, ...] = (
     _FULL_VIDEO_PROCESSOR_BUNDLES + _GPU_ONLY_VIDEO_PROCESSOR_BUNDLES
 )
+
+# Pre-existing ANE ImagingNetworks models removed as H11 slices in 24B156
+# (A13+ deep_fusion / deep_fusion_lowlight are intentionally excluded for h11).
+_IMAGING_NETWORK_ESPRESSO_MODELS: Tuple[str, ...] = (
+    "hairnet-v1",
+    "personsemantics-preview",
+    "rgbbasedpersonsegmentation-u8",
+    "subject_tracking_initializer_v2",
+    "subject_tracking_tracker_v2",
+    "tap_to_box_v2_fp16",
+    "text_localization-1_11_0",
+)
+
+_IMAGING_NETWORK_ESPRESSO_SUFFIXES: Tuple[str, ...] = (
+    "espresso.hwx",
+    "espresso.net",
+    "espresso.precompilation_info",
+    "espresso.shape",
+)
+
+_IMAGING_NETWORK_E5_BUNDLES: Tuple[str, ...] = (
+    "personsemantics-preview",
+    "personsemantics-u8-v3",
+    "smartcam_5_2_0",
+)
+
+_VALID_CATEGORIES: frozenset[str] = frozenset({"audio", "camera", "platform", "ane"})
 
 
 def asset_roots_for_board(profile: BoardProfile) -> List[Tuple[str, str]]:
@@ -100,6 +128,14 @@ def asset_roots_for_board(profile: BoardProfile) -> List[Tuple[str, str]]:
         roots.append(("camera", f"System/Library/VideoProcessors/{bundle}/{g}"))
     if profile.has_battery_model:
         roots.append(("platform", f"System/Library/PPM/BatteryModels/{b}"))
+    ane_lower = profile.ane_arch.lower()
+    ane_upper = profile.ane_arch.upper()
+    roots.append(("ane", f"System/Library/PrivateFrameworks/SceneIntelligence.framework/{ane_lower}"))
+    for model in _IMAGING_NETWORK_ESPRESSO_MODELS:
+        for suffix in _IMAGING_NETWORK_ESPRESSO_SUFFIXES:
+            roots.append(("ane", f"System/Library/ImagingNetworks/{model}.{ane_upper}.{suffix}"))
+    for bundle in _IMAGING_NETWORK_E5_BUNDLES:
+        roots.append(("ane", f"System/Library/ImagingNetworks/{bundle}.{ane_upper}.E5.espresso.bundle"))
     return roots
 
 
@@ -194,8 +230,8 @@ def plan_board_assets(
         raise BoardAssetError(f"Donor root is not a directory: {donor_root}")
     if not target_root.is_dir():
         raise BoardAssetError(f"Target root is not a directory: {target_root}")
-    allowed_categories = set(categories) if categories else {"audio", "camera", "platform"}
-    unknown = allowed_categories - {"audio", "camera", "platform"}
+    allowed_categories = set(categories) if categories else set(_VALID_CATEGORIES)
+    unknown = allowed_categories - _VALID_CATEGORIES
     if unknown:
         raise BoardAssetError(f"Unknown categories: {sorted(unknown)}")
 
@@ -234,6 +270,7 @@ def plan_board_assets(
         "board": profile.board_tag,
         "gpu": profile.gpu_tag,
         "socKpep": profile.soc_kpep,
+        "aneArch": profile.ane_arch,
         "categories": sorted(allowed_categories),
         "missingCount": len(planned),
         "alreadyPresentCount": len(already_present),
@@ -305,7 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--category",
         action="append",
         dest="categories",
-        choices=("audio", "camera", "platform"),
+        choices=tuple(sorted(_VALID_CATEGORIES)),
         help="Optional subset of asset categories (repeatable; defaults to all)",
     )
     parser.add_argument("--output-dir", type=Path, help="Staging output directory (required unless --dry-run)")

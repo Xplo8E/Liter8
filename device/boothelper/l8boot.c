@@ -115,6 +115,8 @@ struct l8boot_paths {
     char irisin_install[L8_JBROOT_SCRATCH_MAX];
     char launchctl_path[L8_JBROOT_SCRATCH_MAX];
     char launchdaemons_dir[L8_JBROOT_SCRATCH_MAX];
+    char roothide_fixlinks[L8_JBROOT_SCRATCH_MAX];
+    char tweaksign[L8_JBROOT_SCRATCH_MAX];
 };
 
 static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
@@ -174,6 +176,20 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
 #ifdef L8BOOT_LAUNCHDAEMONS_DIR
     if (l8_jbroot_copy_out(paths->launchdaemons_dir, sizeof(paths->launchdaemons_dir),
                            L8BOOT_LAUNCHDAEMONS_DIR, strlen(L8BOOT_LAUNCHDAEMONS_DIR)) != 0) {
+        if (out_err) *out_err = errno;
+        return 0;
+    }
+#endif
+#ifdef L8BOOT_ROOTHIDE_FIXLINKS
+    if (l8_jbroot_copy_out(paths->roothide_fixlinks, sizeof(paths->roothide_fixlinks),
+                           L8BOOT_ROOTHIDE_FIXLINKS, strlen(L8BOOT_ROOTHIDE_FIXLINKS)) != 0) {
+        if (out_err) *out_err = errno;
+        return 0;
+    }
+#endif
+#ifdef L8BOOT_TWEAKSIGN
+    if (l8_jbroot_copy_out(paths->tweaksign, sizeof(paths->tweaksign),
+                           L8BOOT_TWEAKSIGN, strlen(L8BOOT_TWEAKSIGN)) != 0) {
         if (out_err) *out_err = errno;
         return 0;
     }
@@ -275,6 +291,18 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
     ok = ok && (l8_jbroot_copy_out(paths->launchdaemons_dir, sizeof(paths->launchdaemons_dir), L8BOOT_LAUNCHDAEMONS_DIR, strlen(L8BOOT_LAUNCHDAEMONS_DIR)) == 0);
 #else
     ok = ok && (l8_jbroot_join(paths->launchdaemons_dir, sizeof(paths->launchdaemons_dir), paths->jbroot, "Library/LaunchDaemons") == 0);
+#endif
+#ifdef L8BOOT_ROOTHIDE_FIXLINKS
+    ok = ok && (l8_jbroot_copy_out(paths->roothide_fixlinks, sizeof(paths->roothide_fixlinks), L8BOOT_ROOTHIDE_FIXLINKS, strlen(L8BOOT_ROOTHIDE_FIXLINKS)) == 0);
+#else
+    if (paths->is_roothide) {
+        ok = ok && (l8_jbroot_join(paths->roothide_fixlinks, sizeof(paths->roothide_fixlinks), paths->jbroot, "usr/libexec/liter8/roothide-fixlinks") == 0);
+    }
+#endif
+#ifdef L8BOOT_TWEAKSIGN
+    ok = ok && (l8_jbroot_copy_out(paths->tweaksign, sizeof(paths->tweaksign), L8BOOT_TWEAKSIGN, strlen(L8BOOT_TWEAKSIGN)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->tweaksign, sizeof(paths->tweaksign), paths->jbroot, "usr/libexec/liter8/tweaksign") == 0);
 #endif
     if (!ok) {
         if (out_err) *out_err = errno;
@@ -503,7 +531,8 @@ static int auto_enable_requested(const struct l8boot_paths *paths) {
     return trusted_marker(paths->auto_marker);
 }
 
-static int irisin_file_present_and_trusted(const char *path, int require_exec, int *out_missing) {
+static int file_present_and_trusted(const char *path, int require_exec,
+                                    const char *skip_action, int *out_missing) {
     struct stat st;
     if (lstat(path, &st) != 0) {
         if (out_missing && (errno == ENOENT || errno == ENOTDIR)) {
@@ -516,10 +545,14 @@ static int irisin_file_present_and_trusted(const char *path, int require_exec, i
     if (!S_ISREG(st.st_mode) || st.st_uid != L8BOOT_OWNER_UID ||
         (st.st_mode & (S_IWGRP | S_IWOTH)) ||
         (require_exec && !(st.st_mode & S_IXUSR))) {
-        printf("l8boot: untrusted %s; skipping wiki.qaq.irisind bootstrap\n", path);
+        printf("l8boot: untrusted %s; skipping %s\n", path, skip_action);
         return 0;
     }
     return 1;
+}
+
+static int irisin_file_present_and_trusted(const char *path, int require_exec, int *out_missing) {
+    return file_present_and_trusted(path, require_exec, "wiki.qaq.irisind bootstrap", out_missing);
 }
 
 static char **build_irisin_env(int *out_allocated) {
@@ -858,6 +891,83 @@ static int publish_session_flag_at(const char *enable_path) {
     return lhook_session_write_at(enable_path) == 0;
 }
 
+/* Fail-soft execution of <jbroot>/usr/libexec/liter8/{roothide-fixlinks,tweaksign}
+ * post-mount so packages installed by frontends that bypass dpkg.cfg.d (e.g.,
+ * Irisin / irisin-install) regain .jbroot relative symlinks, normalized links,
+ * and flags=0x2 ad-hoc signatures before daemons and SpringBoard start. */
+static void run_trusted_hook_script(const char *path, const char *label) {
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    int missing = 0;
+    if (!file_present_and_trusted(path, 1, label, &missing)) {
+        return;
+    }
+    /* Require the immediate parent directory to be a root-owned, non-symlink,
+     * non-group/other-writable directory (mirrors bootstrap_jbroot_launchdaemons). */
+    const char *slash = strrchr(path, '/');
+    if (slash && slash > path) {
+        char parent[L8_JBROOT_SCRATCH_MAX];
+        size_t plen = (size_t)(slash - path);
+        if (plen >= sizeof(parent)) {
+            printf("l8boot: %s parent path too long; skipping\n", label);
+            return;
+        }
+        memcpy(parent, path, plen);
+        parent[plen] = '\0';
+        struct stat pst;
+        if (lstat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode) ||
+            pst.st_uid != L8BOOT_OWNER_UID || (pst.st_mode & (S_IWGRP | S_IWOTH))) {
+            printf("l8boot: untrusted %s; skipping %s\n", parent, label);
+            return;
+        }
+    }
+
+    char arg0[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_copy_out(arg0, sizeof(arg0), path, strlen(path)) != 0) {
+        printf("l8boot: %s path too long\n", label);
+        return;
+    }
+    char *const argv[] = { arg0, NULL };
+    int env_alloc = 0;
+    char **spawn_env = build_irisin_env(&env_alloc);
+    pid_t pid = 0;
+    int spawn_err = posix_spawn(&pid, path, NULL, NULL, argv, spawn_env);
+    if (env_alloc) {
+        free(spawn_env);
+    }
+    if (spawn_err != 0) {
+        printf("l8boot: posix_spawn(%s) failed: %s\n", path, strerror(spawn_err));
+        return;
+    }
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0) {
+        printf("l8boot: waitpid(%s, pid %d) failed: %s\n", label, (int)pid, strerror(errno));
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        printf("l8boot: ran %s\n", label);
+    } else if (WIFEXITED(status)) {
+        printf("l8boot: %s exited with status %d (non-fatal)\n", label, WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        printf("l8boot: %s terminated by signal %d (non-fatal)\n", label, WTERMSIG(status));
+    } else {
+        printf("l8boot: %s ended with unexpected status 0x%x (non-fatal)\n", label, status);
+    }
+}
+
+static void run_post_install_hooks(const struct l8boot_paths *paths) {
+    if (!paths) {
+        return;
+    }
+    if (paths->is_roothide) {
+        run_trusted_hook_script(paths->roothide_fixlinks, "roothide-fixlinks");
+    }
+    run_trusted_hook_script(paths->tweaksign, "tweaksign");
+}
+
 static int auto_enable(void) {
     struct l8boot_paths paths;
     int err = 0;
@@ -868,6 +978,7 @@ static int auto_enable(void) {
         }
         return 1;
     }
+    run_post_install_hooks(&paths);
     bootstrap_irisin_daemon(&paths);
     bootstrap_jbroot_launchdaemons(&paths);
     pid_t sb = wait_for_settled_springboard();
