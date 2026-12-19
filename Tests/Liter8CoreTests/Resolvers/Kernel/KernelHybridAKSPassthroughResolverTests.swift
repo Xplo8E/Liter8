@@ -15,24 +15,24 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
         let resolver = KernelHybridAKSPassthroughResolver()
 
         let records = try resolver.resolve(in: image)
-        XCTAssertEqual(records.count, 96)
+        XCTAssertEqual(records.count, 156)
 
         let branchRecord = try XCTUnwrap(records.first)
         let shimRecords = Array(records.dropFirst())
         XCTAssertEqual(branchRecord.id, "kernel.aks.sep.hybrid-passthrough.branch")
         XCTAssertEqual(branchRecord.offset, builder.externalMethodOffset + 4)
         XCTAssertEqual(branchRecord.originalWord, 0xD106_43FF) // SUB SP, SP, #0x190
-        XCTAssertEqual(shimRecords.count, 95)
+        XCTAssertEqual(shimRecords.count, 155)
 
         // Tail-allocated inside com.apple.kernel __TEXT_EXEC (skipping __PPLTEXT).
-        let expectedCave = builder.kernelZeroRunStart + (builder.zeroRunWords - 95) * 4
+        let expectedCave = builder.kernelZeroRunStart + (builder.zeroRunWords - 155) * 4
         XCTAssertEqual(shimRecords.first?.offset, expectedCave)
-        XCTAssertEqual(shimRecords.last?.offset, expectedCave + 94 * 4)
-        XCTAssertEqual(shimRecords.map(\.id), (0..<95).map { "kernel.aks.sep.hybrid-passthrough.shim.\($0)" })
+        XCTAssertEqual(shimRecords.last?.offset, expectedCave + 154 * 4)
+        XCTAssertEqual(shimRecords.map(\.id), (0..<155).map { "kernel.aks.sep.hybrid-passthrough.shim.\($0)" })
         XCTAssertTrue(shimRecords.allSatisfy { $0.originalWord == 0 })
 
         // Distinct non-overlapping offsets; externalMethod+0 (PACIBSP) untouched.
-        XCTAssertEqual(Set(records.map(\.offset)).count, 96)
+        XCTAssertEqual(Set(records.map(\.offset)).count, 156)
         XCTAssertFalse(records.contains { $0.offset == builder.externalMethodOffset })
 
         // Disjoint from head-allocated Valeria cave in the same zero run.
@@ -52,7 +52,7 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
         let applied = try GuardedPatchApplier.apply(records, to: image)
         XCTAssertEqual(applied.dispositions[branchRecord.id], .applied)
         XCTAssertEqual(applied.dispositions["kernel.aks.sep.hybrid-passthrough.shim.0"], .applied)
-        XCTAssertEqual(applied.dispositions["kernel.aks.sep.hybrid-passthrough.shim.94"], .applied)
+        XCTAssertEqual(applied.dispositions["kernel.aks.sep.hybrid-passthrough.shim.154"], .applied)
 
         // Entry PACIBSP at +0 stays intact.
         let patchedImage = BinaryImage(data: applied.data)
@@ -88,9 +88,9 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
         let resolver = KernelHybridAKSPassthroughResolver()
 
         let records = try resolver.resolve(in: image)
-        XCTAssertEqual(records.count, 96)
+        XCTAssertEqual(records.count, 156)
         XCTAssertEqual(records[0].originalWord, 0xD106_83FF) // SUB SP, SP, #0x1a0
-        XCTAssertEqual(records[1 + 63].replacementWord, 0xD106_83FF) // displaced at [63]
+        XCTAssertEqual(records[1 + 123].replacementWord, 0xD106_83FF) // displaced at [123]
 
         let applied = try GuardedPatchApplier.apply(records, to: image)
         let patchedImage = BinaryImage(data: applied.data)
@@ -205,6 +205,58 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
         XCTAssertEqual(try emulator.runLockStateCall(scalarInput: [0], nullOutputPointer: true), .passthrough)
         XCTAssertEqual(try emulator.runNullArgumentsCall(selector: 17), .passthrough)
         XCTAssertEqual(try emulator.runNullArgumentsCall(selector: 7), .passthrough)
+        // 5. Zero-trailing-scalar 24B156 -> 22H390 arity normalization (strictly fail-closed on non-zero flags).
+        let clampCases: [(selector: UInt32, newCount: Int, oldCount: UInt32)] = [
+            (2, 7, 6),    // __create_bag
+            (5, 5, 4),    // __aks_set_system_with_passcode
+            (9, 4, 3),    // _aks_unlock_device*
+            (12, 4, 3),   // __aks_unlock_bag (4 -> 3)
+            (12, 5, 3),   // __aks_unlock_bag (5 -> 3)
+            (18, 4, 3),   // __aks_recover_with_escrow_bag
+            (42, 5, 4),   // __aks_verify_password
+            (57, 2, 1),   // __aks_remote_peer_get_state
+            (58, 2, 1),   // __aks_remote_peer_drop
+            (70, 4, 3),   // _aks_se_recover*
+            (72, 4, 3),   // __aks_se_get_reset_token_for_memento_secret
+            (105, 4, 3),  // __aks_change_secret_epilogue
+            (110, 3, 2),  // __aks_backup_enable_volume
+            (124, 2, 1),  // __AKSIdentityChangePasscode
+            (126, 7, 6),  // __transfer_primary_identity
+        ]
+        for item in clampCases {
+            var zeros = [UInt64](repeating: 0x1234, count: item.newCount)
+            for idx in Int(item.oldCount)..<item.newCount {
+                zeros[idx] = 0
+            }
+            let clamped = try emulator.runScalarClampCall(selector: item.selector, scalarInput: zeros)
+            XCTAssertEqual(clamped, item.oldCount, "sel \(item.selector) count \(item.newCount) -> \(item.oldCount)")
+
+            // Non-zero trailing scalar(s) MUST fail closed (leave count untouched).
+            for idx in Int(item.oldCount)..<item.newCount {
+                var nonZero = zeros
+                nonZero[idx] = 1
+                let untouched = try emulator.runScalarClampCall(selector: item.selector, scalarInput: nonZero)
+                XCTAssertEqual(untouched, UInt32(item.newCount), "sel \(item.selector) nonzero[\(idx)]")
+            }
+
+            // Already-legacy count or wrong count must stay untouched.
+            let legacy = try emulator.runScalarClampCall(
+                selector: item.selector,
+                scalarInput: [UInt64](repeating: 0x42, count: Int(item.oldCount))
+            )
+            XCTAssertEqual(legacy, item.oldCount, "sel \(item.selector) legacy count")
+            let oversizedCount = (item.selector == 12) ? 6 : (item.newCount + 1)
+            let wrong = try emulator.runScalarClampCall(
+                selector: item.selector,
+                scalarInput: [UInt64](repeating: 0, count: oversizedCount)
+            )
+            XCTAssertEqual(wrong, UInt32(oversizedCount), "sel \(item.selector) oversized count")
+        }
+        // Unlisted selector (e.g. 10 = aks_wrap_key) with zero trailing scalar must stay untouched.
+        XCTAssertEqual(try emulator.runScalarClampCall(selector: 10, scalarInput: [1, 2, 0]), 3)
+        // Null arguments or null scalarInput pass through safely.
+        XCTAssertEqual(try emulator.runNullArgumentsCall(selector: 2), .passthrough)
+        XCTAssertEqual(try emulator.runNullScalarInputClampCall(selector: 12, count: 5), 5)
     }
 
     // MARK: - Negative / Fail-Closed Tests
@@ -240,9 +292,9 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
     func testFailsClosedOnInsufficientOrInvalidOrClaimedCave() throws {
         let resolver = KernelHybridAKSPassthroughResolver()
 
-        // minimumWords is 95 * 2 = 190; 189 must fail closed.
+        // minimumWords is 155 * 2 = 310; 309 must fail closed.
         var tooSmall = SyntheticHybridAKSKernel()
-        tooSmall.zeroRunWords = 189
+        tooSmall.zeroRunWords = 309
         XCTAssertThrowsError(try resolver.resolve(in: try tooSmall.buildImage())) { error in
             guard case PatchfinderError.noCandidate = error else {
                 return XCTFail("expected noCandidate, got \(error)")
@@ -312,7 +364,7 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
 
         // Modified pre-image inside zero cave must fail GuardedPatchApplier.
         var modifiedCave = image.data
-        let expectedCave = builder.kernelZeroRunStart + (builder.zeroRunWords - 95) * 4
+        let expectedCave = builder.kernelZeroRunStart + (builder.zeroRunWords - 155) * 4
         modifiedCave[Int(expectedCave + 16 * 4)] = 0xAA
         XCTAssertThrowsError(
             try GuardedPatchApplier.apply(records, to: BinaryImage(data: modifiedCave))
@@ -360,19 +412,19 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
         XCTAssertEqual(try image.readUInt32(at: cave + 15 * 4), 0x9340_7D4B)
         // [16]: CMP X10, X11
         XCTAssertEqual(try image.readUInt32(at: cave + 16 * 4), 0xEB0B_015F)
-        // [17]: B.NE passthrough(63) -> delta = +46 (0x2E)
-        XCTAssertEqual(try image.readUInt32(at: cave + 17 * 4), 0x5400_05C1)
+        // [17]: B.NE passthrough(123) -> delta = +106 (0x6A)
+        XCTAssertEqual(try image.readUInt32(at: cave + 17 * 4), 0x5400_0D41)
         // [18]: CMN X10, #3
         XCTAssertEqual(try image.readUInt32(at: cave + 18 * 4), 0xB100_0D5F)
         // [19]: B.EQ sel17CheckOut(22) -> delta = +3
         XCTAssertEqual(try image.readUInt32(at: cave + 19 * 4), 0x5400_0060)
         // [20]: CMN X10, #9
         XCTAssertEqual(try image.readUInt32(at: cave + 20 * 4), 0xB100_255F)
-        // [21]: B.GE passthrough(63) -> delta = +42 (0x2A)
-        XCTAssertEqual(try image.readUInt32(at: cave + 21 * 4), 0x5400_054A)
+        // [21]: B.GE passthrough(123) -> delta = +102 (0x66)
+        XCTAssertEqual(try image.readUInt32(at: cave + 21 * 4), 0x5400_0CCA)
 
-        // [31]: ADR X10, derBlob(65) -> byte delta = +0x88
-        XCTAssertEqual(try image.readUInt32(at: cave + 31 * 4), 0x1000_044A)
+        // [31]: ADR X10, derBlob(125) -> byte delta = +0x178
+        XCTAssertEqual(try image.readUInt32(at: cave + 31 * 4), 0x1000_0BCA)
 
         // [45]: CBZ X10, sel7Out(53) -> delta = +8
         XCTAssertEqual(try image.readUInt32(at: cave + 45 * 4), 0xB400_010A)
@@ -380,29 +432,30 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
         XCTAssertEqual(try image.readUInt32(at: cave + 46 * 4), 0x9340_7D4B)
         // [47]: CMP X10, X11
         XCTAssertEqual(try image.readUInt32(at: cave + 47 * 4), 0xEB0B_015F)
-        // [48]: B.NE passthrough(63) -> delta = +15 (0xF)
-        XCTAssertEqual(try image.readUInt32(at: cave + 48 * 4), 0x5400_01E1)
+        // [48]: B.NE passthrough(123) -> delta = +75 (0x4B)
+        XCTAssertEqual(try image.readUInt32(at: cave + 48 * 4), 0x5400_0961)
         // [49]: CMN X10, #3
         XCTAssertEqual(try image.readUInt32(at: cave + 49 * 4), 0xB100_0D5F)
         // [50]: B.EQ sel7Out(53) -> delta = +3
         XCTAssertEqual(try image.readUInt32(at: cave + 50 * 4), 0x5400_0060)
         // [51]: CMN X10, #9
         XCTAssertEqual(try image.readUInt32(at: cave + 51 * 4), 0xB100_255F)
-        // [52]: B.GE passthrough(63) -> delta = +11 (0xB)
-        XCTAssertEqual(try image.readUInt32(at: cave + 52 * 4), 0x5400_016A)
+        // [52]: B.GE passthrough(123) -> delta = +71 (0x47)
+        XCTAssertEqual(try image.readUInt32(at: cave + 52 * 4), 0x5400_08EA)
 
-        // [63..64]: displaced prologue and B externalMethod+8.
-        XCTAssertEqual(try image.readUInt32(at: cave + 63 * 4), expectedDisplaced)
-        let returnBranch = try image.readUInt32(at: cave + 64 * 4)
-        let returnSourceVA = try XCTUnwrap(layout.virtualAddress(forFileOffset: cave + 64 * 4))
+        // [123..124]: displaced prologue and B externalMethod+8.
+        XCTAssertEqual(try image.readUInt32(at: cave + 123 * 4), expectedDisplaced)
+        let returnBranch = try image.readUInt32(at: cave + 124 * 4)
+        let returnSourceVA = try XCTUnwrap(layout.virtualAddress(forFileOffset: cave + 124 * 4))
         let returnTargetVA = try XCTUnwrap(ARM64.directBranchTarget(instruction: returnBranch, at: returnSourceVA))
         XCTAssertEqual(layout.fileOffset(forVirtualAddress: returnTargetVA), expectedResumeOffset)
 
-        // Disassemble all 65 code words via Capstone.
+        // Disassemble all 125 code words via Capstone.
         let disasm = try ARM64Disassembler()
-        let insns = try disasm.instructions(in: image, offset: cave, count: 65 * 4)
-        XCTAssertEqual(insns.count, 65)
+        let insns = try disasm.instructions(in: image, offset: cave, count: 125 * 4)
+        XCTAssertEqual(insns.count, 125)
         XCTAssertEqual(insns[0].mnemonic, "cmp")
+        XCTAssertEqual(insns[5].mnemonic, "b.ne")
         XCTAssertEqual(insns[15].mnemonic, "sxtw")
         XCTAssertEqual(insns[16].mnemonic, "cmp")
         XCTAssertEqual(insns[17].mnemonic, "b.ne")
@@ -418,8 +471,13 @@ final class KernelHybridAKSPassthroughResolverTests: XCTestCase {
         XCTAssertEqual(insns[51].mnemonic, "cmn")
         XCTAssertEqual(insns[52].mnemonic, "b.ge")
         XCTAssertEqual(insns[62].mnemonic, "retab")
-        XCTAssertEqual(insns[63].mnemonic, "sub")
-        XCTAssertEqual(insns[64].mnemonic, "b")
+        XCTAssertEqual(insns[63].mnemonic, "cbz")
+        XCTAssertEqual(insns[103].mnemonic, "cmp")
+        XCTAssertEqual(insns[116].mnemonic, "add")
+        XCTAssertEqual(insns[120].mnemonic, "ldr")
+        XCTAssertEqual(insns[122].mnemonic, "str")
+        XCTAssertEqual(insns[123].mnemonic, "sub")
+        XCTAssertEqual(insns[124].mnemonic, "b")
     }
 }
 
@@ -593,8 +651,8 @@ private struct SyntheticHybridAKSKernel {
         }
 
         // Optional claim on the tail cave.
-        if zeroRunWords >= 95, claimCave != .none {
-            let cave = kernelZeroRunStart + (zeroRunWords - 95) * 4
+        if zeroRunWords >= 155, claimCave != .none {
+            let cave = kernelZeroRunStart + (zeroRunWords - 155) * 4
             let target = cave + 16
             switch claimCave {
             case .none:
@@ -701,6 +759,27 @@ private final class HybridAKSShimEmulator {
         let result = try execute(selector: selector, argumentsAddress: 0, mem: &mem)
         XCTAssertTrue(result.passthrough)
         return .passthrough
+    }
+
+    func runScalarClampCall(selector: UInt32, scalarInput: [UInt64]) throws -> UInt32 {
+        var mem = [UInt64: UInt8]()
+        write64(scalarInAddr, at: argsAddr + 0x20, into: &mem)
+        write32(UInt32(scalarInput.count), at: argsAddr + 0x28, into: &mem)
+        for (i, val) in scalarInput.enumerated() {
+            write64(val, at: scalarInAddr + UInt64(i * 8), into: &mem)
+        }
+        let result = try execute(selector: selector, argumentsAddress: argsAddr, mem: &mem)
+        XCTAssertTrue(result.passthrough)
+        return read32(at: argsAddr + 0x28, from: mem)
+    }
+
+    func runNullScalarInputClampCall(selector: UInt32, count: UInt32) throws -> UInt32 {
+        var mem = [UInt64: UInt8]()
+        write64(0, at: argsAddr + 0x20, into: &mem)
+        write32(count, at: argsAddr + 0x28, into: &mem)
+        let result = try execute(selector: selector, argumentsAddress: argsAddr, mem: &mem)
+        XCTAssertTrue(result.passthrough)
+        return read32(at: argsAddr + 0x28, from: mem)
     }
 
     private struct ExecResult {
@@ -853,13 +932,38 @@ private final class HybridAKSShimEmulator {
                 let imm = UInt64((word >> 10) & 0xFFF) * 8
                 write64(regs[rt], at: regs[rn] + imm, into: &mem)
                 pc += 4
+            } else if (word & 0xFFE0_FC1F) == 0x6B00_001F { // SUBS WZR, Wn, Wm (CMP 32)
+                let rn = Int((word >> 5) & 0x1F)
+                let rm = Int((word >> 16) & 0x1F)
+                let a = UInt32(truncatingIfNeeded: regs[rn])
+                let b = UInt32(truncatingIfNeeded: regs[rm])
+                let res = a &- b
+                nFlag = (res & 0x8000_0000) != 0
+                zFlag = res == 0
+                cFlag = a >= b
+                vFlag = Int32(bitPattern: a).subtractingReportingOverflow(Int32(bitPattern: b)).overflow
+                pc += 4
+            } else if (word & 0xFF80_0000) == 0x1100_0000 { // ADD Wd, Wn, #imm12
+                let rd = Int(word & 0x1F)
+                let rn = Int((word >> 5) & 0x1F)
+                let imm = UInt32((word >> 10) & 0xFFF)
+                regs[rd] = UInt64(UInt32(truncatingIfNeeded: regs[rn]) &+ imm)
+                pc += 4
+            } else if (word & 0xFFFF_FC00) == 0xD37D_F000 { // LSL Xd, Xn, #3 (UBFM Xd, Xn, #61, #60)
+                let rd = Int(word & 0x1F)
+                let rn = Int((word >> 5) & 0x1F)
+                regs[rd] = regs[rn] << 3
+                pc += 4
             } else if (word & 0xFFE0_FC00) == 0xF860_6800 { // LDR Xt, [Xn, Xm]
                 let rt = Int(word & 0x1F)
                 let rn = Int((word >> 5) & 0x1F)
                 let rm = Int((word >> 16) & 0x1F)
                 let addr = regs[rn] &+ regs[rm]
-                let srcOff = try XCTUnwrap(layout.fileOffset(forVirtualAddress: addr))
-                regs[rt] = try image.readUInt64(at: srcOff)
+                if let srcOff = layout.fileOffset(forVirtualAddress: addr) {
+                    regs[rt] = try image.readUInt64(at: srcOff)
+                } else {
+                    regs[rt] = read64(at: addr, from: mem)
+                }
                 pc += 4
             } else if (word & 0xFFE0_FC00) == 0xF820_6800 { // STR Xt, [Xn, Xm]
                 let rt = Int(word & 0x1F)

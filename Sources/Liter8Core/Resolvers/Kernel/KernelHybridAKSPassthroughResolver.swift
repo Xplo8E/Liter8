@@ -37,21 +37,48 @@ import Foundation
 /// - canonical sign-extended 32-bit `int32_t` handles with `handle <= -10`
 ///   (negated per-user UIDs such as `-501`).
 ///
-/// All other selectors, positive handles (`> 0`, including dynamic `l8sepbag`
-/// handles), unrelated system sentinels (`-9 .. -4`, `-2`, `-1`), and
-/// non-canonical 64-bit scalar inputs execute the displaced prologue
-/// instruction and branch back to `externalMethod + 8` on live hardware SEPOS.
+/// For `24B156` `AppleKeyStore.framework` selectors that gained optional
+/// trailing scalar argument(s) compared with `22H390` `AppleSEPKeyStore.kext`
+/// (verified via jump-table diff of `0..161` in `22H390` vs `0..168` in
+/// `24B156`, where omitting the trailing scalar is semantically identical to
+/// passing `0`), the shim clamps `arguments->scalarInputCount` to the `22H390`
+/// count **only** when `scalarInput` is non-NULL, the count matches the exact
+/// `24B156` arity, and every extra trailing scalar is strictly `0`:
+/// - `sel 2` (`__create_bag`): `7 -> 6`
+/// - `sel 5` (`__aks_set_system_with_passcode`): `5 -> 4`
+/// - `sel 9` (`_aks_unlock_device*`): `4 -> 3`
+/// - `sel 12` (`__aks_unlock_bag`): `5 -> 3` or `4 -> 3` (also reaches `kHardDeny` daemons)
+/// - `sel 18` (`__aks_recover_with_escrow_bag`): `4 -> 3`
+/// - `sel 42` (`__aks_verify_password`): `5 -> 4`
+/// - `sel 57` (`__aks_remote_peer_get_state`): `2 -> 1`
+/// - `sel 58` (`__aks_remote_peer_drop`): `2 -> 1`
+/// - `sel 70` (`_aks_se_recover*`): `4 -> 3`
+/// - `sel 72` (`__aks_se_get_reset_token_for_memento_secret`): `4 -> 3`
+/// - `sel 105` (`__aks_change_secret_epilogue`): `4 -> 3`
+/// - `sel 110` (`__aks_backup_enable_volume`): `3 -> 2`
+/// - `sel 124` (`__AKSIdentityChangePasscode`): `2 -> 1`
+/// - `sel 126` (`__transfer_primary_identity`): `7 -> 6`
+///
+/// Any non-zero trailing scalar fails closed to stock `22H390` (returning
+/// `0xe00002c2` rather than silently dropping a flag). All other selectors,
+/// positive handles (`> 0`, including dynamic `l8sepbag` handles), unrelated
+/// system sentinels (`-9 .. -4`, `-2`, `-1`), and non-canonical 64-bit scalar
+/// inputs execute the displaced prologue instruction and branch back to
+/// `externalMethod + 8` on live hardware SEPOS.
 public struct KernelHybridAKSPassthroughResolver: Sendable {
     public static let name = "kernel-hybrid-aks-passthrough"
 
-    static let codeWordCount: Int = 65
+    static let codeWordCount: Int = 125
     static let shimWordCount: UInt64 = UInt64(codeWordCount + KernelAKSSelector7PassthroughResolver.derByteCount / 4)
-    static let passthroughIndex: Int = 63
+    static let passthroughIndex: Int = 123
     static let derBlobIndex: Int = codeWordCount
     private static let sel17CheckOutIndex: Int = 22
     private static let sel17LoopIndex: Int = 32
     private static let sel7Index: Int = 38
     private static let sel7OutIndex: Int = 53
+    private static let clampEntryIndex: Int = 63
+    private static let sel12Check3Index: Int = 111
+    private static let clamp1Index: Int = 116
 
     public init() {}
 
@@ -266,7 +293,22 @@ public struct KernelHybridAKSPassthroughResolver: Sendable {
         return MaskedInstructionPattern(name: pattern.name, values: values, masks: masks)
     }
 
-    // MARK: - Verified ARM64e Shim Construction (65 Code Words + 30 DER Words)
+    // MARK: - Verified ARM64e Shim Construction (125 Code Words + 30 DER Words)
+
+    private static func cmpW1(_ imm: UInt32) -> UInt32 {
+        precondition(imm <= 0xFFF)
+        return 0x7100_003F | (imm << 10)
+    }
+
+    private static func cmpW8(_ imm: UInt32) -> UInt32 {
+        precondition(imm <= 0xFFF)
+        return 0x7100_011F | (imm << 10)
+    }
+
+    private static func movW9(_ imm: UInt32) -> UInt32 {
+        precondition(imm <= 0xFFFF)
+        return 0x5280_0009 | (imm << 5)
+    }
 
     private static func buildShimWords(
         displaced: UInt32,
@@ -283,6 +325,11 @@ public struct KernelHybridAKSPassthroughResolver: Sendable {
         func bCond(_ cond: UInt32, from: Int, to: Int) -> UInt32 {
             KernelAKSSelector7PassthroughResolver.bCond(cond, from: from, to: to)
         }
+        func bRel(from: Int, to: Int) -> UInt32 {
+            let delta = to - from
+            precondition((-(1 << 25)..<(1 << 25)).contains(delta))
+            return 0x1400_0000 | (UInt32(bitPattern: Int32(delta)) & 0x03FF_FFFF)
+        }
         func cbz(is64: Bool, nz: Bool, reg: UInt32, from: Int, to: Int) -> UInt32 {
             KernelAKSSelector7PassthroughResolver.cbz(is64: is64, nz: nz, reg: reg, from: from, to: to)
         }
@@ -293,13 +340,13 @@ public struct KernelHybridAKSPassthroughResolver: Sendable {
 
         // Volatile scratch registers X8..X11 and NZCV only; X0..X7, X19..X29, SP, and X30 stay intact.
         var shimWords: [(UInt32, String)] = [
-            // 0..5: dispatch selector 7, 17 (0x11), or 35 (0x23)
+            // 0..5: dispatch selector 7, 17 (0x11), or 35 (0x23); others check zero-trailing-scalar clamp
             (0x7100_1C3F, "CMP W1,#7 - recognize aks_get_lock_state"),
             (bCond(0, from: 1, to: sel7Index), "B.EQ sel7"),
             (0x7100_443F, "CMP W1,#17 - recognize aks_get_device_state (0x11)"),
             (bCond(0, from: 3, to: 6), "B.EQ sel17_35"),
             (0x7100_8C3F, "CMP W1,#35 - recognize aks_get_extended_device_state (0x23)"),
-            (bCond(1, from: 5, to: pt), "B.NE passthrough"),
+            (bCond(1, from: 5, to: clampEntryIndex), "B.NE clampEntry"),
 
             // 6..21: sel17_35 handle check (scalarInputCount==0, or handle==0 || handle==-3 || canonical int32 <= -10)
             (cbz(is64: true, nz: false, reg: 2, from: 6, to: pt), "CBZ X2,passthrough"),
@@ -366,7 +413,83 @@ public struct KernelHybridAKSPassthroughResolver: Sendable {
             (0xD280_0000, "MOV X0,#0 - return KERN_SUCCESS"),
             (0xD65F_0FFF, "RETAB - authenticated return matching entry PACIBSP"),
 
-            // 63..64: passthrough tail
+            // 63..66: clampEntry - guard arguments != NULL && scalarInput != NULL
+            (cbz(is64: true, nz: false, reg: 2, from: 63, to: pt), "CBZ X2,passthrough"),
+            (0xB940_2848, "LDR W8,[X2,#0x28] - load scalarInputCount"),
+            (0xF940_104A, "LDR X10,[X2,#0x20] - load scalarInput"),
+            (cbz(is64: true, nz: false, reg: 10, from: 66, to: pt), "CBZ X10,passthrough"),
+
+            // 67..74: oldCount=1 (24B156 count 2 -> 1): sel 57, 58, 124
+            (cmpW1(57), "CMP W1,#57 - __aks_remote_peer_get_state"),
+            (bCond(0, from: 68, to: 73), "B.EQ set_old_1"),
+            (cmpW1(58), "CMP W1,#58 - __aks_remote_peer_drop"),
+            (bCond(0, from: 70, to: 73), "B.EQ set_old_1"),
+            (cmpW1(124), "CMP W1,#124 - __AKSIdentityChangePasscode"),
+            (bCond(1, from: 72, to: 75), "B.NE check_old_2"),
+            (movW9(1), "MOV W9,#1"),
+            (bRel(from: 74, to: clamp1Index), "B clamp1"),
+
+            // 75..78: oldCount=2 (24B156 count 3 -> 2): sel 110
+            (cmpW1(110), "CMP W1,#110 - __aks_backup_enable_volume"),
+            (bCond(1, from: 76, to: 79), "B.NE check_old_3"),
+            (movW9(2), "MOV W9,#2"),
+            (bRel(from: 78, to: clamp1Index), "B clamp1"),
+
+            // 79..90: oldCount=3 (24B156 count 4 -> 3): sel 9, 18, 70, 72, 105
+            (cmpW1(9), "CMP W1,#9 - _aks_unlock_device*"),
+            (bCond(0, from: 80, to: 89), "B.EQ set_old_3"),
+            (cmpW1(18), "CMP W1,#18 - __aks_recover_with_escrow_bag"),
+            (bCond(0, from: 82, to: 89), "B.EQ set_old_3"),
+            (cmpW1(70), "CMP W1,#70 - _aks_se_recover*"),
+            (bCond(0, from: 84, to: 89), "B.EQ set_old_3"),
+            (cmpW1(72), "CMP W1,#72 - __aks_se_get_reset_token_for_memento_secret"),
+            (bCond(0, from: 86, to: 89), "B.EQ set_old_3"),
+            (cmpW1(105), "CMP W1,#105 - __aks_change_secret_epilogue"),
+            (bCond(1, from: 88, to: 91), "B.NE check_old_4"),
+            (movW9(3), "MOV W9,#3"),
+            (bRel(from: 90, to: clamp1Index), "B clamp1"),
+
+            // 91..96: oldCount=4 (24B156 count 5 -> 4): sel 5, 42
+            (cmpW1(5), "CMP W1,#5 - __aks_set_system_with_passcode"),
+            (bCond(0, from: 92, to: 95), "B.EQ set_old_4"),
+            (cmpW1(42), "CMP W1,#42 - __aks_verify_password"),
+            (bCond(1, from: 94, to: 97), "B.NE check_old_6"),
+            (movW9(4), "MOV W9,#4"),
+            (bRel(from: 96, to: clamp1Index), "B clamp1"),
+
+            // 97..102: oldCount=6 (24B156 count 7 -> 6): sel 2, 126
+            (cmpW1(2), "CMP W1,#2 - __create_bag"),
+            (bCond(0, from: 98, to: 101), "B.EQ set_old_6"),
+            (cmpW1(126), "CMP W1,#126 - __transfer_primary_identity"),
+            (bCond(1, from: 100, to: 103), "B.NE check_sel_12"),
+            (movW9(6), "MOV W9,#6"),
+            (bRel(from: 102, to: clamp1Index), "B clamp1"),
+
+            // 103..115: sel 12 (__aks_unlock_bag): 5->3 or 4->3 iff trailing scalar(s) == 0
+            (cmpW1(12), "CMP W1,#12 - __aks_unlock_bag"),
+            (bCond(1, from: 104, to: pt), "B.NE passthrough"),
+            (cmpW8(4), "CMP W8,#4"),
+            (bCond(0, from: 106, to: sel12Check3Index), "B.EQ sel12Check3"),
+            (cmpW8(5), "CMP W8,#5"),
+            (bCond(1, from: 108, to: pt), "B.NE passthrough"),
+            (0xF940_114B, "LDR X11,[X10,#0x20] - load scalarInput[4] (flags)"),
+            (cbz(is64: true, nz: true, reg: 11, from: 110, to: pt), "CBNZ X11,passthrough (preserve non-zero flags)"),
+            (0xF940_0D4B, "LDR X11,[X10,#0x18] - load scalarInput[3] (flags & 1)"),
+            (cbz(is64: true, nz: true, reg: 11, from: 112, to: pt), "CBNZ X11,passthrough (preserve non-zero flags)"),
+            (movW9(3), "MOV W9,#3 - 22H390 aks_unlock_bag arity"),
+            (0xB900_2849, "STR W9,[X2,#0x28] - clamp scalarInputCount to 3"),
+            (bRel(from: 115, to: pt), "B passthrough"),
+
+            // 116..122: clamp1 - require scalarInputCount == old+1 && scalarInput[old] == 0
+            (0x1100_052B, "ADD W11,W9,#1 - expected 24B156 arity"),
+            (0x6B0B_011F, "CMP W8,W11"),
+            (bCond(1, from: 118, to: pt), "B.NE passthrough"),
+            (0xD37D_F12B, "LSL X11,X9,#3 - trailing scalar byte offset"),
+            (0xF86B_694B, "LDR X11,[X10,X11] - load trailing optional scalar"),
+            (cbz(is64: true, nz: true, reg: 11, from: 121, to: pt), "CBNZ X11,passthrough (fail closed on non-zero flag)"),
+            (0xB900_2849, "STR W9,[X2,#0x28] - clamp scalarInputCount to 22H390 arity"),
+
+            // 123..124: passthrough tail
             (displaced, "execute displaced externalMethod+4 prologue instruction"),
             (backToExternalMethod, "B externalMethod+8 - resume stock hardware SEPOS path"),
         ]
