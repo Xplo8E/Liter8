@@ -52,6 +52,14 @@ const char *l8_progname(void) {
 static NSString *const kL8LADomain = @"com.apple.LocalAuthentication";
 static const NSInteger kL8PasscodeNotSet = -5;
 static const NSInteger kL8ACMNoCredential = -3;
+static const NSInteger kL8PolicyDeviceOwnerAuth = 2;
+static const NSInteger kL8PolicyStockholm = 1004;
+static const NSInteger kL8OptionNotInteractive = 1000;
+static const NSInteger kL8OptionPasscodeScreenStyle = 1033;
+static const NSInteger kL8OptionCheckOnly = 1096;
+static const NSInteger kL8EventPasscode = 2;
+static const NSInteger kL8ErrorNotInteractive = -1004;
+static const NSInteger kL8ErrorInternal = -1000;
 
 typedef void (^PolicyReply)(id result, NSError *error);
 typedef void (^AccessReply)(BOOL success, NSError *error);
@@ -71,6 +79,10 @@ static IMP gOriginalAccessSync;
 
 static IMP gOriginalUserHelperPasscodeSet;
 static IMP gOriginalHelperPasscodeSet;
+static IMP gOriginalHelperVerifyPasscode;
+static IMP gOriginalHelperPasscodeType;
+static IMP gOriginalHelperPasscodeScreenStyle;
+static IMP gOriginalDaemonEvaluatePolicy;
 
 static IMP gOriginalMCAdapterHasPasscode;
 static IMP gOriginalMCAdapterPasscodeType;
@@ -259,6 +271,258 @@ static BOOL l8_userHelperPasscodeSet(id self, SEL sel, unsigned int userId, id *
                                        L8_LOAD_IMP(gOriginalUserHelperPasscodeSet));
 }
 
+static BOOL l8_coreauthd_domestic_passcode_active(void) {
+    return l8_is_coreauthd_process() && l8_marker_enabled() &&
+           l8_passcode_store_is_set();
+}
+
+static long l8_helperPasscodeType(id self, SEL sel) {
+    if (l8_coreauthd_domestic_passcode_active()) {
+        uint32_t ptype = 0;
+        if (l8_passcode_store_get_meta(&ptype, NULL, NULL, NULL) == L8_PC_OK) {
+            /* Verified against 24B156 -[LACManagedConfiguration passcodeType]:
+             *   0=none, 1=simple-4, 2=simple-6, 3=custom numeric, 4=alphanumeric */
+            switch (ptype) {
+                case L8_PC_TYPE_SIMPLE_4:
+                    return 1;
+                case L8_PC_TYPE_SIMPLE_6:
+                    return 2;
+                case L8_PC_TYPE_CUSTOM_NUMERIC:
+                    return 3;
+                case L8_PC_TYPE_CUSTOM_ALPHANUMERIC:
+                    return 4;
+                default:
+                    break;
+            }
+        }
+    }
+    IMP orig = L8_LOAD_IMP(gOriginalHelperPasscodeType);
+    return orig != NULL ? ((long (*)(id, SEL))orig)(self, sel) : 0;
+}
+
+static long l8_helperPasscodeScreenStyle(id self, SEL sel, long policy,
+                                         id options, BOOL darkInterface) {
+    if (l8_coreauthd_domestic_passcode_active()) {
+        if (options != nil && [options isKindOfClass:[NSDictionary class]]) {
+            id explicitStyle = [(NSDictionary *)options
+                objectForKey:[NSNumber numberWithInteger:kL8OptionPasscodeScreenStyle]];
+            if (explicitStyle != nil &&
+                [explicitStyle isKindOfClass:[NSNumber class]]) {
+                return (long)[(NSNumber *)explicitStyle integerValue];
+            }
+        }
+        /* Matches 24B156 LACPasscodeHelper passcodeScreenStyleWithPolicy:options:darkInterface:
+         * (Light=0, Dark=1; Stockholm=1004 inverts darkInterface). */
+        BOOL isStockholm = (policy == kL8PolicyStockholm);
+        return ((darkInterface ? YES : NO) != isStockholm) ? 1 : 0;
+    }
+    IMP orig = L8_LOAD_IMP(gOriginalHelperPasscodeScreenStyle);
+    return orig != NULL
+               ? ((long (*)(id, SEL, long, id, BOOL))orig)(self, sel, policy, options,
+                                                           darkInterface)
+               : 0;
+}
+
+static int l8_verify_passcode_arg(id passcodeArg, uint32_t *outRemaining);
+
+static long l8_helperVerifyPasscode(id self, SEL sel, id request) {
+    if (!l8_coreauthd_domestic_passcode_active()) {
+        IMP orig = L8_LOAD_IMP(gOriginalHelperVerifyPasscode);
+        return orig != NULL ? ((long (*)(id, SEL, id))orig)(self, sel, request) : 3;
+    }
+    /* Return enum verified against 24B156 -[MechanismPasscode enterPassphrase:reply:]:
+     *   0 = success (actionSuccess)
+     *   1 = wrong passcode (actionFailure)
+     *   2 = locked out / backoff (actionFailureWithBackoffResult)
+     *   3 = internal error (LACErrorCodeInternal) */
+    uint32_t rem = 0;
+    int rc = l8_verify_passcode_arg(request, &rem);
+    switch (rc) {
+        case L8_PC_OK:
+            return 0;
+        case L8_PC_WRONG:
+            return rem > 0 ? 2 : 1;
+        case L8_PC_LOCKED_OUT:
+            return 2;
+        case L8_PC_NOT_SET:
+        case L8_PC_ERR:
+        default:
+            return 3;
+    }
+}
+
+/* --- ContextPluginACM evaluatePolicy (coreauthd only) --- */
+
+static BOOL l8_dict_bool_option(id options, NSInteger key) {
+    if (options == nil || ![options isKindOfClass:[NSDictionary class]]) return NO;
+    id val = [(NSDictionary *)options
+        objectForKey:[NSNumber numberWithInteger:key]];
+    if (val == nil || ![val respondsToSelector:@selector(boolValue)]) return NO;
+    return [val boolValue];
+}
+
+static NSDictionary *l8_request_options(id request) {
+    SEL optsSel = sel_registerName("options");
+    if (request == nil || ![request respondsToSelector:optsSel]) return nil;
+    id reqOpts = ((id (*)(id, SEL))objc_msgSend)(request, optsSel);
+    return [reqOpts isKindOfClass:[NSDictionary class]] ? (NSDictionary *)reqOpts : nil;
+}
+
+static NSDictionary *l8_merged_options(id options, NSDictionary *reqOpts) {
+    NSDictionary *callOpts = [options isKindOfClass:[NSDictionary class]]
+                                 ? (NSDictionary *)options
+                                 : nil;
+    if (callOpts == nil && reqOpts == nil) return @{};
+    if (callOpts == nil) return reqOpts;
+    if (reqOpts == nil) return callOpts;
+    NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:reqOpts];
+    [merged addEntriesFromDictionary:callOpts];
+    return merged;
+}
+
+static id l8_get_object_ivar(id obj, const char *ivarName) {
+    if (obj == nil || ivarName == NULL) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    if (iv == NULL) return nil;
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (enc == NULL || enc[0] != '@') return nil;
+    return object_getIvar(obj, iv);
+}
+
+static void l8_daemon_evaluatePolicy(id self, SEL sel, long policy, id options,
+                                     id uiDelegate, id request, id reply) {
+    IMP orig = L8_LOAD_IMP(gOriginalDaemonEvaluatePolicy);
+    if (!l8_coreauthd_domestic_passcode_active() || reply == nil ||
+        policy != kL8PolicyDeviceOwnerAuth) {
+        if (orig != NULL) {
+            ((void (*)(id, SEL, long, id, id, id, id))orig)(
+                self, sel, policy, options, uiDelegate, request, reply);
+        }
+        return;
+    }
+
+    NSDictionary *reqOpts = l8_request_options(request);
+    BOOL notInteractive = l8_dict_bool_option(options, kL8OptionNotInteractive) ||
+                          l8_dict_bool_option(reqOpts, kL8OptionNotInteractive);
+    /* Verified in 24B156 -[LAContext canEvaluatePolicy:error:] (keys 1000=1,
+     * 1096=1) vs evaluatePolicy: with interactionNotAllowed=YES (only 1000=1,
+     * via request.options, no 1096). Require 1096 so non-interactive
+     * evaluatePolicy:2 fails closed with LAErrorNotInteractive (-1004). */
+    BOOL checkOnly = l8_dict_bool_option(options, kL8OptionCheckOnly) ||
+                     l8_dict_bool_option(reqOpts, kL8OptionCheckOnly);
+
+    if (checkOnly && (notInteractive || uiDelegate == nil)) {
+        /* Preflight (canEvaluatePolicy:2) succeeds with an empty result dict
+         * without touching hardware ACM (which fails with -1000 / ACM -3 when
+         * keybag slot 0 is unloaded). */
+        ((void (^)(id, id))reply)(@{}, nil);
+        return;
+    }
+
+    if (notInteractive || uiDelegate == nil) {
+        ((void (^)(id, id))reply)(
+            nil, l8_make_lac_error(kL8ErrorNotInteractive, @"User interaction required."));
+        return;
+    }
+
+    id mechMgr = l8_get_object_ivar(self, "_mechanismManager");
+    id authMgr = l8_get_object_ivar(self, "_authenticationManager");
+    Class recordCls = objc_lookUpClass("ACMContextRecord");
+    SEL acmContextSel = sel_registerName("acmContext");
+    SEL initRecSel = sel_registerName("initWithACMContext:contextExternalizer:");
+    SEL loadMechSel = sel_registerName("loadMechanism:initParams:request:error:");
+    SEL buildUiSel = sel_registerName(
+        "_buildUiForMechanism:policy:internalInfo:uiDelegate:request:error:");
+    SEL authReqSel = sel_registerName(
+        "authenticateForRequest:uiDelegate:mechanism:reply:");
+
+    if (mechMgr == nil || authMgr == nil || recordCls == Nil ||
+        ![self respondsToSelector:acmContextSel] ||
+        ![recordCls instancesRespondToSelector:initRecSel] ||
+        ![mechMgr respondsToSelector:loadMechSel] ||
+        ![mechMgr respondsToSelector:buildUiSel] ||
+        ![authMgr respondsToSelector:authReqSel]) {
+        if (orig != NULL) {
+            ((void (*)(id, SEL, long, id, id, id, id))orig)(
+                self, sel, policy, options, uiDelegate, request, reply);
+        } else {
+            ((void (^)(id, id))reply)(
+                nil, l8_make_lac_error(kL8ErrorInternal,
+                                       @"Passcode mechanism wiring unavailable."));
+        }
+        return;
+    }
+
+    void *acmHandle = ((void *(*)(id, SEL))objc_msgSend)(self, acmContextSel);
+    if (acmHandle == NULL) {
+        if (orig != NULL) {
+            ((void (*)(id, SEL, long, id, id, id, id))orig)(
+                self, sel, policy, options, uiDelegate, request, reply);
+        } else {
+            ((void (^)(id, id))reply)(
+                nil, l8_make_lac_error(kL8ErrorInternal, @"ACM context unavailable."));
+        }
+        return;
+    }
+
+    unsigned int uid = 501u;
+    SEL clientSel = sel_registerName("client");
+    SEL uidSel = sel_registerName("userId");
+    if (request != nil && [request respondsToSelector:clientSel]) {
+        id client = ((id (*)(id, SEL))objc_msgSend)(request, clientSel);
+        if (client != nil && [client respondsToSelector:uidSel]) {
+            uid = ((unsigned int (*)(id, SEL))objc_msgSend)(client, uidSel);
+        }
+    }
+
+    id record = ((id (*)(id, SEL, void *, id))objc_msgSend)(
+        [recordCls alloc], initRecSel, acmHandle, self);
+    if (record == nil) {
+        ((void (^)(id, id))reply)(
+            nil, l8_make_lac_error(kL8ErrorInternal,
+                                   @"Failed to initialize ACMContextRecord."));
+        return;
+    }
+
+    NSDictionary *params = @{
+        @"AcmContextRecord": record,
+        @"UserId": [NSNumber numberWithUnsignedInt:uid],
+    };
+    NSDictionary *internalInfo = @{
+        @"AcmContextRecord": record,
+        @"UserId": [NSNumber numberWithUnsignedInt:uid],
+        @"Options": l8_merged_options(options, reqOpts),
+    };
+    [record release];
+
+    NSError *mechErr = nil;
+    id passcodeMech = ((id (*)(id, SEL, long, id, id, NSError **))objc_msgSend)(
+        mechMgr, loadMechSel, (long)kL8EventPasscode, params, request, &mechErr);
+    if (passcodeMech == nil) {
+        ((void (^)(id, id))reply)(
+            nil, mechErr != nil
+                     ? mechErr
+                     : l8_make_lac_error(kL8ErrorInternal,
+                                         @"Passcode mechanism unavailable."));
+        return;
+    }
+
+    NSError *uiErr = nil;
+    id uiMech = ((id (*)(id, SEL, id, long, id, id, id, NSError **))objc_msgSend)(
+        mechMgr, buildUiSel, passcodeMech, policy, internalInfo, uiDelegate, request, &uiErr);
+    if (uiMech == nil) {
+        ((void (^)(id, id))reply)(
+            nil, uiErr != nil
+                     ? uiErr
+                     : l8_make_lac_error(kL8ErrorInternal,
+                                         @"Passcode UI mechanism unavailable."));
+        return;
+    }
+
+    ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(
+        authMgr, authReqSel, request, uiDelegate, uiMech, reply);
+}
+
 static BOOL l8_helperPasscodeSet(id self, SEL sel, unsigned int userId, id *error) {
     return l8_passcode_set_replacement(self, sel, userId, error,
                                        L8_LOAD_IMP(gOriginalHelperPasscodeSet));
@@ -374,17 +638,20 @@ static BOOL l8_extract_passcode(id arg, char *buf, size_t cap, size_t *outLen,
                     extracted = l8_copy_string_utf8((NSString *)p, buf, cap, outLen);
                 } else if ([p isKindOfClass:[NSData class]]) {
                     extracted = l8_copy_data_bytes((NSData *)p, buf, cap, outLen);
-                } else if ([p respondsToSelector:sel_registerName("data:")]) {
-                    NSError *err = nil;
-                    id d = ((id (*)(id, SEL, id *))objc_msgSend)(
-                        p, sel_registerName("data:"), &err);
-                    if ([d isKindOfClass:[NSData class]]) {
-                        extracted = l8_copy_data_bytes((NSData *)d, buf, cap, outLen);
+                } else {
+                    if ([p respondsToSelector:sel_registerName("data:")]) {
+                        NSError *err = nil;
+                        id d = ((id (*)(id, SEL, id *))objc_msgSend)(
+                            p, sel_registerName("data:"), &err);
+                        if ([d isKindOfClass:[NSData class]]) {
+                            extracted = l8_copy_data_bytes((NSData *)d, buf, cap, outLen);
+                        }
                     }
-                } else if ([p respondsToSelector:sel_registerName("data")]) {
-                    id d = ((id (*)(id, SEL))objc_msgSend)(p, sel_registerName("data"));
-                    if ([d isKindOfClass:[NSData class]]) {
-                        extracted = l8_copy_data_bytes((NSData *)d, buf, cap, outLen);
+                    if (!extracted && [p respondsToSelector:sel_registerName("data")]) {
+                        id d = ((id (*)(id, SEL))objc_msgSend)(p, sel_registerName("data"));
+                        if ([d isKindOfClass:[NSData class]]) {
+                            extracted = l8_copy_data_bytes((NSData *)d, buf, cap, outLen);
+                        }
                     }
                 }
             }
@@ -1284,6 +1551,45 @@ static void install_if_ready(void) {
                 kPasscodeSetEnc, 4, (IMP)l8_helperPasscodeSet,
                 &gOriginalHelperPasscodeSet);
         });
+        if (l8_is_coreauthd_process()) {
+            static dispatch_once_t coreauthOnce;
+            dispatch_once(&coreauthOnce, ^{
+                static const char *const kScreenStyleEnc[] = {"q@:q@B", "q@:q@c"};
+                (void)l8_swap_exact(
+                    class_getInstanceMethod(helper, sel_registerName("verifyPasscode:")),
+                    "LACPasscodeHelper verifyPasscode:", 3, "q@:@",
+                    (IMP)l8_helperVerifyPasscode, &gOriginalHelperVerifyPasscode);
+                (void)l8_swap_exact(
+                    class_getInstanceMethod(helper, sel_registerName("passcodeType")),
+                    "LACPasscodeHelper passcodeType", 2, "q@:",
+                    (IMP)l8_helperPasscodeType, &gOriginalHelperPasscodeType);
+                (void)l8_swap_any(
+                    class_getInstanceMethod(
+                        helper,
+                        sel_registerName("passcodeScreenStyleWithPolicy:options:darkInterface:")),
+                    "LACPasscodeHelper passcodeScreenStyleWithPolicy:options:darkInterface:",
+                    5, kScreenStyleEnc, 2, (IMP)l8_helperPasscodeScreenStyle,
+                    &gOriginalHelperPasscodeScreenStyle);
+            });
+        }
+    }
+
+    /* ContextPluginACM evaluatePolicy: (coreauthd only) */
+    if (l8_is_coreauthd_process()) {
+        Class acmPlugin = objc_lookUpClass("ContextPluginACM");
+        if (acmPlugin != Nil) {
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                static const char *const kEvalEnc[] = {"v@:q@@@@?", "v@:q@@@@"};
+                (void)l8_swap_any(
+                    class_getInstanceMethod(
+                        acmPlugin,
+                        sel_registerName("evaluatePolicy:options:uiDelegate:request:reply:")),
+                    "ContextPluginACM evaluatePolicy:options:uiDelegate:request:reply:",
+                    7, kEvalEnc, 2, (IMP)l8_daemon_evaluatePolicy,
+                    &gOriginalDaemonEvaluatePolicy);
+            });
+        }
     }
 
     /* LACDTORatchetManager (Preferences & coreauthd) */
@@ -1672,6 +1978,12 @@ static void install_if_ready(void) {
  * runtime lock held, so it MUST NOT make any ObjC runtime calls. */
 static BOOL is_watched_image(const struct mach_header *header) {
     if (header == NULL || header->magic != MH_MAGIC_64) return NO;
+    /* MH_BUNDLE plugins (e.g. ModuleACM.bundle, MechPasscode.bundle) have no
+     * LC_ID_DYLIB load command. In coreauthd, trigger deferred_install() on any
+     * dynamically loaded MH_BUNDLE so ContextPluginACM hooks install reliably. */
+    if (header->filetype == MH_BUNDLE && l8_is_coreauthd_process()) {
+        return YES;
+    }
     const struct load_command *command =
         (const struct load_command *)((const char *)header + sizeof(struct mach_header_64));
     for (uint32_t i = 0; i < header->ncmds; i++) {
@@ -3100,6 +3412,593 @@ static void test_springboard_flow(void) {
     l8_passcode_store_clear();
 }
 
+@interface ACMContextRecord : NSObject
+@property (nonatomic, assign) void *acmHandle;
+@property (nonatomic, assign) id externalizer;
+- (instancetype)initWithACMContext:(void *)acmContext contextExternalizer:(id)externalizer;
+@end
+@implementation ACMContextRecord
+- (instancetype)initWithACMContext:(void *)acmContext contextExternalizer:(id)externalizer {
+    self = [super init];
+    if (self) {
+        _acmHandle = acmContext;
+        _externalizer = externalizer;
+    }
+    return self;
+}
+@end
+
+@interface L8MockClient : NSObject
+@property (nonatomic, assign) unsigned int userId;
+@end
+@implementation L8MockClient
+@end
+
+@interface L8MockEvalRequest : NSObject
+@property (nonatomic, retain) L8MockClient *client;
+@property (nonatomic, retain) NSDictionary *options;
+@end
+@implementation L8MockEvalRequest
+- (void)dealloc {
+    [_options release];
+    [_client release];
+    [super dealloc];
+}
+@end
+
+@interface L8MockMechanismManagerACM : NSObject
+@property (nonatomic, assign) BOOL failLoad;
+@property (nonatomic, assign) BOOL failBuildUi;
+@property (nonatomic, assign) long lastEvent;
+@property (nonatomic, retain) NSDictionary *lastInitParams;
+@property (nonatomic, retain) NSDictionary *lastUiInternalInfo;
+@property (nonatomic, assign) long lastUiPolicy;
+- (id)loadMechanism:(long)event initParams:(id)params request:(id)request error:(NSError **)error;
+- (id)_buildUiForMechanism:(id)mech policy:(long)policy internalInfo:(id)info
+                 uiDelegate:(id)uiDelegate request:(id)request error:(NSError **)error;
+@end
+@implementation L8MockMechanismManagerACM
+- (id)loadMechanism:(long)event initParams:(id)params request:(id)request error:(NSError **)error {
+    (void)request;
+    _lastEvent = event;
+    [_lastInitParams release];
+    _lastInitParams = [params copy];
+    if (_failLoad) {
+        if (error) *error = [NSError errorWithDomain:@"MockMech" code:-10 userInfo:nil];
+        return nil;
+    }
+    return @"mockPasscodeMech";
+}
+- (id)_buildUiForMechanism:(id)mech policy:(long)policy internalInfo:(id)info
+                 uiDelegate:(id)uiDelegate request:(id)request error:(NSError **)error {
+    (void)mech; (void)uiDelegate; (void)request;
+    _lastUiPolicy = policy;
+    [_lastUiInternalInfo release];
+    _lastUiInternalInfo = [info copy];
+    if (_failBuildUi) {
+        if (error) *error = [NSError errorWithDomain:@"MockUi" code:-11 userInfo:nil];
+        return nil;
+    }
+    return @"mockUiMech";
+}
+- (void)dealloc {
+    [_lastUiInternalInfo release];
+    [_lastInitParams release];
+    [super dealloc];
+}
+@end
+
+@interface L8MockAuthenticationManager : NSObject
+@property (nonatomic, assign) int authCalls;
+@property (nonatomic, retain) id lastMechanism;
+- (void)authenticateForRequest:(id)request uiDelegate:(id)uiDelegate mechanism:(id)mechanism
+                         reply:(void (^)(id, NSError *))reply;
+@end
+@implementation L8MockAuthenticationManager
+- (void)authenticateForRequest:(id)request uiDelegate:(id)uiDelegate mechanism:(id)mechanism
+                         reply:(void (^)(id, NSError *))reply {
+    (void)request; (void)uiDelegate;
+    _authCalls++;
+    [_lastMechanism release];
+    _lastMechanism = [mechanism retain];
+    if (reply) reply(@{@"ok": @YES}, nil);
+}
+- (void)dealloc {
+    [_lastMechanism release];
+    [super dealloc];
+}
+@end
+
+@interface ContextPluginACM : NSObject {
+@public
+    id _mechanismManager;
+    id _authenticationManager;
+    void *_acmHandle;
+}
+@property (nonatomic, assign) int stockEvalCalls;
+@property (nonatomic, assign) int stockCredGetCalls;
+@property (nonatomic, assign) long lastStockPolicy;
+- (void *)acmContext;
+- (void)setCredential:(id)credential type:(long)type options:(id)options
+           originator:(id)originator reply:(void (^)(BOOL, NSError *))reply;
+- (void)credentialOfType:(long)type originator:(id)originator
+                   reply:(void (^)(id, NSError *))reply;
+- (void)evaluatePolicy:(long)policy options:(id)options uiDelegate:(id)uiDelegate
+               request:(id)request reply:(void (^)(id, NSError *))reply;
+@end
+@implementation ContextPluginACM
+- (void *)acmContext { return _acmHandle; }
+- (void)setCredential:(id)credential type:(long)type options:(id)options
+           originator:(id)originator reply:(void (^)(BOOL, NSError *))reply {
+    (void)credential; (void)type; (void)options; (void)originator;
+    if (reply) reply(YES, nil);
+}
+- (void)credentialOfType:(long)type originator:(id)originator
+                   reply:(void (^)(id, NSError *))reply {
+    (void)type; (void)originator;
+    _stockCredGetCalls++;
+    if (reply) reply(nil, [NSError errorWithDomain:@"MockACM" code:-3 userInfo:nil]);
+}
+- (void)evaluatePolicy:(long)policy options:(id)options uiDelegate:(id)uiDelegate
+               request:(id)request reply:(void (^)(id, NSError *))reply {
+    (void)options; (void)uiDelegate; (void)request;
+    _stockEvalCalls++;
+    _lastStockPolicy = policy;
+    if (reply) reply(nil, [NSError errorWithDomain:kL8LADomain code:-1000
+        userInfo:@{NSDebugDescriptionErrorKey: @"ACM verification failed: -3"}]);
+}
+- (void)dealloc {
+    [_mechanismManager release];
+    [_authenticationManager release];
+    [super dealloc];
+}
+@end
+
+@interface L8MockExtractablePasscode : NSObject
+@property (nonatomic, copy) NSData *dataErrResult;
+@property (nonatomic, copy) NSData *dataResult;
+- (NSData *)data:(NSError **)error;
+- (NSData *)data;
+@end
+@implementation L8MockExtractablePasscode
+- (NSData *)data:(NSError **)error {
+    if (_dataErrResult == nil && error != NULL) {
+        *error = [NSError errorWithDomain:@"MockExt" code:-1 userInfo:nil];
+    }
+    return _dataErrResult;
+}
+- (NSData *)data {
+    return _dataResult;
+}
+- (void)dealloc {
+    [_dataErrResult release];
+    [_dataResult release];
+    [super dealloc];
+}
+@end
+
+@interface L8MockPasscodeVerifyRequest : NSObject
+@property (nonatomic, retain) id passcode;
+@end
+@implementation L8MockPasscodeVerifyRequest
+- (void)dealloc {
+    [_passcode release];
+    [super dealloc];
+}
+@end
+
+static long l8_test_stock_verify_passcode(id self, SEL _cmd, id req) {
+    (void)self; (void)_cmd; (void)req;
+    return 99;
+}
+
+static long l8_test_stock_passcode_type(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return 77;
+}
+
+static long l8_test_stock_screen_style(id self, SEL _cmd, long policy, id opts, BOOL dark) {
+    (void)self; (void)_cmd; (void)policy; (void)opts; (void)dark;
+    return 55;
+}
+
+static void test_coreauthd_localauth_and_acm(void) {
+    const char *markerPath = l8_marker_path();
+    l8_passcode_store_clear();
+    unlink(markerPath);
+
+    /* Ensure LACPasscodeHelper has all 3 iOS 27 selectors with exact encodings
+     * and deterministic stock sentinels before coreauthd install_if_ready(). */
+    Class helperCls = objc_lookUpClass("LACPasscodeHelper");
+    check("host LACPasscodeHelper present", helperCls != Nil);
+    if (helperCls != Nil) {
+        Method vm = class_getInstanceMethod(helperCls, sel_registerName("verifyPasscode:"));
+        check("host LACPasscodeHelper verifyPasscode: has q@:@ encoding",
+              vm != NULL && method_getNumberOfArguments(vm) == 3);
+        if (vm != NULL) {
+            char letters[64];
+            check("host LACPasscodeHelper verifyPasscode: encoding letters match q@:@",
+                  l8_encoding_letters(method_getTypeEncoding(vm), letters, sizeof(letters)) &&
+                  strcmp(letters, "q@:@") == 0);
+            method_setImplementation(vm, (IMP)l8_test_stock_verify_passcode);
+        }
+        if (class_getInstanceMethod(helperCls, sel_registerName("passcodeType")) == NULL) {
+            class_addMethod(helperCls, sel_registerName("passcodeType"),
+                            (IMP)l8_test_stock_passcode_type, "q@:");
+        }
+        if (class_getInstanceMethod(
+                helperCls,
+                sel_registerName("passcodeScreenStyleWithPolicy:options:darkInterface:")) == NULL) {
+            class_addMethod(
+                helperCls,
+                sel_registerName("passcodeScreenStyleWithPolicy:options:darkInterface:"),
+                (IMP)l8_test_stock_screen_style, "q@:q@B");
+        }
+    }
+
+    l8_set_test_progname("coreauthd");
+    install_if_ready();
+    check("l8_acmdaemon installed", l8_acmdaemon_installed());
+    check("ContextPluginACM evaluatePolicy: hooked", gOriginalDaemonEvaluatePolicy != NULL);
+    check("LACPasscodeHelper verify/type/style hooked",
+          gOriginalHelperVerifyPasscode != NULL &&
+          gOriginalHelperPasscodeType != NULL &&
+          gOriginalHelperPasscodeScreenStyle != NULL);
+
+    /* 1. Verify l8_acmdaemon returns NSData * (not LACSecureData) over XPC reply */
+    Class secureCls = NSClassFromString(@"LACSecureData");
+    if (secureCls != Nil) {
+        id secSample = ((id (*)(id, SEL, const void *, unsigned long))objc_msgSend)(
+            (id)secureCls, sel_registerName("secureDataWithBytes:length:"),
+            "abc", 3UL);
+        check("LACSecureData is NSObject-only (not NSData, not NSSecureCoding)",
+              secSample != nil &&
+              ![secSample isKindOfClass:[NSData class]] &&
+              ![secSample conformsToProtocol:@protocol(NSSecureCoding)]);
+    }
+
+    ContextPluginACM *plugin = [[ContextPluginACM alloc] init];
+    L8MockMechanismManagerACM *mechMgr = [[L8MockMechanismManagerACM alloc] init];
+    L8MockAuthenticationManager *authMgr = [[L8MockAuthenticationManager alloc] init];
+    plugin->_mechanismManager = [mechMgr retain];
+    plugin->_authenticationManager = [authMgr retain];
+    int fakeHandle = 42;
+    plugin->_acmHandle = &fakeHandle;
+
+    NSData *credLong = [@"0123456789abcdef" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *credShort = [@"xy" dataUsingEncoding:NSUTF8StringEncoding];
+
+    /* Dormant: marker absent -> stock pass-through */
+    [plugin setCredential:credLong type:1 options:nil originator:nil reply:^(BOOL ok, NSError *e) {
+        (void)ok; (void)e;
+    }];
+    __block id dormantCredObj = nil;
+    __block NSError *dormantCredErr = nil;
+    [plugin credentialOfType:1 originator:nil reply:^(id data, NSError *err) {
+        dormantCredObj = [data retain];
+        dormantCredErr = [err retain];
+    }];
+    check("acmdaemon dormant when marker absent",
+          plugin.stockCredGetCalls == 1 && dormantCredObj == nil && dormantCredErr != nil);
+    [dormantCredObj release];
+    [dormantCredErr release];
+
+    /* Armed: store long credential, overwrite with short, read back NSData * */
+    create_regular_file(markerPath, 0600, NULL, 0);
+    [plugin setCredential:credLong type:1 options:nil originator:nil reply:^(BOOL ok, NSError *e) {
+        (void)ok; (void)e;
+    }];
+    __block id credObj = nil;
+    __block NSError *credErr = nil;
+    [plugin credentialOfType:1 originator:nil reply:^(id data, NSError *err) {
+        credObj = [data retain];
+        credErr = [err retain];
+    }];
+    NSError *archiveErr = nil;
+    NSData *archived = credObj != nil
+        ? [NSKeyedArchiver archivedDataWithRootObject:credObj
+                                requiringSecureCoding:YES
+                                                error:&archiveErr]
+        : nil;
+    check("acmdaemon replies with NSSecureCoding NSData matching stored bytes",
+          credErr == nil && credObj != nil &&
+          [credObj isKindOfClass:[NSData class]] &&
+          [credObj isEqualToData:credLong] &&
+          archived != nil && archiveErr == nil &&
+          plugin.stockCredGetCalls == 1);
+    [credObj release];
+    [credErr release];
+
+    /* Overwrite with shorter credential */
+    credObj = nil;
+    credErr = nil;
+    [plugin setCredential:credShort type:1 options:nil originator:nil reply:^(BOOL ok, NSError *e) {
+        (void)ok; (void)e;
+    }];
+    [plugin credentialOfType:1 originator:nil reply:^(id data, NSError *err) {
+        credObj = [data retain];
+        credErr = [err retain];
+    }];
+    check("acmdaemon overwrite with shorter credential returns exact NSData",
+          credErr == nil && [credObj isKindOfClass:[NSData class]] &&
+          [credObj isEqualToData:credShort]);
+    [credObj release];
+    [credErr release];
+
+    /* 2. ContextPluginACM evaluatePolicy: (dormant / unset / biometry / Stockholm / preflight / interactive) */
+    id helper = class_createInstance(helperCls, 0);
+    check("allocate host LACPasscodeHelper instance without Swift init", helper != nil);
+    L8MockEvalRequest *evalReq = [[L8MockEvalRequest alloc] init];
+    L8MockClient *client = [[L8MockClient alloc] init];
+    client.userId = 502u;
+    evalReq.client = client;
+
+    /* 2a. Disabled (marker absent) -> all pass through to stock */
+    unlink(markerPath);
+    check("set passcode for disabled check",
+          l8_passcode_store_set("123456", 6, L8_PC_TYPE_SIMPLE_6, 6) == L8_PC_OK);
+    __block id evalRes = nil;
+    __block NSError *evalErr = nil;
+    [plugin evaluatePolicy:2 options:@{@1000: @YES} uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("disabled: evaluatePolicy:2 preflight forwards to stock",
+          plugin.stockEvalCalls == 1 && evalRes == nil && evalErr != nil && evalErr.code == -1000);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    check("disabled: LACPasscodeHelper verify/type/style forward to stock",
+          ((long (*)(id, SEL, id))objc_msgSend)(helper, sel_registerName("verifyPasscode:"), nil) == 99 &&
+          ((long (*)(id, SEL))objc_msgSend)(helper, sel_registerName("passcodeType")) == 77 &&
+          ((long (*)(id, SEL, long, id, BOOL))objc_msgSend)(
+              helper, sel_registerName("passcodeScreenStyleWithPolicy:options:darkInterface:"),
+              2L, nil, YES) == 55);
+
+    /* 2b. Marker enabled, passcode UNSET -> all pass through to stock */
+    create_regular_file(markerPath, 0600, NULL, 0);
+    l8_passcode_store_clear();
+    plugin.stockEvalCalls = 0;
+    [plugin evaluatePolicy:2 options:@{@1000: @YES} uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("unset: evaluatePolicy:2 preflight forwards to stock",
+          plugin.stockEvalCalls == 1 && evalRes == nil && evalErr != nil && evalErr.code == -1000);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    check("unset: LACPasscodeHelper verify/type/style forward to stock",
+          ((long (*)(id, SEL, id))objc_msgSend)(helper, sel_registerName("verifyPasscode:"), nil) == 99 &&
+          ((long (*)(id, SEL))objc_msgSend)(helper, sel_registerName("passcodeType")) == 77 &&
+          ((long (*)(id, SEL, long, id, BOOL))objc_msgSend)(
+              helper, sel_registerName("passcodeScreenStyleWithPolicy:options:darkInterface:"),
+              2L, nil, YES) == 55);
+
+    /* 2c. Marker enabled, passcode SET */
+    check("set 6-digit passcode for active coreauthd tests",
+          l8_passcode_store_set("123456", 6, L8_PC_TYPE_SIMPLE_6, 6) == L8_PC_OK);
+    plugin.stockEvalCalls = 0;
+
+    /* policy == 1 (biometrics) stays stock fail-closed */
+    [plugin evaluatePolicy:1 options:@{@1000: @YES} uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 1 (WithBiometrics) forwards to stock fail-closed",
+          plugin.stockEvalCalls == 1 && plugin.lastStockPolicy == 1 && evalRes == nil && evalErr != nil);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    /* policy == 1004 (Stockholm / Apple Pay) stays stock */
+    [plugin evaluatePolicy:1004 options:@{@1000: @YES} uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 1004 (Stockholm) forwards to stock",
+          plugin.stockEvalCalls == 2 && plugin.lastStockPolicy == 1004 && evalRes == nil);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    /* policy == 2 preflight (@1000 = YES, @1096 = YES) succeeds with @{}, nil */
+    [plugin evaluatePolicy:2 options:@{@1000: @YES, @1096: @YES} uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 preflight (@1000=YES,@1096=YES) succeeds with @{}",
+          plugin.stockEvalCalls == 2 && evalErr == nil &&
+          [evalRes isKindOfClass:[NSDictionary class]]);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    /* Negative: policy == 2 with @1000=YES and NO @1096 must NOT bypass auth */
+    [plugin evaluatePolicy:2 options:@{@1000: @YES} uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 @1000=YES without @1096 (nil uiDelegate) returns -1004",
+          plugin.stockEvalCalls == 2 && evalRes == nil && evalErr != nil && evalErr.code == -1004);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    [plugin evaluatePolicy:2 options:@{@1000: @YES} uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 @1000=YES without @1096 (with uiDelegate) returns -1004",
+          plugin.stockEvalCalls == 2 && authMgr.authCalls == 0 &&
+          evalRes == nil && evalErr != nil && evalErr.code == -1004);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    /* Negative: interactionNotAllowed=YES arrives in request.options[@1000] */
+    evalReq.options = @{@1000: @YES};
+    [plugin evaluatePolicy:2 options:@{} uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 request.options @1000=YES returns -1004",
+          plugin.stockEvalCalls == 2 && authMgr.authCalls == 0 &&
+          evalRes == nil && evalErr != nil && evalErr.code == -1004);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    evalReq.options = nil;
+
+    /* policy == 2 interactive without uiDelegate returns -1004 NotInteractive */
+    [plugin evaluatePolicy:2 options:@{@1000: @NO} uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 interactive with nil uiDelegate returns -1004",
+          plugin.stockEvalCalls == 2 && evalRes == nil && evalErr != nil && evalErr.code == -1004);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    /* Negative: @1096=YES with uiDelegate present and @1000 absent still prompts */
+    [plugin evaluatePolicy:2 options:@{@1096: @YES} uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 @1096=YES with uiDelegate and @1000 absent still invokes UI",
+          plugin.stockEvalCalls == 2 && authMgr.authCalls == 1 && evalErr == nil);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    authMgr.authCalls = 0;
+
+    /* policy == 2 interactive with uiDelegate invokes MechanismPasscode + MechanismUI + authMgr */
+    evalReq.options = @{@1033: @1, @9999: @"fromReq"};
+    [plugin evaluatePolicy:2 options:@{@1033: @2} uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    ACMContextRecord *usedRec = mechMgr.lastInitParams[@"AcmContextRecord"];
+    NSDictionary *uiOpts = mechMgr.lastUiInternalInfo[@"Options"];
+    check("active: policy 2 interactive builds MechanismPasscode+UI and authenticates",
+          plugin.stockEvalCalls == 2 && authMgr.authCalls == 1 &&
+          mechMgr.lastEvent == 2 && mechMgr.lastUiPolicy == 2 &&
+          [usedRec isKindOfClass:[ACMContextRecord class]] &&
+          usedRec.acmHandle == &fakeHandle && usedRec.externalizer == plugin &&
+          [mechMgr.lastInitParams[@"UserId"] unsignedIntValue] == 502u &&
+          [uiOpts[@1033] integerValue] == 2 &&
+          [uiOpts[@9999] isEqual:@"fromReq"] &&
+          [authMgr.lastMechanism isEqual:@"mockUiMech"] &&
+          evalErr == nil && [evalRes isKindOfClass:[NSDictionary class]]);
+    evalReq.options = nil;
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    /* Negative: loadMechanism returns nil -> error reply (no crash, no stock call) */
+    mechMgr.failLoad = YES;
+    [plugin evaluatePolicy:2 options:nil uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: loadMechanism failure replies with error",
+          plugin.stockEvalCalls == 2 && authMgr.authCalls == 1 &&
+          evalRes == nil && evalErr != nil && evalErr.code == -10);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    mechMgr.failLoad = NO;
+
+    /* Negative: _buildUiForMechanism returns nil -> error reply */
+    mechMgr.failBuildUi = YES;
+    [plugin evaluatePolicy:2 options:nil uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: _buildUiForMechanism failure replies with error",
+          plugin.stockEvalCalls == 2 && authMgr.authCalls == 1 &&
+          evalRes == nil && evalErr != nil && evalErr.code == -11);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    mechMgr.failBuildUi = NO;
+
+    /* Negative: missing acmHandle falls back safely to stock */
+    plugin->_acmHandle = NULL;
+    [plugin evaluatePolicy:2 options:nil uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: NULL acmContext falls back to stock",
+          plugin.stockEvalCalls == 3 && evalRes == nil && evalErr != nil);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    plugin->_acmHandle = &fakeHandle;
+
+    /* 3. LACPasscodeHelper verifyPasscode:, passcodeType, passcodeScreenStyle */
+    L8MockExtractablePasscode *extOk = [[L8MockExtractablePasscode alloc] init];
+    extOk.dataErrResult = [@"123456" dataUsingEncoding:NSUTF8StringEncoding];
+    L8MockExtractablePasscode *extFallbackData = [[L8MockExtractablePasscode alloc] init];
+    extFallbackData.dataErrResult = nil;
+    extFallbackData.dataResult = [@"123456" dataUsingEncoding:NSUTF8StringEncoding];
+    L8MockExtractablePasscode *extWrong = [[L8MockExtractablePasscode alloc] init];
+    extWrong.dataErrResult = [@"000000" dataUsingEncoding:NSUTF8StringEncoding];
+    L8MockExtractablePasscode *extEmpty = [[L8MockExtractablePasscode alloc] init];
+    extEmpty.dataErrResult = [NSData data];
+
+    L8MockPasscodeVerifyRequest *vreq = [[L8MockPasscodeVerifyRequest alloc] init];
+    SEL verifySel = sel_registerName("verifyPasscode:");
+    SEL ptypeSel = sel_registerName("passcodeType");
+    SEL styleSel = sel_registerName("passcodeScreenStyleWithPolicy:options:darkInterface:");
+
+    vreq.passcode = extOk;
+    check("LACPasscodeHelper verifyPasscode: right via data: -> 0",
+          ((long (*)(id, SEL, id))objc_msgSend)(helper, verifySel, vreq) == 0);
+    vreq.passcode = extFallbackData;
+    check("LACPasscodeHelper verifyPasscode: right via data fallback -> 0",
+          ((long (*)(id, SEL, id))objc_msgSend)(helper, verifySel, vreq) == 0);
+    vreq.passcode = extEmpty;
+    check("LACPasscodeHelper verifyPasscode: empty -> 3",
+          ((long (*)(id, SEL, id))objc_msgSend)(helper, verifySel, vreq) == 3);
+    check("LACPasscodeHelper verifyPasscode: nil request -> 3",
+          ((long (*)(id, SEL, id))objc_msgSend)(helper, verifySel, nil) == 3);
+
+    /* Attempts 1..4 -> 1 (wrong); attempt 5 -> 2 (backoff); lockout -> 2 even for right */
+    vreq.passcode = extWrong;
+    BOOL wrong1to4 = YES;
+    for (int i = 1; i <= 4; i++) {
+        wrong1to4 &= (((long (*)(id, SEL, id))objc_msgSend)(helper, verifySel, vreq) == 1);
+    }
+    check("LACPasscodeHelper verifyPasscode: wrong 1..4 -> 1", wrong1to4);
+    check("LACPasscodeHelper verifyPasscode: wrong 5 -> 2 (backoff)",
+          ((long (*)(id, SEL, id))objc_msgSend)(helper, verifySel, vreq) == 2);
+    vreq.passcode = extOk;
+    check("LACPasscodeHelper verifyPasscode: locked out even with right -> 2",
+          ((long (*)(id, SEL, id))objc_msgSend)(helper, verifySel, vreq) == 2);
+
+    /* passcodeType mapping for all 4 store types */
+    l8_passcode_store_set("2468", 4, L8_PC_TYPE_SIMPLE_4, 4);
+    check("LACPasscodeHelper passcodeType simple-4 -> 1",
+          ((long (*)(id, SEL))objc_msgSend)(helper, ptypeSel) == 1);
+    l8_passcode_store_set("123456", 6, L8_PC_TYPE_SIMPLE_6, 6);
+    check("LACPasscodeHelper passcodeType simple-6 -> 2",
+          ((long (*)(id, SEL))objc_msgSend)(helper, ptypeSel) == 2);
+    l8_passcode_store_set("12345678", 8, L8_PC_TYPE_CUSTOM_NUMERIC, 0);
+    check("LACPasscodeHelper passcodeType custom-numeric -> 3",
+          ((long (*)(id, SEL))objc_msgSend)(helper, ptypeSel) == 3);
+    l8_passcode_store_set("Abc!99", 6, L8_PC_TYPE_CUSTOM_ALPHANUMERIC, 0);
+    check("LACPasscodeHelper passcodeType alphanumeric -> 4",
+          ((long (*)(id, SEL))objc_msgSend)(helper, ptypeSel) == 4);
+
+    /* passcodeScreenStyleWithPolicy:options:darkInterface: */
+    check("LACPasscodeHelper screenStyle light/dark/stockholm/override",
+          ((long (*)(id, SEL, long, id, BOOL))objc_msgSend)(helper, styleSel, 2L, nil, NO) == 0 &&
+          ((long (*)(id, SEL, long, id, BOOL))objc_msgSend)(helper, styleSel, 2L, nil, YES) == 1 &&
+          ((long (*)(id, SEL, long, id, BOOL))objc_msgSend)(helper, styleSel, 1004L, nil, NO) == 1 &&
+          ((long (*)(id, SEL, long, id, BOOL))objc_msgSend)(helper, styleSel, 1004L, nil, YES) == 0 &&
+          ((long (*)(id, SEL, long, id, BOOL))objc_msgSend)(helper, styleSel, 2L, @{@1033: @1}, NO) == 1);
+
+    /* Negative encoding rejections */
+    Class badCoreCls = objc_allocateClassPair([NSObject class], "L8BadCoreAuth24B", 0);
+    IMP badEvalImp = imp_implementationWithBlock(^BOOL(id s, long p, id o, id u, id r, id cb) {
+        (void)s; (void)p; (void)o; (void)u; (void)r; (void)cb; return NO;
+    });
+    IMP badVerifyImp = imp_implementationWithBlock(^int(id s, id r) {
+        (void)s; (void)r; return 0;
+    });
+    IMP badPtypeImp = imp_implementationWithBlock(^id(id s) { (void)s; return nil; });
+    IMP badStyleImp = imp_implementationWithBlock(^int(id s, long p, id o, BOOL d) {
+        (void)s; (void)p; (void)o; (void)d; return 0;
+    });
+    class_addMethod(badCoreCls,
+                    sel_registerName("evaluatePolicy:options:uiDelegate:request:reply:"),
+                    badEvalImp, "B@:q@@@@?");
+    class_addMethod(badCoreCls, verifySel, badVerifyImp, "i@:@");
+    class_addMethod(badCoreCls, ptypeSel, badPtypeImp, "@@:");
+    class_addMethod(badCoreCls, styleSel, badStyleImp, "i@:q@B");
+    objc_registerClassPair(badCoreCls);
+    IMP badSaved = NULL;
+    check("ContextPluginACM evaluatePolicy: rejects wrong encoding",
+          !l8_swap_any(class_getInstanceMethod(
+                           badCoreCls,
+                           sel_registerName("evaluatePolicy:options:uiDelegate:request:reply:")),
+                       "bad eval", 7, (const char *const[]){"v@:q@@@@?", "v@:q@@@@"}, 2,
+                       (IMP)l8_daemon_evaluatePolicy, &badSaved) && badSaved == NULL);
+    check("LACPasscodeHelper verifyPasscode: rejects wrong encoding",
+          !l8_swap_exact(class_getInstanceMethod(badCoreCls, verifySel),
+                         "bad verify", 3, "q@:@",
+                         (IMP)l8_helperVerifyPasscode, &badSaved) && badSaved == NULL);
+    check("LACPasscodeHelper passcodeType rejects wrong encoding",
+          !l8_swap_exact(class_getInstanceMethod(badCoreCls, ptypeSel),
+                         "bad ptype", 2, "q@:",
+                         (IMP)l8_helperPasscodeType, &badSaved) && badSaved == NULL);
+    check("LACPasscodeHelper passcodeScreenStyle rejects wrong encoding",
+          !l8_swap_any(class_getInstanceMethod(badCoreCls, styleSel),
+                       "bad style", 5, (const char *const[]){"q@:q@B", "q@:q@c"}, 2,
+                       (IMP)l8_helperPasscodeScreenStyle, &badSaved) && badSaved == NULL);
+
+    [vreq release];
+    [extEmpty release];
+    [extWrong release];
+    [extFallbackData release];
+    [extOk release];
+    /* Skip [helper release] because class_createInstance bypassed Swift init. */
+    (void)helper;
+    [client release];
+    [evalReq release];
+    [authMgr release];
+    [mechMgr release];
+    [plugin release];
+    unlink(markerPath);
+    l8_passcode_store_clear();
+}
+
 static void test_coreauthd_ratchet_parser_guard(void) {
     const char *markerPath = l8_marker_path();
     unlink(markerPath);
@@ -3214,6 +4113,7 @@ int main(void) {
         test_dormancy_and_core();
         test_settings_flow();
         test_springboard_flow();
+        test_coreauthd_localauth_and_acm();
         test_coreauthd_ratchet_parser_guard();
         test_gate_and_dyld();
 

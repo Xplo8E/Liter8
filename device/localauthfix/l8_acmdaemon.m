@@ -38,6 +38,8 @@ static void l8_acmdaemon_store(long type, const void *bytes, size_t len) {
     pthread_mutex_lock(&gStoreLock);
     for (int i = 0; i < L8_ACMD_TYPES; i++) {
         if (gStored[i].live && gStored[i].type == type) {
+            memset_s(gStored[i].bytes, sizeof(gStored[i].bytes), 0,
+                     sizeof(gStored[i].bytes));
             memcpy(gStored[i].bytes, bytes, len);
             gStored[i].len = len;
             pthread_mutex_unlock(&gStoreLock);
@@ -81,13 +83,13 @@ static const void *l8_acmdaemon_bytes_of(id data, size_t *len) {
     return bytes;
 }
 
-static id l8_acmdaemon_secure_data(const void *bytes, size_t len) {
-    Class secureData = NSClassFromString(@"LACSecureData");
-    if (secureData != Nil) {
-        return ((id (*)(id, SEL, const void *, unsigned long))objc_msgSend)(
-            (id)secureData, sel_registerName("secureDataWithBytes:length:"), bytes,
-            (unsigned long)len);
-    }
+static NSData *l8_acmdaemon_reply_data(const void *bytes, size_t len) {
+    /* LocalAuthentication's XPC reply signature for credentialOfType:reply:
+     * expects NSData * (v24@?0@"NSData"8@"NSError"16). Stock ModuleACM
+     * unwraps LACSecureData via -[LACSecureData data] before replying;
+     * returning LACSecureData directly throws NSInvalidArgumentException in
+     * -[NSXPCEncoder _checkObject:] on iOS 27 (24B156) because LACSecureData
+     * inherits from NSObject without NSSecureCoding. */
     return [NSData dataWithBytes:bytes length:len];
 }
 
@@ -109,7 +111,7 @@ static void l8_daemon_credentialOfType(id self, SEL sel, long type, id originato
         uint8_t blob[L8_ACMD_MAX_BLOB];
         size_t len = 0;
         if (l8_acmdaemon_fetch(type, blob, &len)) {
-            id data = l8_acmdaemon_secure_data(blob, len);
+            NSData *data = l8_acmdaemon_reply_data(blob, len);
             memset_s(blob, sizeof(blob), 0, sizeof(blob));
             if (data != nil) {
                 ((void (^)(id, id))reply)(data, nil);
