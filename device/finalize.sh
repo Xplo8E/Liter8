@@ -387,12 +387,6 @@ sync_staged_tweaks() {
     if (( ! CHECK_ONLY && updated > 0 )) && [[ "$JB_MODE" == roothide && -n "${TS_SCRIPT:-}" ]]; then
         sh_dev "$RPATH; [ -x '$TS_SCRIPT' ] && '$TS_SCRIPT'" < /dev/null >/dev/null 2>&1 || true
     fi
-    if [[ "$JB_MODE" == roothide && -f launchdhook/lhook.deny && ! -L launchdhook/lhook.deny ]] && (( ! CHECK_ONLY )); then
-        while IFS= read -r dline || [[ -n "$dline" ]]; do
-            [[ -n "$dline" && "$dline" != \#* ]] || continue
-            sh_dev "$RPATH; f='$JBROOT/etc/lhook.deny'; if [ -f \"\$f\" ] && [ ! -L \"\$f\" ] && ! grep -qx ${(q)dline} \"\$f\" 2>/dev/null; then printf '%s\\n' ${(q)dline} >> \"\$f\"; fi" < /dev/null >/dev/null 2>&1 || true
-        done < launchdhook/lhook.deny
-    fi
     if (( synced > 0 && updated == 0 && ! tweak_pending )); then
         ok "all $synced host-staged Data tweaks/helpers match device SHA-256"
     fi
@@ -473,6 +467,147 @@ else
     sh_dev "$RPATH; rm -f /var/jb/prep_bootstrap.sh.liter8-backup"
     ok "packages, passwd databases and root/mobile zsh shells configured"
 fi
+
+say "root account password"
+# Procursus ships root locked ('!') in master.passwd and prep_bootstrap.sh only
+# sets mobile (UID 501), so `su` / `su root` fails with "UNIX authentication
+# refused" even though `sudo` works for mobile. Sync root's crypt hash from
+# mobile ONLY when root is still locked, preserving any custom root password
+# and never hardcoding a plaintext credential or static hash.
+root_pw_probe=$(sh_dev "$RPATH
+    MP='$JBROOT/etc/master.passwd'
+    ETC_DIR='$JBROOT/etc'
+    PWD_MKDB='$JBROOT/usr/sbin/pwd_mkdb'
+    CHECK=$CHECK_ONLY
+    if [ -L \"\$MP\" ] || [ ! -f \"\$MP\" ]; then
+        echo 'ERROR:master-passwd-missing-or-invalid'
+        exit 0
+    fi
+    root_cnt=\$(grep -c '^root:' \"\$MP\" 2>/dev/null || true)
+    case \"\$root_cnt\" in ''|*[!0-9]*) root_cnt=0 ;; esac
+    if [ \"\$root_cnt\" -ne 1 ]; then
+        echo \"ERROR:root-entry-count-\$root_cnt\"
+        exit 0
+    fi
+    root_line=\$(grep '^root:' \"\$MP\")
+    root_rest=\${root_line#*:}
+    root_hash=\${root_rest%%:*}
+    case \"\$root_hash\" in
+        ''|!*|\\**)
+            ;;
+        *)
+            echo 'OK:already-unlocked'
+            exit 0
+            ;;
+    esac
+    if [ \"\$CHECK\" -eq 1 ]; then
+        echo 'PENDING:root-locked'
+        exit 0
+    fi
+    mob_cnt=\$(grep -c '^mobile:' \"\$MP\" 2>/dev/null || true)
+    case \"\$mob_cnt\" in ''|*[!0-9]*) mob_cnt=0 ;; esac
+    if [ \"\$mob_cnt\" -ne 1 ]; then
+        echo \"ERROR:mobile-entry-count-\$mob_cnt\"
+        exit 0
+    fi
+    mob_line=\$(grep '^mobile:' \"\$MP\")
+    mob_rest=\${mob_line#*:}
+    mob_hash=\${mob_rest%%:*}
+    case \"\$mob_hash\" in
+        ''|!*|\\**|*:*|*' '*|*'	'*)
+            echo 'ERROR:mobile-hash-unavailable'
+            exit 0
+            ;;
+    esac
+    if [ \"\${#mob_hash}\" -lt 13 ]; then
+        echo 'ERROR:mobile-hash-too-short'
+        exit 0
+    fi
+    if [ -L \"\$PWD_MKDB\" ] || [ ! -x \"\$PWD_MKDB\" ]; then
+        echo 'ERROR:pwd-mkdb-missing'
+        exit 0
+    fi
+    TMP=\"\$ETC_DIR/.master.passwd.liter8.\$\$\"
+    BAK=\"\$ETC_DIR/.master.passwd.liter8-bak.\$\$\"
+    trap 'rm -f "\$TMP" "\$BAK"' EXIT HUP INT TERM
+    umask 077
+    cp -p \"\$MP\" \"\$BAK\" || { echo 'ERROR:backup-failed'; exit 0; }
+    orig_lines=\$(grep -c '' \"\$MP\" 2>/dev/null || true)
+    case \"\$orig_lines\" in ''|*[!0-9]*) orig_lines=0 ;; esac
+    {
+        while IFS= read -r line || [ -n \"\$line\" ]; do
+            case \"\$line\" in
+                root:*)
+                    r_rest=\${line#*:}
+                    r_tail=\${r_rest#*:}
+                    printf 'root:%s:%s\\n' \"\$mob_hash\" \"\$r_tail\"
+                    ;;
+                *)
+                    printf '%s\\n' \"\$line\"
+                    ;;
+            esac
+        done < \"\$MP\"
+    } > \"\$TMP\" || { echo 'ERROR:rewrite-failed'; exit 0; }
+    new_lines=\$(grep -c '' \"\$TMP\" 2>/dev/null || true)
+    case \"\$new_lines\" in ''|*[!0-9]*) new_lines=0 ;; esac
+    if [ \"\$new_lines\" -ne \"\$orig_lines\" ]; then
+        echo 'ERROR:line-count-mismatch'
+        exit 0
+    fi
+    chown 0:0 \"\$TMP\" && chmod 600 \"\$TMP\" || { echo 'ERROR:perms-failed'; exit 0; }
+    mv -f \"\$TMP\" \"\$MP\" || { echo 'ERROR:replace-failed'; exit 0; }
+    if ! \"\$PWD_MKDB\" -p -d \"\$ETC_DIR\" \"\$MP\" >/dev/null 2>&1; then
+        cp -p \"\$BAK\" \"\$MP\" >/dev/null 2>&1 || true
+        chown 0:0 \"\$MP\" >/dev/null 2>&1 || true
+        chmod 600 \"\$MP\" >/dev/null 2>&1 || true
+        echo 'ERROR:pwd-mkdb-failed'
+        exit 0
+    fi
+    post_cnt=\$(grep -c '^root:' \"\$MP\" 2>/dev/null || true)
+    case \"\$post_cnt\" in ''|*[!0-9]*) post_cnt=0 ;; esac
+    post_line=\$(grep '^root:' \"\$MP\" 2>/dev/null || true)
+    post_rest=\${post_line#*:}
+    post_hash=\${post_rest%%:*}
+    case \"\$post_hash\" in
+        ''|!*|\\**)
+            echo 'ERROR:post-verify-locked'
+            exit 0
+            ;;
+    esac
+    if [ \"\$post_cnt\" -ne 1 ] || [ ! -s \"\$ETC_DIR/pwd.db\" ] || [ ! -s \"\$ETC_DIR/spwd.db\" ]; then
+        echo 'ERROR:post-verify-db-failed'
+        exit 0
+    fi
+    echo 'SYNCED'" < /dev/null 2>/dev/null | tr -d '\r') || true
+
+case "$root_pw_probe" in
+    OK:already-unlocked)
+        skip "root already unlocked in $JBROOT/etc/master.passwd"
+        ;;
+    PENDING:root-locked)
+        skip "PENDING: root password is locked in $JBROOT/etc/master.passwd (su root will fail)"
+        FINALIZE_INCOMPLETE=1
+        ;;
+    SYNCED)
+        ok "synced locked root password hash from mobile and rebuilt pwd.db/spwd.db"
+        ;;
+    ERROR:*)
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: root password check failed (${root_pw_probe#ERROR:})"
+            FINALIZE_INCOMPLETE=1
+        else
+            die "root password sync failed (${root_pw_probe#ERROR:})"
+        fi
+        ;;
+    *)
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: could not verify root password state on device"
+            FINALIZE_INCOMPLETE=1
+        else
+            die "could not verify or sync root password state on device"
+        fi
+        ;;
+esac
 
 say "root shell profile"
 if (( CHECK_ONLY )); then
@@ -1435,6 +1570,94 @@ PY
                 || die "could not create $RH_HOOKS_MARKER"
             ok "armed $RH_HOOKS_MARKER (SpringBoard + lsd pure-ObjC hiding hooks)"
         fi
+    fi
+
+    # Seed RootHideConfig.plist with settings.whitelistMode=true on fresh
+    # installs or upgrades where no config exists yet. Never overwrite an
+    # existing user or RootHideManagerApp configuration.
+    RH_CFG_DIR="$JBROOT/var/mobile/Library/RootHide"
+    RH_CFG_PATH="$RH_CFG_DIR/RootHideConfig.plist"
+    rh_cfg_state=$(sh_dev "$RPATH
+        d='$RH_CFG_DIR'
+        p='$RH_CFG_PATH'
+        if [ -L \"\$d\" ] || [ -L \"\$p\" ]; then echo SYMLINK
+        elif [ -e \"\$p\" ]; then
+            if [ -f \"\$p\" ]; then echo PRESENT; else echo BAD; fi
+        else
+            echo ABSENT
+        fi" < /dev/null 2>/dev/null | tr -d '\r') || true
+    if [[ "$rh_cfg_state" == "PRESENT" ]]; then
+        ok "$RH_CFG_PATH present (existing config preserved)"
+    elif [[ "$rh_cfg_state" == "ABSENT" ]]; then
+        if (( CHECK_ONLY )); then
+            skip "PENDING: $RH_CFG_PATH is absent (will seed settings.whitelistMode = true)"
+            FINALIZE_INCOMPLETE=1
+        else
+            rh_cfg_tmp=$(mktemp) || die "could not allocate temp file for RootHideConfig.plist"
+            cat > "$rh_cfg_tmp" <<'RHCFGEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>blacklistDisabled</key>
+	<false/>
+	<key>settings</key>
+	<dict>
+		<key>whitelistMode</key>
+		<true/>
+	</dict>
+	<key>appconfig</key>
+	<dict>
+	</dict>
+</dict>
+</plist>
+RHCFGEOF
+            sh_dev "$RPATH
+                d='$RH_CFG_DIR'
+                p='$RH_CFG_PATH'
+                if [ -L \"\$d\" ] || [ -L \"\$p\" ]; then echo 'symlink path' >&2; exit 1; fi
+                mkdir -p \"\$d\" &&
+                rm -f '$RH_CFG_PATH.new' && tee '$RH_CFG_PATH.new' >/dev/null &&
+                chown 501:501 \"\$d\" '$RH_CFG_PATH.new' &&
+                chmod 0755 \"\$d\" && chmod 0644 '$RH_CFG_PATH.new' &&
+                { [ -e \"\$p\" ] || [ -L \"\$p\" ] || mv '$RH_CFG_PATH.new' \"\$p\"; } &&
+                rm -f '$RH_CFG_PATH.new'" < "$rh_cfg_tmp" || { rm -f "$rh_cfg_tmp"; die "could not seed $RH_CFG_PATH"; }
+            rm -f "$rh_cfg_tmp"
+            ok "seeded $RH_CFG_PATH (settings.whitelistMode = true)"
+        fi
+    else
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: unsafe $RH_CFG_PATH (${rh_cfg_state:-UNKNOWN})"
+            FINALIZE_INCOMPLETE=1
+        else
+            die "unsafe $RH_CFG_PATH (${rh_cfg_state:-UNKNOWN})"
+        fi
+    fi
+
+    # Merge new entries from launchdhook/lhook.deny into existing etc/lhook.deny
+    # unconditionally (independent of whether payload-roothide/tweaks is staged).
+    if [[ -f launchdhook/lhook.deny && ! -L launchdhook/lhook.deny ]]; then
+        while IFS= read -r dline || [[ -n "$dline" ]]; do
+            [[ -n "$dline" && "$dline" != \#* ]] || continue
+            deny_chk=$(sh_dev "$RPATH; f='$JBROOT/etc/lhook.deny'; if [ -L \"\$f\" ]; then echo SYMLINK; elif [ ! -f \"\$f\" ]; then echo ABSENT; elif grep -qx ${(q)dline} \"\$f\" 2>/dev/null; then echo OK; else echo MISSING; fi" < /dev/null 2>/dev/null | tr -d '\r') || true
+            if [[ "$deny_chk" == "MISSING" ]]; then
+                if (( CHECK_ONLY )); then
+                    skip "PENDING: $JBROOT/etc/lhook.deny missing $dline"
+                    FINALIZE_INCOMPLETE=1
+                else
+                    sh_dev "$RPATH; f='$JBROOT/etc/lhook.deny'; [ -f \"\$f\" ] && [ ! -L \"\$f\" ] && printf '\n%s\n' ${(q)dline} >> \"\$f\"" < /dev/null \
+                        || die "could not append $dline to $JBROOT/etc/lhook.deny"
+                    ok "added $dline to $JBROOT/etc/lhook.deny"
+                fi
+            elif [[ "$deny_chk" == "SYMLINK" ]]; then
+                if (( CHECK_ONLY )); then
+                    skip "INCOMPLETE: unsafe symlink at $JBROOT/etc/lhook.deny"
+                    FINALIZE_INCOMPLETE=1
+                else
+                    die "unsafe symlink at $JBROOT/etc/lhook.deny"
+                fi
+            fi
+        done < launchdhook/lhook.deny
     fi
 
     # Marker-gated RootHide cfprefsd preference-redirection hook.
@@ -2808,7 +3031,7 @@ else
         if (( ${#suid_repaired} )); then
             ok "repaired setuid/sudoers permissions (${#suid_repaired} repaired, ${#suid_ok} already ok)"
         elif (( ${#suid_ok} )); then
-            ok "verified setuid binaries and sudoers permissions (${#suid_ok} ok; mobile elevates via sudo/sudo -s)"
+            ok "verified setuid binaries and sudoers permissions (${#suid_ok} ok)"
         else
             skip "no setuid binaries or sudoers entries found to verify"
         fi

@@ -2485,14 +2485,17 @@ map_file.write_text(json.dumps(data), encoding="utf-8")
         write_executable(jbroot / "bin/sh", "#!/bin/sh\nexec /bin/sh \"$@\"\n")
         (jbroot / "usr/bin/zsh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (jbroot / "usr/bin/zsh").chmod(0o755)
+        mock_mobile_hash = "$6$mocksalt$mockhashvalue/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef"
         (jbroot / "etc/master.passwd").write_text(
-            "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
-            "mobile:*:501:501::0:0:Mobile:/var/mobile:/bin/sh\n",
+            "root:!:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+            f"mobile:{mock_mobile_hash}:501:501::0:0:Mobile:/var/mobile:/bin/sh\n",
             encoding="utf-8",
         )
+        (jbroot / "etc/master.passwd").chmod(0o600)
         (jbroot / "prep_bootstrap.sh").write_text(
             f"""#!/bin/sh
-printf 'root:*:0:0::0:0:Admin:/var/root:/usr/bin/zsh\\nmobile:*:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\\n' > "{jbroot}/etc/master.passwd"
+printf 'root:!:0:0::0:0:Admin:/var/root:/usr/bin/zsh\\nmobile:{mock_mobile_hash}:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\\n' > "{jbroot}/etc/master.passwd"
+chmod 600 "{jbroot}/etc/master.passwd"
 printf 'db' > "{jbroot}/etc/pwd.db"
 printf 'sp' > "{jbroot}/etc/spwd.db"
 rm -f "{jbroot}/prep_bootstrap.sh"
@@ -2500,6 +2503,27 @@ rm -f "{jbroot}/prep_bootstrap.sh"
             encoding="utf-8",
         )
         (jbroot / "prep_bootstrap.sh").chmod(0o755)
+        write_executable(
+            jbroot / "usr/sbin/pwd_mkdb",
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+log_path = Path({str(self.log_path)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as lf:
+    lf.write(json.dumps({{"kind": "pwd_mkdb", "args": args}}) + "\\n")
+if os.environ.get("FAKE_PWD_MKDB_FAIL") == "1":
+    sys.exit(1)
+if "-p" in args and "-d" in args:
+    d_idx = args.index("-d")
+    etc_dir = Path(args[d_idx + 1])
+    (etc_dir / "pwd.db").write_bytes(b"db-rebuilt")
+    (etc_dir / "spwd.db").write_bytes(b"sp-rebuilt")
+    sys.exit(0)
+sys.exit(2)
+""",
+        )
 
         # Tool stubs inside jbroot/usr/bin and fake_dev_bin
         state_file = self.root / "dpkg_state.json"
@@ -3192,6 +3216,105 @@ sys.exit(res.returncode)
         self.assertNotEqual(apply_sym_lib.returncode, 0, apply_sym_lib.stdout)
         self.assertIn("unsafe mobile Library path", apply_sym_lib.stdout)
 
+    def test_finalize_root_password_sync_check_idempotent_and_fail_closed(self):
+        jbroot = self._populate_roothide_finalize_env()
+        mp = jbroot / "etc/master.passwd"
+        mob_hash = "$6$mocksalt$mockhashvalue/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef"
+        custom_root_hash = "$6$customsalt$customroothash/9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789abcdef"
+        rh_env = {"LITER8_JB_MODE": "roothide"}
+
+        # Initial finalize completes prep_bootstrap.sh, syncs locked root ('!') from mobile,
+        # calls pwd_mkdb -p -d <etc> <master.passwd>, preserves 0600 + fields, and never prints hashes.
+        init = self._run_finalize([], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+        self.assertNotIn(mob_hash, init.stdout + init.stderr)
+        lines = mp.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            lines,
+            [
+                f"root:{mob_hash}:0:0::0:0:Admin:/var/root:/usr/bin/zsh",
+                f"mobile:{mob_hash}:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh",
+            ],
+        )
+        self.assertEqual(mp.stat().st_mode & 0o777, 0o600)
+        pwd_calls = [
+            json.loads(l)["args"]
+            for l in self.log_path.read_text(encoding="utf-8").splitlines()
+            if l.strip() and json.loads(l)["kind"] == "pwd_mkdb"
+        ]
+        self.assertEqual(len(pwd_calls), 1, pwd_calls)
+        self.assertEqual(pwd_calls[0][:2], ["-p", "-d"])
+        self.assertEqual(Path(pwd_calls[0][2]).resolve(), (jbroot / "etc").resolve())
+        self.assertEqual(Path(pwd_calls[0][3]).resolve(), mp.resolve())
+        self.assertEqual((jbroot / "etc/pwd.db").read_bytes(), b"db-rebuilt")
+        self.assertEqual((jbroot / "etc/spwd.db").read_bytes(), b"sp-rebuilt")
+
+        # Re-run --check and apply with custom root hash: preserved verbatim, pwd_mkdb not called.
+        self.log_path.write_text("", encoding="utf-8")
+        custom_mp = (
+            f"root:{custom_root_hash}:0:0::0:0:Admin:/var/root:/usr/bin/zsh\n"
+            f"mobile:{mob_hash}:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\n"
+            "nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false\n"
+        )
+        mp.write_text(custom_mp, encoding="utf-8")
+        mp.chmod(0o600)
+        chk_ok = self._run_finalize(["--check"], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
+        rerun = self._run_finalize([], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+        self.assertEqual(mp.read_text(encoding="utf-8"), custom_mp)
+        self.assertEqual(
+            [l for l in self.log_path.read_text(encoding="utf-8").splitlines() if '"pwd_mkdb"' in l],
+            [],
+        )
+
+        # Locked root variants ('!', '*', '') fail --check without mutating or calling pwd_mkdb.
+        for locked in ("!", "*", ""):
+            self.log_path.write_text("", encoding="utf-8")
+            locked_mp = (
+                f"root:{locked}:0:0::0:0:Admin:/var/root:/usr/bin/zsh\n"
+                f"mobile:{mob_hash}:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\n"
+                "nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false\n"
+            )
+            mp.write_text(locked_mp, encoding="utf-8")
+            mp.chmod(0o600)
+            chk_locked = self._run_finalize(["--check"], extra_env=rh_env, use_deb_sha_shim=True)
+            self.assertNotEqual(chk_locked.returncode, 0, chk_locked.stdout)
+            self.assertIn("PENDING: root password is locked", chk_locked.stdout)
+            self.assertEqual(mp.read_text(encoding="utf-8"), locked_mp)
+            self.assertEqual(
+                [l for l in self.log_path.read_text(encoding="utf-8").splitlines() if '"pwd_mkdb"' in l],
+                [],
+            )
+
+        # pwd_mkdb failure restores original master.passwd verbatim and exits non-zero.
+        self.log_path.write_text("", encoding="utf-8")
+        locked_mp = (
+            "root:!:0:0::0:0:Admin:/var/root:/usr/bin/zsh\n"
+            f"mobile:{mob_hash}:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\n"
+        )
+        mp.write_text(locked_mp, encoding="utf-8")
+        mp.chmod(0o600)
+        fail_db = self._run_finalize(
+            [], extra_env={**rh_env, "FAKE_PWD_MKDB_FAIL": "1"}, use_deb_sha_shim=True
+        )
+        self.assertNotEqual(fail_db.returncode, 0, fail_db.stdout)
+        self.assertIn("pwd-mkdb-failed", fail_db.stdout)
+        self.assertEqual(mp.read_text(encoding="utf-8"), locked_mp)
+        self.assertEqual(mp.stat().st_mode & 0o777, 0o600)
+
+        # Locked mobile hash fails closed without touching master.passwd.
+        bad_mob_mp = (
+            "root:!:0:0::0:0:Admin:/var/root:/usr/bin/zsh\n"
+            "mobile:*:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\n"
+        )
+        mp.write_text(bad_mob_mp, encoding="utf-8")
+        mp.chmod(0o600)
+        fail_mob = self._run_finalize([], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertNotEqual(fail_mob.returncode, 0, fail_mob.stdout)
+        self.assertIn("mobile-hash-unavailable", fail_mob.stdout)
+        self.assertEqual(mp.read_text(encoding="utf-8"), bad_mob_mp)
+
     def test_install_bootstrap_roothide_chowns_var_mobile_library(self):
         bs_work = self.root / "bs_work"
         bs_bin = self.root / "bs_bin"
@@ -3345,6 +3468,75 @@ exec /bin/sh -c "$translated"
             check=False,
         )
         self.assertNotEqual(res_sym.returncode, 0, res_sym.stdout)
+
+    def test_finalize_roothide_lhook_deny_merge_and_rhcfg_seed(self):
+        jbroot = self._populate_roothide_finalize_env()
+        rh_env = {"LITER8_JB_MODE": "roothide"}
+
+        # 1. Existing etc/lhook.deny without trailing newline missing Irisin entries.
+        repo_deny = self.device_dir / "launchdhook/lhook.deny"
+        repo_deny.parent.mkdir(parents=True, exist_ok=True)
+        repo_deny.write_text("launchd\nirisind\nirisin-install\nirisin-cli\n", encoding="utf-8")
+        dev_deny = jbroot / "etc/lhook.deny"
+        dev_deny.write_text("launchd", encoding="utf-8")  # no trailing newline
+
+        rh_cfg = jbroot / "var/mobile/Library/RootHide/RootHideConfig.plist"
+        if rh_cfg.exists() or rh_cfg.is_symlink():
+            rh_cfg.unlink()
+
+        # --check must report both missing lhook.deny entries and absent RootHideConfig.plist.
+        chk = self._run_finalize(["--check"], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertNotEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        self.assertIn("etc/lhook.deny missing irisind", chk.stdout)
+        self.assertIn("RootHideConfig.plist is absent", chk.stdout)
+        self.assertFalse(rh_cfg.exists(), "--check must not seed RootHideConfig.plist")
+        self.assertEqual(dev_deny.read_text(encoding="utf-8"), "launchd")
+
+        # Apply merges missing deny entries cleanly (no line concatenation) and seeds whitelistMode=true.
+        app = self._run_finalize([], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertEqual(app.returncode, 0, app.stdout + app.stderr)
+        deny_lines = [ln.strip() for ln in dev_deny.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        for name in ("launchd", "irisind", "irisin-install", "irisin-cli"):
+            self.assertIn(name, deny_lines, deny_lines)
+
+        self.assertTrue(rh_cfg.is_file() and not rh_cfg.is_symlink())
+        cfg = plistlib.loads(rh_cfg.read_bytes())
+        self.assertEqual(cfg.get("blacklistDisabled"), False)
+        self.assertEqual(cfg.get("settings", {}).get("whitelistMode"), True)
+        self.assertEqual(cfg.get("appconfig"), {})
+        self.assertEqual(rh_cfg.stat().st_mode & 0o777, 0o644)
+
+        # Follow-up --check reports existing config preserved and no missing deny entries.
+        chk2 = self._run_finalize(["--check"], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertIn("existing config preserved", chk2.stdout)
+        self.assertNotIn("etc/lhook.deny missing", chk2.stdout)
+        self.assertNotIn("RootHideConfig.plist is absent", chk2.stdout)
+
+        # 2. Existing user RootHideConfig.plist must NEVER be overwritten.
+        custom_bytes = plistlib.dumps(
+            {
+                "blacklistDisabled": False,
+                "settings": {"whitelistMode": False},
+                "appconfig": {"com.example.bank": True},
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        rh_cfg.write_bytes(custom_bytes)
+        app2 = self._run_finalize([], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertEqual(app2.returncode, 0, app2.stdout + app2.stderr)
+        self.assertEqual(rh_cfg.read_bytes(), custom_bytes)
+
+        # 3. Symlinked RootHideConfig.plist fails closed in both --check and apply.
+        rh_cfg.unlink()
+        target = jbroot / "var/mobile/Library/RootHide/other.plist"
+        target.write_bytes(custom_bytes)
+        rh_cfg.symlink_to(target)
+        chk_sym = self._run_finalize(["--check"], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertNotEqual(chk_sym.returncode, 0, chk_sym.stdout)
+        self.assertIn("unsafe", chk_sym.stdout)
+        app_sym = self._run_finalize([], extra_env=rh_env, use_deb_sha_shim=True)
+        self.assertNotEqual(app_sym.returncode, 0, app_sym.stdout)
+        self.assertIn("unsafe", app_sym.stdout)
 
 
 if __name__ == "__main__":

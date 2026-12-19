@@ -403,8 +403,11 @@ static int atomic_replace_symlink(const char *link_path, const char *target) {
 }
 
 /* Atomically replace every occurrence of old_substr with new_substr in a
- * bounded regular text file, preserving owner/mode. No-op if file absent. */
-static int rewrite_text_file_substr(const char *path, const char *old_sub, const char *new_sub) {
+ * bounded regular text file, preserving owner/mode. No-op if file absent.
+ * Sets *out_changed to 1 if the file was rewritten, 0 otherwise. */
+static int rewrite_text_file_substr_ex(const char *path, const char *old_sub,
+                                       const char *new_sub, int *out_changed) {
+    if (out_changed) *out_changed = 0;
     struct stat st;
     if (lstat(path, &st) != 0) {
         return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
@@ -488,7 +491,12 @@ static int rewrite_text_file_substr(const char *path, const char *old_sub, const
         errno = saved;
         return -1;
     }
+    if (out_changed) *out_changed = 1;
     return 0;
+}
+
+static int rewrite_text_file_substr(const char *path, const char *old_sub, const char *new_sub) {
+    return rewrite_text_file_substr_ex(path, old_sub, new_sub, NULL);
 }
 
 #ifndef L8_RH_SKIP_SUBPROCESSES
@@ -729,15 +737,20 @@ static int cmd_rerandomize(int check_only, const char *explicit_name, int do_reb
         "etc/master.passwd",
         "Library/LaunchDaemons/wiki.qaq.irisind.plist",
     };
+    int master_passwd_changed = 0;
     for (size_t i = 0; i < sizeof(kRewriteFiles) / sizeof(kRewriteFiles[0]); i++) {
         char fpath[PATH_MAX];
         if (l8_jbroot_join(fpath, sizeof(fpath), new_primary, kRewriteFiles[i]) == 0) {
-            if (rewrite_text_file_substr(fpath, old_name, new_name) != 0) {
+            int changed = 0;
+            if (rewrite_text_file_substr_ex(fpath, old_name, new_name, &changed) != 0) {
                 fprintf(stderr, "l8roothide rerandomize: warning: could not rewrite %s: %s\n",
                         fpath, strerror(errno));
+            } else if (strcmp(kRewriteFiles[i], "etc/master.passwd") == 0 && changed) {
+                master_passwd_changed = 1;
             }
         }
     }
+    (void)master_passwd_changed;
     char ld_dir[PATH_MAX];
     if (l8_jbroot_join(ld_dir, sizeof(ld_dir), new_primary, "Library/LaunchDaemons") == 0) {
         DIR *dir = opendir(ld_dir);
@@ -767,7 +780,24 @@ static int cmd_rerandomize(int check_only, const char *explicit_name, int do_reb
     }
 
 #ifndef L8_RH_SKIP_SUBPROCESSES
-    /* Step 5: Re-run roothide-fixlinks and re-register Data-volume RootHide apps */
+    /* Step 5: Rebuild passwd DBs if master.passwd changed, re-run roothide-fixlinks,
+     * and re-register Data-volume RootHide apps. Always pass -d <etc_dir> so
+     * pwd_mkdb updates new_primary/etc instead of rewriting /etc/master.passwd. */
+    if (master_passwd_changed) {
+        char pwd_mkdb[PATH_MAX];
+        char etc_dir[PATH_MAX];
+        char mp_path[PATH_MAX];
+        if (l8_jbroot_join(pwd_mkdb, sizeof(pwd_mkdb), new_primary, "usr/sbin/pwd_mkdb") == 0 &&
+            l8_jbroot_join(etc_dir, sizeof(etc_dir), new_primary, "etc") == 0 &&
+            l8_jbroot_join(mp_path, sizeof(mp_path), new_primary, "etc/master.passwd") == 0 &&
+            irisin_file_present_and_trusted(pwd_mkdb, 1)) {
+            char *pw_argv[] = { pwd_mkdb, "-p", "-d", etc_dir, mp_path, NULL };
+            if (run_tool_sync(pwd_mkdb, pw_argv) != 0) {
+                fprintf(stderr, "l8roothide rerandomize: warning: pwd_mkdb failed for %s\n", mp_path);
+            }
+        }
+    }
+
     char fixlinks[PATH_MAX];
     if (l8_jbroot_join(fixlinks, sizeof(fixlinks), new_primary,
                        "usr/libexec/liter8/roothide-fixlinks") == 0) {

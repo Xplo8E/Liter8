@@ -5128,9 +5128,10 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
         self._write_exec(dev / "private/var/jb/usr/bin/zsh", "#!/bin/sh\nexit 0\n")
         (dev / "private/var/jb/etc/pwd.db").write_bytes(b"pwd")
         (dev / "private/var/jb/etc/spwd.db").write_bytes(b"spwd")
+        mock_hash = "$6$mocksalt$mockhashvalue/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef"
         (dev / "private/var/jb/etc/master.passwd").write_text(
-            "root:*:0:0::0:0:root:/var/root:/var/jb/usr/bin/zsh\n"
-            "mobile:*:501:501::0:0:mobile:/var/mobile:/var/jb/usr/bin/zsh\n",
+            f"root:{mock_hash}:0:0::0:0:root:/var/root:/var/jb/usr/bin/zsh\n"
+            f"mobile:{mock_hash}:501:501::0:0:mobile:/var/mobile:/var/jb/usr/bin/zsh\n",
             encoding="utf-8",
         )
         (dev / "private/var/jb/.liter8-system-apps-registered").write_bytes(b"")

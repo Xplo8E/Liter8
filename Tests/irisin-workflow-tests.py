@@ -1146,9 +1146,10 @@ for p in sys.argv[1:]:
         (jbroot / "etc/pwd.db").write_bytes(b"pwd")
         (jbroot / "etc/spwd.db").write_bytes(b"spwd")
         shell_path = "/var/jb/usr/bin/zsh" if jb_mode == "rootless" else "/usr/bin/zsh"
+        mock_hash = "$6$mocksalt$mockhashvalue/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef"
         (jbroot / "etc/master.passwd").write_text(
-            f"root:*:0:0::0:0:Admin:/var/root:{shell_path}\n"
-            f"mobile:*:501:501::0:0:Mobile:/var/mobile:{shell_path}\n",
+            f"root:{mock_hash}:0:0::0:0:Admin:/var/root:{shell_path}\n"
+            f"mobile:{mock_hash}:501:501::0:0:Mobile:/var/mobile:{shell_path}\n",
             encoding="utf-8",
         )
         write_executable(
