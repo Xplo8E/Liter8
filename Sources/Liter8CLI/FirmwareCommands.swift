@@ -694,6 +694,21 @@ struct Firmware: ParsableCommand {
         )
         var hybridBundle: String?
 
+        @Option(
+            name: .customLong("runtime-dir"),
+            help: ArgumentHelp(
+                "Optional host payload or runtime-overlay directory to deploy alongside the hybrid bundle.",
+                valueName: "directory"
+            )
+        )
+        var runtimeDir: String?
+
+        @Flag(
+            name: .customLong("sync-cryptex"),
+            help: "Force syncing staged Preboot Cryptexes to /mnt6/Cryptexes even if headers already match."
+        )
+        var syncCryptex = false
+
         @Flag(
             name: .customLong("rollback"),
             help: "Disarm both System and Data hybrid27 markers in SSHRD without modifying rootfs."
@@ -716,6 +731,9 @@ struct Firmware: ParsableCommand {
             if rollback && check.checkOnly {
                 throw ValidationError("fw hybrid-provision --rollback cannot be combined with --check")
             }
+            if rollback && (syncCryptex || (runtimeDir != nil && !runtimeDir!.isEmpty)) {
+                throw ValidationError("fw hybrid-provision --rollback cannot be combined with --sync-cryptex or --runtime-dir")
+            }
         }
 
         func run() throws {
@@ -723,6 +741,12 @@ struct Firmware: ParsableCommand {
             environment["LITER8_HYBRID_IOS27"] = "1"
             if let hybridBundle {
                 environment["LITER8_HYBRID_BUNDLE"] = hybridBundle
+            }
+            if let runtimeDir, !runtimeDir.isEmpty {
+                environment["LITER8_HYBRID_RUNTIME_DIR"] = runtimeDir
+            }
+            if syncCryptex {
+                environment["LITER8_HYBRID_SYNC_CRYPTEX"] = "1"
             }
             if rollback {
                 environment["LITER8_HYBRID_ROLLBACK"] = "1"

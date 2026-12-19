@@ -104,6 +104,14 @@ def run_hybrid_provision(env: dict[str, str] | None = None) -> int:
         dylib = resource_dir / "device" / "hybrid27fix" / "l8hybrid27.dylib"
         if dylib.is_file():
             cmd.extend(["--dylib", str(dylib)])
+        runtime_dir = run_env.get("LITER8_HYBRID_RUNTIME_DIR", "").strip()
+        if runtime_dir:
+            runtime_path = Path(runtime_dir)
+            if runtime_path.is_symlink() or not runtime_path.is_dir():
+                raise WorkflowError(f"hybrid runtime directory must be a non-symlink directory: {runtime_path}")
+            cmd.extend(["--runtime-dir", str(runtime_path)])
+        if run_env.get("LITER8_HYBRID_SYNC_CRYPTEX") == "1":
+            cmd.append("--sync-cryptex")
         if check_only:
             cmd.append("--check")
 

@@ -151,6 +151,8 @@ enum FirmwareScriptRunner {
         environment["LITER8_HYBRID_IOS27"] = "0"
         environment.removeValue(forKey: "LITER8_HYBRID_BUNDLE")
         environment.removeValue(forKey: "LITER8_HYBRID_ROLLBACK")
+        environment.removeValue(forKey: "LITER8_HYBRID_SYNC_CRYPTEX")
+        environment.removeValue(forKey: "LITER8_HYBRID_RUNTIME_DIR")
         // Device actions have a few transport-specific settings. Keep them in
         // the child environment so the generic Python helpers remain callable
         // from the same Swift-owned workflow boundary as artifact builders.
@@ -161,6 +163,8 @@ enum FirmwareScriptRunner {
             environment["LITER8_HYBRID_IOS27"] = "0"
             environment.removeValue(forKey: "LITER8_HYBRID_BUNDLE")
             environment.removeValue(forKey: "LITER8_HYBRID_ROLLBACK")
+            environment.removeValue(forKey: "LITER8_HYBRID_SYNC_CRYPTEX")
+            environment.removeValue(forKey: "LITER8_HYBRID_RUNTIME_DIR")
         }
         // Always write LITER8_WITH_SEP ("1" or "0") after merging workflowEnvironment
         // so an inherited LITER8_WITH_SEP=1 can never silently switch normal boot
