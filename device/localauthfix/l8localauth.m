@@ -88,11 +88,20 @@ static IMP gOriginalCDPAdapterReportChange;
 
 static IMP gOriginalMKBAdapterVerifyErr;
 static IMP gOriginalMKBAdapterVerifyBool;
+static IMP gOriginalMKBAdapterVerifyCtxErr;
+static IMP gOriginalMKBAdapterVerifyCtxBool;
+static IMP gOriginalMKBAdapterVerifyUserCtxErr;
+static IMP gOriginalMKBAdapterVerifyUserCtxBool;
 static IMP gOriginalMKBAdapterVerifyOptsErr;
 static IMP gOriginalMKBAdapterVerifyOptsBool;
+static IMP gOriginalMKBAdapterVerifyCtxOptsErr;
+static IMP gOriginalMKBAdapterVerifyCtxOptsBool;
 static IMP gOriginalMKBAdapterIsLockedOut;
+static IMP gOriginalMKBAdapterIsLockedOutForUser;
 static IMP gOriginalMKBAdapterBackoffTimeout;
+static IMP gOriginalMKBAdapterBackoffTimeoutForUser;
 static IMP gOriginalMKBAdapterFailedAttempts;
+static IMP gOriginalMKBAdapterFailedAttemptsForUser;
 
 static IMP gOriginalCurrentServiceHasPasscode;
 static IMP gOriginalCurrentServicePasscodeType;
@@ -537,10 +546,26 @@ static int l8_verify_passcode_arg(id passcodeArg, uint32_t *outRemaining) {
     return rc;
 }
 
-/* --- LAPSPasscodeType helper --- */
+/* --- LAPSPasscodeType / LACPasscode (iOS 27) helper --- */
+
+#ifdef LITER8_LOCALAUTH_TEST
+static BOOL gL8TestForceLACPasscode = NO;
+#endif
 
 static id l8_laps_passcode_type_from_store(void) {
-    Class typeCls = objc_lookUpClass("LAPSPasscodeType");
+    Class typeCls = Nil;
+#ifdef LITER8_LOCALAUTH_TEST
+    if (!gL8TestForceLACPasscode) {
+        typeCls = objc_lookUpClass("LAPSPasscodeType");
+    }
+#else
+    typeCls = objc_lookUpClass("LAPSPasscodeType");
+#endif
+    if (typeCls == Nil) {
+        /* iOS 27 (24B156) removed LAPSPasscodeType and moved it to LACPasscode
+         * in LocalAuthenticationCore with identical factory selectors. */
+        typeCls = objc_lookUpClass("LACPasscode");
+    }
     if (typeCls == Nil) return nil;
     uint32_t ptype = 0;
     const char *selName = "noneType";
@@ -723,6 +748,46 @@ static BOOL l8_mkbAdapter_verifyBool(id self, SEL sel, id passcode) {
     return l8_verify_passcode_arg(passcode, NULL) == L8_PC_OK ? YES : NO;
 }
 
+static id l8_mkbAdapter_verifyCtxErr(id self, SEL sel, id passcode, id contextRef) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((id (*)(id, SEL, id, id))L8_LOAD_IMP(gOriginalMKBAdapterVerifyCtxErr))(
+            self, sel, passcode, contextRef);
+    }
+    uint32_t rem = 0;
+    int rc = l8_verify_passcode_arg(passcode, &rem);
+    if (rc == L8_PC_OK) return nil;
+    return l8_pref_error(rc == L8_PC_LOCKED_OUT ? -2 : -1,
+                         rc == L8_PC_LOCKED_OUT ? @"Passcode locked out." : @"Invalid passcode.");
+}
+
+static BOOL l8_mkbAdapter_verifyCtxBool(id self, SEL sel, id passcode, id contextRef) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((BOOL (*)(id, SEL, id, id))L8_LOAD_IMP(gOriginalMKBAdapterVerifyCtxBool))(
+            self, sel, passcode, contextRef);
+    }
+    return l8_verify_passcode_arg(passcode, NULL) == L8_PC_OK ? YES : NO;
+}
+
+static id l8_mkbAdapter_verifyUserCtxErr(id self, SEL sel, id passcode, id userId, id contextRef) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((id (*)(id, SEL, id, id, id))L8_LOAD_IMP(gOriginalMKBAdapterVerifyUserCtxErr))(
+            self, sel, passcode, userId, contextRef);
+    }
+    uint32_t rem = 0;
+    int rc = l8_verify_passcode_arg(passcode, &rem);
+    if (rc == L8_PC_OK) return nil;
+    return l8_pref_error(rc == L8_PC_LOCKED_OUT ? -2 : -1,
+                         rc == L8_PC_LOCKED_OUT ? @"Passcode locked out." : @"Invalid passcode.");
+}
+
+static BOOL l8_mkbAdapter_verifyUserCtxBool(id self, SEL sel, id passcode, id userId, id contextRef) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((BOOL (*)(id, SEL, id, id, id))L8_LOAD_IMP(gOriginalMKBAdapterVerifyUserCtxBool))(
+            self, sel, passcode, userId, contextRef);
+    }
+    return l8_verify_passcode_arg(passcode, NULL) == L8_PC_OK ? YES : NO;
+}
+
 static id l8_mkbAdapter_verifyOptsErr(id self, SEL sel, id passcode, id options) {
     if (!l8_is_preferences_process() || !l8_marker_enabled()) {
         return ((id (*)(id, SEL, id, id))L8_LOAD_IMP(gOriginalMKBAdapterVerifyOptsErr))(
@@ -739,6 +804,26 @@ static BOOL l8_mkbAdapter_verifyOptsBool(id self, SEL sel, id passcode, id optio
     if (!l8_is_preferences_process() || !l8_marker_enabled()) {
         return ((BOOL (*)(id, SEL, id, id))L8_LOAD_IMP(gOriginalMKBAdapterVerifyOptsBool))(
             self, sel, passcode, options);
+    }
+    return l8_verify_passcode_arg(passcode, NULL) == L8_PC_OK ? YES : NO;
+}
+
+static id l8_mkbAdapter_verifyCtxOptsErr(id self, SEL sel, id passcode, id contextRef, id options) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((id (*)(id, SEL, id, id, id))L8_LOAD_IMP(gOriginalMKBAdapterVerifyCtxOptsErr))(
+            self, sel, passcode, contextRef, options);
+    }
+    uint32_t rem = 0;
+    int rc = l8_verify_passcode_arg(passcode, &rem);
+    if (rc == L8_PC_OK) return nil;
+    return l8_pref_error(rc == L8_PC_LOCKED_OUT ? -2 : -1,
+                         rc == L8_PC_LOCKED_OUT ? @"Passcode locked out." : @"Invalid passcode.");
+}
+
+static BOOL l8_mkbAdapter_verifyCtxOptsBool(id self, SEL sel, id passcode, id contextRef, id options) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((BOOL (*)(id, SEL, id, id, id))L8_LOAD_IMP(gOriginalMKBAdapterVerifyCtxOptsBool))(
+            self, sel, passcode, contextRef, options);
     }
     return l8_verify_passcode_arg(passcode, NULL) == L8_PC_OK ? YES : NO;
 }
@@ -760,6 +845,14 @@ static BOOL l8_mkbAdapter_isLockedOut(id self, SEL sel) {
     return l8_pref_remaining_backoff_seconds() > 0 ? YES : NO;
 }
 
+static BOOL l8_mkbAdapter_isLockedOutForUser(id self, SEL sel, id userId) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((BOOL (*)(id, SEL, id))L8_LOAD_IMP(gOriginalMKBAdapterIsLockedOutForUser))(
+            self, sel, userId);
+    }
+    return l8_pref_remaining_backoff_seconds() > 0 ? YES : NO;
+}
+
 static id l8_mkbAdapter_backoffTimeout(id self, SEL sel) {
     if (!l8_is_preferences_process() || !l8_marker_enabled()) {
         return ((id (*)(id, SEL))L8_LOAD_IMP(gOriginalMKBAdapterBackoffTimeout))(self, sel);
@@ -767,9 +860,27 @@ static id l8_mkbAdapter_backoffTimeout(id self, SEL sel) {
     return [NSNumber numberWithLongLong:l8_pref_remaining_backoff_seconds()];
 }
 
+static id l8_mkbAdapter_backoffTimeoutForUser(id self, SEL sel, id userId) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((id (*)(id, SEL, id))L8_LOAD_IMP(gOriginalMKBAdapterBackoffTimeoutForUser))(
+            self, sel, userId);
+    }
+    return [NSNumber numberWithLongLong:l8_pref_remaining_backoff_seconds()];
+}
+
 static id l8_mkbAdapter_failedAttempts(id self, SEL sel) {
     if (!l8_is_preferences_process() || !l8_marker_enabled()) {
         return ((id (*)(id, SEL))L8_LOAD_IMP(gOriginalMKBAdapterFailedAttempts))(self, sel);
+    }
+    uint32_t failed = 0;
+    if (l8_passcode_store_get_meta(NULL, NULL, &failed, NULL) != L8_PC_OK) failed = 0;
+    return [NSNumber numberWithUnsignedInt:failed];
+}
+
+static id l8_mkbAdapter_failedAttemptsForUser(id self, SEL sel, id userId) {
+    if (!l8_is_preferences_process() || !l8_marker_enabled()) {
+        return ((id (*)(id, SEL, id))L8_LOAD_IMP(gOriginalMKBAdapterFailedAttemptsForUser))(
+            self, sel, userId);
     }
     uint32_t failed = 0;
     if (l8_passcode_store_get_meta(NULL, NULL, &failed, NULL) != L8_PC_OK) failed = 0;
@@ -1350,11 +1461,24 @@ static void install_if_ready(void) {
             dispatch_once(&once, ^{
                 static const char *const kBoolObj[] = {"B@:@", "c@:@"};
                 static const char *const kBoolObj2[] = {"B@:@@", "c@:@@"};
+                static const char *const kBoolObj3[] = {"B@:@@@", "c@:@@@"};
                 Method v1 = class_getInstanceMethod(mkbAdapter, sel_registerName("verifyPasscode:"));
                 if (!l8_swap_exact(v1, "LAPSPasscodePersistenceMKBAdapter verifyPasscode:",
                                    3, "@@:@", (IMP)l8_mkbAdapter_verifyErr, &gOriginalMKBAdapterVerifyErr)) {
                     (void)l8_swap_any(v1, "LAPSPasscodePersistenceMKBAdapter verifyPasscode:",
                                       3, kBoolObj, 2, (IMP)l8_mkbAdapter_verifyBool, &gOriginalMKBAdapterVerifyBool);
+                }
+                Method vCtx = class_getInstanceMethod(mkbAdapter, sel_registerName("verifyPasscode:contextRef:"));
+                if (!l8_swap_exact(vCtx, "LAPSPasscodePersistenceMKBAdapter verifyPasscode:contextRef:",
+                                   4, "@@:@@", (IMP)l8_mkbAdapter_verifyCtxErr, &gOriginalMKBAdapterVerifyCtxErr)) {
+                    (void)l8_swap_any(vCtx, "LAPSPasscodePersistenceMKBAdapter verifyPasscode:contextRef:",
+                                      4, kBoolObj2, 2, (IMP)l8_mkbAdapter_verifyCtxBool, &gOriginalMKBAdapterVerifyCtxBool);
+                }
+                Method vUserCtx = class_getInstanceMethod(mkbAdapter, sel_registerName("verifyPasscode:userId:contextRef:"));
+                if (!l8_swap_exact(vUserCtx, "LAPSPasscodePersistenceMKBAdapter verifyPasscode:userId:contextRef:",
+                                   5, "@@:@@@", (IMP)l8_mkbAdapter_verifyUserCtxErr, &gOriginalMKBAdapterVerifyUserCtxErr)) {
+                    (void)l8_swap_any(vUserCtx, "LAPSPasscodePersistenceMKBAdapter verifyPasscode:userId:contextRef:",
+                                      5, kBoolObj3, 2, (IMP)l8_mkbAdapter_verifyUserCtxBool, &gOriginalMKBAdapterVerifyUserCtxBool);
                 }
                 Method v2 = class_getInstanceMethod(mkbAdapter, sel_registerName("_verifyPasscode:options:"));
                 if (!l8_swap_exact(v2, "LAPSPasscodePersistenceMKBAdapter _verifyPasscode:options:",
@@ -1362,18 +1486,36 @@ static void install_if_ready(void) {
                     (void)l8_swap_any(v2, "LAPSPasscodePersistenceMKBAdapter _verifyPasscode:options:",
                                       4, kBoolObj2, 2, (IMP)l8_mkbAdapter_verifyOptsBool, &gOriginalMKBAdapterVerifyOptsBool);
                 }
+                Method vCtxOpts = class_getInstanceMethod(mkbAdapter, sel_registerName("_verifyPasscode:contextRef:options:"));
+                if (!l8_swap_exact(vCtxOpts, "LAPSPasscodePersistenceMKBAdapter _verifyPasscode:contextRef:options:",
+                                   5, "@@:@@@", (IMP)l8_mkbAdapter_verifyCtxOptsErr, &gOriginalMKBAdapterVerifyCtxOptsErr)) {
+                    (void)l8_swap_any(vCtxOpts, "LAPSPasscodePersistenceMKBAdapter _verifyPasscode:contextRef:options:",
+                                      5, kBoolObj3, 2, (IMP)l8_mkbAdapter_verifyCtxOptsBool, &gOriginalMKBAdapterVerifyCtxOptsBool);
+                }
                 (void)l8_swap_any(
                     class_getInstanceMethod(mkbAdapter, sel_registerName("isPasscodeLockedOut")),
                     "LAPSPasscodePersistenceMKBAdapter isPasscodeLockedOut", 2, kBoolGetter, 2,
                     (IMP)l8_mkbAdapter_isLockedOut, &gOriginalMKBAdapterIsLockedOut);
+                (void)l8_swap_any(
+                    class_getInstanceMethod(mkbAdapter, sel_registerName("isPasscodeLockedOutForUserId:")),
+                    "LAPSPasscodePersistenceMKBAdapter isPasscodeLockedOutForUserId:", 3, kBoolObj, 2,
+                    (IMP)l8_mkbAdapter_isLockedOutForUser, &gOriginalMKBAdapterIsLockedOutForUser);
                 (void)l8_swap_exact(
                     class_getInstanceMethod(mkbAdapter, sel_registerName("backoffTimeout")),
                     "LAPSPasscodePersistenceMKBAdapter backoffTimeout", 2, "@@:",
                     (IMP)l8_mkbAdapter_backoffTimeout, &gOriginalMKBAdapterBackoffTimeout);
                 (void)l8_swap_exact(
+                    class_getInstanceMethod(mkbAdapter, sel_registerName("backoffTimeoutForUserId:")),
+                    "LAPSPasscodePersistenceMKBAdapter backoffTimeoutForUserId:", 3, "@@:@",
+                    (IMP)l8_mkbAdapter_backoffTimeoutForUser, &gOriginalMKBAdapterBackoffTimeoutForUser);
+                (void)l8_swap_exact(
                     class_getInstanceMethod(mkbAdapter, sel_registerName("failedPasscodeAttempts")),
                     "LAPSPasscodePersistenceMKBAdapter failedPasscodeAttempts", 2, "@@:",
                     (IMP)l8_mkbAdapter_failedAttempts, &gOriginalMKBAdapterFailedAttempts);
+                (void)l8_swap_exact(
+                    class_getInstanceMethod(mkbAdapter, sel_registerName("failedPasscodeAttemptsForUserId:")),
+                    "LAPSPasscodePersistenceMKBAdapter failedPasscodeAttemptsForUserId:", 3, "@@:@",
+                    (IMP)l8_mkbAdapter_failedAttemptsForUser, &gOriginalMKBAdapterFailedAttemptsForUser);
             });
         }
 
@@ -1542,6 +1684,7 @@ static BOOL is_watched_image(const struct mach_header *header) {
                    strstr(name, "/SpringBoard.framework/") != NULL ||
                    strstr(name, "/PreferencesUI.framework/") != NULL ||
                    strstr(name, "/Preferences.framework/") != NULL ||
+                   strstr(name, "/PasscodeAndBiometricsSettings.framework/") != NULL ||
                    strstr(name, "/ManagedConfiguration.framework/") != NULL ||
                    strstr(name, "/ModuleACM.bundle/") != NULL;
         }
@@ -1785,14 +1928,30 @@ static void create_regular_file(const char *path, mode_t mode, const void *bytes
 @interface LAPSPasscodePersistenceMKBAdapter : NSObject
 @property (nonatomic, assign) BOOL stockVerifyCalled;
 - (NSError *)verifyPasscode:(id)passcode;
+- (NSError *)verifyPasscode:(id)passcode contextRef:(id)contextRef;
+- (NSError *)verifyPasscode:(id)passcode userId:(id)userId contextRef:(id)contextRef;
 - (NSError *)_verifyPasscode:(id)passcode options:(id)options;
+- (NSError *)_verifyPasscode:(id)passcode contextRef:(id)contextRef options:(id)options;
 - (BOOL)isPasscodeLockedOut;
+- (BOOL)isPasscodeLockedOutForUserId:(id)userId;
 - (NSNumber *)backoffTimeout;
+- (NSNumber *)backoffTimeoutForUserId:(id)userId;
 - (NSNumber *)failedPasscodeAttempts;
+- (NSNumber *)failedPasscodeAttemptsForUserId:(id)userId;
 @end
 @implementation LAPSPasscodePersistenceMKBAdapter
 - (NSError *)verifyPasscode:(id)passcode {
     (void)passcode;
+    _stockVerifyCalled = YES;
+    return [NSError errorWithDomain:@"MKB" code:-1 userInfo:nil];
+}
+- (NSError *)verifyPasscode:(id)passcode contextRef:(id)contextRef {
+    (void)passcode; (void)contextRef;
+    _stockVerifyCalled = YES;
+    return [NSError errorWithDomain:@"MKB" code:-1 userInfo:nil];
+}
+- (NSError *)verifyPasscode:(id)passcode userId:(id)userId contextRef:(id)contextRef {
+    (void)passcode; (void)userId; (void)contextRef;
     _stockVerifyCalled = YES;
     return [NSError errorWithDomain:@"MKB" code:-1 userInfo:nil];
 }
@@ -1801,9 +1960,17 @@ static void create_regular_file(const char *path, mode_t mode, const void *bytes
     _stockVerifyCalled = YES;
     return [NSError errorWithDomain:@"MKB" code:-1 userInfo:nil];
 }
+- (NSError *)_verifyPasscode:(id)passcode contextRef:(id)contextRef options:(id)options {
+    (void)passcode; (void)contextRef; (void)options;
+    _stockVerifyCalled = YES;
+    return [NSError errorWithDomain:@"MKB" code:-1 userInfo:nil];
+}
 - (BOOL)isPasscodeLockedOut { return YES; }
+- (BOOL)isPasscodeLockedOutForUserId:(id)userId { (void)userId; return YES; }
 - (NSNumber *)backoffTimeout { return @999; }
+- (NSNumber *)backoffTimeoutForUserId:(id)userId { (void)userId; return @999; }
 - (NSNumber *)failedPasscodeAttempts { return @99; }
+- (NSNumber *)failedPasscodeAttemptsForUserId:(id)userId { (void)userId; return @99; }
 @end
 
 @interface LAPSCurrentPasscodeService : NSObject
@@ -2500,6 +2667,21 @@ static void test_settings_flow(void) {
           ![mcAdapter changePasscode:nil to:@"123456" enableRecovery:NO error:&err] &&
           mcAdapter.stockChangeCalled);
     mcAdapter.stockChangeCalled = NO;
+    check("dormant: MKBAdapter 24B156 verify/lockout selectors forward stock",
+          [mkbAdapter verifyPasscode:@"123456" contextRef:nil] != nil &&
+          mkbAdapter.stockVerifyCalled &&
+          [mkbAdapter isPasscodeLockedOutForUserId:@501] &&
+          [[mkbAdapter backoffTimeoutForUserId:@501] longLongValue] == 999 &&
+          [[mkbAdapter failedPasscodeAttemptsForUserId:@501] unsignedIntValue] == 99);
+    mkbAdapter.stockVerifyCalled = NO;
+    check("dormant: MKBAdapter 24B156 userId/contextRef verify forwards stock",
+          [mkbAdapter verifyPasscode:@"123456" userId:@501 contextRef:nil] != nil &&
+          mkbAdapter.stockVerifyCalled);
+    mkbAdapter.stockVerifyCalled = NO;
+    check("dormant: MKBAdapter 24B156 _verifyPasscode:contextRef:options: forwards stock",
+          [mkbAdapter _verifyPasscode:@"123456" contextRef:nil options:nil] != nil &&
+          mkbAdapter.stockVerifyCalled);
+    mkbAdapter.stockVerifyCalled = NO;
 
     /* Enable marker */
     create_regular_file(markerPath, 0600, NULL, 0);
@@ -2574,12 +2756,25 @@ static void test_settings_flow(void) {
           ((LAPSPasscodeType *)[mcAdapter passcodeType]).identifier == 2 &&
           ((LAPSPasscodeType *)[curSvc passcodeType]).identifier == 2 &&
           ![mkbAdapter isPasscodeLockedOut] &&
+          ![mkbAdapter isPasscodeLockedOutForUserId:@501] &&
           [[mkbAdapter backoffTimeout] longLongValue] == 0 &&
-          [[mkbAdapter failedPasscodeAttempts] unsignedIntValue] == 0);
+          [[mkbAdapter backoffTimeoutForUserId:@501] longLongValue] == 0 &&
+          [[mkbAdapter failedPasscodeAttempts] unsignedIntValue] == 0 &&
+          [[mkbAdapter failedPasscodeAttemptsForUserId:@501] unsignedIntValue] == 0);
+    Class lacPasscodeCls = objc_lookUpClass("LACPasscode");
+    gL8TestForceLACPasscode = YES;
+    id lacSix = ((id (*)(id, SEL))objc_msgSend)((id)lacPasscodeCls, sel_registerName("numericSixDigitsType"));
+    check("After Turn On: LACPasscode fallback (iOS 27) reflects 6-digit",
+          lacPasscodeCls != Nil &&
+          [[mcAdapter passcodeType] isKindOfClass:lacPasscodeCls] &&
+          [[mcAdapter passcodeType] isEqual:lacSix] &&
+          [[curSvc passcodeType] isKindOfClass:lacPasscodeCls] &&
+          [[curSvc passcodeType] isEqual:lacSix]);
+    gL8TestForceLACPasscode = NO;
     check("After Turn On: DevicePINController reflects 6-digit simple",
           [pinCtrl pinLength] == 6 && [pinCtrl isNumericPIN] && [pinCtrl simplePIN]);
 
-    /* 2. Verify */
+    /* 2. Verify (iOS 18 + iOS 27 MKBAdapter selectors) */
     check("MKBAdapter verifyPasscode right -> nil",
           [mkbAdapter verifyPasscode:p2] == nil && !mkbAdapter.stockVerifyCalled);
     check("MKBAdapter verifyPasscode wrong -> NSError",
@@ -2588,6 +2783,37 @@ static void test_settings_flow(void) {
           [mkbAdapter _verifyPasscode:pWrong options:nil] != nil);
     check("MKBAdapter _verifyPasscode:options: right -> nil",
           [mkbAdapter _verifyPasscode:p2 options:nil] == nil);
+    check("MKBAdapter 24B156 verifyPasscode:contextRef: right/wrong",
+          [mkbAdapter verifyPasscode:p2 contextRef:@"ctx"] == nil &&
+          [mkbAdapter verifyPasscode:pWrong contextRef:@"ctx"] != nil &&
+          !mkbAdapter.stockVerifyCalled);
+    check("MKBAdapter 24B156 verifyPasscode:userId:contextRef: right/wrong",
+          [mkbAdapter verifyPasscode:p2 userId:@501 contextRef:@"ctx"] == nil &&
+          [mkbAdapter verifyPasscode:pWrong userId:@501 contextRef:@"ctx"] != nil &&
+          !mkbAdapter.stockVerifyCalled);
+    check("MKBAdapter 24B156 _verifyPasscode:contextRef:options: right/wrong",
+          [mkbAdapter _verifyPasscode:p2 contextRef:@"ctx" options:nil] == nil &&
+          [mkbAdapter _verifyPasscode:pWrong contextRef:@"ctx" options:nil] != nil &&
+          !mkbAdapter.stockVerifyCalled);
+    /* Right attempt resets failed_attempts, so the single trailing wrong attempt gives count == 1. */
+    check("MKBAdapter 24B156 failedPasscodeAttemptsForUserId: reflects 1 failed attempt",
+          [[mkbAdapter failedPasscodeAttemptsForUserId:@501] unsignedIntValue] == 1 &&
+          ![mkbAdapter isPasscodeLockedOutForUserId:@501] &&
+          [[mkbAdapter backoffTimeoutForUserId:@501] longLongValue] == 0);
+    /* Four more wrong attempts (total 5) trigger 5-second lockout backoff. */
+    BOOL triggeredLockout = YES;
+    for (int attempt = 2; attempt <= 5; attempt++) {
+        triggeredLockout &= ([mkbAdapter _verifyPasscode:pWrong contextRef:@"ctx" options:nil] != nil);
+    }
+    check("MKBAdapter 24B156 5th wrong attempt triggers lockout for userId",
+          triggeredLockout &&
+          [mkbAdapter isPasscodeLockedOutForUserId:@501] &&
+          [[mkbAdapter backoffTimeoutForUserId:@501] longLongValue] > 0 &&
+          [[mkbAdapter failedPasscodeAttemptsForUserId:@501] unsignedIntValue] == 5);
+    /* Clear lockout cleanly by rewriting the same 6-digit passcode so Change tests proceed. */
+    check("Reset store after lockout test succeeds",
+          l8_passcode_store_set("123456", 6, L8_PC_TYPE_SIMPLE_6, 6) == L8_PC_OK &&
+          ![mkbAdapter isPasscodeLockedOutForUserId:@501]);
 
     /* 3. Wrong Old Reject on Change */
     L8TestDummyType *type4 = [[L8TestDummyType alloc] init];
@@ -2602,6 +2828,12 @@ static void test_settings_flow(void) {
     /* 4. Valid Change -> 4-digit, then iOS 27 context -> alphanumeric, then iOS 18 -> 6-digit */
     check("Change to 4-digit via MCAdapter succeeds",
           [mcAdapter changePasscode:p2 to:p4 enableRecovery:NO error:&err] && err == nil);
+    gL8TestForceLACPasscode = YES;
+    id lacFour = ((id (*)(id, SEL))objc_msgSend)((id)lacPasscodeCls, sel_registerName("numericFourDigitsType"));
+    check("LACPasscode fallback (iOS 27) reflects 4-digit",
+          [[mcAdapter passcodeType] isKindOfClass:lacPasscodeCls] &&
+          [[mcAdapter passcodeType] isEqual:lacFour]);
+    gL8TestForceLACPasscode = NO;
     check("DevicePINController reflects 4-digit simple",
           [pinCtrl pinLength] == 4 && [pinCtrl isNumericPIN] && [pinCtrl simplePIN]);
 
@@ -2612,6 +2844,12 @@ static void test_settings_flow(void) {
     check("Change via iOS 27 MCProfileConnection context to alphanumeric succeeds",
           [mc changePasscodeWithOldPasscodeContext:ctxOld4 newPasscodeContext:ctxAlpha
                                       skipRecovery:YES outError:&err] && err == nil);
+    gL8TestForceLACPasscode = YES;
+    id lacAlpha = ((id (*)(id, SEL))objc_msgSend)((id)lacPasscodeCls, sel_registerName("alphanumericType"));
+    check("LACPasscode fallback (iOS 27) reflects alphanumeric",
+          [[mcAdapter passcodeType] isKindOfClass:lacPasscodeCls] &&
+          [[mcAdapter passcodeType] isEqual:lacAlpha]);
+    gL8TestForceLACPasscode = NO;
     check("DevicePINController reflects alphanumeric",
           ![pinCtrl isNumericPIN] && ![pinCtrl simplePIN]);
 
@@ -2629,6 +2867,46 @@ static void test_settings_flow(void) {
     check("Turn Off with right old succeeds",
           [mcAdapter changePasscode:pNew6 to:nil enableRecovery:NO error:&err] &&
           !l8_passcode_store_is_set() && ![mc isPasscodeSet] && ![mcAdapter hasPasscode]);
+    gL8TestForceLACPasscode = YES;
+    id lacNone = ((id (*)(id, SEL))objc_msgSend)((id)lacPasscodeCls, sel_registerName("noneType"));
+    check("After Turn Off: LACPasscode fallback (iOS 27) returns noneType",
+          [[mcAdapter passcodeType] isKindOfClass:lacPasscodeCls] &&
+          [[mcAdapter passcodeType] isEqual:lacNone] &&
+          [[curSvc passcodeType] isKindOfClass:lacPasscodeCls] &&
+          [[curSvc passcodeType] isEqual:lacNone]);
+    gL8TestForceLACPasscode = NO;
+
+    /* Negative encoding checks for new 24B156 MKBAdapter selectors. */
+    Class badVerifyCls = objc_allocateClassPair([NSObject class], "L8BadMKBVerify24B", 0);
+    IMP badVerifyOrig = imp_implementationWithBlock(^int(id s, id p, id c, id o) {
+        (void)s; (void)p; (void)c; (void)o; return 7;
+    });
+    class_addMethod(badVerifyCls, sel_registerName("_verifyPasscode:contextRef:options:"),
+                    badVerifyOrig, "i@:@@@");
+    objc_registerClassPair(badVerifyCls);
+    IMP badVerifySaved = NULL;
+    Method badVerifyM = class_getInstanceMethod(
+        badVerifyCls, sel_registerName("_verifyPasscode:contextRef:options:"));
+    check("24B156 _verifyPasscode:contextRef:options: rejects wrong return encoding",
+          !l8_swap_exact(badVerifyM, "bad verifyCtxOpts", 5, "@@:@@@",
+                         (IMP)l8_mkbAdapter_verifyCtxOptsErr, &badVerifySaved) &&
+          badVerifySaved == NULL && method_getImplementation(badVerifyM) == badVerifyOrig);
+
+    Class badLockCls = objc_allocateClassPair([NSObject class], "L8BadMKBLock24B", 0);
+    IMP badLockOrig = imp_implementationWithBlock(^id(id s, id u) {
+        (void)s; (void)u; return @"stock";
+    });
+    class_addMethod(badLockCls, sel_registerName("isPasscodeLockedOutForUserId:"),
+                    badLockOrig, "@@:@");
+    objc_registerClassPair(badLockCls);
+    IMP badLockSaved = NULL;
+    Method badLockM = class_getInstanceMethod(
+        badLockCls, sel_registerName("isPasscodeLockedOutForUserId:"));
+    check("24B156 isPasscodeLockedOutForUserId: rejects wrong return encoding",
+          !l8_swap_any(badLockM, "bad isLockedOutForUser", 3,
+                       (const char *const[]){"B@:@", "c@:@"}, 2,
+                       (IMP)l8_mkbAdapter_isLockedOutForUser, &badLockSaved) &&
+          badLockSaved == NULL && method_getImplementation(badLockM) == badLockOrig);
 
     [pNew6 release];
     [ctxAlpha release];
@@ -2866,6 +3144,7 @@ static void test_gate_and_dyld(void) {
                      strstr(name, "/SpringBoard.framework/") != NULL ||
                      strstr(name, "/PreferencesUI.framework/") != NULL ||
                      strstr(name, "/Preferences.framework/") != NULL ||
+                     strstr(name, "/PasscodeAndBiometricsSettings.framework/") != NULL ||
                      strstr(name, "/ManagedConfiguration.framework/") != NULL ||
                      strstr(name, "/ModuleACM.bundle/") != NULL;
         found |= match && named;
