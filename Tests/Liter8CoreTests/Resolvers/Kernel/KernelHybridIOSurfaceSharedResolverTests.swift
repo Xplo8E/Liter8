@@ -13,6 +13,8 @@ struct KernelHybridIOSurfaceSharedResolverTests {
     private static let bulkSitesOff: UInt64 = textFileOff + 0x400
     private static let tileSiteOff: UInt64 = textFileOff + 0x500
     private static let unrelatedArraySiteOff: UInt64 = textFileOff + 0x580
+    private static let mapPairOff: UInt64 = textFileOff + 0x600
+    private static let mapSlotOff: UInt64 = textFileOff + 0x700
 
     private static func writeUInt32(_ data: inout Data, at off: UInt64, _ value: UInt32) {
         let i = Int(off)
@@ -34,10 +36,14 @@ struct KernelHybridIOSurfaceSharedResolverTests {
 
     private static func makeSyntheticImage(
         includeDuplicateAllocator: Bool = false,
+        includeDuplicateMapPair: Bool = false,
+        omitMapPair: Bool = false,
+        tamperMapSlotMadd: Bool = false,
         omitTileSite: Bool = false,
         omitBulkSite: Bool = false,
         tamperSlabBzero: Bool = false,
-        overrideMovW2: UInt32 = 0x5280_1702
+        overrideMovW2: UInt32 = 0x5280_1702,
+        overrideMovW5: UInt32 = 0x5280_1705
     ) -> Data {
         var data = Data(count: Int(textFileOff + textSize))
         writeUInt32(&data, at: 0, 0xFEED_FACF)
@@ -77,6 +83,28 @@ struct KernelHybridIOSurfaceSharedResolverTests {
         writeUInt32(&data, at: slabAllocOff + 8, 0x9B14_2120) // madd x0, x9, x20, x8
         writeUInt32(&data, at: slabAllocOff + 12, tamperSlabBzero ? 0xD503_201F : 0xAA14_03E1) // mov x1, x20
         writeUInt32(&data, at: slabAllocOff + 16, encodeBL(from: slabAllocOff + 16, to: textFileOff + 0x300))
+
+        // map_shared_pair + map_slot body
+        func writeMapPair(at base: UInt64) {
+            writeUInt32(&data, at: base + 0, 0xF940_7D00)  // ldr x0, [x8, #0xf8]
+            writeUInt32(&data, at: base + 4, 0x5282_0024)  // mov w4, #0x1001
+            writeUInt32(&data, at: base + 8, overrideMovW5) // mov w5, #0xb8/#0xd0
+            writeUInt32(&data, at: base + 12, encodeBL(from: base + 12, to: mapSlotOff))
+            writeUInt32(&data, at: base + 16, 0xF940_8100) // ldr x0, [x8, #0x100]
+            writeUInt32(&data, at: base + 20, 0x5280_0805) // mov w5, #0x40
+            writeUInt32(&data, at: base + 24, encodeBL(from: base + 24, to: mapSlotOff))
+        }
+        if !omitMapPair {
+            writeMapPair(at: mapPairOff)
+        }
+        if includeDuplicateMapPair {
+            writeMapPair(at: mapPairOff + 0x80)
+        }
+        writeUInt32(&data, at: mapSlotOff + 0, 0xAA05_03F4)  // mov x20, x5
+        writeUInt32(&data, at: mapSlotOff + 4, 0xB940_2308)  // ldr w8, [x24, #0x20]
+        writeUInt32(&data, at: mapSlotOff + 8, 0x2A19_03E9)  // mov w9, w25
+        writeUInt32(&data, at: mapSlotOff + 12, tamperMapSlotMadd ? 0xD503_201F : 0x9B14_2128) // madd x8, x9, x20, x8
+        writeUInt32(&data, at: mapSlotOff + 16, 0xF900_0128) // str x8, [x9]
 
         // bulkAttachments authenticated window (exercises q/x/d unaligned conversions, ldp w, stur, add+derived sub-offset)
         if !omitBulkSite {
@@ -121,12 +149,13 @@ struct KernelHybridIOSurfaceSharedResolverTests {
         let resolver = KernelHybridIOSurfaceSharedResolver()
 
         let records = try resolver.resolve(in: image)
-        #expect(records.count == 9) // 1 alloc + 7 bulk + 1 tile
+        #expect(records.count == 10) // 1 alloc + 1 map-slot-size + 7 bulk + 1 tile
 
         let patchedData = try GuardedPatchApplier.apply(records, to: image).data
         let patched = BinaryImage(data: patchedData)
 
         #expect(try patched.readUInt32(at: Self.allocPairOff) == 0x5280_1A02) // mov w2, #0xd0
+        #expect(try patched.readUInt32(at: Self.mapPairOff + 8) == 0x5280_1A05) // mov w5, #0xd0
         #expect(try patched.readUInt32(at: Self.bulkSitesOff + 12) == 0x3C83_4200) // stur q0, [x16, #0x34]
         #expect(try patched.readUInt32(at: Self.bulkSitesOff + 16) == 0x9100_D208) // add x8, x16, #0x34
         #expect(try patched.readUInt32(at: Self.bulkSitesOff + 20) == 0x3D80_0500) // derived untouched
@@ -154,6 +183,15 @@ struct KernelHybridIOSurfaceSharedResolverTests {
             try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(includeDuplicateAllocator: true)))
         }
         #expect(throws: (any Error).self) {
+            try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(includeDuplicateMapPair: true)))
+        }
+        #expect(throws: (any Error).self) {
+            try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(omitMapPair: true)))
+        }
+        #expect(throws: (any Error).self) {
+            try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(tamperMapSlotMadd: true)))
+        }
+        #expect(throws: (any Error).self) {
             try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(omitTileSite: true)))
         }
         #expect(throws: (any Error).self) {
@@ -163,9 +201,15 @@ struct KernelHybridIOSurfaceSharedResolverTests {
             try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(tamperSlabBzero: true)))
         }
 
-        // Mixed state: allocator flipped to 0xd0 while bulk sites remain at +0x30.
+        // Mixed state: allocator flipped to 0xd0 while map stride / bulk sites remain stock.
         #expect(throws: (any Error).self) {
-            try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(overrideMovW2: 0x5280_1A02)))
+            try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(overrideMovW2: 0x5280_1A02, overrideMovW5: 0x5280_1A05)))
+        }
+        #expect(throws: (any Error).self) {
+            try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(overrideMovW2: 0x5280_1A02, overrideMovW5: 0x5280_1705)))
+        }
+        #expect(throws: (any Error).self) {
+            try resolver.resolve(in: BinaryImage(data: Self.makeSyntheticImage(overrideMovW2: 0x5280_1702, overrideMovW5: 0x5280_1A05)))
         }
 
         // Partial state: tile site left at +0xa4 (inside the forbidden [0xa8, 0xb8) gap) after patching,
@@ -185,7 +229,7 @@ struct KernelHybridIOSurfaceSharedResolverTests {
         }
     }
 
-    @Test("Exact 22H390 kernelcache resolves 76 disjoint records, stays idempotent, and rejects 24B156")
+    @Test("Exact 22H390 kernelcache resolves 77 disjoint records, stays idempotent, and rejects 24B156")
     func exact22H390And24B156() throws {
         let kc22Path = "/Users/tretrauit/Documents/code/firmware-research/22H390/22H390__iPhone11,6/kernelcache.release.iPhone11,2_4_6"
         guard FileManager.default.fileExists(atPath: kc22Path) else {
@@ -194,7 +238,12 @@ struct KernelHybridIOSurfaceSharedResolverTests {
         let image = BinaryImage(data: try Data(contentsOf: URL(fileURLWithPath: kc22Path)))
         let resolver = KernelHybridIOSurfaceSharedResolver()
         let records = try resolver.resolve(in: image)
-        #expect(records.count == 76) // 1 allocator + 73 bulk + 2 tile
+        #expect(records.count == 77) // 1 allocator + 1 map-slot-size + 73 bulk + 2 tile
+        let mapRecord = records.first { $0.id == "kernel.hybrid-iosurface-shared.map-slot-size" }
+        #expect(mapRecord != nil)
+        #expect(mapRecord?.offset == 0x2CF_4A90)
+        #expect(mapRecord?.originalBytes == Data([0x05, 0x17, 0x80, 0x52]))
+        #expect(mapRecord?.replacementBytes == Data([0x05, 0x1A, 0x80, 0x52]))
 
         // Verify strict non-overlap against every existing hybrid resolver.
         let siblings: [(String, [PatchRecord])] = [

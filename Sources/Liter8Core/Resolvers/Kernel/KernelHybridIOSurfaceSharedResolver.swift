@@ -23,9 +23,17 @@ import Foundation
 ///     border pixels from `YCbCr=(0,0,0)` padding.
 /// - `compressedTileDataRegionMemoryUsed[0..4]`: `22H390` `+0xa4 + 4*p` -> `24B156` `+0xb8 + 4*p`
 ///   (previously read out-of-bounds past the `0xb8`-byte slab slot).
-/// - `IOSurfaceShared` slab slot size: `22H390` `mov w2, #0xb8` -> `24B156` `mov w2, #0xd0`.
-///   The `22H390` slab allocator dynamically computes `0x4000 / slotSize` (`78` slots/16 KiB slab,
-///   `78 * 0xd0 = 16224 <= 16384`) and calls `bzero(slot, slotSize)` for the full `0xd0` bytes.
+/// - `IOSurfaceShared` slab slot size (both allocation AND userland mapping):
+///   - `alloc_shared_pair`: `22H390` `mov w2, #0xb8` -> `24B156` `mov w2, #0xd0`.
+///     The `22H390` slab allocator dynamically computes `0x4000 / slotSize` (`78` slots/16 KiB slab,
+///     `78 * 0xd0 = 16224 <= 16384`) and calls `bzero(slot, slotSize)` for the full `0xd0` bytes.
+///   - `map_shared_pair`: `22H390` `mov w5, #0xb8` -> `24B156` `mov w5, #0xd0`.
+///     `map_slot` computes `mappedSlabBase + slotIndex * x20` (`x20 = w5`); leaving `w5` at `#0xb8`
+///     while allocating at `#0xd0` shifts every userland `IOSurfaceClient->shared` pointer with
+///     `slotIndex >= 1` backward by `-0x18 * slotIndex` bytes into earlier slots, corrupting
+///     `isTiled` (`+0x14`, ~10% random `nil` Metal textures -> `PosterBoard` crashes),
+///     `pixelSizeCastingAllowed` (`+0x2c`, `IOGPUMetalTexture.cold.4` aborts), `bulkAttachments`
+///     (`+0x34`, JPEG green padding), and `YCbCrMatrixIndex` (`+0x6e`).
 ///
 /// ## Patch Strategy
 /// Pure in-place 4-byte edits strictly inside `com.apple.iokit.IOSurface.__TEXT_EXEC,__text`.
@@ -67,6 +75,14 @@ public struct KernelHybridIOSurfaceSharedResolver: Sendable {
     private static let movW2B8: UInt32 = 0x5280_1702 // mov w2, #0xb8
     private static let movW2D0: UInt32 = 0x5280_1A02 // mov w2, #0xd0
     private static let movW240: UInt32 = 0x5280_0802 // mov w2, #0x40
+    private static let movW5B8: UInt32 = 0x5280_1705 // mov w5, #0xb8
+    private static let movW5D0: UInt32 = 0x5280_1A05 // mov w5, #0xd0
+    private static let movW540: UInt32 = 0x5280_0805 // mov w5, #0x40
+    private static let movW41001: UInt32 = 0x5282_0024 // mov w4, #0x1001
+    private static let movX20X5: UInt32 = 0xAA05_03F4  // mov x20, x5
+    private static let movW9W25: UInt32 = 0x2A19_03E9  // mov w9, w25
+    private static let maddX8X9X20X8: UInt32 = 0x9B14_2128 // madd x8, x9, x20, x8
+    private static let strX8AtX9: UInt32 = 0xF900_0128 // str x8, [x9]
     private static let movW91000: UInt32 = 0x5282_0009 // mov w9, #0x1000
     private static let strW9Off28: UInt32 = 0xB900_2909 // str w9, [x8, #0x28]
     private static let strW22Off20: UInt32 = 0xB900_2116 // str w22, [x8, #0x20]
@@ -86,6 +102,13 @@ public struct KernelHybridIOSurfaceSharedResolver: Sendable {
         let textRanges = try resolveIOSurfaceTextExec(in: image, layout: layout)
         let allocator = try locateAllocatorSite(in: image, layout: layout, textRanges: textRanges)
         let isAlreadyApplied = allocator.currentWord == Self.movW2D0
+        let mapSlotSite = try locateMapSlotSizeSite(in: image, layout: layout, textRanges: textRanges)
+        let mapAlreadyApplied = mapSlotSite.currentWord == Self.movW5D0
+        guard mapAlreadyApplied == isAlreadyApplied else {
+            throw PatchfinderError.noCandidate(
+                "Mixed IOSurfaceShared alloc/map slot-size state: alloc=\(isAlreadyApplied ? "0xd0" : "0xb8"), map=\(mapAlreadyApplied ? "0xd0" : "0xb8")"
+            )
+        }
 
         let fieldPatches = try locateAndTransformFieldSites(
             in: image,
@@ -106,7 +129,7 @@ public struct KernelHybridIOSurfaceSharedResolver: Sendable {
         }
 
         var records: [PatchRecord] = []
-        records.reserveCapacity(fieldPatches.count + 1)
+        records.reserveCapacity(fieldPatches.count + 2)
 
         records.append(PatchRecord(
             id: "kernel.hybrid-iosurface-shared.alloc-size",
@@ -118,6 +141,18 @@ public struct KernelHybridIOSurfaceSharedResolver: Sendable {
             evidence: [
                 "alloc_shared_pair mov w2 @ \(allocator.movOffset.hex) -> slab_alloc @ \(allocator.slabAllocOffset.hex)",
                 "slab_alloc verified with 0x4000/slotSize capacity division and full-slot bzero",
+            ]
+        ))
+        records.append(PatchRecord(
+            id: "kernel.hybrid-iosurface-shared.map-slot-size",
+            component: "kernelcache",
+            offset: mapSlotSite.movOffset,
+            original: Self.movW5B8,
+            replacement: Self.movW5D0,
+            summary: "Grow IOSurfaceShared userland mapping stride from 0xb8 to 0xd0 for iOS 27 layout",
+            evidence: [
+                "map_shared_pair mov w5 @ \(mapSlotSite.movOffset.hex) -> map_slot @ \(mapSlotSite.mapSlotOffset.hex)",
+                "map_slot verified with x20=x5 slot-index madd and paired 0x40 pool call",
             ]
         ))
 
@@ -329,6 +364,142 @@ public struct KernelHybridIOSurfaceSharedResolver: Sendable {
             cursor += 4
         }
         return saw4000 && sawUdiv && sawMadd && sawMovLen && sawBzeroBL
+    }
+
+    // MARK: - Userland Mapping Stride Discovery
+
+    private struct MapSlotSite {
+        let movOffset: UInt64
+        let currentWord: UInt32
+        let mapSlotOffset: UInt64
+    }
+
+    private func locateMapSlotSizeSite(
+        in image: BinaryImage,
+        layout: MachOLayout,
+        textRanges: [Range<UInt64>]
+    ) throws -> MapSlotSite {
+        var matches: [MapSlotSite] = []
+
+        for range in textRanges {
+            var cursor = (range.lowerBound + 3) & ~UInt64(3)
+            while cursor + 4 <= range.upperBound {
+                let word = try image.readUInt32(at: cursor)
+                if word == Self.movW5B8 || word == Self.movW5D0,
+                   let site = try verifyMapSlotSite(
+                       movOffset: cursor,
+                       word: word,
+                       in: image,
+                       layout: layout,
+                       minOffset: range.lowerBound,
+                       textRanges: textRanges
+                   ) {
+                    matches.append(site)
+                }
+                cursor += 4
+            }
+        }
+
+        guard matches.count == 1, let only = matches.first else {
+            if matches.isEmpty {
+                throw PatchfinderError.noCandidate("IOSurfaceShared map_shared_pair mov w5, #0xb8/#0xd0")
+            }
+            throw PatchfinderError.ambiguousCandidate(
+                "IOSurfaceShared map_shared_pair mov w5, #0xb8/#0xd0",
+                offsets: matches.map(\.movOffset)
+            )
+        }
+        return only
+    }
+
+    private func verifyMapSlotSite(
+        movOffset: UInt64,
+        word: UInt32,
+        in image: BinaryImage,
+        layout: MachOLayout,
+        minOffset: UInt64,
+        textRanges: [Range<UInt64>]
+    ) throws -> MapSlotSite? {
+        // Expect preceding `ldr x0, [xN, #0xf8]` (shared pool) and `mov w4, #0x1001` within -0x24..-4 bytes.
+        let preStart = movOffset >= 0x24 ? max(minOffset, movOffset - 0x24) : minOffset
+        var sawPoolF8 = false
+        var sawMapOpts = false
+        var preCursor = preStart
+        while preCursor < movOffset {
+            let w = try image.readUInt32(at: preCursor)
+            if (w & 0xFFFF_FC1F) == 0xF940_7C00 { sawPoolF8 = true }  // ldr x0, [xN, #0xf8]
+            if w == Self.movW41001 { sawMapOpts = true }
+            preCursor += 4
+        }
+        guard sawPoolF8, sawMapOpts else { return nil }
+
+        // Expect `bl map_slot` within +4..+12 bytes.
+        var bl1Offset: UInt64?
+        var mapSlotTarget: UInt64?
+        for delta in stride(from: UInt64(4), through: 12, by: 4) {
+            let pos = movOffset + delta
+            guard pos + 4 <= image.count else { return nil }
+            let w = try image.readUInt32(at: pos)
+            if let target = Self.decodeBLTarget(word: w, at: pos, layout: layout),
+               textRanges.contains(where: { $0.contains(target) }) {
+                bl1Offset = pos
+                mapSlotTarget = target
+                break
+            }
+        }
+        guard let bl1 = bl1Offset, let mapSlot = mapSlotTarget else { return nil }
+
+        // Require the paired second pool call (`ldr x0, [xN, #0x100]; ...; mov w5, #0x40; ...; bl map_slot`) within +0x80 bytes.
+        let windowEnd = min(UInt64(image.count), bl1 + 0x80)
+        var sawPool100 = false
+        var sawMov540 = false
+        var sawSecondCall = false
+        var cursor = bl1 + 4
+        while cursor + 4 <= windowEnd {
+            let w = try image.readUInt32(at: cursor)
+            if (w & 0xFFFF_FC1F) == 0xF940_8000 { sawPool100 = true } // ldr x0, [xN, #0x100]
+            if sawPool100, w == Self.movW540 { sawMov540 = true }
+            if sawMov540,
+               let target = Self.decodeBLTarget(word: w, at: cursor, layout: layout),
+               target == mapSlot {
+                sawSecondCall = true
+                break
+            }
+            cursor += 4
+        }
+
+        guard sawSecondCall else { return nil }
+        guard try verifyMapSlotMultipliesIndex(at: mapSlot, in: image) else {
+            return nil
+        }
+
+        return MapSlotSite(movOffset: movOffset, currentWord: word, mapSlotOffset: mapSlot)
+    }
+
+    private func verifyMapSlotMultipliesIndex(at offset: UInt64, in image: BinaryImage) throws -> Bool {
+        let scanEnd = min(UInt64(image.count), offset + 0x200)
+        var sawSlotSizeCopy = false
+        var sawSlabCountLoad = false
+        var sawIndexCopy = false
+        var sawMadd = false
+        var sawStore = false
+
+        var cursor = offset
+        while cursor + 4 <= scanEnd {
+            let w = try image.readUInt32(at: cursor)
+            if w == Self.movX20X5 { sawSlotSizeCopy = true }
+            if sawSlotSizeCopy, (w & 0xFFC0_0000) == 0xB940_0000, ((w >> 10) & 0xFFF) * 4 == 0x20 {
+                sawSlabCountLoad = true
+            }
+            if sawSlabCountLoad, w == Self.movW9W25 { sawIndexCopy = true }
+            if sawIndexCopy, w == Self.maddX8X9X20X8 { sawMadd = true }
+            if sawMadd, w == Self.strX8AtX9 {
+                sawStore = true
+                break
+            }
+            cursor += 4
+        }
+        return sawSlotSizeCopy && sawSlabCountLoad && sawIndexCopy && sawMadd && sawStore
     }
 
     // MARK: - Field-Access Discovery & Shift
