@@ -1152,6 +1152,8 @@ def test_phase2_rhcfg_grants_safemode_roothideinit(work: pathlib.Path) -> None:
     clean_exe = create_app_bundle(clean_app, "CleanP2", make_xml_plist("com.example.p2clean"))
     sileo_app = apps_dir / TEST_UUID_3 / "SileoP2.app"
     sileo_exe = create_app_bundle(sileo_app, "SileoP2", make_xml_plist("org.coolstar.SileoStore"))
+    irisin_app = apps_dir / TEST_UUID_3 / "IrisinP2.app"
+    irisin_exe = create_app_bundle(irisin_app, "IrisinP2", make_xml_plist("wiki.qaq.irisin"))
 
     # Build lhookctl and test blacklist mode + RootHideConfig.plist sync
     ctl_bin = work / "lhookctl_p2"
@@ -1181,10 +1183,11 @@ def test_phase2_rhcfg_grants_safemode_roothideinit(work: pathlib.Path) -> None:
     assert subprocess.run([str(ctl_bin), "blacklist", "check", str(clean_exe)]).returncode == 1
 
     # Switch to whitelist mode: unlisted non-Apple app is auto-blacklisted,
-    # builtin exempt Sileo is NOT blacklisted, explicit false allows app!
+    # builtin exempt Sileo and Irisin are NOT blacklisted, explicit false allows app!
     assert run_checked([str(ctl_bin), "blacklist", "mode", "whitelist"]).stdout.strip() == "whitelist"
     assert subprocess.run([str(ctl_bin), "blacklist", "check", str(clean_exe)]).returncode == 0
     assert subprocess.run([str(ctl_bin), "blacklist", "check", str(sileo_exe)]).returncode == 1
+    assert subprocess.run([str(ctl_bin), "blacklist", "check", str(irisin_exe)]).returncode == 1
     run_checked([str(ctl_bin), "blacklist", "remove", "com.example.p2clean"])
     assert subprocess.run([str(ctl_bin), "blacklist", "check", str(clean_exe)]).returncode == 1
 

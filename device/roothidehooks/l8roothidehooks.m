@@ -67,6 +67,9 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 #ifndef L8_RH_CLS_OPEN_CLIENT
 #define L8_RH_CLS_OPEN_CLIENT "_LSDOpenClient"
 #endif
+#ifndef L8_RH_CLS_CM_WAKE
+#define L8_RH_CLS_CM_WAKE     "CMWakeGestureManager"
+#endif
 
 static pthread_mutex_t gL8RhSwizzleLock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -78,6 +81,8 @@ static const char kL8BlockSchemeTagKey = 0;
 static IMP gOrigSnapshotContainerPath = NULL;
 static IMP gOrigAppInfoForBundleID = NULL;
 static IMP gOrigSBOpenApplication = NULL;
+static IMP gOrigCMWakeToPropertyC = NULL;
+static IMP gOrigCMWakeToState = NULL;
 
 /* lsd original IMPs */
 static IMP gOrigURLOverrideInit = NULL;
@@ -178,6 +183,50 @@ static BOOL l8_rh_marker_armed(char *jbroot_out, size_t jbroot_size, int *out_is
     return YES;
 }
 
+/* Per-call fail-closed marker check for hybrid iOS 27 on 22H390 SpringBoard
+ * compatibility guards (separate from .liter8-roothide-hooks so non-hybrid
+ * RootHide boots remain 100% stock pass-through). */
+static BOOL l8_rh_hybrid27_marker_armed(void) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (l8_rh_get_jbroot(jbroot, sizeof(jbroot), NULL) != 0) {
+        return NO;
+    }
+    char marker[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(marker, sizeof(marker), jbroot, ".liter8-hybrid27") != 0) {
+        return NO;
+    }
+    struct stat st;
+    if (lstat(marker, &st) != 0 || !S_ISREG(st.st_mode) ||
+        !l8_rh_marker_uid_ok(st.st_uid) ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return NO;
+    }
+    return YES;
+}
+
+/* On hybrid iOS 27 (24B156) over 22H390 A12 AOP/SPU, CMWakeGestureManager
+ * +toPropertyC: (CMWakeGesturePhone.mm:591) hits assert(false) / SIGABRT when
+ * an unrecognized wake-gesture state >= 12 arrives, crashing SpringBoard into
+ * Safe Mode. When .liter8-hybrid27 is armed, map out-of-range states >= 12 to
+ * 0 (unknown) while preserving 0..11 and stock pass-through otherwise. */
+static NSInteger l8_sb_cm_toPropertyC(id self, SEL _cmd, unsigned char state) {
+    IMP origIMP = L8_RH_LOAD_IMP(gOrigCMWakeToPropertyC);
+    if (!origIMP) return 0;
+    if (state >= 12u && l8_rh_hybrid27_marker_armed()) {
+        return 0;
+    }
+    return ((NSInteger (*)(id, SEL, unsigned char))origIMP)(self, _cmd, state);
+}
+
+static NSInteger l8_sb_cm_toState(id self, SEL _cmd, unsigned char state) {
+    IMP origIMP = L8_RH_LOAD_IMP(gOrigCMWakeToState);
+    if (!origIMP) return 0;
+    if (state >= 12u && l8_rh_hybrid27_marker_armed()) {
+        return 0;
+    }
+    return ((NSInteger (*)(id, SEL, unsigned char))origIMP)(self, _cmd, state);
+}
+
 static BOOL l8_rh_pid_is_blacklisted(pid_t pid, const char *jbroot) {
     if (pid <= 1 || !jbroot || jbroot[0] == '\0') {
         return NO;
@@ -221,6 +270,8 @@ static BOOL l8_rh_is_sensitive_app_id(const char *ident) {
         "com.Alfie.TrollInstallerX",
         "ws.hbang.Terminal",
         "ru.domo.cocoatop64",
+        "wiki.qaq.irisin",
+        "wiki.qaq.iGhostVT",
     };
     for (size_t i = 0; i < sizeof(k_sensitive) / sizeof(k_sensitive[0]); i++) {
         if (strcmp(ident, k_sensitive[i]) == 0) return YES;
@@ -242,6 +293,8 @@ static BOOL l8_rh_is_known_jb_scheme(const char *scheme) {
         "roothide",
         "roothidepatcher",
         "apple-magnifier",
+        "irisin",
+        "ighostvt",
     };
     for (size_t i = 0; i < sizeof(k_schemes) / sizeof(k_schemes[0]); i++) {
         if (strcasecmp(scheme, k_schemes[i]) == 0) return YES;
@@ -759,20 +812,37 @@ static void l8_rh_install_springboard_hooks(void) {
     if (svcCls != Nil) {
         static const char *const kOpenAppEncs[] = {
             "v@:@@@@@?",
+            "Vv@:@@@@@?",
             "v@:@@@@@",
+            "Vv@:@@@@@",
         };
         okSvc = l8_rh_swap_any(
             class_getInstanceMethod(
                 svcCls,
                 sel_registerName("openApplication:withOptions:originator:requestID:completion:")),
             "FBSystemService openApplication:withOptions:originator:requestID:completion:",
-            7, kOpenAppEncs, 2,
+            7, kOpenAppEncs, (unsigned)(sizeof(kOpenAppEncs) / sizeof(kOpenAppEncs[0])),
             (IMP)l8_sb_openApplication, &gOrigSBOpenApplication);
     }
 
+    Class cmCls = objc_lookUpClass(L8_RH_CLS_CM_WAKE);
+    BOOL okCMProp = NO;
+    BOOL okCMState = NO;
+    if (cmCls != Nil) {
+        okCMProp = l8_rh_swap_exact(
+            class_getClassMethod(cmCls, sel_registerName("toPropertyC:")),
+            "CMWakeGestureManager +toPropertyC:", 3, "q@:C",
+            (IMP)l8_sb_cm_toPropertyC, &gOrigCMWakeToPropertyC);
+        okCMState = l8_rh_swap_exact(
+            class_getClassMethod(cmCls, sel_registerName("toState:")),
+            "CMWakeGestureManager +toState:", 3, "q@:C",
+            (IMP)l8_sb_cm_toState, &gOrigCMWakeToState);
+    }
+
     os_log(OS_LOG_DEFAULT,
-           "l8roothidehooks: SpringBoard hooks installed snap=%d lib=%d svc=%d",
-           okSnap ? 1 : 0, okLib ? 1 : 0, okSvc ? 1 : 0);
+           "l8roothidehooks: SpringBoard hooks installed snap=%d lib=%d svc=%d cmProp=%d cmState=%d",
+           okSnap ? 1 : 0, okLib ? 1 : 0, okSvc ? 1 : 0,
+           okCMProp ? 1 : 0, okCMState ? 1 : 0);
 }
 
 static void l8_rh_install_lsd_hooks(void) {
@@ -967,6 +1037,28 @@ static NSString *gMockJBAppPath = nil;
              originator:(id)originator
               requestID:(id)requestID
              completion:(void (^)(id))completion {
+    (void)options; (void)originator; (void)requestID; (void)completion;
+    self.lastQueriedInfo = [self.library applicationInfoForBundleIdentifier:bundleIdentifier];
+}
+- (void)dealloc { [_library release]; [_lastQueriedInfo release]; [super dealloc]; }
+@end
+
+/* iOS 27 (24B156) FrontBoard FBSystemService uses oneway void (Vv@:@@@@@?). */
+@interface L8MockFBSystemServiceOneway : NSObject
+@property (nonatomic, retain) L8MockFBSApplicationLibrary *library;
+@property (nonatomic, retain) id lastQueriedInfo;
+- (oneway void)openApplication:(NSString *)bundleIdentifier
+                   withOptions:(id)options
+                    originator:(id)originator
+                     requestID:(id)requestID
+                    completion:(void (^)(id))completion;
+@end
+@implementation L8MockFBSystemServiceOneway
+- (oneway void)openApplication:(NSString *)bundleIdentifier
+                   withOptions:(id)options
+                    originator:(id)originator
+                     requestID:(id)requestID
+                    completion:(void (^)(id))completion {
     (void)options; (void)originator; (void)requestID; (void)completion;
     self.lastQueriedInfo = [self.library applicationInfoForBundleIdentifier:bundleIdentifier];
 }
@@ -1171,12 +1263,37 @@ int main(void) {
         check("non-target process installs zero SpringBoard hooks", gOrigSnapshotContainerPath == NULL);
         check("non-target process installs zero lsd hooks", gOrigCanOpenURL == NULL);
 
-        /* 2. Wrong type encoding fails closed */
+        /* Wrong-signature class to prove fail-closed encoding verification. */
         IMP dummyOrig = NULL;
         BOOL badSwap = l8_rh_swap_exact(
             class_getInstanceMethod([L8WrongEncClass class], @selector(badMethod:)),
             "badMethod", 3, "@@:@", (IMP)l8_sb_applicationInfoForBundleIdentifier, &dummyOrig);
         check("wrong type encoding fails closed (refuses to hook)", !badSwap && dummyOrig == NULL);
+
+        /* iOS 27 FBSystemService oneway void (Vv@:@@@@@?) encoding accepted and functional. */
+        static const char *const kOnewayEncs[] = {
+            "v@:@@@@@?",
+            "Vv@:@@@@@?",
+            "v@:@@@@@",
+            "Vv@:@@@@@",
+        };
+        IMP onewayOrig = NULL;
+        Method onewayMethod = class_getInstanceMethod(
+            [L8MockFBSystemServiceOneway class],
+            sel_registerName("openApplication:withOptions:originator:requestID:completion:"));
+        BOOL rejectOnewayAsVoid = l8_rh_swap_exact(
+            onewayMethod,
+            "L8MockFBSystemServiceOneway strict v@:@@@@@?",
+            7, "v@:@@@@@?", (IMP)l8_sb_openApplication, &dummyOrig);
+        check("oneway Vv@:@@@@@? rejects non-matching v@:@@@@@? rule",
+              !rejectOnewayAsVoid && dummyOrig == NULL);
+        BOOL onewaySwap = l8_rh_swap_any(
+            onewayMethod,
+            "L8MockFBSystemServiceOneway openApplication:...",
+            7, kOnewayEncs, (unsigned)(sizeof(kOnewayEncs) / sizeof(kOnewayEncs[0])),
+            (IMP)l8_sb_openApplication, &onewayOrig);
+        check("oneway void Vv@:@@@@@? openApplication encoding swaps cleanly",
+              onewaySwap && onewayOrig != NULL);
 
         /* 3. Install SpringBoard & lsd hooks */
         gL8TestProgname = "SpringBoard";
@@ -1248,6 +1365,22 @@ int main(void) {
         [svc openApplication:@"org.coolstar.SileoStore" withOptions:nil originator:nil requestID:nil completion:nil];
         check("blacklisted PID: SpringBoard hides Sileo", svc.lastQueriedInfo == nil);
 
+        L8MockFBSystemServiceOneway *svcOneway = [[[L8MockFBSystemServiceOneway alloc] init] autorelease];
+        svcOneway.library = lib;
+        IMP savedSvcOrig = gOrigSBOpenApplication;
+        gOrigSBOpenApplication = onewayOrig;
+        [svcOneway openApplication:@"org.coolstar.SileoStore" withOptions:nil originator:nil requestID:nil completion:nil];
+        check("blacklisted PID: oneway Vv@:@@@@@? SpringBoard hides Sileo", svcOneway.lastQueriedInfo == nil);
+        [svcOneway openApplication:@"com.apple.mobilesafari" withOptions:nil originator:nil requestID:nil completion:nil];
+        check("blacklisted PID: oneway Vv@:@@@@@? SpringBoard allows MobileSafari", svcOneway.lastQueriedInfo != nil);
+        gOrigSBOpenApplication = savedSvcOrig;
+
+        [svc openApplication:@"wiki.qaq.irisin" withOptions:nil originator:nil requestID:nil completion:nil];
+        check("blacklisted PID: SpringBoard hides Irisin", svc.lastQueriedInfo == nil);
+
+        [svc openApplication:@"wiki.qaq.iGhostVT" withOptions:nil originator:nil requestID:nil completion:nil];
+        check("blacklisted PID: SpringBoard hides iGhostVT", svc.lastQueriedInfo == nil);
+
         [svc openApplication:@"com.custom.jbtool" withOptions:nil originator:nil requestID:nil completion:nil];
         check("blacklisted PID: SpringBoard hides jbroot-path custom tool", svc.lastQueriedInfo == nil);
 
@@ -1265,6 +1398,10 @@ int main(void) {
               [mgr canOpenURL:[NSURL URLWithString:@"sileo://package/foo"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == NO);
         check("blacklisted PID: lsd blocks cydia://",
               [mgr canOpenURL:[NSURL URLWithString:@"cydia://"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == NO);
+        check("blacklisted PID: lsd blocks irisin://",
+              [mgr canOpenURL:[NSURL URLWithString:@"irisin://install"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == NO);
+        check("blacklisted PID: lsd blocks ighostvt://",
+              [mgr canOpenURL:[NSURL URLWithString:@"ighostvt://open"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == NO);
         check("blacklisted PID: lsd blocks dynamic jbroot scheme customjb://",
               [mgr canOpenURL:[NSURL URLWithString:@"customjb://open"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == NO);
         check("blacklisted PID: lsd allows https://",
@@ -1277,6 +1414,18 @@ int main(void) {
         [client openApplicationWithIdentifier:@"org.coolstar.SileoStore" options:nil useClientProcessHandle:NO
                             completionHandler:^(BOOL ok, NSError *err) { openResult = ok; openErr = err; }];
         check("blacklisted PID: _LSDOpenClient blocks Sileo open",
+              !openResult && openErr != nil && client.stockOpenCalls == 0);
+
+        openResult = YES; openErr = nil;
+        [client openApplicationWithIdentifier:@"wiki.qaq.irisin" options:nil useClientProcessHandle:NO
+                            completionHandler:^(BOOL ok, NSError *err) { openResult = ok; openErr = err; }];
+        check("blacklisted PID: _LSDOpenClient blocks Irisin open",
+              !openResult && openErr != nil && client.stockOpenCalls == 0);
+
+        openResult = YES; openErr = nil;
+        [client openApplicationWithIdentifier:@"wiki.qaq.iGhostVT" options:nil useClientProcessHandle:NO
+                            completionHandler:^(BOOL ok, NSError *err) { openResult = ok; openErr = err; }];
+        check("blacklisted PID: _LSDOpenClient blocks iGhostVT open",
               !openResult && openErr != nil && client.stockOpenCalls == 0);
 
         openResult = YES; openErr = nil;
@@ -1295,6 +1444,8 @@ int main(void) {
         strlcpy(gL8TestMockPidPath, clean_exe, sizeof(gL8TestMockPidPath));
         check("non-blacklisted PID: lsd allows sileo://",
               [mgr canOpenURL:[NSURL URLWithString:@"sileo://"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == YES);
+        check("non-blacklisted PID: lsd allows ighostvt://",
+              [mgr canOpenURL:[NSURL URLWithString:@"ighostvt://open"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == YES);
         openResult = NO;
         [client openApplicationWithIdentifier:@"org.coolstar.SileoStore" options:nil useClientProcessHandle:NO
                             completionHandler:^(BOOL ok, NSError *err) { (void)err; openResult = ok; }];

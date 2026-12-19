@@ -191,6 +191,7 @@ class RoothideFixlinksTests(unittest.TestCase):
             root / "Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
         )
         os.symlink("/usr/bin/dash", root / "bin/sh")
+        (root / "Applications/irisin.app").mkdir(parents=True, exist_ok=True)
         # External system symlink present in Procursus bootstraps must stay untouched
         os.symlink("/var/db/timezone/localtime", root / "etc/localtime")
 
@@ -297,6 +298,7 @@ class RoothideFixlinksTests(unittest.TestCase):
         os.symlink("var/tmp", self.jbroot / "tmp")
         (self.jbroot / "Applications/RootHide.app").mkdir(parents=True)
         (self.jbroot / "Applications/Patcher.app").mkdir(parents=True)
+        (self.jbroot / "Applications/irisin.app").mkdir(parents=True)
 
         res = subprocess.run(
             ["python3", str(FIXLINKS_PY), str(self.jbroot)],
@@ -314,6 +316,10 @@ class RoothideFixlinksTests(unittest.TestCase):
         )
         self.assertEqual(
             os.readlink(self.jbroot / "Applications/Patcher.app/.jbroot"),
+            "../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "Applications/irisin.app/.jbroot"),
             "../../.jbroot",
         )
 
@@ -468,6 +474,10 @@ class RoothideFixlinksTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(post.returncode, 0, f"check after .sh failed: {post.stdout}\n{post.stderr}")
+        self.assertEqual(
+            os.readlink(self.jbroot / "Applications/irisin.app/.jbroot"),
+            "../../.jbroot",
+        )
 
         # Negative: hook invoked inside invalid directory name must fail closed
         bad = self.tmp / ".jbroot-0000000000000000/usr/libexec/liter8/roothide-fixlinks"

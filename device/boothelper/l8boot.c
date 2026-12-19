@@ -40,7 +40,9 @@
 #include "lhook_session.h"
 #include "../common/l8_jbroot.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -109,6 +111,10 @@ struct l8boot_paths {
     char roothide_hooks_marker[L8_JBROOT_SCRATCH_MAX];
     char cfprefsd_hook_marker[L8_JBROOT_SCRATCH_MAX];
     char files_marker[L8_JBROOT_SCRATCH_MAX];
+    char irisin_plist[L8_JBROOT_SCRATCH_MAX];
+    char irisin_install[L8_JBROOT_SCRATCH_MAX];
+    char launchctl_path[L8_JBROOT_SCRATCH_MAX];
+    char launchdaemons_dir[L8_JBROOT_SCRATCH_MAX];
 };
 
 static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
@@ -140,6 +146,34 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
 #ifdef L8BOOT_CFPREFSD_HOOK_MARKER
     if (l8_jbroot_copy_out(paths->cfprefsd_hook_marker, sizeof(paths->cfprefsd_hook_marker),
                            L8BOOT_CFPREFSD_HOOK_MARKER, strlen(L8BOOT_CFPREFSD_HOOK_MARKER)) != 0) {
+        if (out_err) *out_err = errno;
+        return 0;
+    }
+#endif
+#ifdef L8BOOT_IRISIN_PLIST
+    if (l8_jbroot_copy_out(paths->irisin_plist, sizeof(paths->irisin_plist),
+                           L8BOOT_IRISIN_PLIST, strlen(L8BOOT_IRISIN_PLIST)) != 0) {
+        if (out_err) *out_err = errno;
+        return 0;
+    }
+#endif
+#ifdef L8BOOT_IRISIN_INSTALL
+    if (l8_jbroot_copy_out(paths->irisin_install, sizeof(paths->irisin_install),
+                           L8BOOT_IRISIN_INSTALL, strlen(L8BOOT_IRISIN_INSTALL)) != 0) {
+        if (out_err) *out_err = errno;
+        return 0;
+    }
+#endif
+#ifdef L8BOOT_LAUNCHCTL
+    if (l8_jbroot_copy_out(paths->launchctl_path, sizeof(paths->launchctl_path),
+                           L8BOOT_LAUNCHCTL, strlen(L8BOOT_LAUNCHCTL)) != 0) {
+        if (out_err) *out_err = errno;
+        return 0;
+    }
+#endif
+#ifdef L8BOOT_LAUNCHDAEMONS_DIR
+    if (l8_jbroot_copy_out(paths->launchdaemons_dir, sizeof(paths->launchdaemons_dir),
+                           L8BOOT_LAUNCHDAEMONS_DIR, strlen(L8BOOT_LAUNCHDAEMONS_DIR)) != 0) {
         if (out_err) *out_err = errno;
         return 0;
     }
@@ -222,6 +256,26 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
 #else
     ok = ok && (l8_jbroot_join(paths->files_marker, sizeof(paths->files_marker), paths->jbroot, ".liter8-files") == 0);
 #endif
+#ifdef L8BOOT_IRISIN_PLIST
+    ok = ok && (l8_jbroot_copy_out(paths->irisin_plist, sizeof(paths->irisin_plist), L8BOOT_IRISIN_PLIST, strlen(L8BOOT_IRISIN_PLIST)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->irisin_plist, sizeof(paths->irisin_plist), paths->jbroot, "Library/LaunchDaemons/wiki.qaq.irisind.plist") == 0);
+#endif
+#ifdef L8BOOT_IRISIN_INSTALL
+    ok = ok && (l8_jbroot_copy_out(paths->irisin_install, sizeof(paths->irisin_install), L8BOOT_IRISIN_INSTALL, strlen(L8BOOT_IRISIN_INSTALL)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->irisin_install, sizeof(paths->irisin_install), paths->jbroot, "usr/libexec/irisin-install") == 0);
+#endif
+#ifdef L8BOOT_LAUNCHCTL
+    ok = ok && (l8_jbroot_copy_out(paths->launchctl_path, sizeof(paths->launchctl_path), L8BOOT_LAUNCHCTL, strlen(L8BOOT_LAUNCHCTL)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->launchctl_path, sizeof(paths->launchctl_path), paths->jbroot, "usr/bin/launchctl") == 0);
+#endif
+#ifdef L8BOOT_LAUNCHDAEMONS_DIR
+    ok = ok && (l8_jbroot_copy_out(paths->launchdaemons_dir, sizeof(paths->launchdaemons_dir), L8BOOT_LAUNCHDAEMONS_DIR, strlen(L8BOOT_LAUNCHDAEMONS_DIR)) == 0);
+#else
+    ok = ok && (l8_jbroot_join(paths->launchdaemons_dir, sizeof(paths->launchdaemons_dir), paths->jbroot, "Library/LaunchDaemons") == 0);
+#endif
     if (!ok) {
         if (out_err) *out_err = errno;
         printf("l8boot: could not construct paths under %s: %s\n", paths->jbroot, strerror(errno));
@@ -230,8 +284,9 @@ static int resolve_paths(struct l8boot_paths *paths, int *out_err) {
 #endif
 }
 
-#ifndef L8BOOT_RUN_MOUNT
 extern char **environ;
+
+#ifndef L8BOOT_RUN_MOUNT
 
 static int run_mount_cmd(char *const argv[]) {
     pid_t pid = 0;
@@ -448,6 +503,242 @@ static int auto_enable_requested(const struct l8boot_paths *paths) {
     return trusted_marker(paths->auto_marker);
 }
 
+static int irisin_file_present_and_trusted(const char *path, int require_exec, int *out_missing) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (out_missing && (errno == ENOENT || errno == ENOTDIR)) {
+            *out_missing = 1;
+        } else {
+            printf("l8boot: cannot stat %s: %s\n", path, strerror(errno));
+        }
+        return 0;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != L8BOOT_OWNER_UID ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) ||
+        (require_exec && !(st.st_mode & S_IXUSR))) {
+        printf("l8boot: untrusted %s; skipping wiki.qaq.irisind bootstrap\n", path);
+        return 0;
+    }
+    return 1;
+}
+
+static char **build_irisin_env(int *out_allocated) {
+    static char disable_entry[] = "DISABLE_TWEAKS=1";
+    static char *fallback_env[] = { disable_entry, NULL };
+    *out_allocated = 0;
+    if (!environ) {
+        return fallback_env;
+    }
+    size_t count = 0;
+    while (environ[count]) count++;
+    char **env = calloc(count + 2, sizeof(char *));
+    if (!env) {
+        return fallback_env;
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strncmp(environ[i], "DISABLE_TWEAKS=", 15) == 0) continue;
+        env[out++] = environ[i];
+    }
+    env[out++] = disable_entry;
+    env[out] = NULL;
+    *out_allocated = 1;
+    return env;
+}
+
+/* Fail-soft bootstrap for wiki.qaq.irisind immediately post-mount when Irisin
+ * is installed. Never aborts Dropbear, SpringBoard, or the rest of l8boot. */
+static void bootstrap_irisin_daemon(const struct l8boot_paths *paths) {
+    if (!paths || paths->irisin_plist[0] == '\0' || paths->irisin_install[0] == '\0') {
+        return;
+    }
+    int plist_missing = 0, install_missing = 0;
+    int plist_ok = irisin_file_present_and_trusted(paths->irisin_plist, 0, &plist_missing);
+    int install_ok = irisin_file_present_and_trusted(paths->irisin_install, 1, &install_missing);
+    if (!plist_ok || !install_ok) {
+        (void)plist_missing;
+        (void)install_missing;
+        return;
+    }
+
+    int pipefd[2] = { -1, -1 };
+    if (pipe(pipefd) != 0) {
+        printf("l8boot: pipe() failed for irisin-install: %s\n", strerror(errno));
+        return;
+    }
+    (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+
+    static const char kCmd[] = "{\"bootstrapIrisinDaemon\":{}}\n";
+    const size_t total = sizeof(kCmd) - 1;
+    size_t off = 0;
+    while (off < total) {
+        ssize_t n = write(pipefd[1], kCmd + off, total - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            printf("l8boot: write(%s stdin) failed: %s\n", paths->irisin_install, strerror(errno));
+            close(pipefd[1]);
+            close(pipefd[0]);
+            return;
+        }
+        off += (size_t)n;
+    }
+    close(pipefd[1]);
+
+    posix_spawn_file_actions_t fa;
+    int fa_err = posix_spawn_file_actions_init(&fa);
+    if (fa_err != 0) {
+        printf("l8boot: posix_spawn_file_actions_init failed: %s\n", strerror(fa_err));
+        close(pipefd[0]);
+        return;
+    }
+    if (pipefd[0] != STDIN_FILENO) {
+        if ((fa_err = posix_spawn_file_actions_adddup2(&fa, pipefd[0], STDIN_FILENO)) != 0 ||
+            (fa_err = posix_spawn_file_actions_addclose(&fa, pipefd[0])) != 0) {
+            printf("l8boot: posix_spawn_file_actions setup failed: %s\n", strerror(fa_err));
+            posix_spawn_file_actions_destroy(&fa);
+            close(pipefd[0]);
+            return;
+        }
+    } else {
+        (void)fcntl(pipefd[0], F_SETFD, 0);
+    }
+
+    char arg0[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_copy_out(arg0, sizeof(arg0), paths->irisin_install, strlen(paths->irisin_install)) != 0) {
+        printf("l8boot: irisin-install path too long\n");
+        posix_spawn_file_actions_destroy(&fa);
+        close(pipefd[0]);
+        return;
+    }
+    char *const argv[] = { arg0, NULL };
+    int env_alloc = 0;
+    char **spawn_env = build_irisin_env(&env_alloc);
+    pid_t pid = 0;
+    int spawn_err = posix_spawn(&pid, paths->irisin_install, &fa, NULL, argv, spawn_env);
+    posix_spawn_file_actions_destroy(&fa);
+    if (pipefd[0] != STDIN_FILENO) {
+        close(pipefd[0]);
+    }
+    if (env_alloc) {
+        free(spawn_env);
+    }
+    if (spawn_err != 0) {
+        printf("l8boot: posix_spawn(%s) failed: %s\n", paths->irisin_install, strerror(spawn_err));
+        return;
+    }
+
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0) {
+        printf("l8boot: waitpid(%s, pid %d) failed: %s\n", paths->irisin_install, (int)pid, strerror(errno));
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        printf("l8boot: bootstrapped wiki.qaq.irisind via %s\n", paths->irisin_install);
+    } else if (WIFEXITED(status)) {
+        printf("l8boot: %s exited with status %d (non-fatal)\n", paths->irisin_install, WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        printf("l8boot: %s terminated by signal %d (non-fatal)\n", paths->irisin_install, WTERMSIG(status));
+    } else {
+        printf("l8boot: %s ended with unexpected status 0x%x (non-fatal)\n", paths->irisin_install, status);
+    }
+}
+
+static int has_plist_suffix(const char *name) {
+    size_t len = strlen(name);
+    return len > 6 && strcmp(name + len - 6, ".plist") == 0;
+}
+
+/* Fail-soft bootstrap for jbroot LaunchDaemons (e.g. wiki.qaq.ighostvtd.plist)
+ * via <jbroot>/usr/bin/launchctl bootstrap system <plist>. Never aborts
+ * Dropbear, SpringBoard, or the rest of l8boot. */
+static void bootstrap_jbroot_launchdaemons(const struct l8boot_paths *paths) {
+    if (!paths || paths->launchctl_path[0] == '\0' || paths->launchdaemons_dir[0] == '\0') {
+        return;
+    }
+    int missing = 0;
+    if (!irisin_file_present_and_trusted(paths->launchctl_path, 1, &missing)) {
+        return;
+    }
+    struct stat dir_st;
+    if (lstat(paths->launchdaemons_dir, &dir_st) != 0) {
+        if (errno != ENOENT && errno != ENOTDIR) {
+            printf("l8boot: cannot stat %s: %s\n", paths->launchdaemons_dir, strerror(errno));
+        }
+        return;
+    }
+    if (!S_ISDIR(dir_st.st_mode) || dir_st.st_uid != L8BOOT_OWNER_UID ||
+        (dir_st.st_mode & (S_IWGRP | S_IWOTH))) {
+        printf("l8boot: untrusted %s; skipping jbroot LaunchDaemons bootstrap\n", paths->launchdaemons_dir);
+        return;
+    }
+
+    DIR *dir = opendir(paths->launchdaemons_dir);
+    if (!dir) {
+        printf("l8boot: opendir(%s) failed: %s\n", paths->launchdaemons_dir, strerror(errno));
+        return;
+    }
+
+    int env_alloc = 0;
+    char **spawn_env = build_irisin_env(&env_alloc);
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (!has_plist_suffix(ent->d_name)) continue;
+        /* wiki.qaq.irisind.plist is handled by bootstrap_irisin_daemon(). */
+        if (strcmp(ent->d_name, "wiki.qaq.irisind.plist") == 0) continue;
+
+        char plist_path[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_join(plist_path, sizeof(plist_path), paths->launchdaemons_dir, ent->d_name) != 0) {
+            printf("l8boot: LaunchDaemon path too long for %s\n", ent->d_name);
+            continue;
+        }
+        struct stat st;
+        if (lstat(plist_path, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_uid != L8BOOT_OWNER_UID || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+            printf("l8boot: untrusted %s; skipping LaunchDaemon bootstrap\n", plist_path);
+            continue;
+        }
+
+        char arg0[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_copy_out(arg0, sizeof(arg0), paths->launchctl_path, strlen(paths->launchctl_path)) != 0) {
+            continue;
+        }
+        char arg_bootstrap[] = "bootstrap";
+        char arg_system[] = "system";
+        char *const argv[] = { arg0, arg_bootstrap, arg_system, plist_path, NULL };
+        pid_t pid = 0;
+        int spawn_err = posix_spawn(&pid, paths->launchctl_path, NULL, NULL, argv, spawn_env);
+        if (spawn_err != 0) {
+            printf("l8boot: posix_spawn(%s bootstrap system %s) failed: %s\n",
+                   paths->launchctl_path, plist_path, strerror(spawn_err));
+            continue;
+        }
+        int status = 0;
+        pid_t w;
+        do {
+            w = waitpid(pid, &status, 0);
+        } while (w < 0 && errno == EINTR);
+        if (w < 0) {
+            printf("l8boot: waitpid(%s, pid %d) failed: %s\n", plist_path, (int)pid, strerror(errno));
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            printf("l8boot: bootstrapped LaunchDaemon %s\n", ent->d_name);
+        } else if (WIFEXITED(status)) {
+            printf("l8boot: launchctl bootstrap %s exited with status %d (non-fatal)\n",
+                   ent->d_name, WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            printf("l8boot: launchctl bootstrap %s terminated by signal %d (non-fatal)\n",
+                   ent->d_name, WTERMSIG(status));
+        }
+    }
+    if (env_alloc) {
+        free(spawn_env);
+    }
+    closedir(dir);
+}
+
 #if L8BOOT_RESPRING
 /* Match a process by exact executable basename, handling names longer than
  * Darwin's 16-char MAXCOMLEN (such as mobileactivationd = 17 chars) via
@@ -568,11 +859,6 @@ static int publish_session_flag_at(const char *enable_path) {
 }
 
 static int auto_enable(void) {
-    pid_t sb = wait_for_settled_springboard();
-    if (!sb) {
-        printf("l8boot: SpringBoard did not settle within %d s; nothing enabled\n", SB_WAIT_LIMIT_SECONDS);
-        return 0;
-    }
     struct l8boot_paths paths;
     int err = 0;
     if (!resolve_paths(&paths, &err)) {
@@ -581,6 +867,13 @@ static int auto_enable(void) {
             return 0;
         }
         return 1;
+    }
+    bootstrap_irisin_daemon(&paths);
+    bootstrap_jbroot_launchdaemons(&paths);
+    pid_t sb = wait_for_settled_springboard();
+    if (!sb) {
+        printf("l8boot: SpringBoard did not settle within %d s; nothing enabled\n", SB_WAIT_LIMIT_SECONDS);
+        return 0;
     }
     // /tmp may have been cleaned after the boot job ran; the check is cheap.
     sync_path_links(&paths);

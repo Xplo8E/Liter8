@@ -4,6 +4,7 @@
  * dlopening ElleKit.
  * PID 1 and xpcproxy propagate launch state but never load tweaks.
  */
+#include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <os/log.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +20,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 #include "../common/l8_jbroot.h"
@@ -78,6 +81,17 @@ static const char *kHybrid27Marker = LHOOK_HYBRID27_MARKER_PATH;
 #define LHOOK_HYBRID27_PID1_MARKER_PATH "/usr/lib/.liter8-hybrid27-pid1"
 #endif
 static const char *kHybrid27Pid1Marker = LHOOK_HYBRID27_PID1_MARKER_PATH;
+
+/* Opt-in console tracing marker for early-boot [lhook-h27] diagnostics.
+ * Normal hybrid boots without this marker must stay silent on /dev/console. */
+#ifndef LHOOK_HYBRID27_TRACE_MARKER_PATH
+#define LHOOK_HYBRID27_TRACE_MARKER_PATH "/usr/lib/.liter8-hybrid27-trace"
+#endif
+static const char *kHybrid27TraceMarker = LHOOK_HYBRID27_TRACE_MARKER_PATH;
+
+#ifndef LHOOK_HYBRID27_TRACE_LOG_PATH
+#define LHOOK_HYBRID27_TRACE_LOG_PATH "/private/var/tmp/h27-spawn.log"
+#endif
 
 /* Sandbox grants the parent mints for an injected child, one environment
  * variable each. Read lets a sandboxed process open <jbroot>; the
@@ -144,6 +158,7 @@ static const char *kDefaultDeny[] = {
     "mobile_obliterator", "restored_external", "aslmanager",
     "GSSCred", "logd_helper",
     "fairplayd", "fairplayd.H2",
+    "irisind", "irisin-install", "irisin-cli",
     NULL
 };
 
@@ -297,21 +312,24 @@ static int hybrid27_jbroot_marker_active(const char *jbroot) {
 #endif
 }
 
-static int hybrid27_should_inject(const char *jbroot) {
+static int hybrid27_dylib_trusted(void) {
     if (!kHybrid27 || !kHybrid27[0]) {
         return 0;
     }
-    if (!hybrid27_jbroot_marker_active(jbroot)) {
+    if (!hybrid27_trusted_marker_at(kHybrid27)) {
         return 0;
     }
     if (access(kHybrid27, R_OK) != 0) {
         return 0;
     }
-    struct stat dst;
-    if (stat(kHybrid27, &dst) != 0 || !S_ISREG(dst.st_mode)) {
+    return 1;
+}
+
+static int hybrid27_should_inject(const char *jbroot) {
+    if (!hybrid27_jbroot_marker_active(jbroot)) {
         return 0;
     }
-    return 1;
+    return hybrid27_dylib_trusted();
 }
 
 /* Discover or return cached validated jailbreak root.
@@ -569,15 +587,20 @@ static int build_message(char *out, int cap) {
 }
 
 static void write_console(const char *message, int length) {
-    int fd = open("/dev/console", O_WRONLY | O_NONBLOCK);
+    int fd = open("/dev/console", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     (void)write(fd, message, (size_t)length);
     close(fd);
 }
 
 static int write_to(const char *path, const char *message, int length) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return 0;
+    }
     (void)write(fd, message, (size_t)length);
     close(fd);
     return 1;
@@ -633,6 +656,20 @@ static int try_write_marker(const char *message, int length) {
     return wrote;
 }
 
+static void hybrid27_pid1_trace_file(const char *msg, int len) {
+    if (!msg || len <= 0) return;
+    int fd = open(LHOOK_HYBRID27_TRACE_LOG_PATH,
+                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                  0644);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            (void)write(fd, msg, (size_t)len);
+        }
+        close(fd);
+    }
+}
+
 /* Only reached when nothing was writable at constructor time, which is the PID 1 case:
  * the Data volume is not mounted yet. Ordinary processes never get here. */
 static void *marker_thread(void *unused) {
@@ -641,8 +678,21 @@ static void *marker_thread(void *unused) {
     int length = build_message(message, (int)sizeof(message));
 
     for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
-        if (try_write_marker(message, length)) return NULL;
+        if (try_write_marker(message, length)) break;
         usleep(kRetryMicroseconds);
+    }
+    if (getpid() == 1 &&
+        hybrid27_trusted_marker_at(kHybrid27Pid1Marker) &&
+        hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        for (int beat = 0; beat < 40; beat++) {
+            char hbuf[96];
+            int hn = snprintf(hbuf, sizeof(hbuf), "[lhook-h27] hb #%d\n", beat);
+            if (hn > 0) {
+                if ((size_t)hn >= sizeof(hbuf)) hn = (int)sizeof(hbuf) - 1;
+                hybrid27_pid1_trace_file(hbuf, hn);
+            }
+            usleep(beat < 20 ? 250000u : 1000000u);
+        }
     }
     return NULL;
 }
@@ -729,8 +779,8 @@ static void free_child_env(struct child_env *env) {
     free(env->values);
 }
 
-static int make_child_env(char *const input[], int inject, const char *jbroot,
-                          struct child_env *out) {
+static int make_child_env_opts(char *const input[], int inject, int add_hybrid27,
+                               const char *jbroot, struct child_env *out) {
     if (inject && (!jbroot || jbroot[0] == '\0')) {
         return EINVAL;
     }
@@ -745,9 +795,8 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
         if (g >= 0 && !inherited[g]) inherited[g] = v + strlen(kGrants[g].key);
     }
 
-    int add_hybrid27 = inject && hybrid27_should_inject(jbroot);
-    size_t capacity = strlen(kSelf) + strlen(kIcons)
-        + (add_hybrid27 ? strlen(kHybrid27) + 1 : 0)
+    size_t capacity = (inject ? (strlen(kSelf) + strlen(kIcons)) : 0)
+        + (add_hybrid27 ? (strlen(kHybrid27) + 1) : 0)
         + (existing ? strlen(existing) : 0) + 4;
     char *libraries = calloc(1, capacity);
     char *copy = existing ? strdup(existing) : NULL;
@@ -763,6 +812,11 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
         strcpy(libraries, kSelf);
         if (file_exists(kIcons)) { strcat(libraries, ":"); strcat(libraries, kIcons); }
         if (add_hybrid27) { strcat(libraries, ":"); strcat(libraries, kHybrid27); }
+    } else if (add_hybrid27) {
+        /* Early-boot / session-independent hybrid27 injection (e.g. backboardd
+         * spawned before Data mounts or before l8boot enables .lhook_enabled).
+         * Insert ONLY kHybrid27; kSelf and TweakLoader stay gated on inject. */
+        strcpy(libraries, kHybrid27);
     }
     char *cursor = NULL;
     for (char *part = copy ? strtok_r(copy, ":", &cursor) : NULL;
@@ -867,6 +921,92 @@ static int make_child_env(char *const input[], int inject, const char *jbroot,
     return 0;
 }
 
+static void hybrid27_pid1_console(const char *fmt, const char *arg) {
+    int saved_errno = errno;
+    if (getpid() != 1 ||
+        !hybrid27_trusted_marker_at(kHybrid27Pid1Marker) ||
+        !hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        errno = saved_errno;
+        return;
+    }
+    char buf[160];
+    int n = arg ? snprintf(buf, sizeof(buf), fmt, arg) : snprintf(buf, sizeof(buf), "%s", fmt);
+    if (n > 0) {
+        if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+        write_console(buf, n);
+    }
+    errno = saved_errno;
+}
+
+static __attribute__((unused)) int make_child_env(char *const input[], int inject,
+                                                  const char *jbroot, struct child_env *out) {
+    return make_child_env_opts(input, inject, inject && hybrid27_should_inject(jbroot),
+                               jbroot, out);
+}
+
+static void hybrid27_pid1_trace_spawn_enter(const char *path, char *const argv[],
+                                            int inject, int add_h27, int denied) {
+    static unsigned int g_h27_enter_logs = 0;
+    if (getpid() != 1 ||
+        !hybrid27_trusted_marker_at(kHybrid27Pid1Marker) ||
+        !hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        return;
+    }
+    if (__atomic_load_n(&g_h27_enter_logs, __ATOMIC_RELAXED) >= 300u ||
+        __atomic_fetch_add(&g_h27_enter_logs, 1u, __ATOMIC_RELAXED) >= 300u) {
+        return;
+    }
+    int saved_errno = errno;
+    const char *base = path ? strrchr(path, '/') : NULL;
+    const char *name = base ? (base + 1) : (path ? path : "(null)");
+    const char *arg1 = (argv && argv[0] && argv[1]) ? argv[1] : "";
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "[lhook-h27] > %s(%s) inj=%d h27=%d d=%d\n",
+                     name, arg1, inject, add_h27, denied);
+    if (n > 0) {
+        if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+        hybrid27_pid1_trace_file(buf, n);
+    }
+    errno = saved_errno;
+}
+
+static void hybrid27_pid1_trace_spawn_rc(const char *path, char *const argv[], int rc, pid_t cpid) {
+    static unsigned int g_h27_post_logs = 0;
+    if (getpid() != 1 ||
+        !hybrid27_trusted_marker_at(kHybrid27Pid1Marker) ||
+        !hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        return;
+    }
+    if (__atomic_load_n(&g_h27_post_logs, __ATOMIC_RELAXED) >= 300u ||
+        __atomic_fetch_add(&g_h27_post_logs, 1u, __ATOMIC_RELAXED) >= 300u) {
+        return;
+    }
+    int saved_errno = errno;
+    const char *base = path ? strrchr(path, '/') : NULL;
+    const char *name = base ? (base + 1) : (path ? path : "(null)");
+    const char *arg1 = (argv && argv[0] && argv[1]) ? argv[1] : "";
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "[lhook-h27] < %s(%s) rc=%d pid=%d\n",
+                     name, arg1, rc, (int)cpid);
+    if (n > 0) {
+        if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+        hybrid27_pid1_trace_file(buf, n);
+    }
+    errno = saved_errno;
+}
+
+static int envp_flag_truthy(char *const envp[], const char *key_eq) {
+    if (!envp || !key_eq) return 0;
+    size_t klen = strlen(key_eq);
+    const char *val = NULL;
+    for (int i = 0; envp[i]; i++) {
+        if (strncmp(envp[i], key_eq, klen) == 0) {
+            val = envp[i] + klen;
+        }
+    }
+    return (val && val[0] != '\0' && strcmp(val, "0") != 0);
+}
+
 static int spawn_common(int (*real)(pid_t *, const char *,
                                     const posix_spawn_file_actions_t *,
                                     const posix_spawnattr_t *, char *const *, char *const *),
@@ -874,8 +1014,18 @@ static int spawn_common(int (*real)(pid_t *, const char *,
                         const posix_spawn_file_actions_t *actions,
                         const posix_spawnattr_t *attr,
                         char *const argv[], char *const envp[]) {
+    static unsigned int g_h27_spawn_logs = 0;
+    int hybrid27_pid1_on = hybrid27_trusted_marker_at(kHybrid27Pid1Marker);
+    if (getpid() == 1 && hybrid27_pid1_on &&
+        hybrid27_trusted_marker_at(kHybrid27TraceMarker) &&
+        __atomic_load_n(&g_h27_spawn_logs, __ATOMIC_RELAXED) < 8u &&
+        __atomic_fetch_add(&g_h27_spawn_logs, 1u, __ATOMIC_RELAXED) < 8u) {
+        hybrid27_pid1_console("[lhook-h27] spawn %s\n", path ? path : "(null)");
+    }
     char jbroot[L8_JBROOT_SCRATCH_MAX];
+    errno = 0;
     int have_root = (lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0);
+    int jbroot_conflict = (!have_root && errno == EEXIST);
     char enable_path[L8_JBROOT_SCRATCH_MAX];
     char saved_session[64] = {0};
     pthread_mutex_lock(&g_jbroot_mutex);
@@ -887,35 +1037,53 @@ static int spawn_common(int (*real)(pid_t *, const char *,
                      l8_jbroot_join(enable_path, sizeof(enable_path),
                                     jbroot, ".lhook_enabled") == 0 &&
                      session_active_at(enable_path, saved_session, NULL, 0);
-    int inject = session_on &&
-                 !denied_at(path, jbroot) &&
-                 any_payload_exists(jbroot);
-    if (inject && path) {
-        struct stat st;
-        if (stat(path, &st) == 0 && (st.st_mode & (S_ISUID | S_ISGID))) {
-            inject = 0;
-        }
+
+    int hybrid27_pid1_active = !jbroot_conflict && hybrid27_pid1_on;
+    if (!session_on && !hybrid27_pid1_active && !env_has_our_keys(envp)) {
+        int rc = real(pid, path, actions, attr, argv, envp);
+        if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_rc(path, argv, rc, pid ? *pid : -1);
+        return rc;
     }
 
+    int target_denied = denied_at(path, have_root ? jbroot : NULL);
+    if (!target_denied && path) {
+        struct stat st;
+        if (stat(path, &st) == 0 && (st.st_mode & (S_ISUID | S_ISGID))) {
+            target_denied = 1;
+        }
+    }
+    int disable_tweaks = envp_flag_truthy(envp, "DISABLE_TWEAKS=");
+    int inject = session_on && !target_denied && !disable_tweaks && any_payload_exists(jbroot);
+    int add_hybrid27 = !jbroot_conflict && !target_denied && hybrid27_dylib_trusted() &&
+                       (hybrid27_pid1_active || (session_on && hybrid27_should_inject(jbroot)));
+
+    if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_enter(path, argv, inject, add_hybrid27, target_denied);
+
     /* Early-boot fast path. During launchd's own startup Data is not mounted,
-     * so inject is false and there is nothing of ours to strip. Do not allocate
-     * and do not rebuild the environment: just spawn. This path runs on every
-     * spawn out of PID 1 before the system is up, where any failure is an
-     * unbootable device. */
-    if (!inject && !env_has_our_keys(envp))
-        return real(pid, path, actions, attr, argv, envp);
+     * so inject is false and there is nothing of ours to strip or insert
+     * (unless hybrid27 early-boot injection is armed). Do not allocate and do
+     * not rebuild the environment: just spawn. */
+    if (!inject && !add_hybrid27 && !env_has_our_keys(envp)) {
+        int rc = real(pid, path, actions, attr, argv, envp);
+        if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_rc(path, argv, rc, pid ? *pid : -1);
+        return rc;
+    }
 
     struct child_env child = {0};
-    if (make_child_env(envp, inject, have_root ? jbroot : NULL, &child) != 0) {
+    if (make_child_env_opts(envp, inject, add_hybrid27,
+                            have_root ? jbroot : NULL, &child) != 0) {
         /* Allocation failed. Spawn with the caller's unmodified environment
          * rather than failing the spawn: a failed spawn in PID 1 is far worse
          * than a missed injection. */
         free_child_env(&child);
-        return real(pid, path, actions, attr, argv, envp);
+        int rc = real(pid, path, actions, attr, argv, envp);
+        if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_rc(path, argv, rc, pid ? *pid : -1);
+        return rc;
     }
     if (inject) trace(jbroot, "[lhook] injecting %s\n", path ? path : "(null)");
     int rc = real(pid, path, actions, attr, argv, child.values);
     free_child_env(&child);
+    if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_rc(path, argv, rc, pid ? *pid : -1);
     return rc;
 }
 
@@ -987,7 +1155,11 @@ static int my_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
             errno = saved_errno;
             return -1;
         }
-        return lhook_serve_sysctl_str("iPhone12,5", oldp, oldlenp);
+        int res = lhook_serve_sysctl_str("iPhone12,5", oldp, oldlenp);
+        if (res == 0) {
+            hybrid27_pid1_console("[lhook-h27] sysctl %s -> iPhone12,5\n", name);
+        }
+        return res;
     }
     if (newp != NULL) {
         if (newlen == 0) {
@@ -1012,6 +1184,7 @@ static int my_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
         g_pid1_mempath[newlen] = '\0';
         g_pid1_mempath_set = 1;
         pthread_mutex_unlock(&g_pid1_mempath_mutex);
+        hybrid27_pid1_console("[lhook-h27] sysctl %s\n", name);
         errno = 0;
         return 0;
     }
@@ -1019,12 +1192,272 @@ static int my_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
     pthread_mutex_lock(&g_pid1_mempath_mutex);
     snprintf(cur, sizeof(cur), "%s", g_pid1_mempath_set ? g_pid1_mempath : "1");
     pthread_mutex_unlock(&g_pid1_mempath_mutex);
-    return lhook_serve_sysctl_str(cur, oldp, oldlenp);
+    int res = lhook_serve_sysctl_str(cur, oldp, oldlenp);
+    if (res == 0) {
+        hybrid27_pid1_console("[lhook-h27] sysctl %s\n", name);
+    }
+    return res;
 }
+
+static int my_fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flag) {
+#ifdef LHOOK_TEST_FCHOWNAT
+    int rc = LHOOK_TEST_FCHOWNAT(dirfd, path, owner, group, flag);
+#else
+    int rc = fchownat(dirfd, path, owner, group, flag);
+#endif
+    int saved_errno = errno;
+    if (rc == 0 || saved_errno != EINVAL || (flag & ~AT_SYMLINK_NOFOLLOW) == 0) {
+        errno = saved_errno;
+        return rc;
+    }
+    if (getpid() != 1 || !hybrid27_trusted_marker_at(kHybrid27Pid1Marker)) {
+        errno = saved_errno;
+        return rc;
+    }
+    int retry_flag = flag & AT_SYMLINK_NOFOLLOW;
+#ifdef LHOOK_TEST_FCHOWNAT
+    int retry_rc = LHOOK_TEST_FCHOWNAT(dirfd, path, owner, group, retry_flag);
+#else
+    int retry_rc = fchownat(dirfd, path, owner, group, retry_flag);
+#endif
+    int retry_errno = errno;
+    if (retry_rc == 0 && hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        hybrid27_pid1_console("[lhook-h27] fchownat retry ok %s\n", path ? path : "(null)");
+    }
+    errno = retry_errno;
+    return retry_rc;
+}
+
+extern void abort_with_reason(uint32_t reason_namespace, uint64_t reason_code,
+                              const char *reason_string, uint64_t reason_flags) __attribute__((noreturn));
+
+static void my_abort_with_reason(uint32_t ns, uint64_t code,
+                                 const char *reason, uint64_t flags) {
+    if (getpid() == 1 &&
+        hybrid27_trusted_marker_at(kHybrid27Pid1Marker) &&
+        hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        char buf[256];
+        int n = snprintf(buf, sizeof(buf), "[lhook-h27] ABORT ns=%u code=%llu flags=%llu reason=%s\n",
+                         ns, (unsigned long long)code, (unsigned long long)flags,
+                         reason ? reason : "(null)");
+        if (n > 0) {
+            if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+            write_console(buf, n);
+            hybrid27_pid1_trace_file(buf, n);
+        }
+    }
+    abort_with_reason(ns, code, reason, flags);
+}
+
+#if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(LHOOK_TEST_CRASH_HANDLER)
+#ifdef __arm64e__
+#include <ptrauth.h>
+#endif
+
+static char g_h27_altstack[32768];
+
+struct h27_sig_buf {
+    char data[512];
+    size_t len;
+};
+
+static void h27_sig_putc(struct h27_sig_buf *b, char c) {
+    if (b->len < sizeof(b->data)) {
+        b->data[b->len++] = c;
+    }
+}
+
+static void h27_sig_puts(struct h27_sig_buf *b, const char *s) {
+    if (!s) return;
+    while (*s && b->len < sizeof(b->data)) {
+        b->data[b->len++] = *s++;
+    }
+}
+
+static void h27_sig_put_dec(struct h27_sig_buf *b, int64_t val) {
+    uint64_t u;
+    if (val < 0) {
+        h27_sig_putc(b, '-');
+        u = (uint64_t)(-(val + 1)) + 1ULL;
+    } else {
+        u = (uint64_t)val;
+    }
+    if (u == 0) {
+        h27_sig_putc(b, '0');
+        return;
+    }
+    char tmp[24];
+    size_t n = 0;
+    while (u > 0 && n < sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (u % 10ULL));
+        u /= 10ULL;
+    }
+    while (n > 0) h27_sig_putc(b, tmp[--n]);
+}
+
+static void h27_sig_put_hex64(struct h27_sig_buf *b, uint64_t val) {
+    static const char kHex[] = "0123456789abcdef";
+    h27_sig_puts(b, "0x");
+    int started = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        unsigned nibble = (unsigned)((val >> shift) & 0xfULL);
+        if (nibble != 0 || started || shift == 0) {
+            started = 1;
+            h27_sig_putc(b, kHex[nibble]);
+        }
+    }
+}
+
+static void h27_sig_flush(struct h27_sig_buf *b) {
+    if (b->len > 0) {
+        int n = (int)b->len;
+        write_console(b->data, n);
+        hybrid27_pid1_trace_file(b->data, n);
+        b->len = 0;
+    }
+}
+
+/* Strictly async-signal-safe crash reporter: stack buffer formatting + raw
+ * open/write/close + _exit() only (no snprintf, dladdr, dyld locks, or raise). */
+static void hybrid27_pid1_crash_handler(int sig, siginfo_t *si, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    uint64_t pc = 0, lr = 0, fp = 0, x0 = 0, x1 = 0, x2 = 0, x3 = 0;
+    if (uc && uc->uc_mcontext) {
+#if defined(__aarch64__)
+        pc = (uint64_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+        lr = (uint64_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
+        fp = (uint64_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+        x0 = uc->uc_mcontext->__ss.__x[0];
+        x1 = uc->uc_mcontext->__ss.__x[1];
+        x2 = uc->uc_mcontext->__ss.__x[2];
+        x3 = uc->uc_mcontext->__ss.__x[3];
+#endif
+    }
+    struct h27_sig_buf b;
+    b.len = 0;
+    h27_sig_puts(&b, "[lhook-h27] SIGNAL sig=");
+    h27_sig_put_dec(&b, (int64_t)sig);
+    h27_sig_puts(&b, " code=");
+    h27_sig_put_dec(&b, (int64_t)(si ? si->si_code : 0));
+    h27_sig_puts(&b, " addr=");
+    h27_sig_put_hex64(&b, (uint64_t)(uintptr_t)(si ? si->si_addr : NULL));
+    h27_sig_puts(&b, "\n[lhook-h27]   pc=");
+    h27_sig_put_hex64(&b, pc);
+    h27_sig_puts(&b, " lr=");
+    h27_sig_put_hex64(&b, lr);
+    h27_sig_puts(&b, "\n[lhook-h27]   x0=");
+    h27_sig_put_hex64(&b, x0);
+    h27_sig_puts(&b, " x1=");
+    h27_sig_put_hex64(&b, x1);
+    h27_sig_puts(&b, " x2=");
+    h27_sig_put_hex64(&b, x2);
+    h27_sig_puts(&b, " x3=");
+    h27_sig_put_hex64(&b, x3);
+    h27_sig_puts(&b, " fp=");
+    h27_sig_put_hex64(&b, fp);
+    h27_sig_putc(&b, '\n');
+    h27_sig_flush(&b);
+
+    uint64_t cur_fp = fp;
+    for (int f = 0; f < 16 && cur_fp >= 0x100000000ULL && (cur_fp & 7ULL) == 0; f++) {
+        uint64_t *pair = (uint64_t *)(uintptr_t)cur_fp;
+        uint64_t next_fp = pair[0];
+        uint64_t ret_pc = pair[1];
+#ifdef __arm64e__
+        ret_pc = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)ret_pc, ptrauth_key_return_address);
+#endif
+        if (ret_pc == 0) break;
+        h27_sig_puts(&b, "[lhook-h27]   #");
+        h27_sig_put_dec(&b, (int64_t)f);
+        h27_sig_putc(&b, ' ');
+        h27_sig_put_hex64(&b, ret_pc);
+        h27_sig_putc(&b, '\n');
+        h27_sig_flush(&b);
+        if (next_fp <= cur_fp || (next_fp - cur_fp) > 0x100000ULL) break;
+        cur_fp = next_fp;
+    }
+
+    _exit(128 + (sig & 0x7f));
+}
+
+static void hybrid27_pid1_install_crash_handler(void) {
+    if (getpid() != 1 ||
+        !hybrid27_trusted_marker_at(kHybrid27Pid1Marker) ||
+        !hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        return;
+    }
+    stack_t ss;
+    ss.ss_sp = g_h27_altstack;
+    ss.ss_size = sizeof(g_h27_altstack);
+    ss.ss_flags = 0;
+    (void)sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_sigaction = hybrid27_pid1_crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    static const int sigs[] = { SIGTRAP, SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGSYS, SIGFPE };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        (void)sigaction(sigs[i], &sa, NULL);
+    }
+}
+#endif
+
+#if !defined(LHOOK_NO_CONSTRUCTOR) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+extern uint64_t _os_assert_log(uint64_t code);
+extern void __assert_rtn(const char *func, const char *file, int line, const char *expr) __attribute__((noreturn));
+
+static void my_assert_rtn(const char *func, const char *file, int line, const char *expr) {
+    if (getpid() == 1 &&
+        hybrid27_trusted_marker_at(kHybrid27Pid1Marker) &&
+        hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        char buf[320];
+        int n = snprintf(buf, sizeof(buf),
+                         "[lhook-h27] __assert_rtn func=%s file=%s:%d expr=%s\n",
+                         func ? func : "?", file ? file : "?", line, expr ? expr : "?");
+        if (n > 0) {
+            if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+            write_console(buf, n);
+            hybrid27_pid1_trace_file(buf, n);
+        }
+    }
+    __assert_rtn(func, file, line, expr);
+}
+
+static uint64_t my_os_assert_log(uint64_t code) {
+    if (getpid() == 1 &&
+        hybrid27_trusted_marker_at(kHybrid27Pid1Marker) &&
+        hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
+        uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+#ifdef __arm64e__
+        lr = (uintptr_t)ptrauth_strip((void *)lr, ptrauth_key_return_address);
+#endif
+        intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+        uint64_t unslid = (uint64_t)lr - (uint64_t)slide;
+        char buf[224];
+        int n = snprintf(buf, sizeof(buf),
+                         "[lhook-h27] _os_assert_log code=0x%llx lr=0x%llx unslid=0x%llx\n",
+                         (unsigned long long)code, (unsigned long long)lr,
+                         (unsigned long long)unslid);
+        if (n > 0) {
+            if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+            write_console(buf, n);
+            hybrid27_pid1_trace_file(buf, n);
+        }
+    }
+    return _os_assert_log(code);
+}
+#endif
 
 DYLD_INTERPOSE(my_posix_spawn,  posix_spawn)
 DYLD_INTERPOSE(my_posix_spawnp, posix_spawnp)
 DYLD_INTERPOSE(my_sysctlbyname, sysctlbyname)
+DYLD_INTERPOSE(my_fchownat,     fchownat)
+DYLD_INTERPOSE(my_abort_with_reason, abort_with_reason)
+#if !defined(LHOOK_NO_CONSTRUCTOR) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+DYLD_INTERPOSE(my_os_assert_log, _os_assert_log)
+DYLD_INTERPOSE(my_assert_rtn, __assert_rtn)
+#endif
 
 /* Save bearer tokens into process-local memory before scrub_child_env() removes
  * them from environ, so sandboxed parents like xpcproxy can still propagate grants
@@ -1182,7 +1615,8 @@ static void redirect_roothide_paths(const char *jbroot) {
 int liter8_load_tweaks(void) {
     if (getpid() == 1) return 0;
 
-    int safe_mode_env = env_flag_truthy("_SafeMode") || env_flag_truthy("_MSSafeMode");
+    int safe_mode_env = env_flag_truthy("_SafeMode") || env_flag_truthy("_MSSafeMode") ||
+                        env_flag_truthy("DISABLE_TWEAKS");
 
     pthread_mutex_lock(&g_jbroot_mutex);
     g_saved_session[0] = '\0';
@@ -1297,6 +1731,12 @@ static void lhook_init(void) {
     char message[64];
     int length = build_message(message, (int)sizeof(message));
     if (debug) write_console(message, length);
+    if (pid == 1) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        hybrid27_pid1_install_crash_handler();
+#endif
+        hybrid27_pid1_console("[lhook-h27] pid=1 init\n", NULL);
+    }
     if (try_write_marker(message, length) || pid != 1) return;
     pthread_t thread;
     pthread_attr_t attr;

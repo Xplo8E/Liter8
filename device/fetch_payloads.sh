@@ -941,6 +941,13 @@ EK_FETCHED=0
 if wants tweaks; then
     say "ElleKit $ELLEKIT_VER tweak injector"
     deb="$WORK/$ELLEKIT_DEB"
+    if [ ! -f "$deb" ] && [ -f "$OUT/tweaks/ellekit.deb" ]; then
+        ek_out_sha=$(shasum -a 256 "$OUT/tweaks/ellekit.deb" | awk '{print $1}')
+        if [ "$ek_out_sha" = "$ELLEKIT_SHA" ]; then
+            cp "$OUT/tweaks/ellekit.deb" "$deb"
+            ok "seeded $ELLEKIT_DEB from verified $OUT/tweaks/ellekit.deb"
+        fi
+    fi
     if fetch_cached "$deb" "$ELLEKIT_URL"; then
         EK_FETCHED=1
     else

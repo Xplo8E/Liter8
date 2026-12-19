@@ -13,3 +13,7 @@ usermanagerd
 # FairPlay DRM daemons use strict sandboxes; no tweaks target them.
 fairplayd
 fairplayd.H2
+# Irisin package manager daemon/installers run with DISABLE_TWEAKS=1 and strict caller checks.
+irisind
+irisin-install
+irisin-cli

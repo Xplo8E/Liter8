@@ -208,6 +208,12 @@ int main(int argc, char **argv) {
               denied_at("/usr/libexec/fairplayd.H2", jbroot) == 1);
         check("usermanagerd denied by default (kDefaultDeny)",
               denied_at("/usr/libexec/usermanagerd", jbroot) == 1);
+        check("irisind denied by default (kDefaultDeny)",
+              denied_at("/var/jb/usr/libexec/irisind", jbroot) == 1);
+        check("irisin-install denied by default (kDefaultDeny)",
+              denied_at("/var/jb/usr/libexec/irisin-install", jbroot) == 1);
+        check("irisin-cli denied by default (kDefaultDeny)",
+              denied_at("/var/jb/usr/bin/irisin-cli", jbroot) == 1);
 
         /* Custom setuid/setgid temp files (not in kSetuidDeny) must have inject=0 and strip env. */
         assert_stripped_spawn("chmod 04755 temp binary", TEST_SUID_BIN);
@@ -218,6 +224,9 @@ int main(int argc, char **argv) {
         assert_stripped_spawn("fairplayd default deny", "/usr/libexec/fairplayd");
         assert_stripped_spawn("fairplayd.H2 default deny", "/usr/libexec/fairplayd.H2");
         assert_stripped_spawn("usermanagerd default deny", "/usr/libexec/usermanagerd");
+        assert_stripped_spawn("irisind default deny", "/var/jb/usr/libexec/irisind");
+        assert_stripped_spawn("irisin-install default deny", "/var/jb/usr/libexec/irisin-install");
+        assert_stripped_spawn("irisin-cli default deny", "/var/jb/usr/bin/irisin-cli");
 
         /* Regular non-setuid binary (zsh) still injects normally when session is active. */
         check("zsh is allowed", denied_at(TEST_ZSH_BIN, jbroot) == 0);
@@ -249,6 +258,9 @@ int main(int argc, char **argv) {
         check("fairplayd denied with lhook.deny", denied_at("/usr/libexec/fairplayd", TEST_JBROOT_PATH) == 1);
         check("fairplayd.H2 denied with lhook.deny", denied_at("/usr/libexec/fairplayd.H2", TEST_JBROOT_PATH) == 1);
         check("usermanagerd denied with lhook.deny", denied_at("/usr/libexec/usermanagerd", TEST_JBROOT_PATH) == 1);
+        check("irisind denied with lhook.deny", denied_at("/var/jb/usr/libexec/irisind", TEST_JBROOT_PATH) == 1);
+        check("irisin-install denied with lhook.deny", denied_at("/var/jb/usr/libexec/irisin-install", TEST_JBROOT_PATH) == 1);
+        check("irisin-cli denied with lhook.deny", denied_at("/var/jb/usr/bin/irisin-cli", TEST_JBROOT_PATH) == 1);
         check("sudo still denied despite lhook.deny override", denied_at("sudo", TEST_JBROOT_PATH) == 1);
         check("su still denied despite lhook.deny override", denied_at("su", TEST_JBROOT_PATH) == 1);
         check("zsh remains allowed with lhook.deny", denied_at(TEST_ZSH_BIN, TEST_JBROOT_PATH) == 0);
@@ -277,6 +289,11 @@ def test_setuid_and_fairplay_exclusions() -> None:
     assert "fairplayd" in deny_lines, f"fairplayd missing from lhook.deny: {deny_lines}"
     assert "fairplayd.H2" in deny_lines, f"fairplayd.H2 missing from lhook.deny: {deny_lines}"
     assert "usermanagerd" in deny_lines, f"usermanagerd missing from lhook.deny: {deny_lines}"
+    for irisin_tool in ("irisind", "irisin-install", "irisin-cli"):
+        assert irisin_tool in deny_lines, f"{irisin_tool} missing from lhook.deny: {deny_lines}"
+    install_sshrd = (SRC / "install-sshrd.sh").read_text(encoding="utf-8")
+    for irisin_tool in ("irisind", "irisin-install", "irisin-cli"):
+        assert irisin_tool in install_sshrd, f"{irisin_tool} missing from install-sshrd.sh"
 
     with tempfile.TemporaryDirectory(prefix="l8-lhook-suid-") as work:
         work = pathlib.Path(work).resolve()
@@ -693,6 +710,27 @@ int main(void) {
     prepare_injected_env("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "good-read", "good-exec");
     check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0,
           "unsandboxed process ignores stale LITER8_BOOT_SESSION matching old flag");
+
+    /* DISABLE_TWEAKS=1 disables liter8_load_tweaks while preserving DISABLE_TWEAKS;
+     * DISABLE_TWEAKS=0 restores normal tweak loading. */
+    write_flag_file(enable_path, g_mock_uuid, 0644);
+    g_sysctl_mode = 1;
+    g_dlopen_calls = 0;
+    setenv("DISABLE_TWEAKS", "1", 1);
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0,
+          "DISABLE_TWEAKS=1 suppresses TweakLoader dlopen");
+    check(getenv("DISABLE_TWEAKS") != NULL && strcmp(getenv("DISABLE_TWEAKS"), "1") == 0,
+          "DISABLE_TWEAKS=1 remains set in child environ");
+    check(getenv("LITER8_BOOT_SESSION") == NULL && getenv("__LHOOK_ROOT") == NULL,
+          "DISABLE_TWEAKS=1 still scrubs internal Liter8 env keys");
+
+    g_dlopen_calls = 0;
+    setenv("DISABLE_TWEAKS", "0", 1);
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 1 && g_dlopen_calls == 1,
+          "DISABLE_TWEAKS=0 allows TweakLoader dlopen");
+    unsetenv("DISABLE_TWEAKS");
 
     reset_captured_env();
     printf("sandbox boot session fallback and fail-closed tests ok\n");
@@ -1234,9 +1272,785 @@ def test_hybrid27_roothide_dynamic_marker() -> None:
         print("PASS: RootHide dynamic <jbroot>/.liter8-hybrid27 gating verified cleanly")
 
 
+HYBRID27_EARLY_AND_TRACE_HARNESS_C = r'''
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static pid_t g_mock_pid = 1;
+static pthread_mutex_t g_con_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char g_console_buf[16384];
+static size_t g_console_len = 0;
+static const int kMockConsoleFd = 987654;
+
+static pid_t test_getpid(void) {
+    return g_mock_pid;
+}
+
+static int test_open(const char *path, int oflag, ...) {
+    if (path && strcmp(path, "/dev/console") == 0) {
+        return kMockConsoleFd;
+    }
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode_t mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+        return open(path, oflag, mode);
+    }
+    return open(path, oflag);
+}
+
+static ssize_t test_write(int fd, const void *buf, size_t nbyte) {
+    if (fd == kMockConsoleFd) {
+        pthread_mutex_lock(&g_con_mutex);
+        size_t avail = sizeof(g_console_buf) - 1 - g_console_len;
+        size_t copy = nbyte < avail ? nbyte : avail;
+        if (copy > 0) {
+            memcpy(g_console_buf + g_console_len, buf, copy);
+            g_console_len += copy;
+            g_console_buf[g_console_len] = '\0';
+        }
+        pthread_mutex_unlock(&g_con_mutex);
+        return (ssize_t)nbyte;
+    }
+    return write(fd, buf, nbyte);
+}
+
+static int test_close(int fd) {
+    if (fd == kMockConsoleFd) {
+        return 0;
+    }
+    return close(fd);
+}
+
+static int mock_22h390_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                    void *newp, size_t newlen) {
+    if (name && strcmp(name, "kern.bootsessionuuid") == 0) {
+        size_t need = strlen(TEST_BOOT_UUID) + 1;
+        if (!oldlenp) { errno = EINVAL; return -1; }
+        if (oldp && *oldlenp >= need) memcpy(oldp, TEST_BOOT_UUID, need);
+        *oldlenp = need;
+        return 0;
+    }
+    (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+
+#define getpid test_getpid
+#define open test_open
+#define write test_write
+#define close test_close
+#define LHOOK_NO_CONSTRUCTOR 1
+#define LHOOK_TEST_SYSCTLBYNAME mock_22h390_sysctlbyname
+#include "lhook.c"
+#undef getpid
+#undef open
+#undef write
+#undef close
+
+static int failures = 0;
+static void check(int cond, const char *what) {
+    printf("%-68s %s\n", what, cond ? "ok" : "FAIL");
+    if (!cond) failures++;
+}
+
+static void reset_console(void) {
+    pthread_mutex_lock(&g_con_mutex);
+    g_console_len = 0;
+    g_console_buf[0] = '\0';
+    pthread_mutex_unlock(&g_con_mutex);
+}
+
+static size_t count_substr(const char *hay, const char *needle) {
+    size_t n = 0;
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return 0;
+    for (const char *p = hay; (p = strstr(p, needle)) != NULL; p += nlen) {
+        n++;
+    }
+    return n;
+}
+
+static char g_captured_env[64][4096];
+static int g_captured_env_count = 0;
+static pthread_mutex_t g_spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int mock_real_spawn(pid_t *pid, const char *path,
+                           const posix_spawn_file_actions_t *actions,
+                           const posix_spawnattr_t *attr,
+                           char *const argv[], char *const envp[]) {
+    (void)path; (void)actions; (void)attr; (void)argv;
+    pthread_mutex_lock(&g_spawn_mutex);
+    g_captured_env_count = 0;
+    for (int i = 0; envp && envp[i] && i < 64; i++) {
+        snprintf(g_captured_env[i], sizeof(g_captured_env[i]), "%s", envp[i]);
+        g_captured_env_count++;
+    }
+    pthread_mutex_unlock(&g_spawn_mutex);
+    if (pid) *pid = 7777;
+    return 0;
+}
+
+static const char *find_env_value(const char *key_eq) {
+    size_t len = strlen(key_eq);
+    for (int i = 0; i < g_captured_env_count; i++) {
+        if (strncmp(g_captured_env[i], key_eq, len) == 0) {
+            return g_captured_env[i] + len;
+        }
+    }
+    return NULL;
+}
+
+static void write_file_mode(const char *path, const char *body, mode_t mode) {
+    unlink(path);
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(2); }
+    if (body) fputs(body, f);
+    fclose(f);
+    if (chmod(path, mode) != 0) { perror("chmod"); exit(2); }
+}
+
+static void *concurrent_spawn_worker(void *arg) {
+    (void)arg;
+    char *argv_bb[] = { "/usr/libexec/backboardd", NULL };
+    char *clean_env[] = { "PATH=/usr/bin", NULL };
+    pid_t pid = 0;
+    for (int i = 0; i < 8; i++) {
+        (void)spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    char *argv_bb[] = { "/usr/libexec/backboardd", NULL };
+    char *clean_env[] = { "PATH=/usr/bin", NULL };
+    pid_t pid = 0;
+
+    if (argc == 2 && strcmp(argv[1], "strict_uid") == 0) {
+        g_mock_pid = 1;
+        reset_console();
+        spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env);
+        check(find_env_value("DYLD_INSERT_LIBRARIES=") == NULL,
+              "strict UID rejects non-root .liter8-hybrid27-pid1 for backboardd");
+        check(g_console_len == 0,
+              "strict UID rejects non-root .liter8-hybrid27-trace console output");
+        return failures ? 1 : 0;
+    }
+
+    /* 1. Data unmounted (jbroot absent) + both markers absent -> 100% stock pass-through */
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+    unlink(LHOOK_HYBRID27_TRACE_MARKER_PATH);
+    write_file_mode(LHOOK_HYBRID27_PATH, "", 0755);
+    g_mock_pid = 1;
+    reset_console();
+    check(spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env) == 0,
+          "stock early-boot backboardd spawn succeeds");
+    check(find_env_value("DYLD_INSERT_LIBRARIES=") == NULL,
+          "stock early-boot backboardd has zero DYLD_INSERT_LIBRARIES");
+    check(g_console_len == 0,
+          "stock early-boot writes zero /dev/console output");
+
+    /* 2. Early-boot .liter8-hybrid27-pid1 armed WITHOUT Data/jbroot or .lhook_enabled */
+    write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
+    check(spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env) == 0,
+          "early-boot backboardd spawn with pid1 marker succeeds");
+    const char *ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_HYBRID27_PATH) == 0,
+          "early-boot backboardd injects ONLY l8hybrid27.dylib without .lhook_enabled");
+    check(find_env_value("__LHOOK_ROOT=") == NULL &&
+          find_env_value("LITER8_BOOT_SESSION=") == NULL &&
+          find_env_value("LITER8_SANDBOX_READ_TOKEN=") == NULL,
+          "early-boot backboardd does not leak __LHOOK_ROOT/session/tokens");
+
+    /* Dirty inherited env on early-boot backboardd strips lhook/systemhook, keeps third.dylib */
+    char *dirty_env[] = {
+        "PATH=/usr/bin",
+        "DYLD_INSERT_LIBRARIES=" LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":/usr/lib/third.dylib",
+        "__LHOOK_ROOT=" TEST_JBROOT_PATH,
+        "LITER8_BOOT_SESSION=" TEST_BOOT_UUID,
+        "LITER8_SANDBOX_READ_TOKEN=dirty-tok",
+        NULL,
+    };
+    spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, dirty_env);
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_HYBRID27_PATH ":/usr/lib/third.dylib") == 0,
+          "early-boot backboardd with dirty env strips lhook/systemhook and injects l8hybrid27.dylib");
+    check(find_env_value("__LHOOK_ROOT=") == NULL &&
+          find_env_value("LITER8_BOOT_SESSION=") == NULL &&
+          find_env_value("LITER8_SANDBOX_READ_TOKEN=") == NULL,
+          "early-boot backboardd strips stale __LHOOK_ROOT/session/tokens");
+
+    /* 3. kHardDeny processes + setuid binaries MUST stay uninjected even when pid1 marker armed */
+    const char *hard_targets[] = {
+        "launchd", "/sbin/launchd", "/usr/libexec/amfid", "/usr/libexec/trustd",
+        "/usr/libexec/securityd", "/usr/libexec/configd", "/usr/libexec/notifyd",
+        "/usr/libexec/logd", "/usr/libexec/opendirectoryd", "/usr/libexec/keybagd",
+        "/usr/libexec/watchdogd", "/usr/libexec/usermanagerd",
+        "/usr/bin/dropbear", "/usr/sbin/sshd",
+        "sudo", TEST_SUID_BIN,
+    };
+    for (size_t i = 0; i < sizeof(hard_targets) / sizeof(hard_targets[0]); i++) {
+        char *t_argv[] = { (char *)hard_targets[i], NULL };
+        spawn_common(mock_real_spawn, &pid, hard_targets[i], NULL, NULL, t_argv, clean_env);
+        check(find_env_value("DYLD_INSERT_LIBRARIES=") == NULL,
+              "kHardDeny/setuid target stays uninjected in early boot");
+        spawn_common(mock_real_spawn, &pid, hard_targets[i], NULL, NULL, t_argv, dirty_env);
+        ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+        check(ins && strcmp(ins, "/usr/lib/third.dylib") == 0,
+              "kHardDeny/setuid target strips inherited hybrid27/lhook");
+    }
+
+    /* 4. Normal hybrid boot WITHOUT .liter8-hybrid27-trace produces ZERO /dev/console output */
+    char sbuf[128] = {0};
+    size_t slen = sizeof(sbuf);
+    check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0) == 0 &&
+          strcmp(sbuf, "iPhone12,5") == 0,
+          "pid1 sysctlbyname works without trace marker");
+    const char *mpath = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.D431.plist";
+    check(my_sysctlbyname("hw.mempath", NULL, NULL, (void *)mpath, strlen(mpath) + 1) == 0,
+          "pid1 hw.mempath write works without trace marker");
+    hybrid27_pid1_console("[lhook-h27] should-not-appear\n", NULL);
+    check(g_console_len == 0,
+          "normal hybrid boot without .liter8-hybrid27-trace emits zero /dev/console bytes");
+
+    /* 5. Untrusted .liter8-hybrid27-trace markers (symlink, 0664, 0646) stay silent */
+    write_file_mode(TEST_REGULAR_TARGET, "1\n", 0644);
+    if (symlink(TEST_REGULAR_TARGET, LHOOK_HYBRID27_TRACE_MARKER_PATH) != 0) return 2;
+    hybrid27_pid1_console("[lhook-h27] symlink-trace\n", NULL);
+    check(g_console_len == 0, "symlink .liter8-hybrid27-trace suppressed");
+    unlink(LHOOK_HYBRID27_TRACE_MARKER_PATH);
+
+    write_file_mode(LHOOK_HYBRID27_TRACE_MARKER_PATH, "1\n", 0664);
+    hybrid27_pid1_console("[lhook-h27] gwritable-trace\n", NULL);
+    check(g_console_len == 0, "0664 .liter8-hybrid27-trace suppressed");
+
+    write_file_mode(LHOOK_HYBRID27_TRACE_MARKER_PATH, "1\n", 0646);
+    hybrid27_pid1_console("[lhook-h27] owritable-trace\n", NULL);
+    check(g_console_len == 0, "0646 .liter8-hybrid27-trace suppressed");
+
+    /* 6. Trusted 0644 .liter8-hybrid27-trace enables gated logging + post-validation sysctl log + atomic cap 8 */
+    write_file_mode(LHOOK_HYBRID27_TRACE_MARKER_PATH, "1\n", 0644);
+    reset_console();
+
+    /* Invalid sysctl args must NOT emit [lhook-h27] sysctl logs */
+    errno = 0;
+    check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, NULL, NULL, 0) == -1 && errno == EINVAL,
+          "invalid product_type oldlenp=NULL fails EINVAL");
+    errno = 0;
+    check(my_sysctlbyname("hw.mempath", NULL, NULL, (void *)mpath, 0) == -1 && errno == EINVAL,
+          "invalid mempath newlen=0 fails EINVAL");
+    char huge[1025];
+    memset(huge, 'a', sizeof(huge));
+    errno = 0;
+    check(my_sysctlbyname("hw.mempath", NULL, NULL, huge, sizeof(huge)) == -1 && errno == EOVERFLOW,
+          "oversized mempath fails EOVERFLOW");
+    check(g_console_len == 0,
+          "failed sysctl validation emits zero [lhook-h27] console logs");
+
+    slen = sizeof(sbuf);
+    check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0) == 0,
+          "valid product_type succeeds with trace marker");
+    check(my_sysctlbyname("hw.mempath", NULL, NULL, (void *)mpath, strlen(mpath) + 1) == 0,
+          "valid mempath write succeeds with trace marker");
+    check(strstr(g_console_buf, "[lhook-h27] sysctl hw.jetsam_properties_product_type -> iPhone12,5\n") != NULL &&
+          strstr(g_console_buf, "[lhook-h27] sysctl hw.mempath\n") != NULL,
+          "trace marker logs validated sysctl overrides");
+
+    /* Multi-threaded spawn logging is atomically capped at 8 lines */
+    reset_console();
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) {
+        if (pthread_create(&th[i], NULL, concurrent_spawn_worker, NULL) != 0) return 2;
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+    }
+    size_t logged = count_substr(g_console_buf, "[lhook-h27] spawn ");
+    check(logged == 8, "concurrent PID 1 spawns atomically cap [lhook-h27] spawn logs at 8");
+
+    /* 7. Untrusted/missing l8hybrid27.dylib or pid1 marker disables early-boot injection */
+    unlink(LHOOK_HYBRID27_PATH);
+    spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env);
+    check(find_env_value("DYLD_INSERT_LIBRARIES=") == NULL,
+          "missing l8hybrid27.dylib prevents early-boot injection");
+
+    write_file_mode(LHOOK_HYBRID27_PATH, "", 0777);
+    spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env);
+    check(find_env_value("DYLD_INSERT_LIBRARIES=") == NULL,
+          "world-writable l8hybrid27.dylib rejected");
+
+    write_file_mode(LHOOK_HYBRID27_PATH, "", 0755);
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+    if (symlink(TEST_REGULAR_TARGET, LHOOK_HYBRID27_PID1_MARKER_PATH) != 0) return 2;
+    spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env);
+    check(find_env_value("DYLD_INSERT_LIBRARIES=") == NULL,
+          "symlink .liter8-hybrid27-pid1 rejected");
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+
+    /* 8. With Data mounted + .lhook_enabled active + pid1 marker armed, backboardd gets kSelf:kIcons:kHybrid27 */
+    if (mkdir(TEST_JBROOT_PATH, 0755) != 0) return 2;
+    char jb_usr_lib[512];
+    snprintf(jb_usr_lib, sizeof(jb_usr_lib), "%s/usr", TEST_JBROOT_PATH);
+    if (mkdir(jb_usr_lib, 0755) != 0) return 2;
+    snprintf(jb_usr_lib, sizeof(jb_usr_lib), "%s/usr/lib", TEST_JBROOT_PATH);
+    if (mkdir(jb_usr_lib, 0755) != 0) return 2;
+    write_file_mode(TEST_ENABLE_PATH, TEST_BOOT_UUID "\n", 0644);
+    write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
+
+    /* Reset cached g_jbroot_cached as if launchd discovered Data mounting */
+    pthread_mutex_lock(&g_jbroot_mutex);
+    g_jbroot_cached = 0;
+    pthread_mutex_unlock(&g_jbroot_mutex);
+
+    spawn_common(mock_real_spawn, &pid, "/usr/libexec/backboardd", NULL, NULL, argv_bb, clean_env);
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
+          "active session + pid1 marker injects kSelf:kIcons:l8hybrid27.dylib");
+
+    return failures ? 1 : 0;
+}
+'''
+
+
+def test_hybrid27_early_boot_and_trace_gating() -> None:
+    with tempfile.TemporaryDirectory(prefix="l8-lhook-h27-early-") as work:
+        work = pathlib.Path(work).resolve()
+        var_jb = work / "var/jb"
+        apps_dir = work / "apps"
+        (var_jb.parent).mkdir(parents=True)
+        apps_dir.mkdir(parents=True)
+
+        mock_self = work / "usr_lib_lhook"
+        mock_self.write_text("")
+        mock_icons = work / "usr_lib_systemhook.dylib"
+        mock_icons.write_text("")
+        mock_hybrid27 = work / "usr_lib_l8hybrid27.dylib"
+        mock_hybrid27.write_text("")
+        mock_hybrid27.chmod(0o755)
+        suid_bin = work / "custom_suid"
+        suid_bin.write_bytes(b"\xfe\xed\xfa\xcf")
+        suid_bin.chmod(0o4755)
+
+        pid1_marker = work / "usr_lib_hybrid27_pid1_marker"
+        trace_marker = work / "usr_lib_hybrid27_trace_marker"
+        reg_target = work / "regular_target"
+        enable_file = var_jb / ".lhook_enabled"
+        boot_uuid = subprocess.check_output(
+            ["sysctl", "-n", "kern.bootsessionuuid"], text=True
+        ).strip()
+
+        harness_c = work / "test_early_trace.c"
+        harness_c.write_text(HYBRID27_EARLY_AND_TRACE_HARNESS_C)
+        harness_bin = work / "test_early_trace"
+
+        base_flags = [
+            "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-I", str(SRC), "-I", str(COMMON),
+            f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+            f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+            f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+            f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+            f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+            f"-DLHOOK_HYBRID27_PATH={c_str(str(mock_hybrid27))}",
+            f"-DLHOOK_HYBRID27_PID1_MARKER_PATH={c_str(str(pid1_marker))}",
+            f"-DLHOOK_HYBRID27_TRACE_MARKER_PATH={c_str(str(trace_marker))}",
+            f"-DTEST_JBROOT_PATH={c_str(str(var_jb))}",
+            f"-DTEST_ENABLE_PATH={c_str(str(enable_file))}",
+            f"-DTEST_REGULAR_TARGET={c_str(str(reg_target))}",
+            f"-DTEST_SUID_BIN={c_str(str(suid_bin))}",
+            f"-DTEST_BOOT_UUID={c_str(boot_uuid)}",
+        ]
+        subprocess.run(
+            ["xcrun", "clang", *base_flags, "-DL8_JBROOT_SKIP_UID_CHECK", str(harness_c), "-o", str(harness_bin)],
+            check=True,
+        )
+        res = subprocess.run([str(harness_bin)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        print(res.stdout, end="")
+
+        if os.geteuid() != 0:
+            if enable_file.exists():
+                enable_file.unlink()
+            pid1_marker.write_text("1\n")
+            pid1_marker.chmod(0o644)
+            trace_marker.write_text("1\n")
+            trace_marker.chmod(0o644)
+            strict_bin = work / "test_early_trace_strict"
+            subprocess.run(
+                ["xcrun", "clang", *base_flags, str(harness_c), "-o", str(strict_bin)],
+                check=True,
+            )
+            res_strict = subprocess.run([str(strict_bin), "strict_uid"], capture_output=True, text=True)
+            assert res_strict.returncode == 0, res_strict.stdout + res_strict.stderr
+            print(res_strict.stdout, end="")
+
+        print("PASS: early-boot backboardd l8hybrid27 injection and .liter8-hybrid27-trace gating verified")
+
+
+FCHOWNAT_DISABLE_TWEAKS_TRACE_HARNESS_C = r'''
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static pid_t g_mock_pid = 1;
+static int g_fchownat_calls = 0;
+static int g_fchownat_flags[8];
+static int g_fchownat_rc[8];
+static int g_fchownat_err[8];
+
+static pid_t test_getpid(void) {
+    return g_mock_pid;
+}
+
+static int mock_fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flag) {
+    (void)dirfd; (void)path; (void)owner; (void)group;
+    int idx = g_fchownat_calls;
+    if (idx < 8) {
+        g_fchownat_flags[idx] = flag;
+        g_fchownat_calls++;
+        if (g_fchownat_rc[idx] != 0) {
+            errno = g_fchownat_err[idx];
+        }
+        return g_fchownat_rc[idx];
+    }
+    errno = EIO;
+    return -1;
+}
+
+static int mock_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                             void *newp, size_t newlen) {
+    if (name && strcmp(name, "kern.bootsessionuuid") == 0) {
+        size_t need = strlen(TEST_BOOT_UUID) + 1;
+        if (!oldlenp) { errno = EINVAL; return -1; }
+        if (oldp && *oldlenp >= need) memcpy(oldp, TEST_BOOT_UUID, need);
+        *oldlenp = need;
+        return 0;
+    }
+    (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+
+#define getpid test_getpid
+#define LHOOK_NO_CONSTRUCTOR 1
+#define LHOOK_TEST_FCHOWNAT mock_fchownat
+#define LHOOK_TEST_SYSCTLBYNAME mock_sysctlbyname
+#include "lhook.c"
+#undef getpid
+
+static int failures = 0;
+static void check(int cond, const char *what) {
+    printf("%-68s %s\n", what, cond ? "ok" : "FAIL");
+    if (!cond) failures++;
+}
+
+static char g_captured_env[64][4096];
+static int g_captured_env_count = 0;
+
+static int mock_real_spawn(pid_t *pid, const char *path,
+                           const posix_spawn_file_actions_t *actions,
+                           const posix_spawnattr_t *attr,
+                           char *const argv[], char *const envp[]) {
+    (void)path; (void)actions; (void)attr; (void)argv;
+    g_captured_env_count = 0;
+    for (int i = 0; envp && envp[i] && i < 64; i++) {
+        snprintf(g_captured_env[i], sizeof(g_captured_env[i]), "%s", envp[i]);
+        g_captured_env_count++;
+    }
+    if (pid) *pid = 8888;
+    return 0;
+}
+
+static const char *find_env_value(const char *key_eq) {
+    size_t len = strlen(key_eq);
+    for (int i = 0; i < g_captured_env_count; i++) {
+        if (strncmp(g_captured_env[i], key_eq, len) == 0) {
+            return g_captured_env[i] + len;
+        }
+    }
+    return NULL;
+}
+
+static void write_file_mode(const char *path, const char *body, mode_t mode) {
+    unlink(path);
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(2); }
+    if (body) fputs(body, f);
+    fclose(f);
+    if (chmod(path, mode) != 0) { perror("chmod"); exit(2); }
+}
+
+static void reset_fchownat_mock(int rc0, int err0, int rc1, int err1) {
+    g_fchownat_calls = 0;
+    memset(g_fchownat_flags, -1, sizeof(g_fchownat_flags));
+    g_fchownat_rc[0] = rc0; g_fchownat_err[0] = err0;
+    g_fchownat_rc[1] = rc1; g_fchownat_err[1] = err1;
+}
+
+int main(void) {
+    pid_t pid = 0;
+    char *app_argv[] = { "/Applications/IrisinChild.app/IrisinChild", NULL };
+
+    /* 1. DISABLE_TWEAKS=1 suppresses kSelf/systemhook tweak injection while preserving l8hybrid27.dylib + DISABLE_TWEAKS=1 */
+    write_file_mode(LHOOK_HYBRID27_PATH, "", 0755);
+    write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
+    write_file_mode(TEST_ENABLE_PATH, TEST_BOOT_UUID "\n", 0644);
+    g_mock_pid = 1;
+
+    char *disable_env[] = { "PATH=/usr/bin", "DISABLE_TWEAKS=1", NULL };
+    check(spawn_common(mock_real_spawn, &pid, "/Applications/IrisinChild.app/IrisinChild",
+                       NULL, NULL, app_argv, disable_env) == 0,
+          "spawn with DISABLE_TWEAKS=1 succeeds");
+    const char *ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_HYBRID27_PATH) == 0,
+          "DISABLE_TWEAKS=1 injects only l8hybrid27.dylib (no kSelf/systemhook)");
+    check(find_env_value("__LHOOK_ROOT=") == NULL,
+          "DISABLE_TWEAKS=1 skips __LHOOK_ROOT tweak env");
+    const char *dt_val = find_env_value("DISABLE_TWEAKS=");
+    check(dt_val && strcmp(dt_val, "1") == 0,
+          "DISABLE_TWEAKS=1 preserved in child env");
+
+    /* Without hybrid27 pid1 marker, DISABLE_TWEAKS=1 leaves DYLD_INSERT_LIBRARIES completely unset */
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+    check(spawn_common(mock_real_spawn, &pid, "/Applications/IrisinChild.app/IrisinChild",
+                       NULL, NULL, app_argv, disable_env) == 0,
+          "spawn with DISABLE_TWEAKS=1 (no h27 marker) succeeds");
+    check(find_env_value("DYLD_INSERT_LIBRARIES=") == NULL,
+          "DISABLE_TWEAKS=1 without h27 marker leaves DYLD_INSERT_LIBRARIES unset");
+
+    /* DISABLE_TWEAKS=0 behaves normally */
+    write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
+    char *zero_env[] = { "PATH=/usr/bin", "DISABLE_TWEAKS=0", NULL };
+    check(spawn_common(mock_real_spawn, &pid, "/Applications/IrisinChild.app/IrisinChild",
+                       NULL, NULL, app_argv, zero_env) == 0,
+          "spawn with DISABLE_TWEAKS=0 succeeds");
+    ins = find_env_value("DYLD_INSERT_LIBRARIES=");
+    check(ins && strcmp(ins, LHOOK_SELF_PATH ":" LHOOK_PAYLOAD_A ":" LHOOK_HYBRID27_PATH) == 0,
+          "DISABLE_TWEAKS=0 injects full tweak + hybrid27 stack");
+
+    /* 2. my_fchownat PID 1 socket EINVAL fallback & fail-closed boundaries */
+    /* 2a. Stock success passes through in 1 call */
+    reset_fchownat_mock(0, 0, 0, 0);
+    errno = 0;
+    check(my_fchownat(AT_FDCWD, "/var/run/mDNSResponder", 0, 0, 0x800) == 0 &&
+          g_fchownat_calls == 1,
+          "fchownat stock success executes single call");
+
+    /* 2b. Non-PID-1 never retries even on EINVAL + 0x800 */
+    g_mock_pid = 2;
+    reset_fchownat_mock(-1, EINVAL, 0, 0);
+    errno = 0;
+    check(my_fchownat(AT_FDCWD, "/var/run/lockdownd", 0, 0, 0x800) == -1 &&
+          errno == EINVAL && g_fchownat_calls == 1,
+          "non-PID-1 does not retry fchownat EINVAL");
+
+    /* 2c. PID 1 with missing / symlink / world-writable marker never retries */
+    g_mock_pid = 1;
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+    reset_fchownat_mock(-1, EINVAL, 0, 0);
+    errno = 0;
+    check(my_fchownat(AT_FDCWD, "/var/run/lockdownd", 0, 0, 0x800) == -1 &&
+          errno == EINVAL && g_fchownat_calls == 1,
+          "PID 1 without marker does not retry fchownat");
+
+    if (symlink(TEST_REGULAR_TARGET, LHOOK_HYBRID27_PID1_MARKER_PATH) != 0) return 2;
+    reset_fchownat_mock(-1, EINVAL, 0, 0);
+    check(my_fchownat(AT_FDCWD, "/var/run/lockdownd", 0, 0, 0x800) == -1 &&
+          errno == EINVAL && g_fchownat_calls == 1,
+          "PID 1 with symlink marker does not retry fchownat");
+    unlink(LHOOK_HYBRID27_PID1_MARKER_PATH);
+
+    write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0666);
+    reset_fchownat_mock(-1, EINVAL, 0, 0);
+    check(my_fchownat(AT_FDCWD, "/var/run/lockdownd", 0, 0, 0x800) == -1 &&
+          errno == EINVAL && g_fchownat_calls == 1,
+          "PID 1 with world-writable marker does not retry fchownat");
+
+    /* 2d. Trusted PID 1 marker + non-EINVAL (EPERM) never retries */
+    write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
+    reset_fchownat_mock(-1, EPERM, 0, 0);
+    errno = 0;
+    check(my_fchownat(AT_FDCWD, "/var/run/racoon", 0, 0, 0x800) == -1 &&
+          errno == EPERM && g_fchownat_calls == 1,
+          "PID 1 non-EINVAL error passes through without retry");
+
+    /* 2e. Trusted PID 1 marker + EINVAL with only allowed flag bits (0 or AT_SYMLINK_NOFOLLOW) never retries */
+    reset_fchownat_mock(-1, EINVAL, 0, 0);
+    check(my_fchownat(AT_FDCWD, "/var/run/mDNSResponder", 0, 0, AT_SYMLINK_NOFOLLOW) == -1 &&
+          errno == EINVAL && g_fchownat_calls == 1,
+          "PID 1 EINVAL without extra flag bits does not retry");
+
+    /* 2f. Trusted PID 1 marker + EINVAL + 0x800 retries once with 0 and succeeds */
+    reset_fchownat_mock(-1, EINVAL, 0, 0);
+    check(my_fchownat(AT_FDCWD, "/var/run/mDNSResponder", 0, 0, 0x800) == 0 &&
+          g_fchownat_calls == 2 && g_fchownat_flags[0] == 0x800 && g_fchownat_flags[1] == 0,
+          "PID 1 EINVAL + 0x800 retries with flag=0 and succeeds");
+
+    /* 2g. Preserves AT_SYMLINK_NOFOLLOW while clearing 0x800 */
+    reset_fchownat_mock(-1, EINVAL, 0, 0);
+    check(my_fchownat(AT_FDCWD, "/var/run/lockdownd", 0, 0, 0x800 | AT_SYMLINK_NOFOLLOW) == 0 &&
+          g_fchownat_calls == 2 &&
+          g_fchownat_flags[0] == (0x800 | AT_SYMLINK_NOFOLLOW) &&
+          g_fchownat_flags[1] == AT_SYMLINK_NOFOLLOW,
+          "PID 1 EINVAL + (0x800|AT_SYMLINK_NOFOLLOW) preserves AT_SYMLINK_NOFOLLOW");
+
+    /* 2h. Retry failure preserves retry errno */
+    reset_fchownat_mock(-1, EINVAL, -1, EPERM);
+    errno = 0;
+    check(my_fchownat(AT_FDCWD, "/var/run/racoon", 0, 0, 0x800) == -1 &&
+          errno == EPERM && g_fchownat_calls == 2,
+          "PID 1 fchownat retry failure preserves retry errno");
+
+    /* 3. O_NOFOLLOW protects LHOOK_HYBRID27_TRACE_LOG_PATH against symlink hijacking */
+    write_file_mode(LHOOK_HYBRID27_TRACE_MARKER_PATH, "1\n", 0644);
+    write_file_mode(TEST_REGULAR_TARGET, "DO_NOT_OVERWRITE", 0644);
+    unlink(LHOOK_HYBRID27_TRACE_LOG_PATH);
+    if (symlink(TEST_REGULAR_TARGET, LHOOK_HYBRID27_TRACE_LOG_PATH) != 0) return 2;
+    hybrid27_pid1_trace_file("[lhook-h27] injected\n", 22);
+    FILE *sec = fopen(TEST_REGULAR_TARGET, "r");
+    char sec_buf[64] = {0};
+    if (sec) {
+        size_t nr = fread(sec_buf, 1, sizeof(sec_buf) - 1, sec);
+        sec_buf[nr] = '\0';
+        fclose(sec);
+    }
+    check(strcmp(sec_buf, "DO_NOT_OVERWRITE") == 0,
+          "hybrid27_pid1_trace_file refuses symlink target via O_NOFOLLOW");
+    unlink(LHOOK_HYBRID27_TRACE_LOG_PATH);
+
+    hybrid27_pid1_trace_file("[lhook-h27] regular-ok\n", 24);
+    FILE *lf = fopen(LHOOK_HYBRID27_TRACE_LOG_PATH, "r");
+    char log_buf[256] = {0};
+    if (lf) {
+        size_t nr = fread(log_buf, 1, sizeof(log_buf) - 1, lf);
+        log_buf[nr] = '\0';
+        fclose(lf);
+    }
+    check(strcmp(log_buf, "[lhook-h27] regular-ok\n") == 0,
+          "hybrid27_pid1_trace_file writes regular log file cleanly");
+
+    /* 4. Async-signal-safe crash handler runs in forked child & writes dump via raw write + _exit */
+    unlink(LHOOK_HYBRID27_TRACE_LOG_PATH);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) return 2;
+    if (child == 0) {
+        g_mock_pid = 1;
+        hybrid27_pid1_install_crash_handler();
+        kill(getpid(), SIGABRT);
+        _exit(99);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT,
+          "async-signal-safe crash handler exits via _exit(128 + SIGABRT)");
+    FILE *cf = fopen(LHOOK_HYBRID27_TRACE_LOG_PATH, "r");
+    char crash_buf[1024] = {0};
+    if (cf) {
+        size_t nr = fread(crash_buf, 1, sizeof(crash_buf) - 1, cf);
+        crash_buf[nr] = '\0';
+        fclose(cf);
+    }
+    check(strstr(crash_buf, "[lhook-h27] SIGNAL sig=6") != NULL &&
+          strstr(crash_buf, "pc=0x") != NULL &&
+          strstr(crash_buf, "lr=0x") != NULL,
+          "crash handler emits register/signal dump to trace file");
+
+    return failures ? 1 : 0;
+}
+'''
+
+
+def test_fchownat_disable_tweaks_and_trace_safety() -> None:
+    lhook_src = (SRC / "lhook.c").read_text(encoding="utf-8")
+    handler_start = lhook_src.index("static void hybrid27_pid1_crash_handler(")
+    handler_end = lhook_src.index("static void hybrid27_pid1_install_crash_handler(", handler_start)
+    handler_body = lhook_src[handler_start:handler_end]
+    for unsafe_fn in ("snprintf(", "dladdr(", "_dyld_get_image_vmaddr_slide(", "raise("):
+        assert unsafe_fn not in handler_body, f"non-async-signal-safe {unsafe_fn} in crash handler"
+    assert "_exit(" in handler_body, "crash handler must terminate via _exit()"
+    trace_start = lhook_src.index("static void hybrid27_pid1_trace_file(")
+    trace_end = lhook_src.index("static void hybrid27_pid1_console(", trace_start)
+    trace_body = lhook_src[trace_start:trace_end]
+    assert "O_NOFOLLOW" in trace_body and "F_FULLFSYNC" not in trace_body, trace_body
+
+    with tempfile.TemporaryDirectory(prefix="l8-lhook-p0p1-") as work:
+        work = pathlib.Path(work).resolve()
+        var_jb = work / "var/jb"
+        apps_dir = work / "apps"
+        (var_jb / "usr/lib").mkdir(parents=True)
+        apps_dir.mkdir(parents=True)
+        (var_jb / "usr/lib/TweakLoader.dylib").write_bytes(b"")
+
+        mock_self = work / "usr_lib_lhook"
+        mock_self.write_text("")
+        mock_icons = work / "usr_lib_systemhook.dylib"
+        mock_icons.write_text("")
+        mock_hybrid27 = work / "usr_lib_l8hybrid27.dylib"
+        mock_hybrid27.write_text("")
+        mock_hybrid27.chmod(0o755)
+        pid1_marker = work / "usr_lib_hybrid27_pid1_marker"
+        trace_marker = work / "usr_lib_hybrid27_trace_marker"
+        trace_log = work / "h27-spawn.log"
+        reg_target = work / "regular_target"
+        enable_file = var_jb / ".lhook_enabled"
+        boot_uuid = subprocess.check_output(
+            ["sysctl", "-n", "kern.bootsessionuuid"], text=True
+        ).strip()
+
+        harness_c = work / "test_p0p1.c"
+        harness_c.write_text(FCHOWNAT_DISABLE_TWEAKS_TRACE_HARNESS_C)
+        harness_bin = work / "test_p0p1"
+        flags = [
+            "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-DL8_JBROOT_SKIP_UID_CHECK",
+            "-DLHOOK_TEST_CRASH_HANDLER",
+            "-I", str(SRC), "-I", str(COMMON),
+            f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+            f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+            f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+            f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+            f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+            f"-DLHOOK_HYBRID27_PATH={c_str(str(mock_hybrid27))}",
+            f"-DLHOOK_HYBRID27_PID1_MARKER_PATH={c_str(str(pid1_marker))}",
+            f"-DLHOOK_HYBRID27_TRACE_MARKER_PATH={c_str(str(trace_marker))}",
+            f"-DLHOOK_HYBRID27_TRACE_LOG_PATH={c_str(str(trace_log))}",
+            f"-DTEST_ENABLE_PATH={c_str(str(enable_file))}",
+            f"-DTEST_REGULAR_TARGET={c_str(str(reg_target))}",
+            f"-DTEST_BOOT_UUID={c_str(boot_uuid)}",
+        ]
+        subprocess.run(["xcrun", "clang", *flags, str(harness_c), "-o", str(harness_bin)], check=True)
+        res = subprocess.run([str(harness_bin)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        print(res.stdout, end="")
+        print("PASS: fchownat PID 1 fallback, DISABLE_TWEAKS=1, and trace O_NOFOLLOW/crash signal-safety verified")
+
+
 if __name__ == "__main__":
     test_session_flags()
     test_setuid_and_fairplay_exclusions()
     test_sandbox_boot_session_fallback()
     test_hybrid27_marker_gating()
     test_hybrid27_roothide_dynamic_marker()
+    test_hybrid27_early_boot_and_trace_gating()
+    test_fchownat_disable_tweaks_and_trace_safety()

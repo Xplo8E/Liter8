@@ -280,7 +280,7 @@ find -H "$JBROOT" \
 # Pass 2: Synthesize .jbroot links at root, known runtime dirs, and Mach-O/.dylib directories.
 ensure_jbroot_link "$JBROOT" "" || exit 1
 
-for d in bin sbin usr/bin usr/sbin usr/lib usr/lib/ellekit usr/lib/TweakInject usr/libexec Applications/Sileo.app Applications/RootHide.app Applications/Patcher.app; do
+for d in bin sbin usr/bin usr/sbin usr/lib usr/lib/ellekit usr/lib/TweakInject usr/libexec Applications/Sileo.app Applications/RootHide.app Applications/Patcher.app Applications/irisin.app; do
     if [ -d "$JBROOT/$d" ] && [ ! -L "$JBROOT/$d" ]; then
         ensure_jbroot_link "$JBROOT/$d" "$d" || exit 1
     fi

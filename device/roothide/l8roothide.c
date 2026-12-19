@@ -236,7 +236,7 @@ static const char *const kVC_MobileSnapshots[] = {
     "com.roothide.manager", "com.opa334.Dopamine.roothide", "com.opa334.Dopamine",
     "com.tigisoftware.Filza", "com.xina.jailbreak", "org.coolstar.SileoStore",
     "ru.domo.cocoatop64", "ws.hbang.Terminal", "xyz.willy.Zebra", "com.apple.Terminal",
-    "com.opa334.TrollStoreLite", "wiki.qaq.iGhostVT",
+    "com.opa334.TrollStoreLite", "wiki.qaq.iGhostVT", "wiki.qaq.irisin",
     NULL,
 };
 static const char *const kVC_MobileCaches[] = {
@@ -244,7 +244,7 @@ static const char *const kVC_MobileCaches[] = {
     "com.opa334.Dopamine", "com.tigisoftware.Filza", "org.coolstar.SileoStore",
     "ws.hbang.Terminal", "xyz.willy.Zebra", "Cephei", "com.apple.Terminal",
     "GDFileManagerCache.sqlite", "GDFileManagerCache.sqlite-shm", "GDFileManagerCache.sqlite-wal",
-    "com.opa334.TrollStoreLite", "wiki.qaq.iGhostVT",
+    "com.opa334.TrollStoreLite", "wiki.qaq.iGhostVT", "wiki.qaq.irisin",
     NULL,
 };
 static const char *const kVC_MobileSavedState[] = {
@@ -253,17 +253,20 @@ static const char *const kVC_MobileSavedState[] = {
     "xyz.willy.Zebra.savedState", "ru.domo.cocoatop64.savedState",
     "com.apple.Terminal.savedState",
     "com.opa334.TrollStoreLite.savedState", "wiki.qaq.iGhostVT.savedState",
+    "wiki.qaq.irisin.savedState",
     NULL,
 };
 static const char *const kVC_MobilePrefs[] = {
     "com.opa334.TrollStoreLite.plist", "wiki.qaq.iGhostVT.plist",
+    "wiki.qaq.irisin.plist",
     NULL,
 };
-static const char *const kVC_MobileWebKit[] = { "xyz.willy.Zebra", NULL };
+static const char *const kVC_MobileDocuments[] = { "wiki.qaq.irisin", NULL };
+static const char *const kVC_MobileWebKit[] = { "xyz.willy.Zebra", "wiki.qaq.irisin", NULL };
 static const char *const kVC_MobileCookies[] = { "com.johncoates.Flex.binarycookies", NULL };
 static const char *const kVC_MobileHTTP[] = {
     "com.opa334.Dopamine", "com.tigisoftware.Filza", "org.coolstar.SileoStore",
-    "ws.hbang.Terminal", "xyz.willy.Zebra", NULL,
+    "ws.hbang.Terminal", "xyz.willy.Zebra", "wiki.qaq.irisin", NULL,
 };
 static const char *const kVC_Tmp[] = {
     "cydia.log", "dpkg.log", "ellekit.log", "substrate.log", NULL,
@@ -281,6 +284,7 @@ static const struct varclean_rule kVarCleanRules[] = {
     { "mobile/Library/Caches",                   kVC_MobileCaches },
     { "mobile/Library/Saved Application State",  kVC_MobileSavedState },
     { "mobile/Library/Preferences",              kVC_MobilePrefs },
+    { "mobile/Documents",                        kVC_MobileDocuments },
     { "mobile/Library/WebKit",                   kVC_MobileWebKit },
     { "mobile/Library/Cookies",                  kVC_MobileCookies },
     { "mobile/Library/HTTPStorages",             kVC_MobileHTTP },
@@ -503,6 +507,113 @@ static int run_tool_sync(const char *exec_path, char *const argv[]) {
     }
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
+
+static int irisin_file_present_and_trusted(const char *path, int require_exec) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno != ENOENT && errno != ENOTDIR) {
+            fprintf(stderr, "l8roothide rerandomize: warning: cannot stat %s: %s\n",
+                    path, strerror(errno));
+        }
+        return 0;
+    }
+    if (!S_ISREG(st.st_mode) || (st.st_mode & (S_IWGRP | S_IWOTH)) ||
+        (require_exec && !(st.st_mode & S_IXUSR))) {
+        fprintf(stderr, "l8roothide rerandomize: warning: untrusted %s; skipping irisind re-bootstrap\n", path);
+        return 0;
+    }
+#ifndef L8_JBROOT_SKIP_UID_CHECK
+    if (st.st_uid != 0) {
+        fprintf(stderr, "l8roothide rerandomize: warning: untrusted owner on %s; skipping irisind re-bootstrap\n", path);
+        return 0;
+    }
+#endif
+    return 1;
+}
+
+static char **build_irisin_env(int *out_allocated) {
+    static char disable_entry[] = "DISABLE_TWEAKS=1";
+    static char *fallback_env[] = { disable_entry, NULL };
+    *out_allocated = 0;
+    if (!environ) {
+        return fallback_env;
+    }
+    size_t count = 0;
+    while (environ[count]) count++;
+    char **env = (char **)calloc(count + 2, sizeof(char *));
+    if (!env) {
+        return fallback_env;
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strncmp(environ[i], "DISABLE_TWEAKS=", 15) == 0) continue;
+        env[out++] = environ[i];
+    }
+    env[out++] = disable_entry;
+    env[out] = NULL;
+    *out_allocated = 1;
+    return env;
+}
+
+static int run_tool_with_stdin_sync(const char *exec_path, char *const argv[],
+                                    const char *stdin_data, size_t stdin_len) {
+    int pipefd[2] = { -1, -1 };
+    if (pipe(pipefd) != 0) {
+        return -1;
+    }
+    (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+
+    size_t off = 0;
+    while (off < stdin_len) {
+        ssize_t w = write(pipefd[1], stdin_data + off, stdin_len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(pipefd[1]);
+            close(pipefd[0]);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    close(pipefd[1]);
+
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        close(pipefd[0]);
+        return -1;
+    }
+    if (pipefd[0] != STDIN_FILENO) {
+        if (posix_spawn_file_actions_adddup2(&fa, pipefd[0], STDIN_FILENO) != 0 ||
+            posix_spawn_file_actions_addclose(&fa, pipefd[0]) != 0) {
+            posix_spawn_file_actions_destroy(&fa);
+            close(pipefd[0]);
+            return -1;
+        }
+    } else {
+        (void)fcntl(pipefd[0], F_SETFD, 0);
+    }
+
+    int env_alloc = 0;
+    char **spawn_env = build_irisin_env(&env_alloc);
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, exec_path, &fa, NULL, argv, spawn_env);
+    posix_spawn_file_actions_destroy(&fa);
+    if (pipefd[0] != STDIN_FILENO) {
+        close(pipefd[0]);
+    }
+    if (env_alloc) {
+        free(spawn_env);
+    }
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
 #endif
 
 static int cmd_rerandomize(int check_only, const char *explicit_name, int do_reboot) {
@@ -611,11 +722,12 @@ static int cmd_rerandomize(int check_only, const char *explicit_name, int do_reb
         }
     }
 
-    /* Step 4: Rewrite path references in dpkg post-invoke hooks and master.passwd */
+    /* Step 4: Rewrite path references in dpkg post-invoke hooks, master.passwd, and LaunchDaemon plists */
     static const char *const kRewriteFiles[] = {
         "etc/dpkg/dpkg.cfg.d/liter8-roothide-fixlinks",
         "etc/dpkg/dpkg.cfg.d/liter8-tweaksign",
         "etc/master.passwd",
+        "Library/LaunchDaemons/wiki.qaq.irisind.plist",
     };
     for (size_t i = 0; i < sizeof(kRewriteFiles) / sizeof(kRewriteFiles[0]); i++) {
         char fpath[PATH_MAX];
@@ -624,6 +736,33 @@ static int cmd_rerandomize(int check_only, const char *explicit_name, int do_reb
                 fprintf(stderr, "l8roothide rerandomize: warning: could not rewrite %s: %s\n",
                         fpath, strerror(errno));
             }
+        }
+    }
+    char ld_dir[PATH_MAX];
+    if (l8_jbroot_join(ld_dir, sizeof(ld_dir), new_primary, "Library/LaunchDaemons") == 0) {
+        DIR *dir = opendir(ld_dir);
+        if (dir) {
+            struct dirent *ent = NULL;
+            while ((ent = readdir(dir)) != NULL) {
+                size_t nlen = strlen(ent->d_name);
+                if (ent->d_name[0] == '.' || nlen <= 6 || strcmp(ent->d_name + nlen - 6, ".plist") != 0) {
+                    continue;
+                }
+                if (strcmp(ent->d_name, "wiki.qaq.irisind.plist") == 0) {
+                    continue;
+                }
+                char fpath[PATH_MAX];
+                if (l8_jbroot_join(fpath, sizeof(fpath), ld_dir, ent->d_name) == 0) {
+                    struct stat st;
+                    if (lstat(fpath, &st) == 0 && S_ISREG(st.st_mode)) {
+                        if (rewrite_text_file_substr(fpath, old_name, new_name) != 0) {
+                            fprintf(stderr, "l8roothide rerandomize: warning: could not rewrite %s: %s\n",
+                                    fpath, strerror(errno));
+                        }
+                    }
+                }
+            }
+            closedir(dir);
         }
     }
 
@@ -643,6 +782,9 @@ static int cmd_rerandomize(int check_only, const char *explicit_name, int do_reb
             "Applications/Sileo.app",
             "Applications/RootHide.app",
             "Applications/Patcher.app",
+            "Applications/irisin.app",
+            "Applications/TrollStoreLite.app",
+            "Applications/iGhostVT.app",
         };
         for (size_t i = 0; i < sizeof(kApps) / sizeof(kApps[0]); i++) {
             char app_path[PATH_MAX];
@@ -651,6 +793,22 @@ static int cmd_rerandomize(int check_only, const char *explicit_name, int do_reb
                 char *ui_argv[] = { uicache, "-p", app_path, NULL };
                 (void)run_tool_sync(uicache, ui_argv);
             }
+        }
+    }
+
+    char irisin_plist[PATH_MAX];
+    char irisin_install[PATH_MAX];
+    if (l8_jbroot_join(irisin_plist, sizeof(irisin_plist), new_primary,
+                       "Library/LaunchDaemons/wiki.qaq.irisind.plist") == 0 &&
+        l8_jbroot_join(irisin_install, sizeof(irisin_install), new_primary,
+                       "usr/libexec/irisin-install") == 0 &&
+        irisin_file_present_and_trusted(irisin_plist, 0) &&
+        irisin_file_present_and_trusted(irisin_install, 1)) {
+        static const char kIrisinBootstrap[] = "{\"bootstrapIrisinDaemon\":{}}\n";
+        char *irisin_argv[] = { irisin_install, NULL };
+        if (run_tool_with_stdin_sync(irisin_install, irisin_argv,
+                                     kIrisinBootstrap, sizeof(kIrisinBootstrap) - 1) != 0) {
+            fprintf(stderr, "l8roothide rerandomize: warning: irisin-install daemon re-bootstrap failed (non-fatal)\n");
         }
     }
 #endif

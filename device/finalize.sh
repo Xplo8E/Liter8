@@ -68,6 +68,104 @@ ok()   { printf '    [+] %s\n' "$1" }
 skip() { printf '    [=] %s\n' "$1" }
 die()  { printf '    [!] %s\n' "$1"; exit 1 }
 
+run_remote_dpkg_install() {
+    local deb_remote="$1" allow_postinst_nonzero="${2:-0}" out="" rc=0
+    out=$(sh_dev "$RPATH; dpkg -i ${(q)deb_remote} 2>&1" < /dev/null) || rc=$?
+    if [[ -n "$out" ]]; then
+        print -r -- "$out" | tail -n 4 | sed 's/^/        /'
+    fi
+    if (( rc != 0 && ! allow_postinst_nonzero )); then
+        if [[ -n "$out" ]]; then
+            print -r -- "$out" | tail -n 12 | sed 's/^/        /' >&2
+        fi
+        die "dpkg -i $deb_remote failed with status $rc"
+    fi
+}
+
+verify_irisin_helpers() {
+    local helper_meta helper_rb rb_dir helper_rel helper_ents plist_state plist_content
+    helper_meta=$(sh_dev "$RPATH
+        for rel in usr/libexec/irisind usr/libexec/irisin-install usr/bin/irisin-cli; do
+            p='$JBROOT/'\$rel
+            if [ -L \"\$p\" ] || [ ! -f \"\$p\" ]; then echo \"FAULT:\$rel(missing)\"; continue; fi
+            set -- \$(ls -ln \"\$p\")
+            [ \"\${1%[.+@]}\" = -rwxr-xr-x ] && [ \"\$3\" = 0 ] || echo \"FAULT:\$rel(perm=\${1:-?},uid=\${3:-?})\"
+        done
+        echo HELPER_META_OK" < /dev/null 2>/dev/null | tr -d '\r') || return 1
+    [[ "$helper_meta" == *HELPER_META_OK* ]] || return 1
+    if print -r -- "$helper_meta" | grep -q '^FAULT:'; then
+        return 1
+    fi
+
+    rb_dir=$(mktemp -d "${TMPDIR:-/tmp}/liter8-irisin-helpers.XXXXXX")
+    for helper_rel in usr/libexec/irisind usr/libexec/irisin-install usr/bin/irisin-cli; do
+        helper_rb="$rb_dir/$(basename "$helper_rel")"
+        if ! sh_dev "$RPATH; cat '$JBROOT/$helper_rel'" < /dev/null > "$helper_rb" \
+            || ! codesign -v "$helper_rb" >/dev/null 2>&1 \
+            || ! codesign -dv "$helper_rb" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
+            rm -rf "$rb_dir"
+            return 1
+        fi
+        if [[ -n "$LDID_HOST" ]]; then
+            helper_ents=$("$LDID_HOST" -e "$helper_rb" 2>/dev/null || true)
+            if print -r -- "$helper_ents" | grep -qE 'get-task-allow|task_for_pid-allow|run-unsigned-code'; then
+                rm -rf "$rb_dir"
+                return 1
+            fi
+            if ! print -r -- "$helper_ents" | grep -q 'platform-application'; then
+                rm -rf "$rb_dir"
+                return 1
+            fi
+        fi
+    done
+
+    # Validate wiki.qaq.irisind.plist whenever present (and require it for real >= 4096B Mach-O irisind).
+    local irisind_size
+    irisind_size=$(wc -c < "$rb_dir/irisind" | tr -d ' ')
+    plist_state=$(sh_dev "$RPATH
+        P='$JBROOT/Library/LaunchDaemons/wiki.qaq.irisind.plist'
+        if [ -L \"\$P\" ]; then echo SYMLINK; exit 0; fi
+        if [ ! -e \"\$P\" ]; then echo ABSENT; exit 0; fi
+        [ -f \"\$P\" ] || { echo NOTFILE; exit 0; }
+        set -- \$(ls -ln \"\$P\")
+        case \"\${1%[.+@]}\" in ?????w*|????????w*) echo WRITABLE; exit 0 ;; esac
+        [ \"\$3\" = 0 ] || { echo UID; exit 0; }
+        echo OK" < /dev/null 2>/dev/null | tr -d '\r') || { rm -rf "$rb_dir"; return 1; }
+    case "$plist_state" in
+        OK)
+            if ! sh_dev "$RPATH; cat '$JBROOT/Library/LaunchDaemons/wiki.qaq.irisind.plist'" < /dev/null > "$rb_dir/irisind.plist"; then
+                rm -rf "$rb_dir"; return 1
+            fi
+            plist_content=$(<"$rb_dir/irisind.plist")
+            if [[ "$plist_content" != *"wiki.qaq.irisind"* ]]; then
+                rm -rf "$rb_dir"; return 1
+            fi
+            if [[ "$JB_MODE" == roothide && "$plist_content" == *"/var/jb"* ]]; then
+                rm -rf "$rb_dir"; return 1
+            fi
+            ;;
+        ABSENT)
+            if (( irisind_size >= 4096 )); then
+                rm -rf "$rb_dir"; return 1
+            fi
+            ;;
+        *)
+            rm -rf "$rb_dir"; return 1
+            ;;
+    esac
+    rm -rf "$rb_dir"
+    return 0
+}
+
+bootstrap_irisind_if_present() {
+    sh_dev "$RPATH
+        P='$JBROOT/Library/LaunchDaemons/wiki.qaq.irisind.plist'
+        H='$JBROOT/usr/libexec/irisin-install'
+        [ -f \"\$P\" ] && [ ! -L \"\$P\" ] && [ -x \"\$H\" ] && [ ! -L \"\$H\" ] || exit 0
+        printf '{\"bootstrapIrisinDaemon\":{}}\n' | DISABLE_TWEAKS=1 \"\$H\" >/dev/null
+    " < /dev/null 2>/dev/null || return 1
+}
+
 is_jbroot_name() {
     local name="$1" hex b7 b6 b5 b4 b3 b2 b1 b0 rest xor
     case "$name" in
@@ -190,6 +288,114 @@ echo "PROBE_DONE"' < /dev/null | tr -d '\r') || die "failed to probe RootHide jb
     REGISTRATION_MARKER="$JBROOT/.liter8-system-apps-registered"
     SILEO_REG_MARKER="$JBROOT/.liter8-sileo-registered"
     IRISIN_REG_MARKER="$JBROOT/.liter8-irisin-registered"
+}
+
+sync_staged_tweaks() {
+    local pay_dir="payload"
+    [[ "$JB_MODE" == roothide ]] && pay_dir="payload-roothide"
+    local tweaks_dir="$pay_dir/tweaks" ti_dir="$pay_dir/tweaks/TweakInject"
+    [[ -d "$tweaks_dir" && ! -L "$tweaks_dir" ]] || return 0
+
+    local -a items
+    items=()
+    if [[ -d "$ti_dir" && ! -L "$ti_dir" ]]; then
+        local f
+        for f in "$ti_dir"/*(.N); do
+            case "${f:t}" in
+                *.dylib) items+=("$f:$JBROOT/usr/lib/TweakInject/${f:t}:0755:macho") ;;
+                *.plist) items+=("$f:$JBROOT/usr/lib/TweakInject/${f:t}:0644:plist") ;;
+            esac
+        done
+    fi
+    if [[ "$JB_MODE" == roothide && -f "$tweaks_dir/libroot.dylib" && ! -L "$tweaks_dir/libroot.dylib" ]]; then
+        items+=("$tweaks_dir/libroot.dylib:$JBROOT/usr/lib/libroot.dylib:0755:macho")
+    fi
+    if [[ -f "$tweaks_dir/l8sepbag" && ! -L "$tweaks_dir/l8sepbag" ]] \
+        && codesign -v "$tweaks_dir/l8sepbag" >/dev/null 2>&1 \
+        && lipo -archs "$tweaks_dir/l8sepbag" >/dev/null 2>&1; then
+        items+=("$tweaks_dir/l8sepbag:$JBROOT/usr/bin/l8sepbag:0755:macho")
+    fi
+    (( ${#items} > 0 )) || return 0
+
+    say "staged TweakInject and Data helper sync"
+    local synced=0 updated=0 tweak_pending=0 item src dst mode kind want_sym want_sha dev_meta rb_dir rb_file got_sha archs cs_info
+    rb_dir=$(mktemp -d "${TMPDIR:-/tmp}/liter8-fin-tweaks.XXXXXX")
+    for item in "${items[@]}"; do
+        src=${item%%:*}; rest=${item#*:}
+        dst=${rest%%:*}; rest=${rest#*:}
+        mode=${rest%%:*}; kind=${rest#*:}
+        want_sym="-rw-r--r--"
+        [[ "$mode" == "0755" ]] && want_sym="-rwxr-xr-x"
+
+        if [[ "$kind" == "plist" ]]; then
+            plutil -lint "$src" >/dev/null || { rm -rf "$rb_dir"; die "invalid staged plist: $src"; }
+        else
+            codesign -v "$src" >/dev/null 2>&1 || { rm -rf "$rb_dir"; die "invalid staged signature: $src"; }
+            cs_info=$(codesign -dv "$src" 2>&1 || true)
+            [[ "$cs_info" == *"flags=0x2(adhoc)"* ]] || { rm -rf "$rb_dir"; die "not ad-hoc signed: $src"; }
+            if archs=$(lipo -archs "$src" 2>/dev/null); then
+                case " $archs " in *" arm64 "*) ;; *) rm -rf "$rb_dir"; die "$src missing arm64 ($archs)" ;; esac
+                case " $archs " in *" arm64e "*) ;; *) rm -rf "$rb_dir"; die "$src missing arm64e ($archs)" ;; esac
+            fi
+        fi
+        want_sha=$(shasum -a 256 "$src" | awk '{print $1}')
+
+        dev_meta=$(sh_dev "$RPATH
+            P='$dst'
+            if [ -L \"\$P\" ]; then echo SYMLINK; exit 0; fi
+            if [ ! -f \"\$P\" ]; then echo ABSENT; exit 0; fi
+            set -- \$(ls -ln \"\$P\")
+            [ \"\${1%[.+@]}\" = '$want_sym' ] && [ \"\$3\" = 0 ] && echo OK || echo META:\${1:-?}:uid=\${3:-?}" < /dev/null 2>/dev/null | tr -d '\r') || dev_meta="ERR"
+        rb_file="$rb_dir/${dst:t}"
+        got_sha=""
+        if [[ "$dev_meta" == "OK" ]]; then
+            if sh_dev "$RPATH; cat '$dst'" < /dev/null > "$rb_file" 2>/dev/null; then
+                got_sha=$(shasum -a 256 "$rb_file" | awk '{print $1}')
+            fi
+        fi
+
+        if [[ "$dev_meta" == "OK" && "$got_sha" == "$want_sha" ]]; then
+            synced=$((synced + 1))
+            continue
+        fi
+
+        if (( CHECK_ONLY )); then
+            skip "PENDING: $dst differs from host staged $src (${dev_meta}:${got_sha:-none})"
+            tweak_pending=1
+            FINALIZE_INCOMPLETE=1
+        else
+            sh_dev "$RPATH
+                D='${dst:h}'
+                P='$dst'
+                if [ -L '$JBROOT' ] || [ -L '$JBROOT/usr' ] || [ -L '$JBROOT/usr/lib' ] || [ -L \"\$D\" ]; then echo 'symlink parent' >&2; exit 1; fi
+                mkdir -p \"\$D\" &&
+                if [ -L \"\$P\" ] || [ -d \"\$P\" ]; then echo 'unsafe destination path' >&2; exit 1; fi
+                rm -f '$dst.new' && tee '$dst.new' >/dev/null &&
+                chown 0:0 '$dst.new' && chmod $mode '$dst.new' &&
+                mv -f '$dst.new' '$dst'" < "$src" || { rm -rf "$rb_dir"; die "could not install $dst"; }
+            sh_dev "$RPATH; cat '$dst'" < /dev/null > "$rb_file" || { rm -rf "$rb_dir"; die "could not read back $dst"; }
+            got_sha=$(shasum -a 256 "$rb_file" | awk '{print $1}')
+            [[ "$got_sha" == "$want_sha" ]] || { rm -rf "$rb_dir"; die "readback SHA-256 mismatch for $dst"; }
+            if [[ "$kind" == "macho" ]]; then
+                codesign -v "$rb_file" >/dev/null 2>&1 || { rm -rf "$rb_dir"; die "readback signature invalid for $dst"; }
+            fi
+            updated=$((updated + 1))
+            ok "updated $dst ($want_sha)"
+        fi
+    done
+    rm -rf "$rb_dir"
+    if (( ! CHECK_ONLY && updated > 0 )) && [[ "$JB_MODE" == roothide && -n "${TS_SCRIPT:-}" ]]; then
+        sh_dev "$RPATH; [ -x '$TS_SCRIPT' ] && '$TS_SCRIPT'" < /dev/null >/dev/null 2>&1 || true
+    fi
+    if [[ "$JB_MODE" == roothide && -f launchdhook/lhook.deny && ! -L launchdhook/lhook.deny ]] && (( ! CHECK_ONLY )); then
+        while IFS= read -r dline || [[ -n "$dline" ]]; do
+            [[ -n "$dline" && "$dline" != \#* ]] || continue
+            sh_dev "$RPATH; f='$JBROOT/etc/lhook.deny'; if [ -f \"\$f\" ] && [ ! -L \"\$f\" ] && ! grep -qx ${(q)dline} \"\$f\" 2>/dev/null; then printf '%s\\n' ${(q)dline} >> \"\$f\"; fi" < /dev/null >/dev/null 2>&1 || true
+        done < launchdhook/lhook.deny
+    fi
+    if (( synced > 0 && updated == 0 && ! tweak_pending )); then
+        ok "all $synced host-staged Data tweaks/helpers match device SHA-256"
+    fi
 }
 
 if [[ "$JB_MODE" == roothide ]]; then
@@ -711,22 +917,28 @@ PY
             rm -rf "$rb_dir"
             return 1
         fi
+        sh_dev "$RPATH; cat '$JBROOT/Applications/$IRISIN_APP/Info.plist'" < /dev/null > "$rb_dir/Info.plist" 2>/dev/null || rm -f "$rb_dir/Info.plist"
         if [[ -f "payload-roothide/$IRISIN_APP/$IRISIN_BIN" ]]; then
             if ! cmp -s "payload-roothide/$IRISIN_APP/$IRISIN_BIN" "$irisin_rb" \
+                || { [[ -f "payload-roothide/$IRISIN_APP/Info.plist" ]] && ! cmp -s "payload-roothide/$IRISIN_APP/Info.plist" "$rb_dir/Info.plist"; } \
                 || ! codesign -v "payload-roothide/$IRISIN_APP" >/dev/null 2>&1; then
                 rm -rf "$rb_dir"
                 return 1
             fi
         fi
         if ! codesign -v "$irisin_rb" >/dev/null 2>&1; then
-            rm -rf "$rb_dir"
-            return 1
+            if [[ ! -s "$rb_dir/Info.plist" ]] || ! codesign -v --ignore-resources "$irisin_rb" >/dev/null 2>&1; then
+                rm -rf "$rb_dir"
+                return 1
+            fi
         fi
         if ! rh_check_irisin_rpath "$irisin_rb"; then
             rm -rf "$rb_dir"
             return 1
         fi
-        if ! codesign -dv "$irisin_rb" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
+        local cs_irisin
+        cs_irisin=$(codesign -dv "$irisin_rb" 2>&1 || true)
+        if [[ "$cs_irisin" != *"flags=0x2(adhoc)"* ]]; then
             rm -rf "$rb_dir"
             return 1
         fi
@@ -880,10 +1092,10 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
                 if [[ "$IRISIN_VER_GOT" != "$IRISIN_VER" ]]; then
                     skip "INCOMPLETE: $IRISIN_PKG $IRISIN_VER_GOT is installed, expected $IRISIN_VER"
                     FINALIZE_INCOMPLETE=1
-                elif rh_verify_irisin_app; then
-                    ok "$IRISIN_PKG $IRISIN_VER installed, held, sanitized, and verified in $JBROOT/Applications/$IRISIN_APP"
+                elif rh_verify_irisin_app && verify_irisin_helpers; then
+                    ok "$IRISIN_PKG $IRISIN_VER installed, held, sanitized, helpers & wiki.qaq.irisind verified in $JBROOT/Applications/$IRISIN_APP"
                 else
-                    skip "INCOMPLETE: $IRISIN_APP hold, LC_RPATH, signature, or .jbroot link failed verification"
+                    skip "INCOMPLETE: $IRISIN_APP hold, LC_RPATH, signature, .jbroot link, or irisind helpers failed verification"
                     FINALIZE_INCOMPLETE=1
                 fi
             else
@@ -940,7 +1152,7 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             KRW_DEB=$(rh_locate_deb "libkrw0-dummy.deb") \
                 || die "payload-roothide/libkrw0-dummy.deb is missing"
             rh_stage_deb "$KRW_DEB" "$KRW_SHA" "/var/root/libkrw0-dummy.deb"
-            sh_dev "$RPATH; dpkg -i /var/root/libkrw0-dummy.deb 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+            run_remote_dpkg_install /var/root/libkrw0-dummy.deb 0
             [[ "$(rh_pkg_status libkrw0-dummy)" == "install ok installed" ]] \
                 || die "libkrw0-dummy did not register as install ok installed"
             ok "installed libkrw0-dummy"
@@ -958,7 +1170,7 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             EK_DEB=$(rh_locate_deb "ellekit.deb") \
                 || die "payload-roothide/tweaks/ellekit.deb is missing"
             rh_stage_deb "$EK_DEB" "$ELLEKIT_SHA" "/var/root/ellekit.deb"
-            sh_dev "$RPATH; dpkg -i /var/root/ellekit.deb 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+            run_remote_dpkg_install /var/root/ellekit.deb 0
             [[ "$(rh_pkg_status ellekit)" == "install ok installed" ]] \
                 || die "ellekit did not reach install ok installed"
             [[ "$(rh_pkg_version ellekit)" == "$ELLEKIT_VER" ]] \
@@ -972,7 +1184,7 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
                 SILEO_DEB=$(rh_locate_deb "sileo-roothide.deb") \
                     || die "payload-roothide/sileo-roothide.deb is missing"
                 rh_stage_deb "$SILEO_DEB" "$SILEO_SHA" "/var/root/sileo-roothide.deb"
-                sh_dev "$RPATH; dpkg -i /var/root/sileo-roothide.deb 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+                run_remote_dpkg_install /var/root/sileo-roothide.deb 0
                 rh_pkg_installed org.coolstar.sileo \
                     || die "org.coolstar.sileo did not reach installed state"
                 SILEO_INSTALLED_NOW=1
@@ -999,7 +1211,7 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
                 IRISIN_DEB_HOST=$(rh_locate_irisin_deb) \
                     || die "payload-roothide/$IRISIN_DEB is missing"
                 rh_stage_deb "$IRISIN_DEB_HOST" "$IRISIN_SHA" "/var/root/$IRISIN_DEB"
-                sh_dev "$RPATH; dpkg -i ${(q)${:-/var/root/$IRISIN_DEB}} 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+                run_remote_dpkg_install "/var/root/$IRISIN_DEB" 0
                 rh_pkg_installed "$IRISIN_PKG" \
                     || die "$IRISIN_PKG did not reach installed state"
                 [[ "$(rh_pkg_version "$IRISIN_PKG")" == "$IRISIN_VER" ]] \
@@ -1010,15 +1222,21 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
                 skip "$IRISIN_PKG $IRISIN_VER already installed in dpkg"
             fi
 
-            if (( IRISIN_INSTALLED_NOW )) || ! rh_verify_irisin_app; then
+            if (( IRISIN_INSTALLED_NOW )) || ! rh_verify_irisin_app || ! verify_irisin_helpers; then
                 sh_dev "$RPATH; apt-mark hold ${(q)IRISIN_PKG}" < /dev/null >/dev/null \
                     || die "could not hold $IRISIN_PKG in apt"
                 rh_overlay_irisin
                 rh_verify_irisin_app \
                     || die "sanitized $IRISIN_APP verification failed after overlay"
-                ok "overlaid host-sanitized $IRISIN_APP, held $IRISIN_PKG, and verified LC_RPATH + .jbroot"
+                verify_irisin_helpers \
+                    || die "Irisin daemon helpers or wiki.qaq.irisind.plist verification failed"
+                bootstrap_irisind_if_present \
+                    || die "could not bootstrap wiki.qaq.irisind via irisin-install"
+                ok "overlaid host-sanitized $IRISIN_APP, held $IRISIN_PKG, and verified LC_RPATH + helpers + .jbroot"
             else
-                skip "sanitized $IRISIN_APP already overlaid and held"
+                bootstrap_irisind_if_present \
+                    || die "could not verify/bootstrap wiki.qaq.irisind via irisin-install"
+                skip "sanitized $IRISIN_APP and irisind helpers already overlaid and held"
             fi
         fi
 
@@ -1177,7 +1395,7 @@ PY
             else
                 if ! rh_pkg_installed "$rh_pkg"; then
                     rh_stage_deb "payload-roothide/$rh_deb_name" "$rh_sha" "/var/root/$rh_deb_name"
-                    sh_dev "$RPATH; dpkg -i '/var/root/$rh_deb_name' 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+                    run_remote_dpkg_install "/var/root/$rh_deb_name" 0
                     rh_pkg_installed "$rh_pkg" \
                         || die "$rh_pkg did not reach installed state"
                 fi
@@ -1190,6 +1408,8 @@ PY
             fi
         fi
     done
+
+    sync_staged_tweaks
 
     # Pure-ObjC, PPL-safe RootHide daemon hiding hooks (SpringBoard + lsd).
     # Armed only when l8roothidehooks.dylib is present on the device.
@@ -1627,7 +1847,7 @@ else
     # Its postinst runs ElleKit's own loader, which asserts and dies here
     # because lhook already owns launchd. dpkg carries on and the install is
     # fine, so the exit status is not the thing to judge this by: ask dpkg.
-    sh_dev "$RPATH; dpkg -i /var/root/ellekit.deb 2>&1 | tail -4" | sed 's/^/        /'
+    run_remote_dpkg_install /var/root/ellekit.deb 1
     EK_STATE=$(sh_dev "$RPATH; dpkg-query -W -f='\${Version} \${Status}' ellekit 2>/dev/null" | tr -d '\r')
     [[ "$EK_STATE" == *"install ok installed"* ]] \
         || die "ellekit did not register with dpkg: ${EK_STATE:-nothing}"
@@ -1685,11 +1905,16 @@ if want_irisin; then
             rm -rf "$rb_dir"
             return 1
         fi
+        sh_dev "$RPATH; cat '$JBROOT/Applications/$IRISIN_APP/Info.plist'" < /dev/null > "$rb_dir/Info.plist" 2>/dev/null || rm -f "$rb_dir/Info.plist"
         if ! codesign -v "$irisin_rb" >/dev/null 2>&1; then
-            rm -rf "$rb_dir"
-            return 1
+            if [[ ! -s "$rb_dir/Info.plist" ]] || ! codesign -v --ignore-resources "$irisin_rb" >/dev/null 2>&1; then
+                rm -rf "$rb_dir"
+                return 1
+            fi
         fi
-        if ! codesign -dv "$irisin_rb" 2>&1 | grep -q 'flags=0x2(adhoc)'; then
+        local cs_irisin
+        cs_irisin=$(codesign -dv "$irisin_rb" 2>&1 || true)
+        if [[ "$cs_irisin" != *"flags=0x2(adhoc)"* ]]; then
             rm -rf "$rb_dir"
             return 1
         fi
@@ -1713,10 +1938,10 @@ if want_irisin; then
             skip "INCOMPLETE: $IRISIN_PKG ${IRISIN_RL_STATE%% *} is installed, expected $IRISIN_VER"
             FINALIZE_INCOMPLETE=1
         elif (( IRISIN_RL_INSTALLED )); then
-            if rl_verify_irisin_app; then
-                ok "$IRISIN_PKG $IRISIN_VER installed and verified in $JBROOT/Applications/$IRISIN_APP"
+            if rl_verify_irisin_app && verify_irisin_helpers; then
+                ok "$IRISIN_PKG $IRISIN_VER installed and verified in $JBROOT/Applications/$IRISIN_APP (with irisind helpers)"
             else
-                skip "INCOMPLETE: $JBROOT/Applications/$IRISIN_APP/$IRISIN_BIN missing, unsafe, or signature check failed"
+                skip "INCOMPLETE: $JBROOT/Applications/$IRISIN_APP/$IRISIN_BIN or irisind helpers missing, unsafe, or signature check failed"
                 FINALIZE_INCOMPLETE=1
             fi
         else
@@ -1724,7 +1949,9 @@ if want_irisin; then
             FINALIZE_INCOMPLETE=1
         fi
     else
-        if (( IRISIN_RL_INSTALLED )) && [[ "${IRISIN_RL_STATE%% *}" == "$IRISIN_VER" ]] && rl_verify_irisin_app; then
+        if (( IRISIN_RL_INSTALLED )) && [[ "${IRISIN_RL_STATE%% *}" == "$IRISIN_VER" ]] && rl_verify_irisin_app && verify_irisin_helpers; then
+            bootstrap_irisind_if_present \
+                || die "could not bootstrap wiki.qaq.irisind via irisin-install"
             skip "$IRISIN_PKG $IRISIN_VER already installed and verified"
         else
             IRISIN_DEB_HOST=$(rl_locate_irisin_deb) \
@@ -1748,7 +1975,7 @@ if want_irisin; then
                 die "device copy of ${IRISIN_DEB_HOST:t} failed SHA-256 readback check (${IRISIN_LANDED:-empty})"
             fi
             rm -rf "$IRISIN_RB_DIR"
-            sh_dev "$RPATH; dpkg -i ${(q)IRISIN_REMOTE_DEB} 2>&1 | tail -4" < /dev/null | sed 's/^/        /'
+            run_remote_dpkg_install "$IRISIN_REMOTE_DEB" 0
             IRISIN_RL_STATE=$(sh_dev "$RPATH; dpkg-query -W -f='\${Version} \${Status}' ${(q)IRISIN_PKG} 2>/dev/null" < /dev/null | tr -d '\r') || true
             [[ "$IRISIN_RL_STATE" == *"install ok installed"* || "$IRISIN_RL_STATE" == *"hold ok installed"* ]] \
                 || die "$IRISIN_PKG did not register with dpkg: ${IRISIN_RL_STATE:-nothing}"
@@ -1756,7 +1983,11 @@ if want_irisin; then
                 || die "dpkg registered $IRISIN_PKG ${IRISIN_RL_STATE%% *}, expected $IRISIN_VER"
             rl_verify_irisin_app \
                 || die "$JBROOT/Applications/$IRISIN_APP/$IRISIN_BIN verification failed after install"
-            ok "$IRISIN_PKG $IRISIN_VER installed, digest verified, and $JBROOT/Applications/$IRISIN_APP verified"
+            verify_irisin_helpers \
+                || die "Irisin daemon helpers or wiki.qaq.irisind.plist verification failed after install"
+            bootstrap_irisind_if_present \
+                || die "could not bootstrap wiki.qaq.irisind via irisin-install"
+            ok "$IRISIN_PKG $IRISIN_VER installed, digest verified, helpers verified, and $JBROOT/Applications/$IRISIN_APP verified"
         fi
     fi
 fi
@@ -1945,7 +2176,7 @@ elif (( CHECK_ONLY )); then
     skip "INCOMPLETE: $AUTO_MARKER is not a root-owned file that only root can write; l8boot ignores it"
     FINALIZE_INCOMPLETE=1
 else
-    sh_dev "$RPATH; rm -f '$AUTO_MARKER' && touch '$AUTO_MARKER' && chmod 0644 '$AUTO_MARKER'" < /dev/null \
+    sh_dev "$RPATH; rm -f '$AUTO_MARKER' && touch '$AUTO_MARKER' && chown 0:0 '$AUTO_MARKER' && chmod 0644 '$AUTO_MARKER'" < /dev/null \
         || die "could not create $AUTO_MARKER"
     ok "on: created $AUTO_MARKER; injection is enabled at every boot once SpringBoard is up"
     # l8boot checked the marker before it existed, so enable this boot here;
@@ -2061,7 +2292,7 @@ if (( WITH_SEP )); then
             skip "INCOMPLETE: $SEP_MARKER is $m_state"
             FINALIZE_INCOMPLETE=1
         else
-            sh_dev "$RPATH; rm -f '$SEP_MARKER' && touch '$SEP_MARKER' && chmod 0644 '$SEP_MARKER'" < /dev/null \
+            sh_dev "$RPATH; rm -f '$SEP_MARKER' && touch '$SEP_MARKER' && chown 0:0 '$SEP_MARKER' && chmod 0644 '$SEP_MARKER'" < /dev/null \
                 || die "could not create $SEP_MARKER"
             ok "armed $SEP_MARKER"
         fi
@@ -2072,6 +2303,10 @@ if (( WITH_SEP )); then
             || die "could not enable lhook for this boot; cannot activate --with-sep shims"
         ok "injection session flag active for this boot"
     fi
+fi
+
+if [[ "$JB_MODE" != roothide ]]; then
+    sync_staged_tweaks
 fi
 
 # Needed on BOTH --with-sep and SEP-less boots when the tweak stack is installed:
@@ -2409,7 +2644,7 @@ if want_irisin; then
         sh_dev "$RPATH
             [ -d '$JBROOT/Applications/$IRISIN_APP' ] &&
             '$JBROOT/usr/bin/uicache' -p '$JBROOT/Applications/$IRISIN_APP' &&
-            touch '$IRISIN_REG_MARKER' && chmod 0644 '$IRISIN_REG_MARKER'" \
+            touch '$IRISIN_REG_MARKER' && chown 0:0 '$IRISIN_REG_MARKER' && chmod 0644 '$IRISIN_REG_MARKER'" \
             || die "$IRISIN_APP registration via uicache -p failed"
         ok "$IRISIN_APP registered via uicache -p"
     fi

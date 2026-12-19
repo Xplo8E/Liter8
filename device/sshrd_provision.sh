@@ -1495,12 +1495,12 @@ if wants usermanager && [ "$CHECK_ONLY" = 0 ]; then
     else
         UM_JBROOT=/mnt2/jb
     fi
-    run_dev "
+    sh_dev "
         f='$UM_JBROOT/etc/lhook.deny'
         if [ -f \"\$f\" ] && ! grep -qx usermanagerd \"\$f\" 2>/dev/null; then
             printf '%s\n' usermanagerd >> \"\$f\"
         fi
-    " "could not update lhook.deny with usermanagerd"
+    " || die "could not update lhook.deny with usermanagerd"
 fi
 
 # -------------------------------------------------------------- cellular
@@ -2619,12 +2619,20 @@ fi
 if wants hybrid27 && [ "$CHECK_ONLY" = 0 ]; then
     say "optional hybrid iOS 27 shim"
     deploy_hybrid27_library
-    must_dev '
-if [ -e /mnt2/jb/.liter8-hybrid27 ] || [ -L /mnt2/jb/.liter8-hybrid27 ]; then
-    mv -f /mnt2/jb/.liter8-hybrid27 /mnt2/jb/.liter8-hybrid27.pre-provision
+    if [ "$JB_MODE" = roothide ]; then
+        H27_JBROOT=$JBROOT
+    else
+        H27_JBROOT=/mnt2/jb
+    fi
+    must_dev "H27_JBROOT='$H27_JBROOT'; "'
+if [ -e "$H27_JBROOT/.liter8-hybrid27" ] || [ -L "$H27_JBROOT/.liter8-hybrid27" ]; then
+    mv -f "$H27_JBROOT/.liter8-hybrid27" "$H27_JBROOT/.liter8-hybrid27.pre-provision"
+fi
+if [ -e /mnt1/usr/lib/.liter8-hybrid27-pid1 ] || [ -L /mnt1/usr/lib/.liter8-hybrid27-pid1 ]; then
+    mv -f /mnt1/usr/lib/.liter8-hybrid27-pid1 /mnt1/usr/lib/.liter8-hybrid27-pid1.pre-provision
 fi
 echo DONE_OK
-' "could not set aside an existing .liter8-hybrid27 marker"
+' "could not set aside an existing hybrid27 marker"
 fi
 
 # ------------------------------------------------------------------ verify
@@ -3564,6 +3572,7 @@ else
     report "l8hybrid27 dylib" "not staged (optional hybrid iOS 27 shim)"
 fi
 note "l8hybrid27 first boot" "$(tweak_marker "$V_JBROOT/.liter8-hybrid27")"
+note "l8hybrid27 pid1 boot" "$(tweak_marker /mnt1/usr/lib/.liter8-hybrid27-pid1)"
 
 # The cache is the one file that can be the right SIZE and still be wrong, and
 # it is what provides SSH on a normal boot. Pull it back and check its contents.

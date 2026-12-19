@@ -792,6 +792,180 @@ def test_ensure_var_suid() -> None:
         assert rs4.returncode == 0 and flag.is_file(), rs4.stdout + rs4.stderr
 
 
+def test_irisin_daemon_bootstrap() -> None:
+    """Verify wiki.qaq.irisind bootstrap runs early in auto_enable, passes exact
+    JSON payload + DISABLE_TWEAKS=1, rejects symlinks/group-writable files, and
+    remains fail-soft on non-zero exit."""
+    with tempfile.TemporaryDirectory(prefix="l8-boot-irisin-") as work:
+        work = pathlib.Path(work).resolve()
+        tmp = work / "tmp"
+        var_jb = work / "var/jb"
+        apps = work / "apps"
+        jbroot = apps / VALID_JBROOT_1
+        for d in (tmp, jbroot / "usr/bin", jbroot / "usr/sbin",
+                  jbroot / "Library/LaunchDaemons", jbroot / "usr/libexec"):
+            d.mkdir(parents=True)
+        (var_jb.parent).mkdir(parents=True, exist_ok=True)
+
+        binary = work / "l8boot_irisin"
+        defines = {
+            "L8BOOT_TMP": str(tmp),
+            "L8_JBROOT_VAR_JB_PATH": str(var_jb),
+            "L8_JBROOT_APPS_DIR": str(apps),
+            "L8BOOT_SB_NAME": "launchd",
+        }
+        flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0",
+                 "-DL8_JBROOT_SKIP_UID_CHECK"]
+        flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
+        subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
+
+        def run(mode: str) -> subprocess.CompletedProcess:
+            return subprocess.run([str(binary), mode], capture_output=True, text=True)
+
+        # 1. Absent plist/binary -> quiet no-op, exit 0
+        res_absent = run("auto")
+        assert res_absent.returncode == 0, res_absent.stdout + res_absent.stderr
+        assert "irisind" not in res_absent.stdout, res_absent.stdout
+
+        # 2. Trusted plist + executable irisin-install -> spawns even without .lhook_autoenable
+        trace = work / "irisin-trace.log"
+        plist = jbroot / "Library/LaunchDaemons/wiki.qaq.irisind.plist"
+        plist.write_text("<plist><dict><key>Label</key><string>wiki.qaq.irisind</string></dict></plist>\n")
+        plist.chmod(0o644)
+
+        installer = jbroot / "usr/libexec/irisin-install"
+        installer.write_text(
+            f"#!/bin/sh\npayload=$(cat)\nprintf '%s|%s\\n' \"$DISABLE_TWEAKS\" \"$payload\" >> '{trace}'\n"
+        )
+        installer.chmod(0o755)
+
+        res_ok = run("auto")
+        assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+        assert "bootstrapped wiki.qaq.irisind" in res_ok.stdout, res_ok.stdout
+        assert trace.read_text() == '1|{"bootstrapIrisinDaemon":{}}\n', repr(trace.read_text())
+
+        # 3. Symlink irisin-install -> refused, does not spawn stub, exit 0
+        trace.unlink()
+        evil = work / "evil-target"
+        evil.write_text(f"#!/bin/sh\necho PWNED >> '{trace}'\n")
+        evil.chmod(0o755)
+        installer.unlink()
+        installer.symlink_to(evil)
+        res_sym = run("auto")
+        assert res_sym.returncode == 0, res_sym.stdout + res_sym.stderr
+        assert "untrusted" in res_sym.stdout and not trace.exists(), res_sym.stdout
+
+        # 4. Group/world-writable plist -> refused, does not spawn stub, exit 0
+        installer.unlink()
+        installer.write_text(f"#!/bin/sh\necho RUN >> '{trace}'\n")
+        installer.chmod(0o755)
+        plist.chmod(0o664)
+        res_mode = run("auto")
+        assert res_mode.returncode == 0, res_mode.stdout + res_mode.stderr
+        assert "untrusted" in res_mode.stdout and not trace.exists(), res_mode.stdout
+
+        # 5. Non-zero irisin-install exit -> fail-soft; auto-enable still completes cleanly
+        plist.chmod(0o644)
+        installer.write_text("#!/bin/sh\nexit 42\n")
+        installer.chmod(0o755)
+        auto_marker = jbroot / ".lhook_autoenable"
+        auto_marker.write_text("")
+        auto_marker.chmod(0o644)
+        res_failsoft = run("auto")
+        assert res_failsoft.returncode == 0, res_failsoft.stdout + res_failsoft.stderr
+        assert "exited with status 42 (non-fatal)" in res_failsoft.stdout, res_failsoft.stdout
+        assert "injection enabled for this boot" in res_failsoft.stdout, res_failsoft.stdout
+        assert (jbroot / ".lhook_enabled").is_file()
+
+        # 6. Strict root-ownership check rejects uid != 0 on irisin-install / plist
+        if os.geteuid() != 0:
+            trace.unlink(missing_ok=True)
+            (jbroot / ".lhook_enabled").unlink(missing_ok=True)
+            installer.write_text(f"#!/bin/sh\necho PWNED >> '{trace}'\n")
+            installer.chmod(0o755)
+            strict_bin = work / "l8boot_irisin_strict"
+            strict_flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
+                            "-DL8BOOT_OWNER_UID=0", "-DL8BOOT_RESPRING=0",
+                            "-DL8_JBROOT_SKIP_UID_CHECK"]
+            strict_flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
+            subprocess.run(["xcrun", "clang", *strict_flags, str(SRC), "-o", str(strict_bin)], check=True)
+            res_strict = subprocess.run([str(strict_bin), "auto"], capture_output=True, text=True)
+            assert res_strict.returncode == 0, res_strict.stdout + res_strict.stderr
+            assert "untrusted" in res_strict.stdout and not trace.exists(), res_strict.stdout
+
+
+def test_jbroot_launchdaemons_bootstrap() -> None:
+    """Verify l8boot bootstraps trusted jbroot LaunchDaemons (e.g. wiki.qaq.ighostvtd.plist)."""
+    with tempfile.TemporaryDirectory(prefix="l8-boot-ld-") as work:
+        work = pathlib.Path(work)
+        tmp = work / "tmp"
+        apps = work / "Bundle/Application"
+        jbroot = apps / VALID_JBROOT_1
+        ld_dir = jbroot / "Library/LaunchDaemons"
+        usr_bin = jbroot / "usr/bin"
+        for d in (tmp, ld_dir, usr_bin, jbroot / "usr/sbin"):
+            d.mkdir(parents=True)
+
+        trace = work / "launchctl.trace"
+        fake_launchctl = usr_bin / "launchctl"
+        fake_launchctl.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s|%s\\n' \"$DISABLE_TWEAKS\" \"$*\" >> '{trace}'\n"
+            "case \"$*\" in\n"
+            "  *fail.plist) exit 37 ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        fake_launchctl.chmod(0o755)
+
+        igh_plist = ld_dir / "wiki.qaq.ighostvtd.plist"
+        igh_plist.write_text("<plist/>")
+        igh_plist.chmod(0o644)
+
+        # Irisin plist must be skipped here (handled by bootstrap_irisin_daemon).
+        irisin_plist = ld_dir / "wiki.qaq.irisind.plist"
+        irisin_plist.write_text("<plist/>")
+        irisin_plist.chmod(0o644)
+
+        # World-writable plist and symlink must be skipped as untrusted.
+        bad_plist = ld_dir / "untrusted.plist"
+        bad_plist.write_text("<plist/>")
+        bad_plist.chmod(0o666)
+        sym_plist = ld_dir / "symlink.plist"
+        sym_plist.symlink_to(igh_plist)
+
+        # Non-zero exit from one plist must be fail-soft and not abort others.
+        fail_plist = ld_dir / "fail.plist"
+        fail_plist.write_text("<plist/>")
+        fail_plist.chmod(0o644)
+
+        binary = work / "l8boot_ld"
+        defines = {
+            "L8BOOT_TMP": str(tmp),
+            "L8_JBROOT_APPS_DIR": str(apps),
+            "L8_JBROOT_ROOTLESS_PATH": str(work / "no_var_jb"),
+            "L8BOOT_SB_NAME": "launchd",
+        }
+        flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0",
+                 "-DL8_JBROOT_SKIP_UID_CHECK"]
+        flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
+        subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
+
+        res = subprocess.run([str(binary), "auto"], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "bootstrapped LaunchDaemon wiki.qaq.ighostvtd.plist" in res.stdout, res.stdout
+        assert "launchctl bootstrap fail.plist exited with status 37 (non-fatal)" in res.stdout, res.stdout
+        assert "untrusted" in res.stdout, res.stdout
+        lines = trace.read_text().splitlines()
+        assert any(l == f"1|bootstrap system {igh_plist}" for l in lines), lines
+        assert any(l == f"1|bootstrap system {fail_plist}" for l in lines), lines
+        assert not any("wiki.qaq.irisind.plist" in l for l in lines), lines
+        assert not any("untrusted.plist" in l for l in lines), lines
+        assert not any("symlink.plist" in l for l in lines), lines
+
+
 def test_ios_sdk_compile() -> None:
     sdk_probe = subprocess.run(
         ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
@@ -816,6 +990,8 @@ if __name__ == "__main__":
     test_static_rootless_overrides()
     test_dynamic_dual_mode_roothide_and_rootless()
     test_ensure_var_suid()
+    test_irisin_daemon_bootstrap()
+    test_jbroot_launchdaemons_bootstrap()
     test_ios_sdk_compile()
     print("PASS: PATH links fresh, idempotent and replacing planted entries; "
           "auto-enable, opt-in SEP/iCloud/localauth/persona/files + iconservicesagent restarts, "

@@ -111,6 +111,8 @@ static inline int lhook_is_builtin_exempt_bundle_id(const char *bundle_id) {
         "xyz.willy.Zebra",
         "com.opa334.TrollStore",
         "com.opa334.TrollStoreLite",
+        "wiki.qaq.irisin",
+        "wiki.qaq.iGhostVT",
     };
     for (size_t i = 0; i < sizeof(k_exempt) / sizeof(k_exempt[0]); i++) {
         if (strcmp(bundle_id, k_exempt[i]) == 0) {

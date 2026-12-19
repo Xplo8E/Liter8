@@ -34,6 +34,7 @@ KNOWN_RUNTIME_DIRS = (
     "Applications/Sileo.app",
     "Applications/RootHide.app",
     "Applications/Patcher.app",
+    "Applications/irisin.app",
 )
 RUNTIME_DANGLING_ROOTS = (
     "bin",

@@ -42,15 +42,23 @@ tmp_dir.mkdir(parents=True)
 (var_root / "mobile/Library/Caches/com.apple.Safari").mkdir(parents=True)
 (var_root / "mobile/Library/Caches/com.opa334.TrollStoreLite").mkdir(parents=True)
 (var_root / "mobile/Library/Caches/wiki.qaq.iGhostVT").mkdir(parents=True)
+(var_root / "mobile/Library/Caches/wiki.qaq.irisin").mkdir(parents=True)
 (var_root / "mobile/Library/Saved Application State/com.opa334.TrollStoreLite.savedState").mkdir(parents=True)
 (var_root / "mobile/Library/Saved Application State/wiki.qaq.iGhostVT.savedState").mkdir(parents=True)
+(var_root / "mobile/Library/Saved Application State/wiki.qaq.irisin.savedState").mkdir(parents=True)
 (var_root / "mobile/Library/Saved Application State/com.apple.mobilesafari.savedState").mkdir(parents=True)
 (var_root / "mobile/Library/SplashBoard/Snapshots/com.opa334.TrollStoreLite").mkdir(parents=True)
 (var_root / "mobile/Library/SplashBoard/Snapshots/wiki.qaq.iGhostVT").mkdir(parents=True)
+(var_root / "mobile/Library/SplashBoard/Snapshots/wiki.qaq.irisin").mkdir(parents=True)
 (var_root / "mobile/Library/SplashBoard/Snapshots/com.apple.Preferences").mkdir(parents=True)
 (var_root / "mobile/Library/Preferences").mkdir(parents=True)
 (var_root / "mobile/Library/Preferences/com.opa334.TrollStoreLite.plist").write_text("TSL")
 (var_root / "mobile/Library/Preferences/wiki.qaq.iGhostVT.plist").write_text("IGV")
+(var_root / "mobile/Library/Preferences/wiki.qaq.irisin.plist").write_text("IRI")
+(var_root / "mobile/Documents").mkdir(parents=True)
+(var_root / "mobile/Documents/wiki.qaq.irisin").write_text("IRIDOC")
+(var_root / "mobile/Library/WebKit/wiki.qaq.irisin").mkdir(parents=True)
+(var_root / "mobile/Library/HTTPStorages/wiki.qaq.irisin").mkdir(parents=True)
 (var_root / "mobile/Library/Preferences/com.apple.Preferences.plist").write_text("KEEP_PREFS")
 (var_root / "mobile/Library/Preferences/com.liter8.passcode.db").write_text("KEEP_PASSCODE")
 (var_root / "mobile/log.txt").write_text("TRACE")
@@ -62,9 +70,13 @@ os.symlink(f"{ag_dir}/{old_name}/var", prim / "private/var")
 os.symlink("private/var", prim / "var")
 os.symlink(f"{apps_dir}/{old_name}", sec / ".jbroot")
 
-# Hook config referencing old_name
+# Hook config & Irisin LaunchDaemon plist referencing old_name
 hook_cfg = prim / "etc/dpkg/dpkg.cfg.d/liter8-tweaksign"
 hook_cfg.write_text(f"post-invoke={apps_dir}/{old_name}/usr/libexec/liter8/tweaksign\n")
+(prim / "Library/LaunchDaemons").mkdir(parents=True)
+(prim / "Library/LaunchDaemons/wiki.qaq.irisind.plist").write_text(
+    f"<string>{apps_dir}/{old_name}/usr/libexec/irisind</string>\n"
+)
 (prim / ".liter8-roothide-hooks").write_text("")
 (prim / ".liter8-roothide-hooks").chmod(0o644)
 
@@ -112,6 +124,13 @@ for expected_trace in (
     "SplashBoard/Snapshots/wiki.qaq.iGhostVT",
     "Preferences/com.opa334.TrollStoreLite.plist",
     "Preferences/wiki.qaq.iGhostVT.plist",
+    "Caches/wiki.qaq.irisin",
+    "Saved Application State/wiki.qaq.irisin.savedState",
+    "SplashBoard/Snapshots/wiki.qaq.irisin",
+    "Preferences/wiki.qaq.irisin.plist",
+    "Documents/wiki.qaq.irisin",
+    "WebKit/wiki.qaq.irisin",
+    "HTTPStorages/wiki.qaq.irisin",
 ):
     assert expected_trace in vc_chk.stdout, vc_chk.stdout
 for protected_name in (
@@ -130,19 +149,26 @@ assert (var_root / "mobile/Library/Preferences/wiki.qaq.iGhostVT.plist").exists(
 
 # 3. varclean apply
 vc_run = subprocess.run([str(bin_path), "varclean"], check=True, capture_output=True, text=True)
-assert "11 cleaned, 0 failed" in vc_run.stdout, vc_run.stdout
+assert "18 cleaned, 0 failed" in vc_run.stdout, vc_run.stdout
 assert not (var_root / "mobile/log.txt").exists()
 assert not (tmp_dir / "cydia.log").exists()
 assert not (var_root / "mobile/Library/Caches/org.coolstar.SileoStore").exists()
 for removed_rel in (
     "mobile/Library/Caches/com.opa334.TrollStoreLite",
     "mobile/Library/Caches/wiki.qaq.iGhostVT",
+    "mobile/Library/Caches/wiki.qaq.irisin",
     "mobile/Library/Saved Application State/com.opa334.TrollStoreLite.savedState",
     "mobile/Library/Saved Application State/wiki.qaq.iGhostVT.savedState",
+    "mobile/Library/Saved Application State/wiki.qaq.irisin.savedState",
     "mobile/Library/SplashBoard/Snapshots/com.opa334.TrollStoreLite",
     "mobile/Library/SplashBoard/Snapshots/wiki.qaq.iGhostVT",
+    "mobile/Library/SplashBoard/Snapshots/wiki.qaq.irisin",
     "mobile/Library/Preferences/com.opa334.TrollStoreLite.plist",
     "mobile/Library/Preferences/wiki.qaq.iGhostVT.plist",
+    "mobile/Library/Preferences/wiki.qaq.irisin.plist",
+    "mobile/Documents/wiki.qaq.irisin",
+    "mobile/Library/WebKit/wiki.qaq.irisin",
+    "mobile/Library/HTTPStorages/wiki.qaq.irisin",
 ):
     assert not (var_root / removed_rel).exists(), removed_rel
 # Protected Apple + Liter8 paths untouched
@@ -170,10 +196,77 @@ assert os.readlink(new_prim / "private/var") == f"{ag_dir}/{new_name}/var"
 assert os.readlink(new_sec / ".jbroot") == f"{apps_dir}/{new_name}"
 assert new_name in (new_prim / "etc/dpkg/dpkg.cfg.d/liter8-tweaksign").read_text()
 assert old_name not in (new_prim / "etc/dpkg/dpkg.cfg.d/liter8-tweaksign").read_text()
+assert new_name in (new_prim / "Library/LaunchDaemons/wiki.qaq.irisind.plist").read_text()
+assert old_name not in (new_prim / "Library/LaunchDaemons/wiki.qaq.irisind.plist").read_text()
 
 # 6. Refuses invalid name / rootless mode
 bad = subprocess.run([str(bin_path), "rerandomize", "--name", ".jbroot-0123456789ABCDEE"], capture_output=True)
 assert bad.returncode != 0
+
+# 7. rerandomize with subprocesses enabled: uicache registers RootHide apps (irisin, TrollStoreLite, iGhostVT) and irisin-install bootstraps irisind
+third_name = ".jbroot-FEDCBA9876543210"
+(new_prim / "Applications/irisin.app").mkdir(parents=True)
+(new_prim / "Applications/TrollStoreLite.app").mkdir(parents=True)
+(new_prim / "Applications/iGhostVT.app").mkdir(parents=True)
+(new_prim / "usr/bin").mkdir(parents=True)
+(new_prim / "usr/libexec/liter8").mkdir(parents=True)
+trace_log = sandbox / "subproc-trace.log"
+
+fixlinks_stub = new_prim / "usr/libexec/liter8/roothide-fixlinks"
+fixlinks_stub.write_text(f"#!/bin/sh\necho 'fixlinks' >> '{trace_log}'\n")
+fixlinks_stub.chmod(0o755)
+
+uicache_stub = new_prim / "usr/bin/uicache"
+uicache_stub.write_text(f"#!/bin/sh\necho \"uicache:$*\" >> '{trace_log}'\n")
+uicache_stub.chmod(0o755)
+
+irisin_install_stub = new_prim / "usr/libexec/irisin-install"
+irisin_install_stub.write_text(
+    f"#!/bin/sh\npayload=$(cat)\necho \"irisin-install:DISABLE_TWEAKS=$DISABLE_TWEAKS:$payload\" >> '{trace_log}'\n"
+)
+irisin_install_stub.chmod(0o755)
+(new_prim / "Library/LaunchDaemons/wiki.qaq.irisind.plist").chmod(0o644)
+
+bin_sub_path = sandbox / "l8roothide-sub"
+subprocess.run([
+    "xcrun", "clang", "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
+    "-DL8_JBROOT_SKIP_UID_CHECK",
+    f'-DL8_RH_VAR_ROOT="{var_root}"',
+    f'-DL8_RH_TMP_DIR="{tmp_dir}"',
+    f'-DL8_JBROOT_APPS_DIR="{apps_dir}"',
+    f'-DL8_JBROOT_APPGROUP_DIR="{ag_dir}"',
+    f'-DL8_JBROOT_VAR_JB_PATH="{var_jb}"',
+    f'-DL8_RH_IOS_APPS_PREFIX="{apps_dir}"',
+    f'-DL8_RH_IOS_APPGROUP_PREFIX="{ag_dir}"',
+    "-I", str(pathlib.Path("../common").resolve()),
+    "-I", str(pathlib.Path("../launchdhook").resolve()),
+    "l8roothide.c", "-o", str(bin_sub_path),
+], check=True)
+
+rr_sub = subprocess.run([str(bin_sub_path), "rerandomize", "--name", third_name], check=True, capture_output=True, text=True)
+assert f"rerandomized: {new_name} -> {third_name}" in rr_sub.stdout, rr_sub.stdout
+third_prim = apps_dir / third_name
+trace_lines = trace_log.read_text().splitlines()
+assert "fixlinks" in trace_lines, trace_lines
+assert f"uicache:-p {third_prim}/Applications/irisin.app" in trace_lines, trace_lines
+assert f"uicache:-p {third_prim}/Applications/TrollStoreLite.app" in trace_lines, trace_lines
+assert f"uicache:-p {third_prim}/Applications/iGhostVT.app" in trace_lines, trace_lines
+assert 'irisin-install:DISABLE_TWEAKS=1:{"bootstrapIrisinDaemon":{}}' in trace_lines, trace_lines
+
+# Fail-soft when irisin-install exits non-zero or is an untrusted symlink
+trace_log.unlink()
+(third_prim / "usr/libexec/irisin-install").write_text("#!/bin/sh\nexit 7\n")
+(third_prim / "usr/libexec/irisin-install").chmod(0o755)
+fourth_name = ".jbroot-1020304050607000"
+rr_failsoft = subprocess.run([str(bin_sub_path), "rerandomize", "--name", fourth_name], check=True, capture_output=True, text=True)
+assert "irisin-install daemon re-bootstrap failed (non-fatal)" in rr_failsoft.stderr, rr_failsoft.stderr
+
+fourth_prim = apps_dir / fourth_name
+(fourth_prim / "usr/libexec/irisin-install").unlink()
+(fourth_prim / "usr/libexec/irisin-install").symlink_to("/bin/echo")
+fifth_name = ".jbroot-8070605040302090"
+rr_untrusted = subprocess.run([str(bin_sub_path), "rerandomize", "--name", fifth_name], check=True, capture_output=True, text=True)
+assert "untrusted" in rr_untrusted.stderr and "skipping irisind re-bootstrap" in rr_untrusted.stderr, rr_untrusted.stderr
 
 print("PASS: all l8roothide host self-tests passed")
 PY
