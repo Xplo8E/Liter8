@@ -3108,6 +3108,19 @@ def verify_staged_bundle(bundle_dir: Path | str) -> dict[str, Any]:
                             raise HybridRootfsError(
                                 f"staged VA-masked subcache .01 header mismatch in {target_rel}"
                             )
+                bb_patch = cryptex_manifest.get("dscA12BasebandBootStrategyPatch")
+                if isinstance(bb_patch, Mapping) and bb_patch.get("applied") is True:
+                    target_rel = bb_patch.get("target")
+                    if isinstance(target_rel, str):
+                        dsc19 = _resolve_contained_regular_file(
+                            preboot_dir, resolved_preboot, target_rel, label="preboot-stage", required=True
+                        )
+                        assert dsc19 is not None
+                        actual_19_head, _ = _sha256_prefix(dsc19)
+                        if actual_19_head != bb_patch.get("postPatchHeadSHA256"):
+                            raise HybridRootfsError(
+                                f"staged baseband-boot-strategy subcache .19 header mismatch in {target_rel}"
+                            )
             cryptex_checked = True
 
     macho_audit_count = 0

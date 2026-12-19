@@ -856,6 +856,83 @@ exec /usr/bin/tar "$@"
             self.assertEqual(rc2, 0)
             self.assertFalse((jbroot / ".liter8-localauth").exists())
 
+    def test_preboot_cryptex_auto_syncs_over_existing_22h390_and_verifies_subcache19(self):
+        with tempfile.TemporaryDirectory(prefix="l8-htransplant-cr-") as td:
+            tmp = Path(td)
+            boot_root, user_root, cryptex_os, guards = _make_fake_trees(tmp)
+            stage = tmp / "bundle"
+            hybrid_rootfs.prepare_hybrid_bundle(
+                boot_root, user_root, cryptex_os, stage, guards, check_only=False
+            )
+
+            # Populate staged patched .01 and .19 subcaches + manifest records
+            dyld_dir = stage / "preboot-stage/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
+            sc01_bytes = b"PATCHED-SUBCACHE-01-DATA"
+            sc19_bytes = b"PATCHED-SUBCACHE-19-DATA"
+            (dyld_dir / "dyld_shared_cache_arm64e.01").write_bytes(sc01_bytes)
+            (dyld_dir / "dyld_shared_cache_arm64e.19").write_bytes(sc19_bytes)
+
+            c_manifest_path = stage / "preboot-stage/hybrid-cryptex-manifest.json"
+            c_manifest = json.loads(c_manifest_path.read_text(encoding="utf-8"))
+            c_manifest["dscA12VAMaskPatch"] = {
+                "applied": True,
+                "target": "Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01",
+                "postPatchHeadSHA256": hashlib.sha256(sc01_bytes).hexdigest(),
+                "headerBytesHashed": 65536,
+            }
+            c_manifest["dscA12BasebandBootStrategyPatch"] = {
+                "applied": True,
+                "target": "Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.19",
+                "postPatchHeadSHA256": hashlib.sha256(sc19_bytes).hexdigest(),
+                "headerBytesHashed": 65536,
+            }
+            c_manifest_path.write_text(json.dumps(c_manifest, indent=2), encoding="utf-8")
+
+            # Verify verify_staged_bundle validates .19 header and rejects tampered .19
+            self.assertTrue(hybrid_rootfs.verify_staged_bundle(stage)["verified"])
+            (dyld_dir / "dyld_shared_cache_arm64e.19").write_bytes(b"TAMPERED-19")
+            with self.assertRaisesRegex(hybrid_rootfs.HybridRootfsError, "subcache .19"):
+                hybrid_rootfs.verify_staged_bundle(stage)
+            (dyld_dir / "dyld_shared_cache_arm64e.19").write_bytes(sc19_bytes)
+
+            mnt_root, mock_ssh, mock_scp, log_file, fake_bin = self._setup_fs_mock_ssh(tmp)
+            # Pre-populate /mnt6/Cryptexes/OS with stale 22H390 DSC (fresh 22H390 restore state)
+            mnt6_dyld = mnt_root / "mnt6/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
+            mnt6_dyld.mkdir(parents=True)
+            (mnt6_dyld / "dyld_shared_cache_arm64e").write_bytes(b"OLD-22H390-DSC")
+
+            env = {
+                **os.environ,
+                "LITER8_RESOURCE_DIR": str(ROOT),
+                "LITER8_HYBRID_BUNDLE": str(stage),
+                "LITER8_SSH_BIN": str(mock_ssh),
+                "LITER8_SCP_BIN": str(mock_scp),
+                "FAKE_MNT_ROOT": str(mnt_root),
+                "FAKE_SSH_LOG": str(log_file),
+                "FAKE_BIN_DIR": str(fake_bin),
+            }
+
+            # 1. Without --sync-cryptex, mismatching /mnt6/Cryptexes/OS auto-syncs 24B156 Cryptexes
+            rc = device_hybrid_provision.run_hybrid_provision(env)
+            self.assertEqual(rc, 0)
+            self.assertEqual((mnt6_dyld / "dyld_shared_cache_arm64e.01").read_bytes(), sc01_bytes)
+            self.assertEqual((mnt6_dyld / "dyld_shared_cache_arm64e.19").read_bytes(), sc19_bytes)
+
+            # 2. Second run sees matching headers and skips re-syncing
+            log_file.write_text("", encoding="utf-8")
+            rc2 = device_hybrid_provision.run_hybrid_provision(env)
+            self.assertEqual(rc2, 0)
+            self.assertNotIn(".Cryptexes.liter8-stage", log_file.read_text(encoding="utf-8"))
+
+            # 3. Symlink LITER8_HYBRID_RUNTIME_DIR fails closed
+            bad_link = tmp / "rt-link"
+            bad_link.symlink_to(tmp)
+            with self.assertRaisesRegex(device_hybrid_provision.WorkflowError, "non-symlink directory"):
+                device_hybrid_provision.run_hybrid_provision({
+                    **env,
+                    "LITER8_HYBRID_RUNTIME_DIR": str(bad_link),
+                })
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

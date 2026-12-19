@@ -1022,6 +1022,7 @@ fi'
 }
 
 verify_preboot_cryptex_headers() {
+    local probe_mode="${1:-0}"
     local c_manifest="${BUNDLE_DIR}/preboot-stage/hybrid-cryptex-manifest.json"
     [[ -f "$c_manifest" ]] || return 0
     python3 - "$c_manifest" "$WORK_TMP/cryptex_dsc_checks.tsv" <<'PY'
@@ -1044,12 +1045,24 @@ if va.get("applied") is True:
     nbytes = va.get("headerBytesHashed", 65536)
     if isinstance(target, str) and isinstance(post_sha, str):
         rows.append(f"required_va\t{target}\t{nbytes}\t{post_sha}\n")
+bb = manifest.get("dscA12BasebandBootStrategyPatch") or {}
+if bb.get("applied") is True:
+    target = bb.get("target")
+    post_sha = bb.get("postPatchHeadSHA256")
+    nbytes = bb.get("headerBytesHashed", 65536)
+    if isinstance(target, str) and isinstance(post_sha, str):
+        rows.append(f"required_bb\t{target}\t{nbytes}\t{post_sha}\n")
 Path(sys.argv[2]).write_text("".join(rows), encoding="utf-8")
 PY
     [[ -s "$WORK_TMP/cryptex_dsc_checks.tsv" ]] || return 0
     local mnt6_os_present
     mnt6_os_present="$(ssh_run '[ -d /mnt6/Cryptexes/OS ] && echo 1 || echo 0' | tr -d ' \r')"
-    [[ "$mnt6_os_present" == "1" ]] || return 0
+    if [[ "$mnt6_os_present" != "1" ]]; then
+        if [[ "$probe_mode" == "1" ]]; then
+            return 2
+        fi
+        return 0
+    fi
     local c_kind c_rel c_n c_sha has_file dd_out got_head
     while IFS=$'\t' read -r c_kind c_rel c_n c_sha; do
         [[ -n "$c_rel" ]] || continue
@@ -1058,9 +1071,15 @@ PY
             echo "[!] unexpected symlink at /mnt6/$c_rel" >&2
             exit 1
         elif [[ "$has_file" == "0" ]]; then
-            if [[ "$c_kind" == "required_va" ]]; then
-                echo "[!] missing VA-masked Cryptex subcache /mnt6/$c_rel" >&2
+            if [[ "$c_kind" == "required_va" || "$c_kind" == "required_bb" ]]; then
+                if [[ "$probe_mode" == "1" ]]; then
+                    return 2
+                fi
+                echo "[!] missing patched Cryptex subcache /mnt6/$c_rel" >&2
                 exit 1
+            fi
+            if [[ "$probe_mode" == "1" ]]; then
+                return 2
             fi
             continue
         fi
@@ -1068,11 +1087,17 @@ PY
         ssh_run "dd if='/mnt6/$c_rel' bs=${c_n} count=1 2>/dev/null" > "$dd_out"
         got_head="$(shasum -a 256 "$dd_out" | awk '{print $1}')"
         if [[ "$got_head" != "$c_sha" ]]; then
+            if [[ "$probe_mode" == "1" ]]; then
+                return 2
+            fi
             echo "[!] Preboot /mnt6/$c_rel header SHA-256 mismatch (got $got_head, expected $c_sha)" >&2
             exit 1
         fi
     done < "$WORK_TMP/cryptex_dsc_checks.tsv"
-    echo "    [+] Preboot Cryptex DSC headers verified"
+    if [[ "$probe_mode" != "1" ]]; then
+        echo "    [+] Preboot Cryptex DSC headers verified"
+    fi
+    return 0
 }
 
 sync_preboot_cryptex_if_needed() {
@@ -1080,11 +1105,12 @@ sync_preboot_cryptex_if_needed() {
     [[ -d "$preboot_stage/Cryptexes/OS" && ! -L "$preboot_stage/Cryptexes/OS" ]] || return 0
     local should_sync="$SYNC_CRYPTEX"
     if [[ "$should_sync" != "1" && -f "$preboot_stage/hybrid-cryptex-manifest.json" ]]; then
-        local va_applied mnt6_has_os
-        va_applied="$(python3 -c 'import json, sys; print("1" if (json.loads(open(sys.argv[1]).read()).get("dscA12VAMaskPatch") or {}).get("applied") is True else "0")' "$preboot_stage/hybrid-cryptex-manifest.json")"
-        mnt6_has_os="$(ssh_run '[ -d /mnt6/Cryptexes/OS ] && echo 1 || echo 0' | tr -d ' \r')"
-        if [[ "$va_applied" == "1" && "$mnt6_has_os" == "0" ]]; then
-            should_sync=1
+        local dsc_patched
+        dsc_patched="$(python3 -c 'import json, sys; m = json.loads(open(sys.argv[1]).read()); va = (m.get("dscA12VAMaskPatch") or {}).get("applied") is True; bb = (m.get("dscA12BasebandBootStrategyPatch") or {}).get("applied") is True; print("1" if (va or bb) else "0")' "$preboot_stage/hybrid-cryptex-manifest.json")"
+        if [[ "$dsc_patched" == "1" ]]; then
+            if ! verify_preboot_cryptex_headers 1; then
+                should_sync=1
+            fi
         fi
     fi
     [[ "$should_sync" == "1" ]] || return 0
