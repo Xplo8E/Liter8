@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -48,9 +49,22 @@ extern char **environ;
 #define L8_RH_L8REBOOT_PATH "/usr/local/bin/l8reboot"
 #endif
 
+#ifndef L8_RH_SH_PATH
+#define L8_RH_SH_PATH "/bin/sh"
+#endif
+
+#ifndef L8_RH_LOCK_RETRIES
+#define L8_RH_LOCK_RETRIES 10
+#endif
+
+#ifndef L8_RH_LOCK_WAIT_US
+#define L8_RH_LOCK_WAIT_US 500000u
+#endif
+
 static int usage(void) {
     fputs("usage: l8roothide status\n"
           "       l8roothide varclean [--check]\n"
+          "       l8roothide fixlinks-sync [--force]\n"
           "       l8roothide rerandomize [--check] [--name .jbroot-<16HEX>] [--reboot]\n",
           stderr);
     return 2;
@@ -516,27 +530,330 @@ static int run_tool_sync(const char *exec_path, char *const argv[]) {
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
-static int irisin_file_present_and_trusted(const char *path, int require_exec) {
+static int trusted_regular_file(const char *path, int require_exec, const char *ctx) {
     struct stat st;
     if (lstat(path, &st) != 0) {
         if (errno != ENOENT && errno != ENOTDIR) {
-            fprintf(stderr, "l8roothide rerandomize: warning: cannot stat %s: %s\n",
-                    path, strerror(errno));
+            fprintf(stderr, "l8roothide %s: warning: cannot stat %s: %s\n",
+                    ctx, path, strerror(errno));
         }
         return 0;
     }
     if (!S_ISREG(st.st_mode) || (st.st_mode & (S_IWGRP | S_IWOTH)) ||
         (require_exec && !(st.st_mode & S_IXUSR))) {
-        fprintf(stderr, "l8roothide rerandomize: warning: untrusted %s; skipping irisind re-bootstrap\n", path);
+        fprintf(stderr, "l8roothide %s: warning: untrusted %s\n", ctx, path);
         return 0;
     }
 #ifndef L8_JBROOT_SKIP_UID_CHECK
     if (st.st_uid != 0) {
-        fprintf(stderr, "l8roothide rerandomize: warning: untrusted owner on %s; skipping irisind re-bootstrap\n", path);
+        fprintf(stderr, "l8roothide %s: warning: untrusted owner on %s\n", ctx, path);
         return 0;
     }
 #endif
     return 1;
+}
+
+static int irisin_file_present_and_trusted(const char *path, int require_exec) {
+    int ok = trusted_regular_file(path, require_exec, "rerandomize");
+    if (!ok && lstat(path, &(struct stat){0}) == 0) {
+        fprintf(stderr, "l8roothide rerandomize: warning: skipping irisind re-bootstrap\n");
+    }
+    return ok;
+}
+
+static int run_tool_env_sync(const char *exec_path, char *const argv[], char *const envp[]) {
+    if (access(exec_path, X_OK) != 0) {
+        return -1;
+    }
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, exec_path, NULL, NULL, argv, envp);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static int format_status_stamp(const struct stat *st, char *buf, size_t cap) {
+    int n = snprintf(buf, cap, "%llu %llu %lld %lld %ld\n",
+                     (unsigned long long)st->st_dev,
+                     (unsigned long long)st->st_ino,
+                     (long long)st->st_size,
+                     (long long)st->st_mtimespec.tv_sec,
+                     (long)st->st_mtimespec.tv_nsec);
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+static int stamp_matches(const char *stamp_path, const char *expected, size_t expected_len) {
+    struct stat st;
+    if (lstat(stamp_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return 0;
+    }
+#ifndef L8_JBROOT_SKIP_UID_CHECK
+    if (st.st_uid != 0) {
+        return 0;
+    }
+#endif
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+        st.st_size < 0 || (size_t)st.st_size != expected_len) {
+        return 0;
+    }
+    int fd = open(stamp_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[256];
+    if (expected_len > sizeof(buf)) {
+        close(fd);
+        return 0;
+    }
+    size_t got = 0;
+    while (got < expected_len) {
+        ssize_t r = read(fd, buf + got, expected_len - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return 0;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    return got == expected_len && memcmp(buf, expected, expected_len) == 0;
+}
+
+static int write_stamp_atomic(const char *stamp_path, const char *data, size_t len) {
+    struct stat st;
+    if (lstat(stamp_path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.l8st.XXXXXX", stamp_path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        return -1;
+    }
+    int saved_errno = 0;
+    int ok = (fchmod(fd, 0644) == 0);
+    if (!ok) saved_errno = errno;
+    if (ok && geteuid() == 0 && fchown(fd, 0, 0) != 0) {
+        saved_errno = errno;
+        ok = 0;
+    }
+    size_t off = 0;
+    while (ok && off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            saved_errno = errno;
+            ok = 0;
+            break;
+        }
+        if (w == 0) {
+            saved_errno = EIO;
+            ok = 0;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (ok && fsync(fd) != 0) {
+        saved_errno = errno;
+        ok = 0;
+    }
+    if (close(fd) != 0 && ok) {
+        saved_errno = errno;
+        ok = 0;
+    }
+    if (!ok || rename(tmp, stamp_path) != 0) {
+        if (saved_errno == 0) saved_errno = errno;
+        unlink(tmp);
+        errno = saved_errno;
+        return -1;
+    }
+    return 0;
+}
+
+static int acquire_dpkg_shared_lock(const char *lock_path, int *out_fd) {
+    *out_fd = -1;
+    struct stat st;
+    if (lstat(lock_path, &st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return 0;
+        }
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = open(lock_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    for (int attempt = 0; attempt <= L8_RH_LOCK_RETRIES; attempt++) {
+        if (flock(fd, LOCK_SH | LOCK_NB) == 0) {
+            *out_fd = fd;
+            return 0;
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        if (attempt < L8_RH_LOCK_RETRIES) {
+            usleep(L8_RH_LOCK_WAIT_US);
+        }
+    }
+    close(fd);
+    return 1; /* busy */
+}
+
+static int cmd_fixlinks_sync(int force) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_rh = 0;
+    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_rh) != 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        fprintf(stderr, "l8roothide fixlinks-sync: cannot discover jailbreak root: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    if (!is_rh) {
+        /* Rootless mode uses /var/jb directly; no .jbroot synthesis needed. */
+        return 0;
+    }
+
+    char status_path[PATH_MAX];
+    char lock_path[PATH_MAX];
+    char stamp_path[PATH_MAX];
+    char fixlinks_path[PATH_MAX];
+    char tweaksign_path[PATH_MAX];
+    if (l8_jbroot_join(status_path, sizeof(status_path), jbroot, "var/lib/dpkg/status") != 0 ||
+        l8_jbroot_join(lock_path, sizeof(lock_path), jbroot, "var/lib/dpkg/lock") != 0 ||
+        l8_jbroot_join(stamp_path, sizeof(stamp_path), jbroot, "var/lib/liter8-fixlinks.stamp") != 0 ||
+        l8_jbroot_join(fixlinks_path, sizeof(fixlinks_path), jbroot, "usr/libexec/liter8/roothide-fixlinks") != 0 ||
+        l8_jbroot_join(tweaksign_path, sizeof(tweaksign_path), jbroot, "usr/libexec/liter8/tweaksign") != 0) {
+        fprintf(stderr, "l8roothide fixlinks-sync: path too long\n");
+        return 1;
+    }
+
+    struct stat status_st;
+    if (lstat(status_path, &status_st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return 0;
+        }
+        fprintf(stderr, "l8roothide fixlinks-sync: cannot stat %s: %s\n",
+                status_path, strerror(errno));
+        return 1;
+    }
+    if (!S_ISREG(status_st.st_mode)) {
+        fprintf(stderr, "l8roothide fixlinks-sync: unsafe non-regular %s\n", status_path);
+        return 1;
+    }
+
+    char stamp_buf[256];
+    int stamp_len = format_status_stamp(&status_st, stamp_buf, sizeof(stamp_buf));
+    if (stamp_len < 0) {
+        return 1;
+    }
+    if (!force && stamp_matches(stamp_path, stamp_buf, (size_t)stamp_len)) {
+        return 0;
+    }
+
+    int lock_fd = -1;
+    int lock_rc = acquire_dpkg_shared_lock(lock_path, &lock_fd);
+    if (lock_rc < 0) {
+        fprintf(stderr, "l8roothide fixlinks-sync: failed to inspect %s: %s\n",
+                lock_path, strerror(errno));
+        return 1;
+    }
+    if (lock_rc > 0) {
+        fprintf(stderr, "l8roothide fixlinks-sync: dpkg lock busy; deferring\n");
+        return 0;
+    }
+
+    /* Re-stat after acquiring the shared lock so the stamp reflects settled state. */
+    if (lstat(status_path, &status_st) != 0 || !S_ISREG(status_st.st_mode)) {
+        if (lock_fd >= 0) close(lock_fd);
+        return 0;
+    }
+    stamp_len = format_status_stamp(&status_st, stamp_buf, sizeof(stamp_buf));
+    if (stamp_len < 0) {
+        if (lock_fd >= 0) close(lock_fd);
+        return 1;
+    }
+    if (!force && stamp_matches(stamp_path, stamp_buf, (size_t)stamp_len)) {
+        if (lock_fd >= 0) close(lock_fd);
+        return 0;
+    }
+
+    if (!trusted_regular_file(fixlinks_path, 1, "fixlinks-sync") ||
+        !trusted_regular_file(tweaksign_path, 1, "fixlinks-sync")) {
+        if (lock_fd >= 0) close(lock_fd);
+        return 1;
+    }
+
+    char path_env[PATH_MAX + 128];
+    int pn = snprintf(path_env, sizeof(path_env),
+                      "PATH=/usr/bin:/bin:/usr/sbin:/sbin:%s/usr/bin:%s/bin:%s/usr/sbin:%s/sbin",
+                      jbroot, jbroot, jbroot, jbroot);
+    if (pn < 0 || (size_t)pn >= sizeof(path_env)) {
+        if (lock_fd >= 0) close(lock_fd);
+        return 1;
+    }
+    static char disable_entry[] = "DISABLE_TWEAKS=1";
+    const char *tmpdir_val = getenv("TMPDIR");
+    char tmpdir_env[PATH_MAX + 16];
+    char *spawn_env[4];
+    size_t env_idx = 0;
+    spawn_env[env_idx++] = disable_entry;
+    spawn_env[env_idx++] = path_env;
+    if (tmpdir_val && tmpdir_val[0] != '\0') {
+        int tn = snprintf(tmpdir_env, sizeof(tmpdir_env), "TMPDIR=%s", tmpdir_val);
+        if (tn > 0 && (size_t)tn < sizeof(tmpdir_env)) {
+            spawn_env[env_idx++] = tmpdir_env;
+        }
+    }
+    spawn_env[env_idx] = NULL;
+
+    char sh_arg0[] = L8_RH_SH_PATH;
+    char *fix_argv[] = { sh_arg0, fixlinks_path, NULL };
+    int rc_fix = run_tool_env_sync(L8_RH_SH_PATH, fix_argv, spawn_env);
+    if (rc_fix != 0) {
+        fprintf(stderr, "l8roothide fixlinks-sync: roothide-fixlinks failed\n");
+        if (lock_fd >= 0) close(lock_fd);
+        return 1;
+    }
+
+    char *ts_argv[] = { sh_arg0, tweaksign_path, NULL };
+    int rc_ts = run_tool_env_sync(L8_RH_SH_PATH, ts_argv, spawn_env);
+    if (rc_ts != 0) {
+        fprintf(stderr, "l8roothide fixlinks-sync: tweaksign failed\n");
+        if (lock_fd >= 0) close(lock_fd);
+        return 1;
+    }
+
+    if (write_stamp_atomic(stamp_path, stamp_buf, (size_t)stamp_len) != 0) {
+        fprintf(stderr, "l8roothide fixlinks-sync: failed to update %s: %s\n",
+                stamp_path, strerror(errno));
+        if (lock_fd >= 0) close(lock_fd);
+        return 1;
+    }
+
+    if (lock_fd >= 0) close(lock_fd);
+    printf("fixlinks-sync: OK\n");
+    return 0;
 }
 
 static char **build_irisin_env(int *out_allocated) {
@@ -876,6 +1193,20 @@ int main(int argc, char **argv) {
             else return usage();
         }
         return cmd_varclean(check_only);
+    }
+    if (strcmp(argv[1], "fixlinks-sync") == 0) {
+        int force = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--force") == 0) force = 1;
+            else return usage();
+        }
+#ifndef L8_RH_SKIP_SUBPROCESSES
+        return cmd_fixlinks_sync(force);
+#else
+        (void)force;
+        puts("fixlinks-sync: skipped in host test build");
+        return 0;
+#endif
     }
     if (strcmp(argv[1], "rerandomize") == 0) {
         int check_only = 0;

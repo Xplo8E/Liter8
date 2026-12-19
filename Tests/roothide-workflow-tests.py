@@ -121,7 +121,7 @@ class FakeRoothideDevice:
             return 0, self.l8reboot_binary, b""
         if remote_cmd == "/usr/local/bin/l8reboot status":
             return self.status_returncode, self.status_stdout.encode("utf-8"), b""
-        if remote_cmd == "if [ -f /var/mobile/jbboot.log ]; then cat /var/mobile/jbboot.log; fi":
+        if remote_cmd == device_userspace_reboot.JBBOOT_LOG_READ_COMMAND:
             return 0, self.jbboot_log.encode("utf-8"), b""
         if remote_cmd == "/bin/ps aux":
             return 0, self.ps_output.encode("utf-8"), b""

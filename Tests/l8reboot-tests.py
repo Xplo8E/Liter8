@@ -44,6 +44,7 @@ def compile_host_l8reboot(
     enable_path: Path | None = None,
     var_jb_path: Path | None = None,
     apps_dir: Path | None = None,
+    extra_flags: list[str] | None = None,
 ) -> Path:
     binary = work / name
     flags = [
@@ -65,6 +66,8 @@ def compile_host_l8reboot(
         flags.append("-DL8_JBROOT_SKIP_UID_CHECK")
     if uname_version is not None:
         flags.append(f"-DL8REBOOT_UNAME_VERSION={c_string_literal(uname_version)}")
+    if extra_flags:
+        flags.extend(extra_flags)
     subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
     return binary
 
@@ -361,6 +364,45 @@ class L8RebootHostTests(unittest.TestCase):
         self.assertEqual(res_rl_reboot.returncode, 0, res_rl_reboot.stderr)
         self.assertFalse(rl_flag.exists(), "rootless .lhook_enabled must be unlinked dynamically")
         self.assertIn("DRY_RUN: reboot3(0x2000000000000000)", res_rl_reboot.stdout)
+
+    def test_reboot3_failure_restores_enable_flag_only_if_present(self) -> None:
+        binary = compile_host_l8reboot(
+            self.work,
+            name="l8reboot_fail_restore",
+            uname_version=PATCHED_VERSION,
+            require_root=0,
+            dry_run=0,
+            enable_path=self.flag,
+            extra_flags=["-DL8REBOOT_MOCK_REBOOT3_RC=-1", "-DL8REBOOT_MOCK_REBOOT3_ERRNO=1"],
+        )
+
+        # Case 1: .lhook_enabled existed -> restored with exact contents and mode after reboot3 fails
+        boot_uuid = subprocess.check_output(
+            ["sysctl", "-n", "kern.bootsessionuuid"], text=True
+        ).strip()
+        self.flag.write_text(boot_uuid)
+        self.flag.chmod(0o640)
+        res = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("reboot3 failed (rc=-1, errno=1:", res.stderr)
+        self.assertTrue(self.flag.is_file(), ".lhook_enabled must be restored on reboot3 failure")
+        self.assertEqual(self.flag.read_text(), boot_uuid)
+        self.assertEqual(stat.S_IMODE(self.flag.stat().st_mode), 0o640)
+
+        # Case 2: .lhook_enabled did NOT exist -> must NOT be fabricated on reboot3 failure
+        self.flag.unlink()
+        res_absent = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(res_absent.returncode, 1)
+        self.assertIn("reboot3 failed", res_absent.stderr)
+        self.assertFalse(self.flag.exists(), "must not create .lhook_enabled when absent before reboot3")
+
+        # Case 3: oversized .lhook_enabled -> fail closed without unlinking
+        self.flag.write_bytes(b"X" * 300)
+        res_big = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(res_big.returncode, 1)
+        self.assertIn("failed to snapshot", res_big.stderr)
+        self.assertTrue(self.flag.is_file())
+        self.assertEqual(len(self.flag.read_bytes()), 300)
 
     def test_source_never_calls_reboot_or_kill(self) -> None:
         src_text = SRC.read_text()

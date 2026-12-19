@@ -206,7 +206,7 @@ class FakeDevice:
                 return rc, text.encode("utf-8"), b""
             return self.status_returncode, self.status_stdout.encode("utf-8"), b""
 
-        if remote_cmd == "if [ -f /var/mobile/jbboot.log ]; then cat /var/mobile/jbboot.log; fi":
+        if remote_cmd == device_userspace_reboot.JBBOOT_LOG_READ_COMMAND:
             if self.triggered and self.poll_jbboot_sequence:
                 rc, text = self.poll_jbboot_sequence.pop(0)
                 return rc, text.encode("utf-8"), b""
@@ -951,6 +951,70 @@ class UserspaceRebootTests(unittest.TestCase):
             userspace_reboot(self.context, check_only=True, ssh_runner=runner)
         self.assertIn("does NOT prove hardware reboot3 execution", out.getvalue())
         self.assertNotIn("/usr/local/bin/l8reboot", calls)
+
+    def test_is_pfwatch_running_rejects_substring_matches(self) -> None:
+        self.assertFalse(
+            device_userspace_reboot._is_pfwatch_running(
+                "USER PID %CPU %MEM VSZ RSS TT STAT STARTED TIME COMMAND\n"
+                "root 10 0.0 0.0 1000 500 ?? S 7:40PM 0:00.01 grep pfwatch\n"
+                "root 11 0.0 0.0 1000 500 ?? S Dec 19 0:00.02 /bin/cat /var/mobile/pfwatch.log\n"
+                "root 12 0.0 0.0 1000 500 ?? S 7:40PM 0:00.01 /tmp/pfwatch\n"
+                "root 13 0.0 0.0 1000 500 ?? S 7:40PM 0:00.01 /usr/local/bin/pfwatch-helper\n"
+                "root 14 0.0 0.0 1000 500 ?? S 7:40PM 0:00.01 /bin/sh -c /usr/local/bin/pfwatch\n"
+            )
+        )
+        self.assertTrue(
+            device_userspace_reboot._is_pfwatch_running(
+                "USER PID %CPU %MEM VSZ RSS TT STAT STARTED TIME COMMAND\n"
+                "root 44 0.0 0.1 1000 500 ?? Ss 7:40PM 0:01.23 /usr/local/bin/pfwatch\n"
+            )
+        )
+        self.assertTrue(
+            device_userspace_reboot._is_pfwatch_running(
+                "USER PID %CPU %MEM VSZ RSS TT STAT STARTED TIME COMMAND\n"
+                "root 44 0.0 0.1 1000 500 ?? Ss Dec 19 0:01.23 /usr/local/bin/pfwatch\n"
+            )
+        )
+        self.assertTrue(
+            device_userspace_reboot._is_pfwatch_running(
+                "root 42 0.0 0.1 /usr/local/bin/pfwatch\n"
+            )
+        )
+
+    def test_read_jbboot_starts_enforces_size_limit(self) -> None:
+        oversized = b"x" * (device_userspace_reboot.JBBOOT_LOG_MAX_BYTES + 1)
+        count, err = device_userspace_reboot._read_jbboot_starts(
+            lambda cmd: SshResult(0, oversized)
+        )
+        self.assertIsNone(count)
+        self.assertIn("exceeds", err)
+
+        count2, err2 = device_userspace_reboot._read_jbboot_starts(
+            lambda cmd: SshResult(2, b"", b"TOO_LARGE:9999999\n")
+        )
+        self.assertIsNone(count2)
+        self.assertIn("TOO_LARGE", err2)
+
+    def test_127_0_0_1_port_2222_starts_iproxy(self) -> None:
+        device = FakeDevice(self, askpass=self.askpass, host="127.0.0.1", port="2222")
+        device.ssh_reachable = False
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("device_userspace_reboot.subprocess.run", side_effect=device.run_ssh),
+            patch("device_userspace_reboot.subprocess.Popen", side_effect=device.spawn_iproxy),
+            patch("device_userspace_reboot.shutil.which", return_value="/usr/local/bin/iproxy"),
+            redirect_stdout(io.StringIO()),
+        ):
+            userspace_reboot(
+                self.context,
+                check_only=True,
+                host="127.0.0.1",
+                port="2222",
+                sleep_fn=lambda _: None,
+                monotonic_fn=lambda: 0.0,
+            )
+        self.assertEqual(len(device.iproxies), 1)
+        self.assertTrue(device.iproxies[0].terminated)
 
 
 if __name__ == "__main__":

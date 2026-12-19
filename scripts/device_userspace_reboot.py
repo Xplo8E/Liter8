@@ -31,9 +31,20 @@ IPROXY_SETTLE_SECONDS = 2.0
 L8REBOOT_BIN = "/usr/local/bin/l8reboot"
 L8REBOOT_SHA_PATH = "/private/var/root/.liter8/l8reboot.sha256"
 L8REBOOT_WRAPPER = "/var/jb/usr/bin/l8reboot"
+PFWATCH_BIN = "/usr/local/bin/pfwatch"
 JBBOOT_LOG_PATH = "/var/mobile/jbboot.log"
+JBBOOT_LOG_MAX_BYTES = 4 * 1024 * 1024
+JBBOOT_LOG_READ_COMMAND = (
+    f"if [ -L {JBBOOT_LOG_PATH} ]; then echo 'SYMLINK' >&2; exit 2; fi; "
+    f"if [ -f {JBBOOT_LOG_PATH} ]; then "
+    f"set -- $(/bin/ls -ln {JBBOOT_LOG_PATH}) && "
+    f"case \"${{5:-}}\" in ''|*[!0-9]*) echo \"BAD_SIZE:${{5:-}}\" >&2; exit 2;; esac && "
+    f"if [ \"$5\" -gt {JBBOOT_LOG_MAX_BYTES} ]; then echo \"TOO_LARGE:$5\" >&2; exit 2; fi && "
+    f"/bin/cat {JBBOOT_LOG_PATH}; fi"
+)
 JBBOOT_START_LINE = "=== jbboot start ==="
 AUTOENABLE_MARKER = "/var/jb/.lhook_autoenable"
+_PS_TIME_RE = re.compile(r"^\d+:\d{2}(?:\.\d+)?$")
 
 VALID_JB_MODES = frozenset({"rootless", "roothide"})
 ROOTHIDE_APPS_DIR = "/private/var/containers/Bundle/Application"
@@ -298,15 +309,38 @@ def _verify_l8reboot_binary(call_ssh: Callable[[str], SshResult], expected_sha25
     return actual_sha256
 
 
+def _is_pfwatch_running(ps_text: str) -> bool:
+    """Return True iff /bin/ps aux lists an active /usr/local/bin/pfwatch executable."""
+    for raw_line in ps_text.splitlines():
+        parts = raw_line.split()
+        if not parts or parts[0] == "USER":
+            continue
+        cmd_token: str | None = None
+        # Standard BSD/Darwin `ps aux` has a TIME column (e.g. 0:00.12) immediately
+        # before COMMAND, regardless of whether STARTED spans 1 or 2 whitespace fields.
+        for idx in range(4, len(parts) - 1):
+            if _PS_TIME_RE.fullmatch(parts[idx]):
+                cmd_token = parts[idx + 1]
+                break
+        if cmd_token is None and len(parts) >= 5 and parts[1].isdigit():
+            # Compact format fallback: USER PID %CPU %MEM COMMAND
+            cmd_token = parts[4]
+        if cmd_token == PFWATCH_BIN:
+            return True
+    return False
+
+
 def _read_jbboot_starts(call_ssh: Callable[[str], SshResult]) -> tuple[int | None, str]:
     try:
-        result = call_ssh(f"if [ -f {JBBOOT_LOG_PATH} ]; then cat {JBBOOT_LOG_PATH}; fi")
+        result = call_ssh(JBBOOT_LOG_READ_COMMAND)
     except _SshTimeoutError:
         return None, f"Dropbear SSH timed out reading {JBBOOT_LOG_PATH}"
     if result.returncode != 0:
         detail = _decode_error_detail(result)
         suffix = f": {detail}" if detail else ""
         return None, f"failed to read {JBBOOT_LOG_PATH} (exit {result.returncode}){suffix}"
+    if len(result.stdout) > JBBOOT_LOG_MAX_BYTES:
+        return None, f"{JBBOOT_LOG_PATH} exceeds {JBBOOT_LOG_MAX_BYTES} byte read limit"
     text = result.stdout.decode("utf-8", errors="replace")
     count = sum(1 for line in text.splitlines() if line.strip() == JBBOOT_START_LINE)
     return count, ""
@@ -502,7 +536,7 @@ def userspace_reboot(
             probe_failed = True
 
         if probe_failed:
-            if target_host != "localhost" or target_port != "2222":
+            if target_host not in ("localhost", "127.0.0.1") or target_port != "2222":
                 raise WorkflowError(f"cannot reach root@{target_host} on port {target_port}")
             owned_iproxy = _start_iproxy(iproxy_starter)
             sleep(IPROXY_SETTLE_SECONDS)
@@ -656,7 +690,7 @@ def userspace_reboot(
                 )
                 continue
             ps_text = ps_result.stdout.decode("utf-8", errors="replace")
-            if "pfwatch" not in ps_text:
+            if not _is_pfwatch_running(ps_text):
                 last_reason = "pfwatch is not running"
                 continue
 

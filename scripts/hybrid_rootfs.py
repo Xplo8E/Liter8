@@ -61,6 +61,23 @@ DSC_SUBCACHE_19_NAME = "dyld_shared_cache_arm64e.19"
 DSC_SUBCACHE_19_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_19_NAME}"
 DSC_SUBCACHE_19_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_19_RELPATH}"
 DSC_BASEBAND_BOOT_STRATEGY_RECORDS_NAME = "dsc-a12-baseband-boot-strategy-records.json"
+DSC_TELEPHONY_CAPABILITIES_RECORDS_NAME = "dsc-a12-telephony-capabilities-records.json"
+DSC_SUBCACHE_11_NAME = "dyld_shared_cache_arm64e.11"
+DSC_SUBCACHE_11_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_11_NAME}"
+DSC_SUBCACHE_11_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_11_RELPATH}"
+DSC_CAMERA_CAPS_AVF_RECORDS_NAME = "dsc-a12-camera-caps-avf-records.json"
+DSC_SUBCACHE_13_NAME = "dyld_shared_cache_arm64e.13"
+DSC_SUBCACHE_13_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_13_NAME}"
+DSC_SUBCACHE_13_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_13_RELPATH}"
+DSC_CAMERA_CAPS_CM_RECORDS_NAME = "dsc-a12-camera-caps-cm-records.json"
+DSC_SUBCACHE_25_DATA_NAME = "dyld_shared_cache_arm64e.25.dylddata"
+DSC_SUBCACHE_25_DATA_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_25_DATA_NAME}"
+DSC_SUBCACHE_25_DATA_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_25_DATA_RELPATH}"
+DSC_CAMERA_CAPS_DATA_RECORDS_NAME = "dsc-a12-camera-caps-data-records.json"
+DSC_SUBCACHE_69_NAME = "dyld_shared_cache_arm64e.69"
+DSC_SUBCACHE_69_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_69_NAME}"
+DSC_SUBCACHE_69_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_69_RELPATH}"
+DSC_SPLASHBOARD_PROTCLASS_RECORDS_NAME = "dsc-unencrypted-splashboard-protclass-records.json"
 
 EXTENSIONS_DIR_RELPATH = "System/Library/Extensions"
 AGX_BUNDLE_PATTERNS = ("AGXMetalG11*.bundle", "AGXMetalA12*.bundle")
@@ -905,6 +922,96 @@ def apply_dsc_a12_baseband_boot_strategy_patch(
     )
 
 
+def apply_dsc_a12_telephony_capabilities_patch(
+    stage_root: Path | str,
+    *,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch staged ``dyld_shared_cache_arm64e.19`` for A12 CarrierSpace/WirelessModem capabilities."""
+    return _apply_dsc_subcache_patch(
+        stage_root,
+        plan_name="dsc-a12-telephony-capabilities",
+        subcache_name=DSC_SUBCACHE_19_NAME,
+        subcache_stage_relpath=DSC_SUBCACHE_19_STAGE_RELPATH,
+        default_records_name=DSC_TELEPHONY_CAPABILITIES_RECORDS_NAME,
+        liter8_bin=liter8_bin,
+        records_out=records_out,
+    )
+
+
+def apply_dsc_a12_camera_caps_data_patch(
+    stage_root: Path | str,
+    *,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch staged ``dyld_shared_cache_arm64e.25.dylddata`` for authentic A12 camera capability tables."""
+    return _apply_dsc_subcache_patch(
+        stage_root,
+        plan_name="dsc-a12-camera-caps-data",
+        subcache_name=DSC_SUBCACHE_25_DATA_NAME,
+        subcache_stage_relpath=DSC_SUBCACHE_25_DATA_STAGE_RELPATH,
+        default_records_name=DSC_CAMERA_CAPS_DATA_RECORDS_NAME,
+        liter8_bin=liter8_bin,
+        records_out=records_out,
+    )
+
+
+def apply_dsc_a12_camera_caps_avf_patch(
+    stage_root: Path | str,
+    *,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch staged ``dyld_shared_cache_arm64e.11`` (AVFCapture) to use relocated A12 camera capability table."""
+    return _apply_dsc_subcache_patch(
+        stage_root,
+        plan_name="dsc-a12-camera-caps-avf",
+        subcache_name=DSC_SUBCACHE_11_NAME,
+        subcache_stage_relpath=DSC_SUBCACHE_11_STAGE_RELPATH,
+        default_records_name=DSC_CAMERA_CAPS_AVF_RECORDS_NAME,
+        liter8_bin=liter8_bin,
+        records_out=records_out,
+    )
+
+
+def apply_dsc_a12_camera_caps_cm_patch(
+    stage_root: Path | str,
+    *,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch staged ``dyld_shared_cache_arm64e.13`` (CMCapture) to use relocated A12 camera capability table."""
+    return _apply_dsc_subcache_patch(
+        stage_root,
+        plan_name="dsc-a12-camera-caps-cm",
+        subcache_name=DSC_SUBCACHE_13_NAME,
+        subcache_stage_relpath=DSC_SUBCACHE_13_STAGE_RELPATH,
+        default_records_name=DSC_CAMERA_CAPS_CM_RECORDS_NAME,
+        liter8_bin=liter8_bin,
+        records_out=records_out,
+    )
+
+
+def apply_dsc_unencrypted_splashboard_protclass_patch(
+    stage_root: Path | str,
+    *,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch staged ``dyld_shared_cache_arm64e.69`` (SplashBoard) to use Class C on unencrypted Data."""
+    return _apply_dsc_subcache_patch(
+        stage_root,
+        plan_name="dsc-unencrypted-splashboard-protclass",
+        subcache_name=DSC_SUBCACHE_69_NAME,
+        subcache_stage_relpath=DSC_SUBCACHE_69_STAGE_RELPATH,
+        default_records_name=DSC_SPLASHBOARD_PROTCLASS_RECORDS_NAME,
+        liter8_bin=liter8_bin,
+        records_out=records_out,
+    )
+
+
 def _build_cryptex_manifest(
     *,
     resolved_staging: Path,
@@ -915,6 +1022,7 @@ def _build_cryptex_manifest(
     patch_meta: Mapping[str, Any],
     baseband_patch_meta: Mapping[str, Any] | None,
     app_section: Mapping[str, Any] | None,
+    extra_dsc_patches: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble deterministic ``hybrid-cryptex-manifest.json`` payload."""
     total_files = os_stats["fileCount"] + (app_section["fileCount"] if app_section else 0)
@@ -945,6 +1053,9 @@ def _build_cryptex_manifest(
     }
     if baseband_patch_meta is not None:
         payload["dscA12BasebandBootStrategyPatch"] = dict(baseband_patch_meta)
+    if extra_dsc_patches:
+        for key, meta in extra_dsc_patches.items():
+            payload[key] = dict(meta)
     return payload
 
 
@@ -1107,6 +1218,67 @@ def plan_cryptex_preboot_staging(
         if baseband_patch_meta["applied"]:
             baseband_patch_meta = {**baseband_patch_meta, "recordsPath": str(final_baseband_records_path)}
 
+        extra_dsc_patches: dict[str, dict[str, Any]] = {}
+        extra_record_moves: list[tuple[Path, Path, bool]] = []
+        dyld_dir = temp_os / DYLD_CACHE_DIR_RELPATH
+        has_linkedit = dyld_dir.is_dir() and any(
+            p.is_file() and not p.is_symlink() and p.name.endswith(".dyldlinkedit")
+            for p in dyld_dir.iterdir()
+        )
+        if has_linkedit:
+            temp_tel_records = temp_stage_root / DSC_TELEPHONY_CAPABILITIES_RECORDS_NAME
+            final_tel_records = resolved_staging / DSC_TELEPHONY_CAPABILITIES_RECORDS_NAME
+            tel_meta = apply_dsc_a12_telephony_capabilities_patch(
+                temp_stage_root,
+                liter8_bin=liter8_bin,
+                records_out=temp_tel_records,
+            )
+            if tel_meta["applied"]:
+                tel_meta = {**tel_meta, "recordsPath": str(final_tel_records)}
+            extra_dsc_patches["dscA12TelephonyCapabilitiesPatch"] = tel_meta
+            extra_record_moves.append((temp_tel_records, final_tel_records, bool(tel_meta["applied"])))
+
+        staged_dsc25 = temp_os / DSC_SUBCACHE_25_DATA_RELPATH
+        if staged_dsc25.is_file() and not staged_dsc25.is_symlink():
+            for key, fn, rec_name in (
+                ("dscA12CameraCapsDataPatch", apply_dsc_a12_camera_caps_data_patch, DSC_CAMERA_CAPS_DATA_RECORDS_NAME),
+                ("dscA12CameraCapsAVFPatch", apply_dsc_a12_camera_caps_avf_patch, DSC_CAMERA_CAPS_AVF_RECORDS_NAME),
+                ("dscA12CameraCapsCMPatch", apply_dsc_a12_camera_caps_cm_patch, DSC_CAMERA_CAPS_CM_RECORDS_NAME),
+            ):
+                temp_rec = temp_stage_root / rec_name
+                final_rec = resolved_staging / rec_name
+                meta = fn(temp_stage_root, liter8_bin=liter8_bin, records_out=temp_rec)
+                if meta["applied"]:
+                    meta = {**meta, "recordsPath": str(final_rec)}
+                extra_dsc_patches[key] = meta
+                extra_record_moves.append((temp_rec, final_rec, bool(meta["applied"])))
+
+        staged_dsc69 = temp_os / DSC_SUBCACHE_69_RELPATH
+        if staged_dsc69.is_file() and not staged_dsc69.is_symlink():
+            temp_sb_records = temp_stage_root / DSC_SPLASHBOARD_PROTCLASS_RECORDS_NAME
+            final_sb_records = resolved_staging / DSC_SPLASHBOARD_PROTCLASS_RECORDS_NAME
+            sb_meta = apply_dsc_unencrypted_splashboard_protclass_patch(
+                temp_stage_root,
+                liter8_bin=liter8_bin,
+                records_out=temp_sb_records,
+            )
+            if sb_meta["applied"]:
+                sb_meta = {**sb_meta, "recordsPath": str(final_sb_records)}
+            extra_dsc_patches["dscUnencryptedSplashBoardProtClassPatch"] = sb_meta
+            extra_record_moves.append((temp_sb_records, final_sb_records, bool(sb_meta["applied"])))
+
+        # Normalize patched Round 3-7 DSC subcache modes to 0755 to match stock .01-.18.
+        for sc_rel in (
+            DSC_SUBCACHE_11_RELPATH,
+            DSC_SUBCACHE_13_RELPATH,
+            DSC_SUBCACHE_19_RELPATH,
+            DSC_SUBCACHE_25_DATA_RELPATH,
+            DSC_SUBCACHE_69_RELPATH,
+        ):
+            staged_sc = temp_os / sc_rel
+            if staged_sc.is_file() and not staged_sc.is_symlink():
+                os.chmod(staged_sc, 0o755)
+
         resolved_temp_os = temp_os.resolve(strict=True)
         os_stats = _validate_tree(temp_os, resolved_temp_os, label="Cryptex OS root")
         dsc_info = _inspect_cryptex_dsc(temp_os, resolved_temp_os)
@@ -1120,6 +1292,7 @@ def plan_cryptex_preboot_staging(
             patch_meta=patch_meta,
             baseband_patch_meta=baseband_patch_meta,
             app_section=app_section,
+            extra_dsc_patches=extra_dsc_patches or None,
         )
 
         staging.mkdir(parents=True, exist_ok=True)
@@ -1161,6 +1334,16 @@ def plan_cryptex_preboot_staging(
                     f"patch records path is unexpectedly a directory: {final_baseband_records_path}"
                 )
             final_baseband_records_path.unlink(missing_ok=True)
+
+        for temp_rec, final_rec, applied in extra_record_moves:
+            if applied:
+                os.replace(temp_rec, final_rec)
+            elif final_rec.exists():
+                if final_rec.is_dir():
+                    raise HybridRootfsError(
+                        f"patch records path is unexpectedly a directory: {final_rec}"
+                    )
+                final_rec.unlink(missing_ok=True)
 
         _write_json_atomically(manifest_path, manifest)
     finally:
@@ -1833,7 +2016,6 @@ def build_donor_overlay_manifest(
     | None = None,
     include_wireless: bool | None = None,
     include_video_plugins: bool | None = None,
-    include_virtualaudio_fix: bool | None = None,
     board_assets_board: str | None = None,
     check_only: bool = False,
 ) -> dict[str, Any]:

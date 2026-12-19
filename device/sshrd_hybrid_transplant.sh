@@ -18,6 +18,7 @@ BUNDLE_DIR=""
 DYLIB_PATH=""
 RUNTIME_DIR="${LITER8_HYBRID_RUNTIME_DIR:-}"
 SYNC_CRYPTEX="${LITER8_HYBRID_SYNC_CRYPTEX:-0}"
+TRACE_ARM="${LITER8_HYBRID_TRACE:-0}"
 SSH_PORT="${LITER8_SSH_PORT:-2222}"
 SSH_HOST="${LITER8_SSH_HOST:-127.0.0.1}"
 JB_MODE="${LITER8_JB_MODE-rootless}"
@@ -38,9 +39,17 @@ case "$JB_MODE" in
         ;;
 esac
 
+case "$TRACE_ARM" in
+    0|1) ;;
+    *)
+        echo "[!] unsupported LITER8_HYBRID_TRACE='$TRACE_ARM' (expected '0' or '1')" >&2
+        exit 1
+        ;;
+esac
+
 usage() {
     cat >&2 <<'EOF'
-Usage: sshrd_hybrid_transplant.sh --bundle <dir> [--dylib <l8hybrid27.dylib>] [--runtime-dir <payload-dir>] [--sync-cryptex] [--check | --rollback]
+Usage: sshrd_hybrid_transplant.sh --bundle <dir> [--dylib <l8hybrid27.dylib>] [--runtime-dir <payload-dir>] [--sync-cryptex] [--trace] [--check | --rollback]
 EOF
     exit 2
 }
@@ -61,6 +70,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --sync-cryptex)
             SYNC_CRYPTEX=1
+            shift
+            ;;
+        --trace)
+            TRACE_ARM=1
             shift
             ;;
         --check)
@@ -940,6 +953,32 @@ echo OK' | tr -d ' \r')"
         if [[ "$r_kind" == "macho" ]]; then
             codesign -v "$r_rb" >/dev/null 2>&1 || { echo "[!] runtime readback signature invalid: $r_dst" >&2; exit 1; }
         fi
+        if [[ "$r_dst" == "/mnt1/usr/local/bin/l8reboot" ]]; then
+            local p_meta p_rb p_got
+            p_meta="$(ssh_run "REMOTE_IS_MOCKED='$REMOTE_IS_MOCKED'"'
+P=/mnt2/root/.liter8/l8reboot.sha256
+if [ -L /mnt2/root ] || [ -L /mnt2/root/.liter8 ] || [ -L "$P" ]; then echo SYMLINK; exit 0; fi
+if [ ! -f "$P" ]; then echo ABSENT; exit 0; fi
+_ls=$(ls -ldn "$P" 2>/dev/null) || { echo STAT_ERR; exit 0; }
+set -- $_ls
+_m=${1%[.+@]}
+if [ "$_m" != "-rw-------" ]; then echo "MODE:$_m"; exit 0; fi
+if [ "$REMOTE_IS_MOCKED" != 1 ] && { [ "${3:-}" != 0 ] || [ "${4:-}" != 0 ]; }; then
+    echo "OWNER:${3:-?}:${4:-?}"; exit 0
+fi
+echo OK' | tr -d ' \r')"
+            if [[ "$p_meta" != "OK" ]]; then
+                echo "[!] l8reboot pin check failed at /mnt2/root/.liter8/l8reboot.sha256: ${p_meta:-UNKNOWN}" >&2
+                exit 1
+            fi
+            p_rb="$WORK_TMP/l8reboot.sha256.chk"
+            ssh_run "/bin/cat /mnt2/root/.liter8/l8reboot.sha256 2>/dev/null || cat /mnt2/root/.liter8/l8reboot.sha256" > "$p_rb"
+            p_got="$(tr -d '\r\n' < "$p_rb")"
+            if [[ "$p_got" != "$r_sha" ]]; then
+                echo "[!] /mnt2/root/.liter8/l8reboot.sha256 mismatch (got ${p_got:-empty}, expected $r_sha)" >&2
+                exit 1
+            fi
+        fi
         r_count=$((r_count + 1))
     done < "$WORK_TMP/runtime_entries.tsv"
     echo "    [+] all $r_count runtime payload file(s) verified (SHA-256 + mode + signature)"
@@ -1016,6 +1055,29 @@ fi'
         if [[ "$r_kind" == "macho" ]]; then
             codesign -v "$r_rb" >/dev/null 2>&1 || { echo "[!] live runtime signature invalid: $r_dst" >&2; exit 1; }
         fi
+        if [[ "$r_dst" == "/mnt1/usr/local/bin/l8reboot" ]]; then
+            local pin_local="$WORK_TMP/l8reboot.sha256"
+            local pin_rb="$WORK_TMP/l8reboot.sha256.readback"
+            printf '%s\n' "$r_sha" > "$pin_local"
+            ssh_run '
+if [ -L /mnt2/root ]; then echo "[!] symlink /mnt2/root" >&2; exit 1; fi
+if [ -L /mnt2/root/.liter8 ]; then echo "[!] symlink /mnt2/root/.liter8" >&2; exit 1; fi
+if [ -e /mnt2/root/.liter8 ] && [ ! -d /mnt2/root/.liter8 ]; then echo "[!] /mnt2/root/.liter8 is not a directory" >&2; exit 1; fi
+mkdir -p /mnt2/root/.liter8 || exit 1
+chown -h 0:0 /mnt2/root/.liter8 && chmod 0700 /mnt2/root/.liter8 || exit 1
+rm -f /mnt2/root/.liter8/l8reboot.sha256.liter8-new || exit 1'
+            scp_put "$pin_local" "/mnt2/root/.liter8/l8reboot.sha256.liter8-new"
+            ssh_run '
+if [ -L /mnt2/root/.liter8/l8reboot.sha256.liter8-new ]; then echo "[!] symlink staged l8reboot.sha256" >&2; exit 1; fi
+if [ -d /mnt2/root/.liter8/l8reboot.sha256 ]; then echo "[!] /mnt2/root/.liter8/l8reboot.sha256 is a directory" >&2; exit 1; fi
+chown -h 0:0 /mnt2/root/.liter8/l8reboot.sha256.liter8-new && chmod 0600 /mnt2/root/.liter8/l8reboot.sha256.liter8-new && mv -f /mnt2/root/.liter8/l8reboot.sha256.liter8-new /mnt2/root/.liter8/l8reboot.sha256 || exit 1'
+            ssh_run "/bin/cat /mnt2/root/.liter8/l8reboot.sha256 2>/dev/null || cat /mnt2/root/.liter8/l8reboot.sha256" > "$pin_rb"
+            if ! cmp -s "$pin_local" "$pin_rb"; then
+                echo "[!] /mnt2/root/.liter8/l8reboot.sha256 readback mismatch" >&2
+                exit 1
+            fi
+            echo "    [+] pinned /mnt2/root/.liter8/l8reboot.sha256 ($r_sha)"
+        fi
         r_count=$((r_count + 1))
     done < "$WORK_TMP/runtime_entries.tsv"
     echo "    [+] deployed and verified $r_count runtime payload file(s)"
@@ -1038,20 +1100,27 @@ primary_sha = dsc.get("primaryHeaderSHA256")
 primary_n = dsc.get("primaryHeaderBytesHashed", 65536)
 if isinstance(primary, str) and isinstance(primary_sha, str) and primary:
     rows.append(f"optional\tCryptexes/OS/{primary}\t{primary_n}\t{primary_sha}\n")
-va = manifest.get("dscA12VAMaskPatch") or {}
-if va.get("applied") is True:
-    target = va.get("target")
-    post_sha = va.get("postPatchHeadSHA256")
-    nbytes = va.get("headerBytesHashed", 65536)
-    if isinstance(target, str) and isinstance(post_sha, str):
-        rows.append(f"required_va\t{target}\t{nbytes}\t{post_sha}\n")
-bb = manifest.get("dscA12BasebandBootStrategyPatch") or {}
-if bb.get("applied") is True:
-    target = bb.get("target")
-    post_sha = bb.get("postPatchHeadSHA256")
-    nbytes = bb.get("headerBytesHashed", 65536)
-    if isinstance(target, str) and isinstance(post_sha, str):
-        rows.append(f"required_bb\t{target}\t{nbytes}\t{post_sha}\n")
+# Ordered so later patches on the same subcache (e.g. telephony after baseband on .19)
+# supersede earlier intermediate header digests for that target.
+patch_keys = (
+    ("required_va", "dscA12VAMaskPatch"),
+    ("required_bb", "dscA12BasebandBootStrategyPatch"),
+    ("required_tel", "dscA12TelephonyCapabilitiesPatch"),
+    ("required_cam_data", "dscA12CameraCapsDataPatch"),
+    ("required_cam_avf", "dscA12CameraCapsAVFPatch"),
+    ("required_cam_cm", "dscA12CameraCapsCMPatch"),
+    ("required_sb", "dscUnencryptedSplashBoardProtClassPatch"),
+)
+required_by_target = {}
+for kind, key in patch_keys:
+    entry = manifest.get(key) or {}
+    if entry.get("applied") is True:
+        target = entry.get("target")
+        post_sha = entry.get("postPatchHeadSHA256")
+        nbytes = entry.get("headerBytesHashed", 65536)
+        if isinstance(target, str) and isinstance(post_sha, str):
+            required_by_target[target] = f"{kind}\t{target}\t{nbytes}\t{post_sha}\n"
+rows.extend(required_by_target.values())
 Path(sys.argv[2]).write_text("".join(rows), encoding="utf-8")
 PY
     [[ -s "$WORK_TMP/cryptex_dsc_checks.tsv" ]] || return 0
@@ -1071,7 +1140,7 @@ PY
             echo "[!] unexpected symlink at /mnt6/$c_rel" >&2
             exit 1
         elif [[ "$has_file" == "0" ]]; then
-            if [[ "$c_kind" == "required_va" || "$c_kind" == "required_bb" ]]; then
+            if [[ "$c_kind" == required_* ]]; then
                 if [[ "$probe_mode" == "1" ]]; then
                     return 2
                 fi
@@ -1106,7 +1175,7 @@ sync_preboot_cryptex_if_needed() {
     local should_sync="$SYNC_CRYPTEX"
     if [[ "$should_sync" != "1" && -f "$preboot_stage/hybrid-cryptex-manifest.json" ]]; then
         local dsc_patched
-        dsc_patched="$(python3 -c 'import json, sys; m = json.loads(open(sys.argv[1]).read()); va = (m.get("dscA12VAMaskPatch") or {}).get("applied") is True; bb = (m.get("dscA12BasebandBootStrategyPatch") or {}).get("applied") is True; print("1" if (va or bb) else "0")' "$preboot_stage/hybrid-cryptex-manifest.json")"
+        dsc_patched="$(python3 -c 'import json, sys; m = json.loads(open(sys.argv[1]).read()); keys = ("dscA12VAMaskPatch", "dscA12BasebandBootStrategyPatch", "dscA12TelephonyCapabilitiesPatch", "dscA12CameraCapsDataPatch", "dscA12CameraCapsAVFPatch", "dscA12CameraCapsCMPatch", "dscUnencryptedSplashBoardProtClassPatch"); print("1" if any((m.get(k) or {}).get("applied") is True for k in keys) else "0")' "$preboot_stage/hybrid-cryptex-manifest.json")"
         if [[ "$dsc_patched" == "1" ]]; then
             if ! verify_preboot_cryptex_headers 1; then
                 should_sync=1
@@ -1548,6 +1617,13 @@ else
     ssh_run "JB=/mnt2/jb; DB=\"\$JB/var/mobile/Library/Preferences/com.liter8.passcode.db\"; if [ -f \"\$JB/usr/lib/TweakInject/l8localauth.dylib\" ] && [ ! -L \"\$JB/usr/lib/TweakInject/l8localauth.dylib\" ]; then if [ -L \"\$JB/.liter8-localauth\" ] || [ -d \"\$JB/.liter8-localauth\" ]; then echo '[!] unsafe .liter8-localauth marker' >&2; exit 1; elif [ ! -f \"\$JB/.liter8-localauth\" ]; then if [ -f \"\$DB\" ]; then echo '[*] leaving .liter8-localauth disarmed because existing com.liter8.passcode.db was found'; else umask 022 && : > \"\$JB/.liter8-localauth\" && chown -h 0:0 \"\$JB/.liter8-localauth\" && chmod 0644 \"\$JB/.liter8-localauth\" && echo '[+] armed clean .liter8-localauth marker for hybrid iOS 27 passcode'; fi; fi; fi"
 fi
 
+if [[ "$TRACE_ARM" == "1" ]]; then
+    echo "==> arming early-boot hybrid27 trace marker (--trace / LITER8_HYBRID_TRACE=1)"
+    ssh_run "umask 022 && test ! -L /mnt1/usr/lib/.liter8-hybrid27-trace && test ! -d /mnt1/usr/lib/.liter8-hybrid27-trace && : > /mnt1/usr/lib/.liter8-hybrid27-trace && chown -h 0:0 /mnt1/usr/lib/.liter8-hybrid27-trace && chmod 0644 /mnt1/usr/lib/.liter8-hybrid27-trace"
+else
+    ssh_run "if [ -d /mnt1/usr/lib/.liter8-hybrid27-trace ] && [ ! -L /mnt1/usr/lib/.liter8-hybrid27-trace ]; then echo '[!] unsafe directory at /mnt1/usr/lib/.liter8-hybrid27-trace' >&2; exit 1; fi; rm -f /mnt1/usr/lib/.liter8-hybrid27-trace && if [ -d /mnt2/tmp ] && [ ! -L /mnt2/tmp ]; then rm -f /mnt2/tmp/h27-spawn.log; fi"
+fi
+
 echo "==> enforcing 0:0 ownership on Preboot Cryptexes (if present)"
 ssh_run '
 if [ -e /mnt6/Cryptexes ] && [ ! -L /mnt6/Cryptexes ]; then
@@ -1556,6 +1632,12 @@ if [ -e /mnt6/Cryptexes ] && [ ! -L /mnt6/Cryptexes ]; then
         p="/mnt6/Cryptexes/$sub"
         if [ -e "$p" ] || [ -L "$p" ]; then
             chown -Rh 0:0 "$p" || exit 1
+        fi
+    done
+    for sc in .11 .13 .19 .25.dylddata .69; do
+        scp="/mnt6/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e${sc}"
+        if [ -f "$scp" ] && [ ! -L "$scp" ]; then
+            chmod 0755 "$scp" || exit 1
         fi
     done
 fi

@@ -1473,6 +1473,33 @@ class VirtualAudioBundleIntegrationTests(unittest.TestCase):
             self.assertNotIn("virtualAudioFix", res_skip)
             self.assertFalse((root / "bundle3/donor-overlay" / hybrid_rootfs.VIRTUALAUDIO_RELPATH).exists())
 
+    def test_build_donor_overlay_manifest_drops_dead_va_param_and_sc19_mode_0755(self) -> None:
+        import inspect
+
+        sig = inspect.signature(hybrid_rootfs.build_donor_overlay_manifest)
+        self.assertNotIn("include_virtualaudio_fix", sig.parameters)
+
+        with tempfile.TemporaryDirectory(prefix="l8-sc19-mode-") as td:
+            root = Path(td)
+            boot = root / "boot"
+            userland = root / "userland"
+            cryptex_os = root / "cryptex-os"
+            staging = root / "stage"
+            dyld_dir = cryptex_os / hybrid_rootfs.DYLD_CACHE_DIR_RELPATH
+            write_file(dyld_dir / "dyld_shared_cache_arm64e", b"SYNTH-PRIMARY")
+            sc01 = dyld_dir / hybrid_rootfs.DSC_SUBCACHE_01_NAME
+            sc19 = dyld_dir / hybrid_rootfs.DSC_SUBCACHE_19_NAME
+            write_file(sc01, b"SYNTH-01")
+            write_file(sc19, b"SYNTH-19")
+            sc01.chmod(0o444)
+            sc19.chmod(0o644)
+            self.addCleanup(lambda: sc01.exists() and sc01.chmod(0o644))
+            hybrid_rootfs.plan_cryptex_preboot_staging(cryptex_os, None, staging)
+            staged_01 = staging / hybrid_rootfs.DSC_SUBCACHE_01_STAGE_RELPATH
+            staged_19 = staging / hybrid_rootfs.DSC_SUBCACHE_19_STAGE_RELPATH
+            self.assertEqual(stat.S_IMODE(staged_01.lstat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE(staged_19.lstat().st_mode), 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

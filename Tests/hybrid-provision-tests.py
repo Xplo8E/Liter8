@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -932,6 +933,71 @@ exec /usr/bin/tar "$@"
                     **env,
                     "LITER8_HYBRID_RUNTIME_DIR": str(bad_link),
                 })
+
+    def test_l8reboot_pin_written_trace_disarmed_and_sc19_mode_0755(self) -> None:
+        l8reboot_bin = ROOT / "device/reboot/l8reboot"
+        if not l8reboot_bin.is_file():
+            self.skipTest("device/reboot/l8reboot binary missing")
+        want_sha = hashlib.sha256(l8reboot_bin.read_bytes()).hexdigest()
+
+        with tempfile.TemporaryDirectory(prefix="l8-htransplant-pin-") as td:
+            tmp = Path(td)
+            boot_root, user_root, cryptex_os, guards = _make_fake_trees(tmp)
+            stage = tmp / "bundle"
+            hybrid_rootfs.prepare_hybrid_bundle(
+                boot_root, user_root, cryptex_os, stage, guards, check_only=False
+            )
+            rt_dir = stage / "runtime-overlay"
+            (rt_dir / "usr/local/bin").mkdir(parents=True)
+            shutil.copy2(l8reboot_bin, rt_dir / "usr/local/bin/l8reboot")
+
+            mnt_root, mock_ssh, mock_scp, log_file, fake_bin = self._setup_fs_mock_ssh(tmp)
+            (mnt_root / "mnt2/root").mkdir(parents=True, exist_ok=True)
+            trace_marker = mnt_root / "mnt1/usr/lib/.liter8-hybrid27-trace"
+            trace_marker.write_bytes(b"1\n")
+            mnt2_tmp = mnt_root / "mnt2/tmp"
+            mnt2_tmp.mkdir(parents=True, exist_ok=True)
+            spawn_log = mnt2_tmp / "h27-spawn.log"
+            spawn_log.write_text("stale trace\n", encoding="utf-8")
+            sc19 = mnt_root / "mnt6/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.19"
+            sc19.parent.mkdir(parents=True, exist_ok=True)
+            sc19.write_bytes(b"SC19")
+            sc19.chmod(0o644)
+
+            env = {
+                **os.environ,
+                "LITER8_RESOURCE_DIR": str(ROOT),
+                "LITER8_HYBRID_BUNDLE": str(stage),
+                "LITER8_SSH_BIN": str(mock_ssh),
+                "LITER8_SCP_BIN": str(mock_scp),
+                "FAKE_MNT_ROOT": str(mnt_root),
+                "FAKE_SSH_LOG": str(log_file),
+                "FAKE_BIN_DIR": str(fake_bin),
+            }
+
+            # 1. Normal apply installs l8reboot, writes 0600 l8reboot.sha256, disarms trace, sets .19 -> 0755
+            rc = device_hybrid_provision.run_hybrid_provision(env)
+            self.assertEqual(rc, 0)
+            pin = mnt_root / "mnt2/root/.liter8/l8reboot.sha256"
+            self.assertTrue(pin.is_file())
+            self.assertEqual(pin.read_text(encoding="utf-8"), want_sha + "\n")
+            self.assertEqual(stat.S_IMODE(pin.stat().st_mode), 0o600)
+            self.assertFalse(trace_marker.exists())
+            self.assertFalse(spawn_log.exists())
+            self.assertEqual(stat.S_IMODE(sc19.stat().st_mode), 0o755)
+
+            # 2. --check verifies l8reboot.sha256 and fails if tampered
+            rc_chk = device_hybrid_provision.run_hybrid_provision({**env, "LITER8_CHECK_ONLY": "1"})
+            self.assertEqual(rc_chk, 0)
+            pin.write_text("0" * 64 + "\n", encoding="utf-8")
+            rc_bad = device_hybrid_provision.run_hybrid_provision({**env, "LITER8_CHECK_ONLY": "1"})
+            self.assertNotEqual(rc_bad, 0)
+
+            # 3. Explicit LITER8_HYBRID_TRACE=1 arms trace marker
+            rc_tr = device_hybrid_provision.run_hybrid_provision({**env, "LITER8_HYBRID_TRACE": "1"})
+            self.assertEqual(rc_tr, 0)
+            self.assertTrue(trace_marker.is_file())
+            self.assertEqual(pin.read_text(encoding="utf-8"), want_sha + "\n")
 
 
 if __name__ == "__main__":

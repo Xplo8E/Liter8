@@ -268,6 +268,86 @@ fifth_name = ".jbroot-8070605040302090"
 rr_untrusted = subprocess.run([str(bin_sub_path), "rerandomize", "--name", fifth_name], check=True, capture_output=True, text=True)
 assert "untrusted" in rr_untrusted.stderr and "skipping irisind re-bootstrap" in rr_untrusted.stderr, rr_untrusted.stderr
 
+# 8. fixlinks-sync: stamp caching, --force, DISABLE_TWEAKS=1, flock deferral, failure handling, symlink refusal
+import fcntl
+fifth_prim = apps_dir / fifth_name
+dpkg_dir = fifth_prim / "var/lib/dpkg"
+dpkg_dir.mkdir(parents=True)
+status_file = dpkg_dir / "status"
+status_file.write_text("Package: wiki.qaq.umbra.patcher\nStatus: install ok installed\n")
+lock_file = dpkg_dir / "lock"
+lock_file.write_text("")
+stamp_file = fifth_prim / "var/lib/liter8-fixlinks.stamp"
+sync_log = sandbox / "fixlinks-sync.log"
+ts_stub = fifth_prim / "usr/libexec/liter8/tweaksign"
+fixlinks_stub = fifth_prim / "usr/libexec/liter8/roothide-fixlinks"
+fixlinks_stub.write_text(f"echo \"fixlinks:DISABLE_TWEAKS=$DISABLE_TWEAKS\" >> '{sync_log}'\n")
+fixlinks_stub.chmod(0o755)
+ts_stub.write_text(f"echo \"tweaksign:DISABLE_TWEAKS=$DISABLE_TWEAKS\" >> '{sync_log}'\n")
+ts_stub.chmod(0o755)
+
+bin_sync_path = sandbox / "l8roothide-sync"
+subprocess.run([
+    "xcrun", "clang", "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
+    "-DL8_JBROOT_SKIP_UID_CHECK",
+    "-DL8_RH_LOCK_RETRIES=1",
+    "-DL8_RH_LOCK_WAIT_US=1000u",
+    f'-DL8_RH_VAR_ROOT="{var_root}"',
+    f'-DL8_RH_TMP_DIR="{tmp_dir}"',
+    f'-DL8_JBROOT_APPS_DIR="{apps_dir}"',
+    f'-DL8_JBROOT_APPGROUP_DIR="{ag_dir}"',
+    f'-DL8_JBROOT_VAR_JB_PATH="{var_jb}"',
+    f'-DL8_RH_IOS_APPS_PREFIX="{apps_dir}"',
+    f'-DL8_RH_IOS_APPGROUP_PREFIX="{ag_dir}"',
+    "-I", str(pathlib.Path("../common").resolve()),
+    "-I", str(pathlib.Path("../launchdhook").resolve()),
+    "l8roothide.c", "-o", str(bin_sync_path),
+], check=True)
+
+# First run executes both hooks and creates stamp
+r_sync1 = subprocess.run([str(bin_sync_path), "fixlinks-sync"], check=True, capture_output=True, text=True)
+assert sync_log.read_text().splitlines() == [
+    "fixlinks:DISABLE_TWEAKS=1",
+    "tweaksign:DISABLE_TWEAKS=1",
+], sync_log.read_text()
+assert stamp_file.is_file()
+
+# Second run with unchanged status is a no-op
+sync_log.write_text("")
+r_sync2 = subprocess.run([str(bin_sync_path), "fixlinks-sync"], check=True, capture_output=True, text=True)
+assert sync_log.read_text() == "", sync_log.read_text()
+
+# --force runs even when stamp matches
+r_sync_force = subprocess.run([str(bin_sync_path), "fixlinks-sync", "--force"], check=True, capture_output=True, text=True)
+assert sync_log.read_text().splitlines() == [
+    "fixlinks:DISABLE_TWEAKS=1",
+    "tweaksign:DISABLE_TWEAKS=1",
+], sync_log.read_text()
+
+# Exclusive dpkg lock held -> defers cleanly without running hooks or updating stamp
+sync_log.write_text("")
+old_stamp = stamp_file.read_text()
+status_file.write_text("Package: wiki.qaq.umbra.patcher\nStatus: install ok installed\nVersion: 3.0-2\n")
+with open(lock_file, "r+") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    r_busy = subprocess.run([str(bin_sync_path), "fixlinks-sync"], check=True, capture_output=True, text=True)
+    assert "deferring" in r_busy.stderr, r_busy.stderr
+    assert sync_log.read_text() == ""
+    assert stamp_file.read_text() == old_stamp
+
+# Failure in tweaksign exits non-zero and does NOT advance stamp
+ts_stub.write_text("exit 1\n")
+r_fail = subprocess.run([str(bin_sync_path), "fixlinks-sync"], capture_output=True, text=True)
+assert r_fail.returncode != 0
+assert stamp_file.read_text() == old_stamp
+
+# Symlinked tweaksign fails closed
+ts_stub.unlink()
+ts_stub.symlink_to("/bin/true")
+r_sym = subprocess.run([str(bin_sync_path), "fixlinks-sync"], capture_output=True, text=True)
+assert r_sym.returncode != 0
+assert "untrusted" in r_sym.stderr, r_sym.stderr
+
 print("PASS: all l8roothide host self-tests passed")
 PY
 fi

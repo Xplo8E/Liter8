@@ -2841,6 +2841,12 @@ sys.exit(res.returncode)
             f"post-invoke=/var/containers/Bundle/Application/{VALID_JBROOT_NAME}/usr/libexec/liter8/tweaksign",
             (jbroot / "etc/dpkg/dpkg.cfg.d/liter8-tweaksign").read_text(),
         )
+        fixlinks_plist = jbroot / "Library/LaunchDaemons/com.liter8.roothide-fixlinks.plist"
+        self.assertTrue(fixlinks_plist.is_file())
+        fl_plist_text = fixlinks_plist.read_text(encoding="utf-8")
+        self.assertIn("<string>/usr/local/bin/l8roothide</string>", fl_plist_text)
+        self.assertIn("<string>fixlinks-sync</string>", fl_plist_text)
+        self.assertIn(f"/private/var/containers/Bundle/Application/{VALID_JBROOT_NAME}/var/lib/dpkg/status", fl_plist_text)
 
         # Relative ElleKit symlinks fixed by roothide-fixlinks after dpkg -i
         self.assertEqual(
@@ -3258,6 +3264,9 @@ sys.exit(res.returncode)
         )
         mp.write_text(custom_mp, encoding="utf-8")
         mp.chmod(0o600)
+        mp_mtime = mp.stat().st_mtime
+        os.utime(jbroot / "etc/pwd.db", (mp_mtime, mp_mtime))
+        os.utime(jbroot / "etc/spwd.db", (mp_mtime, mp_mtime))
         chk_ok = self._run_finalize(["--check"], extra_env=rh_env, use_deb_sha_shim=True)
         self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
         rerun = self._run_finalize([], extra_env=rh_env, use_deb_sha_shim=True)
@@ -3314,6 +3323,61 @@ sys.exit(res.returncode)
         self.assertNotEqual(fail_mob.returncode, 0, fail_mob.stdout)
         self.assertIn("mobile-hash-unavailable", fail_mob.stdout)
         self.assertEqual(mp.read_text(encoding="utf-8"), bad_mob_mp)
+
+        # Unlocked custom root with missing/empty/stale pwd.db or spwd.db:
+        # --check reports PENDING without invoking pwd_mkdb; apply rebuilds DBs
+        # without altering master.passwd.
+        custom_mp = (
+            f"root:{custom_root_hash}:0:0::0:0:Admin:/var/root:/usr/bin/zsh\n"
+            f"mobile:{mob_hash}:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\n"
+        )
+        pwd_db = jbroot / "etc/pwd.db"
+        spwd_db = jbroot / "etc/spwd.db"
+        for case_name, setup_fn in (
+            ("missing_spwd", lambda: (pwd_db.write_bytes(b"ok"), spwd_db.unlink(missing_ok=True))),
+            ("empty_pwd", lambda: (pwd_db.write_bytes(b""), spwd_db.write_bytes(b"ok"))),
+            (
+                "stale_spwd",
+                lambda: (
+                    pwd_db.write_bytes(b"ok"),
+                    spwd_db.write_bytes(b"stale"),
+                    os.utime(spwd_db, (1000, 1000)),
+                    os.utime(mp, (2000, 2000)),
+                ),
+            ),
+        ):
+            with self.subTest(case=case_name):
+                self.log_path.write_text("", encoding="utf-8")
+                mp.write_text(custom_mp, encoding="utf-8")
+                mp.chmod(0o600)
+                setup_fn()
+                chk = self._run_finalize(["--check"], extra_env=rh_env, use_deb_sha_shim=True)
+                self.assertNotEqual(chk.returncode, 0, chk.stdout)
+                self.assertIn("pwd.db or spwd.db missing, empty, or older", chk.stdout)
+                self.assertEqual(
+                    [l for l in self.log_path.read_text(encoding="utf-8").splitlines() if '"pwd_mkdb"' in l],
+                    [],
+                )
+                self.assertEqual(mp.read_text(encoding="utf-8"), custom_mp)
+
+                fix = self._run_finalize([], extra_env=rh_env, use_deb_sha_shim=True)
+                self.assertEqual(fix.returncode, 0, fix.stdout + fix.stderr)
+                self.assertIn("rebuilt stale or missing pwd.db/spwd.db", fix.stdout)
+                self.assertEqual(mp.read_text(encoding="utf-8"), custom_mp)
+                self.assertEqual(pwd_db.read_bytes(), b"db-rebuilt")
+                self.assertEqual(spwd_db.read_bytes(), b"sp-rebuilt")
+                pwd_calls = [
+                    json.loads(l)["args"]
+                    for l in self.log_path.read_text(encoding="utf-8").splitlines()
+                    if l.strip() and json.loads(l)["kind"] == "pwd_mkdb"
+                ]
+                self.assertEqual(len(pwd_calls), 1, pwd_calls)
+                self.assertEqual(pwd_calls[0][:2], ["-p", "-d"])
+
+        # Rendered trap in finalize.sh preserves double quotes around "$TMP" and "$BAK".
+        finalize_src = (DEVICE_SRC / "finalize.sh").read_text(encoding="utf-8")
+        self.assertIn(r"""trap 'rm -f \"\$TMP\" \"\$BAK\"' EXIT HUP INT TERM""", finalize_src)
+        self.assertNotIn(r"""trap 'rm -f "\$TMP" "\$BAK"' EXIT HUP INT TERM""", finalize_src)
 
     def test_install_bootstrap_roothide_chowns_var_mobile_library(self):
         bs_work = self.root / "bs_work"

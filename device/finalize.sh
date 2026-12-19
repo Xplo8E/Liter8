@@ -423,6 +423,26 @@ bootstrap_complete() {
     fi
 }
 
+passwd_dbs_only_missing() {
+    if [[ "$JB_MODE" == roothide ]]; then
+        sh_dev "$RPATH
+            [ ! -e '$JBROOT/prep_bootstrap.sh' ] &&
+            [ ! -L '$JBROOT/etc/master.passwd' ] && [ -f '$JBROOT/etc/master.passwd' ] &&
+            [ ! -L '$JBROOT/usr/sbin/pwd_mkdb' ] && [ -x '$JBROOT/usr/sbin/pwd_mkdb' ] &&
+            grep -Eq '^root:.*:(${JBROOT})?/usr/bin/zsh$' '$JBROOT/etc/master.passwd' &&
+            grep -Eq '^mobile:.*:(${JBROOT})?/usr/bin/zsh$' '$JBROOT/etc/master.passwd'" \
+            >/dev/null 2>&1
+    else
+        sh_dev "$RPATH
+            [ ! -e /var/jb/prep_bootstrap.sh ] &&
+            [ ! -L /var/jb/etc/master.passwd ] && [ -f /var/jb/etc/master.passwd ] &&
+            [ ! -L /var/jb/usr/sbin/pwd_mkdb ] && [ -x /var/jb/usr/sbin/pwd_mkdb ] &&
+            grep -q '^root:.*:/var/jb/usr/bin/zsh$' /var/jb/etc/master.passwd &&
+            grep -q '^mobile:.*:/var/jb/usr/bin/zsh$' /var/jb/etc/master.passwd" \
+            >/dev/null 2>&1
+    fi
+}
+
 say "Procursus bootstrap"
 if bootstrap_complete; then
     skip "already finalized"
@@ -430,6 +450,9 @@ elif (( CHECK_ONLY )); then
     skip "PENDING: prep_bootstrap.sh has not completed"
     FINALIZE_INCOMPLETE=1
 elif [[ "$JB_MODE" == roothide ]]; then
+    if passwd_dbs_only_missing; then
+        skip "passwd databases missing/empty; rebuilding from finalized master.passwd"
+    else
     sh_dev "$RPATH; [ -f '$JBROOT/prep_bootstrap.sh' ]" \
         || die "bootstrap is incomplete but $JBROOT/prep_bootstrap.sh is absent"
     sh_dev "$RPATH
@@ -445,7 +468,11 @@ elif [[ "$JB_MODE" == roothide ]]; then
     fi
     sh_dev "$RPATH; rm -f '$JBROOT/prep_bootstrap.sh.liter8-backup'"
     ok "packages, passwd databases and root/mobile zsh shells configured"
+    fi
 else
+    if passwd_dbs_only_missing; then
+        skip "passwd databases missing/empty; rebuilding from finalized master.passwd"
+    else
     sh_dev "$RPATH; [ -f /var/jb/prep_bootstrap.sh ]" \
         || die "bootstrap is incomplete but prep_bootstrap.sh is absent"
 
@@ -466,6 +493,7 @@ else
     fi
     sh_dev "$RPATH; rm -f /var/jb/prep_bootstrap.sh.liter8-backup"
     ok "packages, passwd databases and root/mobile zsh shells configured"
+    fi
 fi
 
 say "root account password"
@@ -496,6 +524,29 @@ root_pw_probe=$(sh_dev "$RPATH
         ''|!*|\\**)
             ;;
         *)
+            if [ -L \"\$ETC_DIR/pwd.db\" ] || [ -L \"\$ETC_DIR/spwd.db\" ] \
+                || [ ! -s \"\$ETC_DIR/pwd.db\" ] || [ ! -s \"\$ETC_DIR/spwd.db\" ] \
+                || [ \"\$MP\" -nt \"\$ETC_DIR/pwd.db\" ] || [ \"\$MP\" -nt \"\$ETC_DIR/spwd.db\" ]; then
+                if [ \"\$CHECK\" -eq 1 ]; then
+                    echo 'PENDING:db-stale-or-missing'
+                    exit 0
+                fi
+                if [ -L \"\$PWD_MKDB\" ] || [ ! -x \"\$PWD_MKDB\" ]; then
+                    echo 'ERROR:pwd-mkdb-missing'
+                    exit 0
+                fi
+                if ! \"\$PWD_MKDB\" -p -d \"\$ETC_DIR\" \"\$MP\" >/dev/null 2>&1; then
+                    echo 'ERROR:pwd-mkdb-failed'
+                    exit 0
+                fi
+                if [ -L \"\$ETC_DIR/pwd.db\" ] || [ -L \"\$ETC_DIR/spwd.db\" ] \
+                    || [ ! -s \"\$ETC_DIR/pwd.db\" ] || [ ! -s \"\$ETC_DIR/spwd.db\" ]; then
+                    echo 'ERROR:post-verify-db-failed'
+                    exit 0
+                fi
+                echo 'REBUILT-DB'
+                exit 0
+            fi
             echo 'OK:already-unlocked'
             exit 0
             ;;
@@ -529,7 +580,7 @@ root_pw_probe=$(sh_dev "$RPATH
     fi
     TMP=\"\$ETC_DIR/.master.passwd.liter8.\$\$\"
     BAK=\"\$ETC_DIR/.master.passwd.liter8-bak.\$\$\"
-    trap 'rm -f "\$TMP" "\$BAK"' EXIT HUP INT TERM
+    trap 'rm -f \"\$TMP\" \"\$BAK\"' EXIT HUP INT TERM
     umask 077
     cp -p \"\$MP\" \"\$BAK\" || { echo 'ERROR:backup-failed'; exit 0; }
     orig_lines=\$(grep -c '' \"\$MP\" 2>/dev/null || true)
@@ -583,6 +634,13 @@ root_pw_probe=$(sh_dev "$RPATH
 case "$root_pw_probe" in
     OK:already-unlocked)
         skip "root already unlocked in $JBROOT/etc/master.passwd"
+        ;;
+    PENDING:db-stale-or-missing)
+        skip "PENDING: $JBROOT/etc/pwd.db or spwd.db missing, empty, or older than master.passwd (su root will fail)"
+        FINALIZE_INCOMPLETE=1
+        ;;
+    REBUILT-DB)
+        ok "rebuilt stale or missing pwd.db/spwd.db (existing unlocked root hash preserved)"
         ;;
     PENDING:root-locked)
         skip "PENDING: root password is locked in $JBROOT/etc/master.passwd (su root will fail)"
@@ -1189,6 +1247,57 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
     TS_CFG_TEXT="$(sed "s|/var/jb|$JBROOT|g" tweaksign/liter8-tweaksign.cfg)"$'\n'
     TS_CFG_SHA=$(printf '%s' "$TS_CFG_TEXT" | shasum -a 256 | awk '{print $1}')
 
+    FIXLINKS_DAEMON_PLIST="$JBROOT/Library/LaunchDaemons/com.liter8.roothide-fixlinks.plist"
+    FIXLINKS_WATCH_PATH="$JBROOT/var/lib/dpkg/status"
+    [[ "$FIXLINKS_WATCH_PATH" == /var/* ]] && FIXLINKS_WATCH_PATH="/private$FIXLINKS_WATCH_PATH"
+    FIXLINKS_DAEMON_TEXT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+	<key>Label</key>
+	<string>com.liter8.roothide-fixlinks</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/l8roothide</string>
+		<string>fixlinks-sync</string>
+	</array>
+	<key>WatchPaths</key>
+	<array>
+		<string>$FIXLINKS_WATCH_PATH</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+</dict>
+</plist>
+"
+    FIXLINKS_DAEMON_SHA=$(printf '%s' "$FIXLINKS_DAEMON_TEXT" | shasum -a 256 | awk '{print $1}')
+
+    rh_fixlinks_daemon_installed() {
+        local got
+        got=$(sh_dev "$RPATH
+            [ -f '$FIXLINKS_DAEMON_PLIST' ] && [ ! -L '$FIXLINKS_DAEMON_PLIST' ] || exit 1
+            set -- \$(ls -ln '$FIXLINKS_DAEMON_PLIST'); [ \"\${1%[.+@]}\" = -rw-r--r-- ] && [ \"\$3\" = 0 ] || exit 1
+            sha256sum '$FIXLINKS_DAEMON_PLIST'" < /dev/null 2>/dev/null) || return 1
+        [[ "$got" == *"$FIXLINKS_DAEMON_SHA"* ]]
+    }
+
+    rh_install_fixlinks_daemon() {
+        printf '%s' "$FIXLINKS_DAEMON_TEXT" | sh_dev "$RPATH
+            if [ -L '${FIXLINKS_DAEMON_PLIST:h}' ]; then echo 'symlink parent' >&2; exit 1; fi
+            mkdir -p '${FIXLINKS_DAEMON_PLIST:h}' && rm -f '${FIXLINKS_DAEMON_PLIST}.new' &&
+            tee '${FIXLINKS_DAEMON_PLIST}.new' >/dev/null && chown 0:0 '${FIXLINKS_DAEMON_PLIST}.new' && chmod 0644 '${FIXLINKS_DAEMON_PLIST}.new' &&
+            mv -f '${FIXLINKS_DAEMON_PLIST}.new' '$FIXLINKS_DAEMON_PLIST'" \
+            || die "could not install $FIXLINKS_DAEMON_PLIST"
+        rh_fixlinks_daemon_installed \
+            || die "installed LaunchDaemon failed verification: $FIXLINKS_DAEMON_PLIST"
+    }
+
     if (( CHECK_ONLY )); then
         if [[ "$(rh_pkg_status libkrw0-dummy)" == "install ok installed" ]]; then
             ok "libkrw0-dummy registered in dpkg"
@@ -1272,6 +1381,12 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             skip "PENDING: tweaksign dpkg hook missing or modified"
             FINALIZE_INCOMPLETE=1
         fi
+        if rh_fixlinks_daemon_installed; then
+            ok "com.liter8.roothide-fixlinks WatchPaths LaunchDaemon installed"
+        else
+            skip "PENDING: com.liter8.roothide-fixlinks LaunchDaemon missing or modified"
+            FINALIZE_INCOMPLETE=1
+        fi
     else
         # Install dpkg hooks first so dpkg -i triggers them cleanly, then also run explicitly below.
         if ! rh_hook_installed "$RF_SCRIPT" "$RF_CFG" "$RF_SCRIPT_SHA" "$RF_CFG_SHA"; then
@@ -1281,6 +1396,10 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
         if ! rh_hook_installed "$TS_SCRIPT" "$TS_CFG" "$TS_SCRIPT_SHA" "$TS_CFG_SHA"; then
             rh_install_hook tweaksign/tweaksign.sh "$TS_CFG_TEXT" "$TS_SCRIPT" "$TS_CFG"
             ok "installed tweaksign dpkg post-invoke hook"
+        fi
+        if ! rh_fixlinks_daemon_installed; then
+            rh_install_fixlinks_daemon
+            ok "installed com.liter8.roothide-fixlinks WatchPaths LaunchDaemon"
         fi
 
         if [[ "$(rh_pkg_status libkrw0-dummy)" != "install ok installed" ]]; then
@@ -1420,6 +1539,14 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
         else
             ok "roothide-fixlinks and host flags=0x2 ElleKit verification complete"
         fi
+        # Bootstrap the WatchPaths LaunchDaemon if launchctl and l8roothide are available
+        # (best-effort/non-fatal because older provisioned devices may not yet carry
+        # the updated /usr/local/bin/l8roothide binary until next SSHRD provision).
+        sh_dev "$RPATH
+            if [ -x /usr/local/bin/l8roothide ] && [ -x '$JBROOT/usr/bin/launchctl' ] && [ -f '$FIXLINKS_DAEMON_PLIST' ] && [ ! -L '$FIXLINKS_DAEMON_PLIST' ]; then
+                '$JBROOT/usr/bin/launchctl' bootout system/com.liter8.roothide-fixlinks >/dev/null 2>&1 || true
+                '$JBROOT/usr/bin/launchctl' bootstrap system '$FIXLINKS_DAEMON_PLIST' >/dev/null 2>&1 || true
+            fi" < /dev/null >/dev/null 2>&1 || true
     fi
 
     # Optional RootHide ecosystem apps (RootHide Manager + Patcher) — installed

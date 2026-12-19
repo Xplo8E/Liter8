@@ -252,6 +252,14 @@ if [ "$ROOTHIDE_MODE" = 1 ]; then
 
     process_macho "$JBROOT/usr/lib/libellekit.dylib" "usr/lib/libellekit.dylib" || SUGID_LOST=1
 
+    process_macho "$JBROOT/usr/lib/roothidepatch.dylib" "usr/lib/roothidepatch.dylib" || SUGID_LOST=1
+
+    if [ -d "$JBROOT/usr/lib/DynamicPatches" ] && [ ! -L "$JBROOT/usr/lib/DynamicPatches" ]; then
+        for dylib in "$JBROOT/usr/lib/DynamicPatches"/*.dylib; do
+            process_macho "$dylib" "usr/lib/DynamicPatches/${dylib##*/}" || SUGID_LOST=1
+        done
+    fi
+
     if [ -d "$JBROOT/Library/PreferenceBundles" ] && [ ! -L "$JBROOT/Library/PreferenceBundles" ]; then
         find "$JBROOT/Library/PreferenceBundles" -type f \
             ! -name '*.liter8-sign' ! -name '*.liter8-sign.xml' | {

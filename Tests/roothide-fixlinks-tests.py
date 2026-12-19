@@ -703,6 +703,188 @@ class RoothideFixlinksTests(unittest.TestCase):
         for rel in ("bin/df", "sbin/mount", "etc/hosts", "usr/share/zoneinfo"):
             self.assertEqual(os.readlink(self.jbroot / rel), f"/{rel}")
 
+    def test_irisin_installed_layout_jbroot_and_roothidepatch_links(self):
+        # Mirror live Irisin-installed RootHide packages that bypassed dpkg post-invoke:
+        # Patcher.app + cctools, iCleaner.app, DynamicPatches, AltList.framework, *.roothidepatch.
+        write_synthetic_macho(self.jbroot / "Applications/Patcher.app/Patcher")
+        write_synthetic_macho(self.jbroot / "Applications/Patcher.app/cctools/otool")
+        write_synthetic_macho(self.jbroot / "Applications/iCleaner.app/iCleaner")
+        write_synthetic_macho(self.jbroot / "usr/lib/DynamicPatches/AutoPatches.dylib")
+        write_synthetic_macho(self.jbroot / "Library/Frameworks/AltList.framework/AltList")
+        (self.jbroot / "usr/lib/TweakInject").mkdir(parents=True, exist_ok=True)
+        os.symlink(
+            "/usr/lib/DynamicPatches/AutoPatches.dylib",
+            self.jbroot / "Applications/iCleaner.app/iCleaner.roothidepatch",
+        )
+        os.symlink(
+            "/usr/lib/DynamicPatches/AutoPatches.dylib",
+            self.jbroot / "usr/lib/TweakInject/SpeedAds2k26.dylib.roothidepatch",
+        )
+
+        # Python normalizer fixes all missing .jbroot links and absolute *.roothidepatch symlinks.
+        r_py = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_py.returncode, 0, r_py.stderr)
+        self.assertEqual(
+            os.readlink(self.jbroot / "Applications/Patcher.app/.jbroot"),
+            "../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "Applications/Patcher.app/cctools/.jbroot"),
+            "../../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "Applications/iCleaner.app/.jbroot"),
+            "../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/DynamicPatches/.jbroot"),
+            "../../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "Library/Frameworks/AltList.framework/.jbroot"),
+            "../../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "Applications/iCleaner.app/iCleaner.roothidepatch"),
+            "../../usr/lib/DynamicPatches/AutoPatches.dylib",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/TweakInject/SpeedAds2k26.dylib.roothidepatch"),
+            "../DynamicPatches/AutoPatches.dylib",
+        )
+
+        # On-device shell script reaches the exact same clean state.
+        for link in (
+            "Applications/Patcher.app/.jbroot",
+            "Applications/Patcher.app/cctools/.jbroot",
+            "Applications/iCleaner.app/.jbroot",
+            "usr/lib/DynamicPatches/.jbroot",
+            "Library/Frameworks/AltList.framework/.jbroot",
+        ):
+            (self.jbroot / link).unlink()
+        (self.jbroot / "Applications/iCleaner.app/iCleaner.roothidepatch").unlink()
+        os.symlink(
+            "/usr/lib/DynamicPatches/AutoPatches.dylib",
+            self.jbroot / "Applications/iCleaner.app/iCleaner.roothidepatch",
+        )
+        sh_dst = self.jbroot / "usr/libexec/liter8/roothide-fixlinks"
+        sh_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(FIXLINKS_SH, sh_dst)
+        sh_dst.chmod(0o755)
+        r_sh = subprocess.run(["/bin/sh", str(sh_dst)], capture_output=True, text=True)
+        self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+        r_chk = subprocess.run(
+            ["python3", str(FIXLINKS_PY), "--check", str(self.jbroot)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_chk.returncode, 0, f"{r_chk.stdout}\n{r_chk.stderr}")
+
+    def test_tweaksign_roothide_signs_dynamic_patches_and_roothidepatch(self):
+        stub_bin = self.tmp / "stub-bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        ldid_path = stub_bin / "ldid"
+        ldid_path.write_text(STUB_LDID, encoding="utf-8")
+        ldid_path.chmod(0o755)
+        ldid_log = self.tmp / "ldid-dp.log"
+        env_with_stub = {
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+            "STUB_LDID_LOG": str(ldid_log),
+        }
+
+        ts = self.jbroot / "usr/libexec/liter8/tweaksign"
+        ts.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(TWEAKSIGN_SH, ts)
+        ts.chmod(0o755)
+
+        rh_patch = self.jbroot / "usr/lib/roothidepatch.dylib"
+        auto_patch = self.jbroot / "usr/lib/DynamicPatches/AutoPatches.dylib"
+        already_patch = self.jbroot / "usr/lib/DynamicPatches/Already.dylib"
+        link_patch = self.jbroot / "usr/lib/DynamicPatches/Link.dylib"
+        write_synthetic_macho(rh_patch)
+        write_synthetic_macho(auto_patch)
+        write_synthetic_macho(already_patch)
+        os.symlink("AutoPatches.dylib", link_patch)
+
+        set_stub_macho_metadata(
+            rh_patch,
+            flags="flags=0x0(none)",
+            ident="roothidepatch.dylib",
+            ents="<plist><dict><key>rhp</key><true/></dict></plist>",
+        )
+        set_stub_macho_metadata(
+            auto_patch,
+            flags="flags=0x0(none)",
+            ident="AutoPatches.dylib",
+            ents="<plist><dict><key>auto</key><true/></dict></plist>",
+        )
+        auto_patch.chmod(0o755)
+        set_stub_macho_metadata(
+            already_patch,
+            flags="flags=0x2(adhoc)",
+            ident="Already.dylib",
+        )
+
+        # --list reports unsigned roothidepatch.dylib + AutoPatches.dylib only
+        lst = subprocess.run([str(ts), "--list"], env=env_with_stub, capture_output=True, text=True)
+        self.assertEqual(lst.returncode, 0, lst.stderr)
+        listed = lst.stdout.splitlines()
+        self.assertIn("usr/lib/roothidepatch.dylib", listed)
+        self.assertIn("usr/lib/DynamicPatches/AutoPatches.dylib", listed)
+        self.assertFalse(any("Already.dylib" in line for line in listed), listed)
+        self.assertFalse(any("Link.dylib" in line for line in listed), listed)
+
+        # Apply signing and verify metadata, mode, symlink, and idempotency
+        ldid_log.write_text("", encoding="utf-8")
+        sign = subprocess.run([str(ts)], env=env_with_stub, capture_output=True, text=True)
+        self.assertEqual(sign.returncode, 0, sign.stderr)
+        for target, exp_ident, exp_ent in (
+            (rh_patch, "roothidepatch.dylib", "<key>rhp</key>"),
+            (auto_patch, "AutoPatches.dylib", "<key>auto</key>"),
+        ):
+            flags, ident, ents = get_stub_macho_metadata(target)
+            self.assertEqual(flags, "flags=0x2(adhoc)", f"{target}: {flags}")
+            self.assertEqual(ident, exp_ident)
+            self.assertIn(exp_ent, ents)
+        self.assertEqual(stat.S_IMODE(auto_patch.stat().st_mode), 0o755)
+        self.assertTrue(link_patch.is_symlink())
+        log_text = ldid_log.read_text(encoding="utf-8")
+        self.assertNotIn(f"S:{already_patch}", log_text)
+        self.assertNotIn(f"S:{link_patch}", log_text)
+
+        lst2 = subprocess.run([str(ts), "--list"], env=env_with_stub, capture_output=True, text=True)
+        self.assertEqual(lst2.returncode, 0)
+        self.assertEqual(lst2.stdout.strip(), "")
+
+        # Negative: symlinked DynamicPatches directory must not be traversed
+        ext_dir = self.tmp / "ext-dp"
+        ext_dylib = ext_dir / "Outside.dylib"
+        write_synthetic_macho(ext_dylib)
+        set_stub_macho_metadata(ext_dylib, flags="flags=0x0(none)", ident="Outside.dylib")
+        shutil.rmtree(self.jbroot / "usr/lib/DynamicPatches")
+        os.symlink(ext_dir, self.jbroot / "usr/lib/DynamicPatches")
+        lst_sym = subprocess.run([str(ts), "--list"], env=env_with_stub, capture_output=True, text=True)
+        self.assertEqual(lst_sym.returncode, 0, lst_sym.stderr)
+        self.assertNotIn("Outside.dylib", lst_sym.stdout)
+        sign_sym = subprocess.run([str(ts)], env=env_with_stub, capture_output=True, text=True)
+        self.assertEqual(sign_sym.returncode, 0, sign_sym.stderr)
+        self.assertEqual(get_stub_macho_metadata(ext_dylib)[0], "flags=0x0(none)")
+
+        # Rootless mode must not scan DynamicPatches or roothidepatch.dylib
+        trace = subprocess.run(
+            ["/bin/sh", "-x", str(TWEAKSIGN_SH), "--list"],
+            env=env_with_stub,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(trace.returncode, 0, trace.stderr)
+        self.assertNotIn("DynamicPatches", trace.stderr)
+        self.assertNotIn("roothidepatch.dylib", trace.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

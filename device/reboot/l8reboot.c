@@ -24,9 +24,11 @@
 #include "../common/l8_jbroot.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -88,6 +90,151 @@ static int resolve_enable_path(char *out_buf, size_t out_size, int *out_has_jbro
 #endif
 }
 
+#if !L8REBOOT_DRY_RUN
+#ifdef L8REBOOT_MOCK_REBOOT3_RC
+#ifndef L8REBOOT_MOCK_REBOOT3_ERRNO
+#define L8REBOOT_MOCK_REBOOT3_ERRNO EPERM
+#endif
+static int call_reboot3(uint64_t flags) {
+    (void)flags;
+    errno = L8REBOOT_MOCK_REBOOT3_ERRNO;
+    return L8REBOOT_MOCK_REBOOT3_RC;
+}
+#else
+static int call_reboot3(uint64_t flags) {
+    return reboot3(flags);
+}
+#endif
+#endif
+
+#define L8REBOOT_SAVED_FLAG_MAX 256u
+
+struct saved_enable_flag {
+    int present;
+    char data[L8REBOOT_SAVED_FLAG_MAX];
+    size_t len;
+    mode_t mode;
+    uid_t uid;
+    gid_t gid;
+};
+
+static int save_enable_flag(const char *path, struct saved_enable_flag *out) {
+    memset(out, 0, sizeof(*out));
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        /* Let unlink() fail closed for directories/non-regular entries without
+         * attempting to read or restore them. */
+        return 0;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > sizeof(out->data)) {
+        errno = EFBIG;
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+        fst.st_dev != st.st_dev || fst.st_ino != st.st_ino ||
+        fst.st_size < 0 || (uint64_t)fst.st_size > sizeof(out->data)) {
+        int saved_errno = errno ? errno : EINVAL;
+        close(fd);
+        errno = saved_errno;
+        return -1;
+    }
+    size_t total = 0;
+    while (total < sizeof(out->data)) {
+        ssize_t n = read(fd, out->data + total, sizeof(out->data) - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved_errno = errno;
+            close(fd);
+            errno = saved_errno;
+            return -1;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    /* Confirm we reached EOF rather than silently truncating a growing file. */
+    char extra;
+    ssize_t tail;
+    do {
+        tail = read(fd, &extra, 1);
+    } while (tail < 0 && errno == EINTR);
+    close(fd);
+    if (tail != 0) {
+        errno = (tail < 0) ? errno : EFBIG;
+        return -1;
+    }
+    out->present = 1;
+    out->len = total;
+    out->mode = fst.st_mode & 07777;
+    out->uid = fst.st_uid;
+    out->gid = fst.st_gid;
+    return 0;
+}
+
+#if !L8REBOOT_DRY_RUN
+static int restore_enable_flag(const char *path, const struct saved_enable_flag *saved) {
+    if (!saved->present) {
+        return 0;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, saved->mode);
+    if (fd < 0) {
+        return -1;
+    }
+    int saved_errno = 0;
+    int ok = 1;
+    size_t off = 0;
+    while (off < saved->len) {
+        ssize_t w = write(fd, saved->data + off, saved->len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            saved_errno = errno;
+            ok = 0;
+            break;
+        }
+        if (w == 0) {
+            saved_errno = EIO;
+            ok = 0;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (ok && fchmod(fd, saved->mode) != 0) {
+        saved_errno = errno;
+        ok = 0;
+    }
+    if (ok && geteuid() == 0) {
+        if (fchown(fd, saved->uid, saved->gid) != 0) {
+            saved_errno = errno;
+            ok = 0;
+        }
+    }
+    if (ok && fsync(fd) != 0) {
+        saved_errno = errno;
+        ok = 0;
+    }
+    if (close(fd) != 0 && ok) {
+        saved_errno = errno;
+        ok = 0;
+    }
+    if (!ok) {
+        unlink(path);
+        errno = saved_errno ? saved_errno : EIO;
+        return -1;
+    }
+    return 0;
+}
+#endif
+
 static int session_enabled_at(const char *enable_path) {
     return lhook_session_enabled_at(enable_path);
 }
@@ -142,6 +289,14 @@ static int cmd_reboot(void) {
         return 1;
     }
 
+    struct saved_enable_flag saved_flag;
+    memset(&saved_flag, 0, sizeof(saved_flag));
+    if (has_jbroot && save_enable_flag(enable_path, &saved_flag) != 0) {
+        fprintf(stderr, "l8reboot: failed to snapshot %s: %s\n",
+                enable_path, strerror(errno));
+        return 1;
+    }
+
     if (has_jbroot && unlink(enable_path) != 0 && errno != ENOENT) {
         fprintf(stderr, "l8reboot: failed to remove %s: %s\n",
                 enable_path, strerror(errno));
@@ -156,11 +311,16 @@ static int cmd_reboot(void) {
     fflush(stdout);
     fflush(stderr);
     errno = 0;
-    int rc = reboot3(RB2_USERREBOOT);
+    int rc = call_reboot3(RB2_USERREBOOT);
     if (rc != 0) {
         int err = errno;
         fprintf(stderr, "l8reboot: reboot3 failed (rc=%d, errno=%d: %s)\n",
                 rc, err, err != 0 ? strerror(err) : "unknown error");
+        if (has_jbroot && saved_flag.present &&
+            restore_enable_flag(enable_path, &saved_flag) != 0) {
+            fprintf(stderr, "l8reboot: failed to restore %s: %s\n",
+                    enable_path, strerror(errno));
+        }
         return 1;
     }
     return 0;
