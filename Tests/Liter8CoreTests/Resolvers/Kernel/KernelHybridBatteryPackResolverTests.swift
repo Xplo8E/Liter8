@@ -118,6 +118,9 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
                 ?? []
             var existingRanges: [Range<UInt64>] = []
             for item in obj {
+                if let id = item["id"] as? String, id.hasPrefix("kernel.hybrid-battery-pack.") {
+                    continue
+                }
                 let off: UInt64
                 if let num = item["offset"] as? NSNumber {
                     off = num.uint64Value

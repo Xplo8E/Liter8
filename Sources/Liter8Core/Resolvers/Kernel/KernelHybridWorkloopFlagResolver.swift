@@ -887,6 +887,13 @@ public struct KernelHybridWorkloopFlagResolver: Sendable {
     }
 
     private func normalKernelExecutableRanges(in image: BinaryImage, layout: MachOLayout) throws -> [Range<UInt64>] {
+        // On fileset kernelcaches, restrict cave search strictly to com.apple.kernel's
+        // __TEXT_EXEC,__text section so the cave never lands in an unmapped/PPL/KLD hole
+        // between fileset entries (e.g. past 0x1629bcc on 22H390).
+        let filesetRanges = try filesetKernelTextExecRanges(in: image)
+        if !filesetRanges.isEmpty {
+            return filesetRanges
+        }
         var ranges: [Range<UInt64>] = []
         for sec in layout.sections where sec.segmentName == "__TEXT_EXEC" && sec.name == "__text" {
             let start = sec.fileOffset
@@ -896,6 +903,65 @@ public struct KernelHybridWorkloopFlagResolver: Sendable {
             }
         }
         return ranges.isEmpty ? layout.executableFileRanges : ranges
+    }
+
+    private func filesetKernelTextExecRanges(in image: BinaryImage) throws -> [Range<UInt64>] {
+        guard image.count >= 32 else { return [] }
+        let ncmds = try image.readUInt32(at: 16)
+        var cmdOff: UInt64 = 32
+        var kernelEntryOff: UInt64?
+        for _ in 0..<ncmds {
+            guard cmdOff + 8 <= UInt64(image.count) else { break }
+            let cmd = try image.readUInt32(at: cmdOff)
+            let cmdSize = UInt64(try image.readUInt32(at: cmdOff + 4))
+            guard cmdSize >= 8, cmdOff + cmdSize <= UInt64(image.count) else { break }
+            if cmd == 0x8000_0035, cmdSize >= 32 { // LC_FILESET_ENTRY
+                let fileOff = try image.readUInt64(at: cmdOff + 16)
+                let strOff = UInt64(try image.readUInt32(at: cmdOff + 24))
+                if strOff < cmdSize {
+                    let nameBytes = try image.bytes(at: cmdOff + strOff, count: Int(cmdSize - strOff))
+                    let nul = nameBytes.firstIndex(of: 0) ?? nameBytes.endIndex
+                    if String(decoding: nameBytes[..<nul], as: UTF8.self) == "com.apple.kernel" {
+                        kernelEntryOff = fileOff
+                        break
+                    }
+                }
+            }
+            cmdOff += cmdSize
+        }
+        guard let entryOff = kernelEntryOff, entryOff + 32 <= UInt64(image.count) else { return [] }
+        let kCmdCount = try image.readUInt32(at: entryOff + 16)
+        var kCmdOff = entryOff + 32
+        var ranges: [Range<UInt64>] = []
+        for _ in 0..<kCmdCount {
+            guard kCmdOff + 8 <= UInt64(image.count) else { break }
+            let cmd = try image.readUInt32(at: kCmdOff)
+            let cmdSize = UInt64(try image.readUInt32(at: kCmdOff + 4))
+            guard cmdSize >= 8, kCmdOff + cmdSize <= UInt64(image.count) else { break }
+            if cmd == 0x19, cmdSize >= 72 {
+                let segBytes = try image.bytes(at: kCmdOff + 8, count: 16)
+                let segNul = segBytes.firstIndex(of: 0) ?? segBytes.endIndex
+                if String(decoding: segBytes[..<segNul], as: UTF8.self) == "__TEXT_EXEC" {
+                    let sectCount = try image.readUInt32(at: kCmdOff + 64)
+                    var sectOff = kCmdOff + 72
+                    for _ in 0..<sectCount {
+                        guard sectOff + 80 <= kCmdOff + cmdSize else { break }
+                        let sectBytes = try image.bytes(at: sectOff, count: 16)
+                        let sectNul = sectBytes.firstIndex(of: 0) ?? sectBytes.endIndex
+                        if String(decoding: sectBytes[..<sectNul], as: UTF8.self) == "__text" {
+                            let size = try image.readUInt64(at: sectOff + 40)
+                            let fileOff = UInt64(try image.readUInt32(at: sectOff + 48))
+                            if size > 0, fileOff + size <= UInt64(image.count) {
+                                ranges.append(fileOff..<(fileOff + size))
+                            }
+                        }
+                        sectOff += 80
+                    }
+                }
+            }
+            kCmdOff += cmdSize
+        }
+        return ranges
     }
 
     private static func decodeADRP(_ word: UInt32, at offset: UInt64, layout: MachOLayout) -> UInt64? {
