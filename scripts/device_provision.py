@@ -95,7 +95,15 @@ def prepare_runtime(context: Context, *, jb_mode: str | None = None) -> Path:
 
     # Refresh source-controlled inputs on every invocation, while leaving
     # payload/, boot/work and other generated state intact for resumability.
-    shutil.copytree(source, workflow, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+    # Exclude ephemeral payload build scratch trees (e.g. .work/irisin/.jbroot)
+    # which may contain self-referential symlinks.
+    shutil.copytree(
+        source,
+        workflow,
+        dirs_exist_ok=True,
+        ignore_dangling_symlinks=True,
+        ignore=shutil.ignore_patterns(".work"),
+    )
     if mode == "roothide":
         _verify_roothide_bootstrap_if_present(
             workflow / "bootstrap_roothide_1900.tar.zst",

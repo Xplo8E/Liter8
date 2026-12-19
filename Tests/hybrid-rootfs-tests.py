@@ -10,8 +10,11 @@ import io
 import json
 import os
 import plistlib
+import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -22,13 +25,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import device_hybrid_provision  # noqa: E402
 import hybrid_rootfs  # noqa: E402
 from hybrid_rootfs import (  # noqa: E402
     CRYPTEX_MANIFEST_NAME,
     HybridRootfsError,
     OVERLAY_MANIFEST_NAME,
+    apply_dsc_a12_va_mask_patch,
     build_donor_overlay_manifest,
+    create_root_owned_tar,
     plan_cryptex_preboot_staging,
+    prepare_hybrid_bundle,
     validate_hybrid_userland_rootfs,
 )
 from liter8_workflow import WorkflowError  # noqa: E402
@@ -236,7 +243,8 @@ class PlanCryptexPrebootStagingTests(unittest.TestCase):
         self.outside.mkdir()
 
         self.dsc_bytes = b"dyld_v1  arm64e\x00" + b"\xab" * 256
-        self.subcache_bytes = b"dyld_v1  arm64e\x00subcache01"
+        # Non-arm64e-magic synthetic subcache placeholder for generic staging tests.
+        self.subcache_bytes = b"synthetic-subcache01"
         write_file(
             self.cryptex_os / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
             self.dsc_bytes,
@@ -716,6 +724,648 @@ class HybridRootfsCliTests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 1)
         self.assertIn("[!]", completed.stderr)
+
+
+def _write_mock_liter8(
+    path: Path,
+    *,
+    exit_code: int = 0,
+    patch_offset: int = 16,
+    patch_bytes: bytes = b"\xde\xad\xbe\xef",
+    write_records: bool = True,
+    records_payload: object = None,
+    append_bytes: bytes = b"",
+    arg_log: Path | None = None,
+) -> Path:
+    records_obj = (
+        [
+            {
+                "id": "userland.dsc.a12-va-mask-1",
+                "component": "userland",
+                "offset": patch_offset,
+                "originalBytes": "00000000",
+                "replacementBytes": patch_bytes.hex(),
+                "summary": "mock va-mask patch 1",
+                "evidence": ["mock"],
+            },
+            {
+                "id": "userland.dsc.a12-va-mask-2",
+                "component": "userland",
+                "offset": patch_offset + 4,
+                "originalBytes": "11111111",
+                "replacementBytes": "22222222",
+                "summary": "mock va-mask patch 2",
+                "evidence": ["mock"],
+            },
+        ]
+        if records_payload is None
+        else records_payload
+    )
+    script = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+log_path = {str(arg_log)!r}
+if log_path != "None":
+    Path(log_path).write_text(json.dumps(argv), encoding="utf-8")
+
+if {exit_code} != 0:
+    sys.stderr.write("mock liter8 failure\\n")
+    sys.exit({exit_code})
+
+assert argv[:3] == ["apply", "userland", "dsc-a12-va-mask"], f"unexpected args: {{argv}}"
+source = Path(argv[3])
+output = Path(argv[4])
+rec_idx = argv.index("--records-out")
+records_out = Path(argv[rec_idx + 1])
+
+data = bytearray(source.read_bytes())
+off = {patch_offset}
+rep = {patch_bytes!r}
+data[off:off + len(rep)] = rep
+data.extend({append_bytes!r})
+output.write_bytes(bytes(data))
+
+if {write_records!r}:
+    records_out.write_text(json.dumps({records_obj!r}), encoding="utf-8")
+sys.exit(0)
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+class DscA12VAMaskPatchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.cryptex_os = self.root / "Cryptex1_SystemOS"
+        self.staging = self.root / "PrebootStaging"
+        self.dsc_bytes = b"dyld_v1  arm64e\x00" + b"\x11" * 128
+        self.dsc01_bytes = b"dyld_v1  arm64e\x00" + b"\x00" * 64
+        write_file(
+            self.cryptex_os / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+            self.dsc_bytes,
+        )
+        self.src_01 = self.cryptex_os / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01"
+        write_file(self.src_01, self.dsc01_bytes)
+
+    def test_real_arm64e_subcache_invokes_liter8_and_records_post_patch_digest(self):
+        arg_log = self.root / "args.json"
+        mock_bin = _write_mock_liter8(
+            self.root / "mock-liter8",
+            patch_offset=16,
+            patch_bytes=b"\xaa\xbb\xcc\xdd",
+            append_bytes=b"\xee\xff",
+            arg_log=arg_log,
+        )
+        # Verify read-only 0444 source subcache is also handled cleanly.
+        self.src_01.chmod(0o444)
+        self.addCleanup(lambda: self.src_01.exists() and self.src_01.chmod(0o644))
+
+        with patch.dict(os.environ, {"LITER8_SELF": str(mock_bin)}):
+            result = plan_cryptex_preboot_staging(self.cryptex_os, None, self.staging)
+
+        staged_01 = self.staging / "Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01"
+        expected_patched = bytearray(self.dsc01_bytes)
+        expected_patched[16:20] = b"\xaa\xbb\xcc\xdd"
+        expected_patched.extend(b"\xee\xff")
+        expected_bytes = bytes(expected_patched)
+
+        self.assertEqual(staged_01.read_bytes(), expected_bytes)
+        # Original unpatched source remains untouched.
+        self.assertEqual(self.src_01.read_bytes(), self.dsc01_bytes)
+        self.assertEqual(stat.S_IMODE(staged_01.lstat().st_mode), 0o444)
+
+        invoked_args = json.loads(arg_log.read_text(encoding="utf-8"))
+        self.assertEqual(invoked_args[:3], ["apply", "userland", "dsc-a12-va-mask"])
+        self.assertEqual(len(invoked_args), 7)
+        self.assertNotEqual(invoked_args[3], invoked_args[4])
+        self.assertEqual(invoked_args[5], "--records-out")
+
+        manifest = json.loads((self.staging / CRYPTEX_MANIFEST_NAME).read_text(encoding="utf-8"))
+        patch_meta = manifest["dscA12VAMaskPatch"]
+        self.assertTrue(patch_meta["applied"])
+        self.assertEqual(
+            patch_meta["target"],
+            "Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01",
+        )
+        self.assertEqual(patch_meta["recordCount"], 2)
+        self.assertEqual(patch_meta["prePatchHeadSHA256"], sha256_bytes(self.dsc01_bytes))
+        self.assertEqual(patch_meta["postPatchHeadSHA256"], sha256_bytes(expected_bytes))
+        self.assertNotEqual(patch_meta["prePatchHeadSHA256"], patch_meta["postPatchHeadSHA256"])
+        self.assertEqual(patch_meta["prePatchSize"], len(self.dsc01_bytes))
+        self.assertEqual(patch_meta["postPatchSize"], len(expected_bytes))
+        records_path = Path(patch_meta["recordsPath"])
+        self.assertEqual(records_path, (self.staging / "dsc-a12-va-mask-records.json").resolve())
+        self.assertTrue(records_path.is_file())
+        self.assertEqual(len(json.loads(records_path.read_text(encoding="utf-8"))), 2)
+
+        subcache_entry = next(
+            item
+            for item in manifest["dsc"]["files"]
+            if item["relativePath"].endswith("dyld_shared_cache_arm64e.01")
+        )
+        self.assertEqual(subcache_entry["headerSHA256"], sha256_bytes(expected_bytes))
+        self.assertEqual(subcache_entry["size"], len(expected_bytes))
+        self.assertEqual(result["dsc"]["files"], manifest["dsc"]["files"])
+
+    def test_real_arm64e_subcache_fails_closed_when_liter8_missing_or_invalid(self):
+        clean_env = {k: v for k, v in os.environ.items() if k != "LITER8_SELF"}
+        with patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaisesRegex(HybridRootfsError, "LITER8_SELF"):
+                plan_cryptex_preboot_staging(self.cryptex_os, None, self.staging)
+            self.assertFalse(self.staging.exists())
+
+            with self.assertRaisesRegex(HybridRootfsError, "does not exist"):
+                plan_cryptex_preboot_staging(
+                    self.cryptex_os,
+                    None,
+                    self.staging,
+                    liter8_bin=self.root / "nonexistent-liter8",
+                )
+            self.assertFalse(self.staging.exists())
+
+            not_exec = self.root / "plain-file"
+            not_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            not_exec.chmod(0o644)
+            with self.assertRaisesRegex(HybridRootfsError, "not executable"):
+                plan_cryptex_preboot_staging(
+                    self.cryptex_os, None, self.staging, liter8_bin=not_exec
+                )
+            self.assertFalse(self.staging.exists())
+
+    def test_real_arm64e_subcache_fails_closed_on_nonzero_exit_and_preserves_prior_stage(self):
+        good_bin = _write_mock_liter8(self.root / "good-liter8", patch_bytes=b"\xca\xfe\xba\xbe")
+        with patch.dict(os.environ, {"LITER8_SELF": str(good_bin)}):
+            plan_cryptex_preboot_staging(self.cryptex_os, None, self.staging)
+
+        staged_01 = self.staging / "Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01"
+        prior_01 = staged_01.read_bytes()
+        prior_manifest = (self.staging / CRYPTEX_MANIFEST_NAME).read_text(encoding="utf-8")
+
+        bad_bin = _write_mock_liter8(self.root / "bad-liter8", exit_code=2)
+        with patch.dict(os.environ, {"LITER8_SELF": str(bad_bin)}):
+            with self.assertRaisesRegex(HybridRootfsError, "status 2"):
+                plan_cryptex_preboot_staging(self.cryptex_os, None, self.staging)
+
+        self.assertEqual(staged_01.read_bytes(), prior_01)
+        self.assertEqual((self.staging / CRYPTEX_MANIFEST_NAME).read_text(encoding="utf-8"), prior_manifest)
+        self.assertFalse(list(self.staging.glob(".cryptex-stage-*")))
+
+    def test_check_only_does_not_mutate_or_require_liter8(self):
+        clean_env = {k: v for k, v in os.environ.items() if k != "LITER8_SELF"}
+        with patch.dict(os.environ, clean_env, clear=True):
+            result = plan_cryptex_preboot_staging(
+                self.cryptex_os, None, self.staging, check_only=True
+            )
+        self.assertTrue(result["checkOnly"])
+        self.assertFalse(self.staging.exists())
+        self.assertFalse(result["dscA12VAMaskPatch"]["applied"])
+        self.assertEqual(result["dscA12VAMaskPatch"]["reason"], "check_only_pending")
+
+    def test_direct_apply_dsc_a12_va_mask_patch_and_bad_records_fail_closed(self):
+        stage_direct = self.root / "direct-stage"
+        shutil.copytree(self.cryptex_os, stage_direct / "Cryptexes/OS")
+        records_out = self.root / "custom-records.json"
+        mock_bin = _write_mock_liter8(self.root / "direct-liter8", patch_bytes=b"\x12\x34\x56\x78")
+
+        res = apply_dsc_a12_va_mask_patch(
+            stage_direct, liter8_bin=mock_bin, records_out=records_out
+        )
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["recordCount"], 2)
+        self.assertEqual(res["recordsPath"], str(records_out.resolve()))
+        self.assertTrue(records_out.is_file())
+
+        # Missing records file fails closed.
+        no_rec_bin = _write_mock_liter8(self.root / "no-rec-liter8", write_records=False)
+        with self.assertRaisesRegex(HybridRootfsError, "without writing patch records"):
+            apply_dsc_a12_va_mask_patch(
+                stage_direct, liter8_bin=no_rec_bin, records_out=self.root / "missing-rec.json"
+            )
+
+        # Non-array records JSON fails closed.
+        bad_rec_bin = _write_mock_liter8(
+            self.root / "bad-rec-liter8", records_payload={"not": "a-list"}
+        )
+        with self.assertRaisesRegex(HybridRootfsError, "JSON array"):
+            apply_dsc_a12_va_mask_patch(
+                stage_direct, liter8_bin=bad_rec_bin, records_out=self.root / "bad-rec.json"
+            )
+
+        # Missing Cryptexes/OS fails closed.
+        empty_stage = self.root / "empty-stage"
+        empty_stage.mkdir()
+        with self.assertRaisesRegex(HybridRootfsError, "missing Cryptexes/OS"):
+            apply_dsc_a12_va_mask_patch(empty_stage, liter8_bin=mock_bin)
+
+
+class RootOwnedTarTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.src = self.root / "overlay-src"
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+
+        exec_file = self.src / "System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12"
+        write_file(exec_file, b"agx-macho")
+        exec_file.chmod(0o755)
+
+        plist_file = self.src / "System/Library/Extensions/AGXMetalA12.bundle/Info.plist"
+        write_file(plist_file, b"plist-data")
+        plist_file.chmod(0o644)
+
+        suid_file = self.src / "usr/local/bin/helper"
+        write_file(suid_file, b"helper-bin")
+        suid_file.chmod(0o4755)
+
+        (self.src / "System/Library/Extensions/AGXMetalA12.bundle/Current").symlink_to("Info.plist")
+
+    def test_create_root_owned_tar_forces_uid_gid_root_wheel_and_preserves_modes_and_links(self):
+        out_tar = self.root / "out.tar"
+        summary = create_root_owned_tar(self.src, out_tar)
+        self.assertTrue(out_tar.is_file())
+        self.assertFalse(summary["streamed"])
+        self.assertGreater(summary["memberCount"], 0)
+
+        members_by_name: dict[str, tarfile.TarInfo] = {}
+        with tarfile.open(out_tar, "r:") as tf:
+            for member in tf.getmembers():
+                self.assertEqual(member.uid, 0, msg=member.name)
+                self.assertEqual(member.gid, 0, msg=member.name)
+                self.assertEqual(member.uname, "root", msg=member.name)
+                self.assertEqual(member.gname, "wheel", msg=member.name)
+                members_by_name[member.name] = member
+
+        agx = members_by_name["System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12"]
+        self.assertTrue(agx.isreg())
+        self.assertEqual(stat.S_IMODE(agx.mode), 0o755)
+
+        plist = members_by_name["System/Library/Extensions/AGXMetalA12.bundle/Info.plist"]
+        self.assertTrue(plist.isreg())
+        self.assertEqual(stat.S_IMODE(plist.mode), 0o644)
+
+        helper = members_by_name["usr/local/bin/helper"]
+        self.assertTrue(helper.isreg())
+        self.assertEqual(stat.S_IMODE(helper.mode), 0o4755)
+
+        link = members_by_name["System/Library/Extensions/AGXMetalA12.bundle/Current"]
+        self.assertTrue(link.issym())
+        self.assertEqual(link.linkname, "Info.plist")
+
+        # Directory entries also carry root:wheel ownership.
+        bundle_dir = members_by_name["System/Library/Extensions/AGXMetalA12.bundle"]
+        self.assertTrue(bundle_dir.isdir())
+        self.assertEqual((bundle_dir.uid, bundle_dir.gid, bundle_dir.uname, bundle_dir.gname), (0, 0, "root", "wheel"))
+
+    def test_pack_root_tar_cli_streams_stdout_with_manifest_filter(self):
+        manifest_path = self.root / "hybrid-overlay-manifest.json"
+        manifest_path.write_text(
+            json.dumps({
+                "donorFiles": [
+                    {"relativePath": "System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12"},
+                    {"relativePath": "System/Library/Extensions/AGXMetalA12.bundle/Info.plist"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        script = SCRIPTS_DIR / "hybrid_rootfs.py"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "pack-root-tar",
+                "--src", str(self.src),
+                "--out", "-",
+                "--files-from-manifest", str(manifest_path),
+            ],
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual(proc.stderr, b"")
+
+        names: list[str] = []
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r|") as tf:
+            for member in tf:
+                self.assertEqual(member.uid, 0, msg=member.name)
+                self.assertEqual(member.gid, 0, msg=member.name)
+                self.assertEqual(member.uname, "root", msg=member.name)
+                self.assertEqual(member.gname, "wheel", msg=member.name)
+                names.append(member.name)
+
+        self.assertIn("System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12", names)
+        self.assertIn("System/Library/Extensions/AGXMetalA12.bundle/Info.plist", names)
+        # Unselected sibling outside manifest must not be included.
+        self.assertNotIn("usr/local/bin/helper", names)
+
+    def test_root_tar_rejects_escaping_symlink_and_missing_manifest_file(self):
+        secret = self.outside / "secret.txt"
+        secret.write_bytes(b"host-secret")
+        bad_link = self.src / "System/escape"
+        bad_link.symlink_to("../../outside/secret.txt")
+
+        out_tar = self.root / "fail.tar"
+        with self.assertRaisesRegex(HybridRootfsError, "escapes"):
+            create_root_owned_tar(self.src, out_tar)
+        self.assertFalse(out_tar.exists())
+        bad_link.unlink()
+
+        with self.assertRaisesRegex(HybridRootfsError, "missing"):
+            create_root_owned_tar(self.src, out_tar, files=["System/does-not-exist"])
+        self.assertFalse(out_tar.exists())
+
+        # Symlinked output path itself is rejected, while symlinked parent directory (e.g. macOS /tmp) works.
+        sym_out = self.root / "out-link.tar"
+        sym_out.symlink_to(secret)
+        with self.assertRaisesRegex(HybridRootfsError, "symbolic link"):
+            create_root_owned_tar(self.src, sym_out)
+
+        real_parent = self.root / "real-parent"
+        real_parent.mkdir()
+        sym_parent = self.root / "sym-parent"
+        sym_parent.symlink_to(real_parent)
+        res = create_root_owned_tar(self.src, sym_parent / "nested.tar")
+        self.assertTrue((real_parent / "nested.tar").is_file())
+        self.assertGreater(res["memberCount"], 0)
+
+
+class PrepareHybridBundleTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.boot = self.root / "boot-rootfs"
+        self.userland = self.root / "userland-rootfs"
+        self.cryptex_os = self.root / "cryptex-os"
+        self.cryptex_app = self.root / "cryptex-app"
+        self.stage = self.root / "hybrid-bundle"
+
+        write_file(
+            self.boot / "System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12",
+            b"agx-a12-bin",
+        )
+        write_file(
+            self.boot / "System/Library/LaunchDaemons/com.apple.jetsamproperties.D331p.plist",
+            b"jetsam-d331p",
+        )
+
+        launchd_sha = write_file(self.userland / "sbin/launchd", b"launchd-24B156")
+        cache_bytes = make_launchd_cache(3)
+        cache_sha = write_file(
+            self.userland / "System/Library/xpc/launchd.plist", cache_bytes
+        )
+        write_file(
+            self.userland / "System/Library/CoreServices/SystemVersion.plist",
+            plistlib.dumps(
+                {"ProductVersion": "27.2.1", "ProductBuildVersion": "24B156"},
+                fmt=plistlib.FMT_XML,
+            ),
+        )
+        write_file(
+            self.userland / "System/Library/LaunchDaemons/com.apple.jetsamproperties.D431.plist",
+            b"jetsam-d431",
+        )
+
+        self.dsc01_bytes = b"dyld_v1  arm64e\x00" + b"\x00" * 64
+        write_file(
+            self.cryptex_os / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+            b"dyld_v1  arm64e\x00" + b"\x11" * 128,
+        )
+        write_file(
+            self.cryptex_os / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01",
+            self.dsc01_bytes,
+        )
+        write_file(
+            self.cryptex_app / "System/Applications/Safari.app/Info.plist",
+            b"safari",
+        )
+
+        self.guards = {
+            "launchdSHA256": launchd_sha,
+            "launchdCacheSHA256": cache_sha,
+            "launchdCacheDaemonCount": 3,
+            "productVersion": "27.2.1",
+            "build": "24B156",
+        }
+        self.mock_liter8 = _write_mock_liter8(
+            self.root / "mock-liter8",
+            patch_offset=16,
+            patch_bytes=b"\x99\x88\x77\x66",
+        )
+
+    def test_cryptex_summary_total_files_and_va_mask_integration(self):
+        dry = prepare_hybrid_bundle(
+            self.boot,
+            self.userland,
+            self.cryptex_os,
+            self.stage,
+            self.guards,
+            cryptex_app=self.cryptex_app,
+            check_only=True,
+        )
+        self.assertEqual(dry["cryptexSummary"]["totalFiles"], 3)
+        self.assertGreater(dry["cryptexSummary"]["totalBytes"], 0)
+        self.assertFalse(self.stage.exists())
+
+        with patch.dict(os.environ, {"LITER8_SELF": str(self.mock_liter8)}):
+            real = prepare_hybrid_bundle(
+                self.boot,
+                self.userland,
+                self.cryptex_os,
+                self.stage,
+                self.guards,
+                cryptex_app=self.cryptex_app,
+                check_only=False,
+            )
+
+        self.assertEqual(real["cryptexSummary"]["totalFiles"], 3)
+        bundle_doc = json.loads((self.stage / "hybrid-bundle.json").read_text(encoding="utf-8"))
+        self.assertEqual(bundle_doc["cryptexSummary"]["totalFiles"], 3)
+
+        cryptex_manifest = json.loads(
+            (self.stage / "preboot-stage" / CRYPTEX_MANIFEST_NAME).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            bundle_doc["cryptexSummary"]["totalFiles"],
+            cryptex_manifest["totalFileCount"],
+        )
+        self.assertTrue(cryptex_manifest["dscA12VAMaskPatch"]["applied"])
+
+    def test_prepare_bundle_prunes_stale_donor_overlay_and_preserves_on_failure(self):
+        with patch.dict(os.environ, {"LITER8_SELF": str(self.mock_liter8)}):
+            prepare_hybrid_bundle(
+                self.boot,
+                self.userland,
+                self.cryptex_os,
+                self.stage,
+                self.guards,
+                check_only=False,
+            )
+
+        stale_file = self.stage / "donor-overlay/System/Library/StaleLeftover.bin"
+        write_file(stale_file, b"stale")
+        self.assertTrue(stale_file.is_file())
+
+        # Remove AGXMetalA12 from boot so the new donor set shrinks to Jetsam only.
+        shutil.rmtree(self.boot / "System/Library/Extensions/AGXMetalA12.bundle")
+
+        with patch.dict(os.environ, {"LITER8_SELF": str(self.mock_liter8)}):
+            rerun = prepare_hybrid_bundle(
+                self.boot,
+                self.userland,
+                self.cryptex_os,
+                self.stage,
+                self.guards,
+                check_only=False,
+            )
+
+        self.assertEqual(rerun["stagedDonorFiles"], 1)
+        self.assertFalse(stale_file.exists())
+        self.assertFalse(
+            (self.stage / "donor-overlay/System/Library/Extensions/AGXMetalA12.bundle").exists()
+        )
+        jetsam_dst = (
+            self.stage / "donor-overlay/System/Library/LaunchDaemons/com.apple.jetsamproperties.D331p.plist"
+        )
+        self.assertTrue(jetsam_dst.is_file())
+
+        # Simulated hash mismatch mid-staging must preserve existing donor-overlay cleanly.
+        real_sha256 = hybrid_rootfs.sha256_file
+
+        def corrupt_staged_donor_sha(path: Path) -> str:
+            if ".donor-overlay.staging-" in str(path):
+                return "0" * 64
+            return real_sha256(path)
+
+        with (
+            patch.dict(os.environ, {"LITER8_SELF": str(self.mock_liter8)}),
+            patch.object(hybrid_rootfs, "sha256_file", side_effect=corrupt_staged_donor_sha),
+        ):
+            with self.assertRaisesRegex(HybridRootfsError, "SHA-256 mismatch"):
+                prepare_hybrid_bundle(
+                    self.boot,
+                    self.userland,
+                    self.cryptex_os,
+                    self.stage,
+                    self.guards,
+                    check_only=False,
+                )
+        self.assertTrue(jetsam_dst.is_file())
+        self.assertFalse(list(self.stage.glob(".donor-overlay.*")))
+
+    def test_cli_stage_cryptex_and_prepare_bundle_with_liter8_bin(self):
+        stage_cli = self.root / "cli-stage"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = hybrid_rootfs.main([
+                "stage-cryptex",
+                "--cryptex-os", str(self.cryptex_os),
+                "--staging-dir", str(stage_cli),
+                "--liter8-bin", str(self.mock_liter8),
+            ])
+        self.assertEqual(rc, 0)
+        cli_res = json.loads(buf.getvalue())
+        self.assertTrue(cli_res["dscA12VAMaskPatch"]["applied"])
+
+        bundle_cli = self.root / "cli-bundle"
+        guards_file = self.root / "guards.json"
+        guards_file.write_text(json.dumps(self.guards), encoding="utf-8")
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = hybrid_rootfs.main([
+                "prepare-bundle",
+                "--boot-rootfs", str(self.boot),
+                "--userland-rootfs", str(self.userland),
+                "--cryptex-os", str(self.cryptex_os),
+                "--cryptex-app", str(self.cryptex_app),
+                "--staging-dir", str(bundle_cli),
+                "--guards-json", str(guards_file),
+                "--liter8-bin", str(self.mock_liter8),
+            ])
+        self.assertEqual(rc2, 0)
+        bundle_res = json.loads(buf2.getvalue())
+        self.assertEqual(bundle_res["cryptexSummary"]["totalFiles"], 3)
+        self.assertEqual(bundle_res["stagedDonorFiles"], 2)
+
+
+class DeviceHybridProvisionPkgManagerTests(unittest.TestCase):
+    def test_resolve_pkg_manager_defaults_and_validation(self):
+        self.assertEqual(device_hybrid_provision.resolve_pkg_manager({}), "irisin")
+        for valid in ("sileo", "irisin", "both"):
+            with self.subTest(valid=valid):
+                self.assertEqual(
+                    device_hybrid_provision.resolve_pkg_manager({"LITER8_PKG_MANAGER": valid}),
+                    valid,
+                )
+        for bad in ("", "n", "SILEO", "Irisin", "irisin ", "all", "none"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(WorkflowError, "LITER8_PKG_MANAGER"):
+                    device_hybrid_provision.resolve_pkg_manager({"LITER8_PKG_MANAGER": bad})
+
+    def test_run_hybrid_provision_forwards_pkg_manager(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            res_dir = tmp / "res"
+            res_dir.joinpath("device").mkdir(parents=True)
+            env_dump = tmp / "env.json"
+            transplant = res_dir / "device/sshrd_hybrid_transplant.sh"
+            transplant.write_text(
+                f"#!/bin/zsh\n{sys.executable} -c 'import json, os, sys; open(sys.argv[1], \"w\").write(json.dumps(dict(os.environ)))' {str(env_dump)!r}\n",
+                encoding="utf-8",
+            )
+            transplant.chmod(0o755)
+
+            bundle = tmp / "bundle"
+            bundle.mkdir()
+            (bundle / "cryptex.json").write_text("{}", encoding="utf-8")
+            (bundle / "overlay.json").write_text("{}", encoding="utf-8")
+            (bundle / "hybrid-bundle.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "omit_cryptex1_canary": True,
+                    "checkOnly": False,
+                    "cryptexManifest": str(bundle / "cryptex.json"),
+                    "overlayManifest": str(bundle / "overlay.json"),
+                }),
+                encoding="utf-8",
+            )
+
+            clean_base = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("LITER8_PKG_MANAGER", "LITER8_JB_MODE")
+            }
+            clean_base.update({
+                "LITER8_RESOURCE_DIR": str(res_dir),
+                "LITER8_HYBRID_BUNDLE": str(bundle),
+            })
+
+            self.assertEqual(device_hybrid_provision.run_hybrid_provision(clean_base), 0)
+            captured = json.loads(env_dump.read_text(encoding="utf-8"))
+            self.assertEqual(captured["LITER8_PKG_MANAGER"], "irisin")
+
+            for mgr in ("sileo", "irisin", "both"):
+                rc = device_hybrid_provision.run_hybrid_provision({
+                    **clean_base,
+                    "LITER8_PKG_MANAGER": mgr,
+                })
+                self.assertEqual(rc, 0)
+                captured = json.loads(env_dump.read_text(encoding="utf-8"))
+                self.assertEqual(captured["LITER8_PKG_MANAGER"], mgr)
+
+            env_dump.unlink()
+            with self.assertRaisesRegex(WorkflowError, "LITER8_PKG_MANAGER"):
+                device_hybrid_provision.run_hybrid_provision({
+                    **clean_base,
+                    "LITER8_PKG_MANAGER": "n",
+                })
+            self.assertFalse(env_dump.exists())
 
 
 if __name__ == "__main__":

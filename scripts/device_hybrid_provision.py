@@ -23,6 +23,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 from liter8_workflow import WorkflowError  # noqa: E402
 
 VALID_JB_MODES = frozenset({"rootless", "roothide"})
+VALID_PKG_MANAGERS = frozenset({"sileo", "irisin", "both"})
 
 
 def resolve_jb_mode(environment: Mapping[str, str] | None = None) -> str:
@@ -65,12 +66,13 @@ def validate_hybrid_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
     return data
 
 
-def resolve_pkg_manager(env: dict[str, str]) -> str:
+def resolve_pkg_manager(env: Mapping[str, str] | None = None) -> str:
     """Return validated LITER8_PKG_MANAGER ('sileo', 'irisin', or 'both'), defaulting to 'irisin'."""
-    if "LITER8_PKG_MANAGER" not in env:
+    resolved_env = os.environ if env is None else env
+    if "LITER8_PKG_MANAGER" not in resolved_env:
         return "irisin"
-    mgr = env["LITER8_PKG_MANAGER"]
-    if mgr not in ("sileo", "irisin", "both"):
+    mgr = resolved_env["LITER8_PKG_MANAGER"]
+    if mgr not in VALID_PKG_MANAGERS:
         raise WorkflowError(
             f"unsupported LITER8_PKG_MANAGER={mgr!r}; expected 'sileo', 'irisin', or 'both'"
         )

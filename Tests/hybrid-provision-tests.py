@@ -123,41 +123,7 @@ class HybridProvisionTests(unittest.TestCase):
                 boot_root, user_root, cryptex_os, stage, guards, check_only=False
             )
 
-            log_file = tmp / "ssh.log"
-            mock_ssh = tmp / "mock-ssh"
-            mock_scp = tmp / "mock-scp"
-            mock_ssh.write_text(
-                f"""#!/bin/sh
-echo "SSH: $*" >> "{log_file}"
-case "$*" in
-  *mount*)
-    if [ "${{MOCK_NOT_SSHRD:-0}}" = "1" ]; then
-      echo "/dev/disk1s1 on / (apfs)"
-    else
-      echo "/dev/md0 on / (hfs, local)"
-    fi
-    ;;
-  *"find /mnt6"*)
-    if [ "${{MOCK_CANARY:-0}}" = "1" ]; then
-      echo "/mnt6/cryptex1"
-    fi
-    ;;
-  *)
-    exit 0
-    ;;
-esac
-""",
-                encoding="utf-8",
-            )
-            mock_scp.write_text(
-                f"""#!/bin/sh
-echo "SCP: $*" >> "{log_file}"
-exit 0
-""",
-                encoding="utf-8",
-            )
-            mock_ssh.chmod(0o755)
-            mock_scp.chmod(0o755)
+            mnt_root, mock_ssh, mock_scp, log_file, fake_bin = self._setup_fs_mock_ssh(tmp)
 
             base_env = {
                 **os.environ,
@@ -165,6 +131,9 @@ exit 0
                 "LITER8_HYBRID_BUNDLE": str(stage),
                 "LITER8_SSH_BIN": str(mock_ssh),
                 "LITER8_SCP_BIN": str(mock_scp),
+                "FAKE_MNT_ROOT": str(mnt_root),
+                "FAKE_SSH_LOG": str(log_file),
+                "FAKE_BIN_DIR": str(fake_bin),
             }
 
             # 1. Refuses non-SSHRD
@@ -172,27 +141,62 @@ exit 0
             self.assertNotEqual(rc, 0)
 
             # 2. Refuses Preboot cryptex1 canary
-            rc = device_hybrid_provision.run_hybrid_provision({**base_env, "MOCK_CANARY": "1"})
+            canary = mnt_root / "mnt6/cryptex1"
+            canary.touch()
+            rc = device_hybrid_provision.run_hybrid_provision(base_env)
             self.assertNotEqual(rc, 0)
+            canary.unlink()
 
-            # 3. --check succeeds cleanly
+            # 3. --check succeeds cleanly before apply
             rc = device_hybrid_provision.run_hybrid_provision({**base_env, "LITER8_CHECK_ONLY": "1"})
             self.assertEqual(rc, 0)
 
-            # 4. Apply succeeds and arms both markers
+            # 4. Apply succeeds, deploys donor overlay + dylib, and arms both markers
             rc = device_hybrid_provision.run_hybrid_provision(base_env)
             self.assertEqual(rc, 0)
             log_text = log_file.read_text(encoding="utf-8")
             self.assertIn("/mnt1/usr/lib/.liter8-hybrid27-pid1", log_text)
             self.assertIn("/mnt2/jb/.liter8-hybrid27", log_text)
+            agx_dst = mnt_root / "mnt1/System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12"
+            jetsam_dst = mnt_root / "mnt1/System/Library/LaunchDaemons/com.apple.jetsamproperties.D331p.plist"
+            self.assertEqual(agx_dst.read_bytes(), b"AGX-A12-BIN")
+            self.assertEqual(jetsam_dst.read_bytes(), b"JETSAM-D331P")
+            self.assertTrue((mnt_root / "mnt1/usr/lib/.liter8-hybrid27-pid1").is_file())
+            self.assertTrue((mnt_root / "mnt2/jb/.liter8-hybrid27").is_file())
 
-            # 5. Rollback disarms both markers
+            # 5. Rollback disarms both markers, trace marker/log, and transplanted donor files & dylib
+            trace_marker = mnt_root / "mnt1/usr/lib/.liter8-hybrid27-trace"
+            trace_marker.write_bytes(b"1\n")
+            mnt2_tmp = mnt_root / "mnt2/tmp"
+            mnt2_tmp.mkdir(parents=True, exist_ok=True)
+            spawn_log = mnt2_tmp / "h27-spawn.log"
+            spawn_log.write_text("trace\n", encoding="utf-8")
+
             rc = device_hybrid_provision.run_hybrid_provision(
                 {**base_env, "LITER8_HYBRID_ROLLBACK": "1"}
             )
             self.assertEqual(rc, 0)
             log_text = log_file.read_text(encoding="utf-8")
             self.assertIn("rm -f /mnt1/usr/lib/.liter8-hybrid27-pid1 /mnt2/jb/.liter8-hybrid27", log_text)
+            self.assertFalse(trace_marker.exists())
+            self.assertFalse(spawn_log.exists())
+            self.assertFalse(agx_dst.exists())
+            self.assertFalse(jetsam_dst.exists())
+            self.assertFalse(agx_dst.parent.exists())
+            self.assertFalse((mnt_root / "mnt1/usr/lib/l8hybrid27.dylib").exists())
+
+            # Negative: if /mnt2/tmp is a symlink, --rollback must NOT traverse it to unlink outside log
+            outside_tmp = tmp / "outside-tmp"
+            outside_tmp.mkdir(parents=True, exist_ok=True)
+            outside_log = outside_tmp / "h27-spawn.log"
+            outside_log.write_text("keep\n", encoding="utf-8")
+            mnt2_tmp.rmdir()
+            mnt2_tmp.symlink_to(outside_tmp)
+            rc = device_hybrid_provision.run_hybrid_provision(
+                {**base_env, "LITER8_HYBRID_ROLLBACK": "1"}
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(outside_log.is_file(), "rollback must not follow /mnt2/tmp symlink")
 
     def _setup_fs_mock_ssh(self, tmp: Path) -> tuple[Path, Path, Path, Path, Path]:
         """Create a filesystem-backed mock SSH/SCP harness for sshrd_hybrid_transplant.sh."""
@@ -393,13 +397,22 @@ sys.exit(1)
             self.assertNotIn("/mnt2/jb/.liter8-hybrid27", check_log)
             self.assertFalse(mnt2_jb.exists() or mnt2_jb.is_symlink())
 
-            # 3. --rollback removes both markers and never creates /mnt2/jb
+            # 3. --rollback removes both markers plus trace marker/log and never creates /mnt2/jb
+            trace_marker = mnt_root / "mnt1/usr/lib/.liter8-hybrid27-trace"
+            trace_marker.write_bytes(b"1\n")
+            mnt2_tmp = mnt_root / "mnt2/tmp"
+            mnt2_tmp.mkdir(parents=True, exist_ok=True)
+            spawn_log = mnt2_tmp / "h27-spawn.log"
+            spawn_log.write_text("trace\n", encoding="utf-8")
+
             rc = device_hybrid_provision.run_hybrid_provision(
                 {**base_env, "LITER8_HYBRID_ROLLBACK": "1"}
             )
             self.assertEqual(rc, 0)
             self.assertFalse(pid1_marker.exists())
             self.assertFalse(rh_marker.exists())
+            self.assertFalse(trace_marker.exists())
+            self.assertFalse(spawn_log.exists())
             self.assertFalse(mnt2_jb.exists() or mnt2_jb.is_symlink())
 
             # 4. --rollback when no .jbroot-* exists still removes System PID 1 marker cleanly
@@ -550,6 +563,252 @@ sys.exit(1)
                 self.assertIn("expected 0", proc.stderr)
                 self.assertNotEqual(device_hybrid_provision.run_hybrid_provision(strict_env), 0)
                 self.assertFalse((valid1 / ".liter8-hybrid27").exists())
+
+    def test_sshrd_hybrid_transplant_path_preservation_and_donor_overlay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="l8-htransplant-full-") as td:
+            tmp = Path(td)
+            boot_root, user_root, cryptex_os, guards = _make_fake_trees(tmp)
+            # Also add an executable donor binary to verify mode 0755 & pre-existing backup/restore.
+            exec_rel = "System/Library/PrivateFrameworks/MTLCompiler.framework/MTLCompilerHelper"
+            exec_src = boot_root / exec_rel
+            exec_src.parent.mkdir(parents=True, exist_ok=True)
+            exec_src.write_bytes(b"MTL-BIN-NEW")
+            exec_src.chmod(0o755)
+
+            stage = tmp / "bundle"
+            hybrid_rootfs.prepare_hybrid_bundle(
+                boot_root, user_root, cryptex_os, stage, guards, check_only=False
+            )
+
+            # 1. Verify ssh_run appends to PATH rather than overwriting, and mount check doesn't clobber PATH.
+            fake_sshpass_bin = tmp / "fake-sshpass-bin"
+            fake_sshpass_bin.mkdir()
+            sshpass_log = tmp / "sshpass.log"
+            (fake_sshpass_bin / "sshpass").write_text(
+                f"""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+Path({str(sshpass_log)!r}).open("a", encoding="utf-8").write(" ".join(sys.argv[1:]) + "\\n")
+cmd = sys.argv[-1]
+if "mount" in cmd:
+    print("/dev/md0 on / (hfs, local)")
+""",
+                encoding="utf-8",
+            )
+            (fake_sshpass_bin / "sshpass").chmod(0o755)
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("LITER8_SSH_BIN", "LITER8_SCP_BIN")}
+            clean_env["PATH"] = f"{fake_sshpass_bin}:{clean_env.get('PATH', '')}"
+            # --rollback in rootless mode only calls mount, rm/ls, state check, sync -> proves PATH construction
+            p_path = subprocess.run(
+                ["zsh", str(ROOT / "device/sshrd_hybrid_transplant.sh"), "--rollback"],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_path.returncode, 0, p_path.stdout + p_path.stderr)
+            sshpass_text = sshpass_log.read_text(encoding="utf-8")
+            self.assertIn(
+                'export PATH="${PATH:+${PATH}:}/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"; mount 2>/dev/null || true',
+                sshpass_text,
+            )
+            self.assertNotIn("PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin mount", sshpass_text)
+
+            # 2. Full filesystem-backed test with simulated BusyBox tar (no --numeric-owner),
+            #    tracked chown 0:0 + id=0 + ls -ldn, pre-existing donor backup, and /mnt6/Cryptexes.
+            mnt_root, mock_ssh, mock_scp, log_file, fake_bin = self._setup_fs_mock_ssh(tmp)
+            chown_map_path = tmp / "chown_map.json"
+            chown_map_path.write_text("{}", encoding="utf-8")
+            chown_log = tmp / "chown.log"
+            chown_log.write_text("", encoding="utf-8")
+
+            # Seed pre-existing file on /mnt1 at exec_rel + /mnt6/Cryptexes/{OS,App}
+            preexisting_exec = mnt_root / "mnt1" / exec_rel
+            preexisting_exec.parent.mkdir(parents=True, exist_ok=True)
+            preexisting_exec.write_bytes(b"MTL-BIN-STOCK-OLD")
+            preexisting_exec.chmod(0o755)
+            (mnt_root / "mnt6/Cryptexes/OS/System/Library/Caches").mkdir(parents=True, exist_ok=True)
+            (mnt_root / "mnt6/Cryptexes/OS/System/Library/Caches/dsc").write_bytes(b"dsc")
+            (mnt_root / "mnt6/Cryptexes/App").mkdir(parents=True, exist_ok=True)
+            (mnt_root / "mnt6/Cryptexes/App/app.plist").write_bytes(b"app")
+
+            # Fake id -> 0, chown -> tracks 0:0 in chown_map + chown_log, ls -> overrides uid/gid for -n
+            (fake_bin / "id").write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+            (fake_bin / "chown").write_text(
+                r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+recursive = False
+while args and args[0].startswith("-"):
+    opt = args.pop(0)
+    if "R" in opt:
+        recursive = True
+owner = args.pop(0)
+uid, gid = owner.split(":", 1)
+map_file = Path(os.environ["TEST_CHOWN_MAP"])
+data = json.loads(map_file.read_text(encoding="utf-8"))
+with Path(os.environ["TEST_CHOWN_LOG"]).open("a", encoding="utf-8") as logf:
+    logf.write(f"{owner} {'-R ' if recursive else ''}{' '.join(args)}\n")
+for target in args:
+    p = Path(target)
+    if not (p.exists() or p.is_symlink()):
+        sys.exit(1)
+    paths = [p]
+    if recursive and p.is_dir() and not p.is_symlink():
+        for root, dirs, files in os.walk(p, followlinks=False):
+            for name in dirs + files:
+                paths.append(Path(root) / name)
+    for item in paths:
+        key = os.path.abspath(str(item)) if item.is_symlink() else os.path.realpath(str(item))
+        data[key] = [uid, gid]
+map_file.write_text(json.dumps(data), encoding="utf-8")
+""",
+                encoding="utf-8",
+            )
+            (fake_bin / "ls").write_text(
+                r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+proc = subprocess.run(["/bin/ls", *args], capture_output=True, text=True)
+if proc.returncode != 0:
+    sys.stderr.write(proc.stderr)
+    sys.exit(proc.returncode)
+has_numeric = any(a.startswith("-") and "n" in a[1:] for a in args)
+if not has_numeric:
+    sys.stdout.write(proc.stdout)
+    sys.exit(0)
+cmap = json.loads(Path(os.environ["TEST_CHOWN_MAP"]).read_text(encoding="utf-8"))
+targets = [a for a in args if not a.startswith("-")]
+out = []
+for idx, line in enumerate(proc.stdout.splitlines(keepends=True)):
+    parts = line.split(None, 8)
+    if len(parts) >= 9 and not line.startswith("total "):
+        raw_name = parts[8].rstrip("\n").split(" -> ", 1)[0]
+        src = raw_name if (os.path.exists(raw_name) or os.path.islink(raw_name)) else (targets[idx] if idx < len(targets) else raw_name)
+        key = os.path.abspath(src) if os.path.islink(src) else os.path.realpath(src)
+        uid, gid = cmap.get(key, ["501", "20"])
+        line = f"{parts[0]} {parts[1]} {uid} {gid} {parts[4]} {parts[5]} {parts[6]} {parts[7]} {parts[8]}"
+    out.append(line)
+sys.stdout.write("".join(out))
+""",
+                encoding="utf-8",
+            )
+            # Simulate BusyBox tar rejecting --numeric-owner
+            (fake_bin / "tar").write_text(
+                r"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--numeric-owner" ]; then
+    echo "tar: unrecognized option '--numeric-owner'" >&2
+    exit 1
+  fi
+done
+exec /usr/bin/tar "$@"
+""",
+                encoding="utf-8",
+            )
+            for t in ("id", "chown", "ls", "tar"):
+                (fake_bin / t).chmod(0o755)
+
+            env = {
+                **os.environ,
+                "LITER8_RESOURCE_DIR": str(ROOT),
+                "LITER8_HYBRID_BUNDLE": str(stage),
+                "LITER8_SSH_BIN": str(mock_ssh),
+                "LITER8_SCP_BIN": str(mock_scp),
+                "FAKE_MNT_ROOT": str(mnt_root),
+                "FAKE_SSH_LOG": str(log_file),
+                "FAKE_BIN_DIR": str(fake_bin),
+                "TEST_CHOWN_MAP": str(chown_map_path),
+                "TEST_CHOWN_LOG": str(chown_log),
+            }
+
+            rc = device_hybrid_provision.run_hybrid_provision(env)
+            self.assertEqual(rc, 0)
+
+            agx_dst = mnt_root / "mnt1/System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12"
+            jetsam_dst = mnt_root / "mnt1/System/Library/LaunchDaemons/com.apple.jetsamproperties.D331p.plist"
+            self.assertEqual(agx_dst.read_bytes(), b"AGX-A12-BIN")
+            self.assertEqual(jetsam_dst.read_bytes(), b"JETSAM-D331P")
+            self.assertEqual(preexisting_exec.read_bytes(), b"MTL-BIN-NEW")
+            self.assertEqual(stat.S_IMODE(preexisting_exec.stat().st_mode), 0o755)
+            self.assertEqual(
+                (mnt_root / f"mnt1/{exec_rel}.liter8-hybrid27-orig").read_bytes(),
+                b"MTL-BIN-STOCK-OLD",
+            )
+
+            # Verify chown never ran -R on /mnt1 or /mnt2, and did cover donor files, markers, dylib, and /mnt6/Cryptexes/{OS,App}.
+            chown_entries = chown_log.read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any(f"-R {mnt_root / 'mnt1'}" in line or f"-R {mnt_root / 'mnt2'}" in line for line in chown_entries), chown_entries)
+            self.assertTrue(any(str(agx_dst) in line for line in chown_entries), chown_entries)
+            self.assertTrue(any(str(mnt_root / "mnt6/Cryptexes/OS") in line for line in chown_entries), chown_entries)
+            self.assertTrue(any(str(mnt_root / "mnt6/Cryptexes/App") in line for line in chown_entries), chown_entries)
+
+            # Re-apply must preserve original backup MTL-BIN-STOCK-OLD (idempotency)
+            rc2 = device_hybrid_provision.run_hybrid_provision(env)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(
+                (mnt_root / f"mnt1/{exec_rel}.liter8-hybrid27-orig").read_bytes(),
+                b"MTL-BIN-STOCK-OLD",
+            )
+
+            # --check succeeds with 0:0 ownership + matching donor SHA-256
+            chk_ok = device_hybrid_provision.run_hybrid_provision({**env, "LITER8_CHECK_ONLY": "1"})
+            self.assertEqual(chk_ok, 0)
+
+            # Non-0:0 ownership on a donor file must fail --check
+            cmap = json.loads(chown_map_path.read_text(encoding="utf-8"))
+            agx_key = os.path.realpath(str(agx_dst))
+            saved_owner = cmap[agx_key]
+            cmap[agx_key] = ["501", "20"]
+            chown_map_path.write_text(json.dumps(cmap), encoding="utf-8")
+            chk_bad_owner = subprocess.run(
+                ["zsh", str(ROOT / "device/sshrd_hybrid_transplant.sh"), "--bundle", str(stage), "--check"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(chk_bad_owner.returncode, 0)
+            self.assertIn("expected 0:0", chk_bad_owner.stderr)
+            cmap[agx_key] = saved_owner
+            chown_map_path.write_text(json.dumps(cmap), encoding="utf-8")
+
+            # Tampered donor file content must fail --check SHA-256 readback
+            agx_dst.write_bytes(b"TAMPERED")
+            chk_bad_sha = subprocess.run(
+                ["zsh", str(ROOT / "device/sshrd_hybrid_transplant.sh"), "--bundle", str(stage), "--check"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(chk_bad_sha.returncode, 0)
+            self.assertIn("SHA-256 mismatch", chk_bad_sha.stderr)
+
+            # --rollback restores preexisting exec file from backup and removes new donor files & dylib
+            rc_rb = device_hybrid_provision.run_hybrid_provision({**env, "LITER8_HYBRID_ROLLBACK": "1"})
+            self.assertEqual(rc_rb, 0)
+            self.assertEqual(preexisting_exec.read_bytes(), b"MTL-BIN-STOCK-OLD")
+            self.assertFalse((mnt_root / f"mnt1/{exec_rel}.liter8-hybrid27-orig").exists())
+            self.assertFalse(agx_dst.exists())
+            self.assertFalse(agx_dst.parent.exists())
+            self.assertFalse(jetsam_dst.exists())
+            self.assertFalse((mnt_root / "mnt1/usr/lib/l8hybrid27.dylib").exists())
+            self.assertFalse((mnt_root / "mnt1/usr/lib/.liter8-hybrid27-pid1").exists())
+            self.assertFalse((mnt_root / "mnt2/jb/.liter8-hybrid27").exists())
+
+            # Staged donor corruption on host fails before modifying /mnt1
+            (stage / "donor-overlay/System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12").write_bytes(b"CORRUPT")
+            bad_stage = subprocess.run(
+                ["zsh", str(ROOT / "device/sshrd_hybrid_transplant.sh"), "--bundle", str(stage)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_stage.returncode, 0)
+            self.assertIn("integrity mismatch", bad_stage.stderr)
+            self.assertFalse(agx_dst.exists())
 
 
 if __name__ == "__main__":

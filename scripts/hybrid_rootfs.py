@@ -18,10 +18,12 @@ import os
 import plistlib
 import shutil
 import stat
+import subprocess
 import sys
+import tarfile
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from xml.parsers.expat import ExpatError
@@ -49,9 +51,21 @@ SETUP_BINARY_RELPATH = "Applications/Setup.app/Setup"
 DYLD_CACHE_DIR_RELPATH = "System/Library/Caches/com.apple.dyld"
 DYLD_CACHE_PREFIX = "dyld_shared_cache_"
 DSC_HEADER_READ_BYTES = 65536
+DSC_ARM64E_MAGIC = b"dyld_v1  arm64e"
+DSC_PRIMARY_NAME = "dyld_shared_cache_arm64e"
+DSC_SUBCACHE_01_NAME = "dyld_shared_cache_arm64e.01"
+DSC_SUBCACHE_01_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_01_NAME}"
+DSC_SUBCACHE_01_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_01_RELPATH}"
+DSC_VA_MASK_RECORDS_NAME = "dsc-a12-va-mask-records.json"
+DSC_SUBCACHE_19_NAME = "dyld_shared_cache_arm64e.19"
+DSC_SUBCACHE_19_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_19_NAME}"
+DSC_SUBCACHE_19_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_19_RELPATH}"
+DSC_BASEBAND_BOOT_STRATEGY_RECORDS_NAME = "dsc-a12-baseband-boot-strategy-records.json"
 
 EXTENSIONS_DIR_RELPATH = "System/Library/Extensions"
 AGX_BUNDLE_PATTERNS = ("AGXMetalG11*.bundle", "AGXMetalA12*.bundle")
+AGX_A12_BUNDLE_NAME = "AGXMetalA12.bundle"
+AGX_A12_IMAGE_RELPATH = f"{EXTENSIONS_DIR_RELPATH}/{AGX_A12_BUNDLE_NAME}/AGXMetalA12"
 MTL_COMPILER_RELPATH = "System/Library/PrivateFrameworks/MTLCompiler.framework"
 LAUNCH_DAEMONS_RELPATH = "System/Library/LaunchDaemons"
 JETSAM_PREFIX = "com.apple.jetsamproperties."
@@ -591,6 +605,32 @@ def _copy_validated_tree(src_root: Path, dst_root: Path) -> None:
         os.chmod(dir_path, orig_mode | stat.S_IWUSR)
 
 
+def _replace_directory_atomically(staged_dir: Path, target_dir: Path, *, token: str) -> None:
+    """Atomically swap ``staged_dir`` into ``target_dir``, preserving prior contents on failure."""
+    if target_dir.is_symlink():
+        raise HybridRootfsError(f"staging target must not be a symbolic link: {target_dir}")
+    if target_dir.exists() and not target_dir.is_dir():
+        raise HybridRootfsError(f"staging target must be a directory: {target_dir}")
+
+    backup_old = target_dir.parent / f".{target_dir.name}.previous-{token}"
+    moved_existing = False
+    try:
+        if target_dir.exists():
+            os.replace(target_dir, backup_old)
+            moved_existing = True
+        try:
+            os.replace(staged_dir, target_dir)
+        except BaseException:
+            if moved_existing and backup_old.exists() and not target_dir.exists():
+                os.replace(backup_old, target_dir)
+            raise
+        if moved_existing and backup_old.exists():
+            shutil.rmtree(backup_old)
+    finally:
+        if backup_old.exists() and target_dir.exists():
+            shutil.rmtree(backup_old, ignore_errors=True)
+
+
 def _stage_directory_atomically(src_root: Path, target_dir: Path) -> None:
     """Stage ``src_root`` into ``target_dir`` without leaving partial trees on failure."""
     parent = target_dir.parent
@@ -604,27 +644,13 @@ def _stage_directory_atomically(src_root: Path, target_dir: Path) -> None:
     parent.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex
     temp_stage = parent / f".{target_dir.name}.staging-{token}"
-    backup_old = parent / f".{target_dir.name}.previous-{token}"
 
     try:
         _copy_validated_tree(src_root, temp_stage)
-        moved_existing = False
-        if target_dir.exists():
-            os.replace(target_dir, backup_old)
-            moved_existing = True
-        try:
-            os.replace(temp_stage, target_dir)
-        except BaseException:
-            if moved_existing and backup_old.exists() and not target_dir.exists():
-                os.replace(backup_old, target_dir)
-            raise
-        if moved_existing and backup_old.exists():
-            shutil.rmtree(backup_old)
+        _replace_directory_atomically(temp_stage, target_dir, token=token)
     finally:
         if temp_stage.exists():
             shutil.rmtree(temp_stage, ignore_errors=True)
-        if backup_old.exists() and target_dir.exists():
-            shutil.rmtree(backup_old, ignore_errors=True)
 
 
 def _ensure_staging_paths_safe(staging_dir: Path) -> None:
@@ -642,9 +668,276 @@ def _ensure_staging_paths_safe(staging_dir: Path) -> None:
         cryptex_dir / "cryptex1",
         staging_dir / "cryptex1",
         staging_dir / CRYPTEX_MANIFEST_NAME,
+        staging_dir / DSC_VA_MASK_RECORDS_NAME,
+        staging_dir / DSC_BASEBAND_BOOT_STRATEGY_RECORDS_NAME,
     ):
         if candidate.is_symlink():
             raise HybridRootfsError(f"staging child must not be a symbolic link: {candidate}")
+
+
+def _resolve_liter8_executable(liter8_bin: Path | str | None = None) -> Path:
+    """Locate and validate the running Liter8 Swift executable for semantic patching."""
+    raw = str(liter8_bin) if liter8_bin is not None else os.environ.get("LITER8_SELF", "")
+    raw = raw.strip()
+    if not raw:
+        raise HybridRootfsError(
+            "LITER8_SELF (or explicit --liter8-bin) is required to apply dsc-a12-va-mask "
+            f"to {DSC_SUBCACHE_01_NAME}"
+        )
+    candidate = Path(raw).expanduser()
+    if not candidate.exists():
+        raise HybridRootfsError(f"Liter8 executable does not exist: {candidate}")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise HybridRootfsError(
+            f"could not resolve Liter8 executable {candidate}: {error}"
+        ) from error
+    if not resolved.is_file():
+        raise HybridRootfsError(f"Liter8 executable is not a regular file: {resolved}")
+    if not os.access(resolved, os.X_OK):
+        raise HybridRootfsError(f"Liter8 executable is not executable: {resolved}")
+    return resolved
+
+
+def _read_magic_prefix(path: Path, length: int = len(DSC_ARM64E_MAGIC)) -> bytes:
+    """Read leading magic bytes from a validated file."""
+    try:
+        with path.open("rb") as stream:
+            return stream.read(length)
+    except OSError as error:
+        raise HybridRootfsError(f"could not read magic header from {path}: {error}") from error
+
+
+def _apply_dsc_subcache_patch(
+    stage_root: Path | str,
+    *,
+    plan_name: str,
+    subcache_name: str,
+    subcache_stage_relpath: str,
+    default_records_name: str,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch a staged ``dyld_shared_cache_arm64e.*`` subcache via Swift CLI.
+
+    Skips gracefully only when the subcache is absent or does not carry the
+    ``b"dyld_v1  arm64e"`` magic header (synthetic non-DSC test fixtures).
+    Any real ``dyld_v1  arm64e`` subcache fails closed if ``LITER8_SELF`` /
+    ``liter8_bin`` is missing, exits non-zero, or fails to produce valid patch
+    records.
+    """
+    stage = Path(stage_root)
+    resolved_stage = _require_directory_root(stage, "Cryptex staging root")
+    staged_os = _resolve_contained_optional_dir(
+        stage, resolved_stage, "Cryptexes/OS", label="Cryptex staging root"
+    )
+    if staged_os is None:
+        raise HybridRootfsError(f"Cryptex staging root is missing Cryptexes/OS: {stage}")
+
+    dsc_path = _resolve_contained_regular_file(
+        stage,
+        resolved_stage,
+        subcache_stage_relpath,
+        label="Cryptex staging root",
+        required=False,
+    )
+    if dsc_path is None:
+        return {
+            "applied": False,
+            "reason": "absent",
+            "target": subcache_stage_relpath,
+            "recordCount": 0,
+            "prePatchHeadSHA256": None,
+            "postPatchHeadSHA256": None,
+            "recordsPath": None,
+        }
+
+    magic = _read_magic_prefix(dsc_path)
+    pre_head_sha, pre_bytes_hashed = _sha256_prefix(dsc_path)
+    if not magic.startswith(DSC_ARM64E_MAGIC):
+        return {
+            "applied": False,
+            "reason": "non_dsc_magic",
+            "target": subcache_stage_relpath,
+            "recordCount": 0,
+            "prePatchHeadSHA256": pre_head_sha,
+            "postPatchHeadSHA256": None,
+            "headerBytesHashed": pre_bytes_hashed,
+            "recordsPath": None,
+        }
+
+    liter8_executable = _resolve_liter8_executable(liter8_bin)
+
+    records_dest = Path(records_out) if records_out is not None else (resolved_stage / default_records_name)
+    if records_dest.is_symlink():
+        raise HybridRootfsError(f"patch records destination must not be a symbolic link: {records_dest}")
+    if records_dest.exists() and records_dest.is_dir():
+        raise HybridRootfsError(f"patch records destination must be a file, not a directory: {records_dest}")
+    records_dest.parent.mkdir(parents=True, exist_ok=True)
+    resolved_records = records_dest.parent.resolve(strict=True) / records_dest.name
+    if resolved_records == dsc_path.resolve(strict=True):
+        raise HybridRootfsError(f"records_out must differ from target {subcache_name}")
+
+    pre_size = dsc_path.lstat().st_size
+    orig_mode = stat.S_IMODE(dsc_path.lstat().st_mode)
+    tmp_out = dsc_path.parent / f".{dsc_path.name}.patched-{uuid.uuid4().hex}"
+
+    command = [
+        str(liter8_executable),
+        "apply",
+        "userland",
+        plan_name,
+        str(dsc_path),
+        str(tmp_out),
+        "--records-out",
+        str(resolved_records),
+    ]
+    try:
+        try:
+            proc = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as error:
+            raise HybridRootfsError(
+                f"failed to invoke Liter8 {plan_name} patcher ({liter8_executable}): {error}"
+            ) from error
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            suffix = f": {detail}" if detail else ""
+            raise HybridRootfsError(
+                f"Liter8 {plan_name} exited with status {proc.returncode}{suffix}"
+            )
+        if tmp_out.is_symlink() or not tmp_out.exists() or not stat.S_ISREG(tmp_out.lstat().st_mode):
+            raise HybridRootfsError(
+                f"Liter8 {plan_name} succeeded without producing patched output: {tmp_out}"
+            )
+        if tmp_out.lstat().st_size <= 0:
+            raise HybridRootfsError(f"patched target became empty: {tmp_out}")
+        os.chmod(tmp_out, orig_mode)
+        os.replace(tmp_out, dsc_path)
+    finally:
+        if tmp_out.exists() or tmp_out.is_symlink():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+
+    if dsc_path.is_symlink() or not stat.S_ISREG(dsc_path.lstat().st_mode):
+        raise HybridRootfsError(f"patched target is no longer a regular file: {dsc_path}")
+    post_size = dsc_path.lstat().st_size
+    if post_size <= 0:
+        raise HybridRootfsError(f"patched target became empty: {dsc_path}")
+
+    if resolved_records.is_symlink() or not resolved_records.is_file():
+        raise HybridRootfsError(
+            f"Liter8 {plan_name} succeeded without writing patch records: {resolved_records}"
+        )
+    try:
+        records_data = json.loads(resolved_records.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise HybridRootfsError(
+            f"could not parse {plan_name} records {resolved_records}: {error}"
+        ) from error
+    if not isinstance(records_data, list):
+        raise HybridRootfsError(
+            f"{plan_name} records must be a JSON array: {resolved_records}"
+        )
+
+    post_head_sha, post_bytes_hashed = _sha256_prefix(dsc_path)
+    return {
+        "applied": True,
+        "target": subcache_stage_relpath,
+        "recordCount": len(records_data),
+        "prePatchHeadSHA256": pre_head_sha,
+        "postPatchHeadSHA256": post_head_sha,
+        "headerBytesHashed": post_bytes_hashed,
+        "prePatchSize": pre_size,
+        "postPatchSize": post_size,
+        "recordsPath": str(resolved_records),
+    }
+
+
+def apply_dsc_a12_va_mask_patch(
+    stage_root: Path | str,
+    *,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch staged ``dyld_shared_cache_arm64e.01`` for A12 VA-mask via Swift CLI."""
+    return _apply_dsc_subcache_patch(
+        stage_root,
+        plan_name="dsc-a12-va-mask",
+        subcache_name=DSC_SUBCACHE_01_NAME,
+        subcache_stage_relpath=DSC_SUBCACHE_01_STAGE_RELPATH,
+        default_records_name=DSC_VA_MASK_RECORDS_NAME,
+        liter8_bin=liter8_bin,
+        records_out=records_out,
+    )
+
+
+def apply_dsc_a12_baseband_boot_strategy_patch(
+    stage_root: Path | str,
+    *,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch staged ``dyld_shared_cache_arm64e.19`` for A12 baseband boot strategy via Swift CLI."""
+    return _apply_dsc_subcache_patch(
+        stage_root,
+        plan_name="dsc-a12-baseband-boot-strategy",
+        subcache_name=DSC_SUBCACHE_19_NAME,
+        subcache_stage_relpath=DSC_SUBCACHE_19_STAGE_RELPATH,
+        default_records_name=DSC_BASEBAND_BOOT_STRATEGY_RECORDS_NAME,
+        liter8_bin=liter8_bin,
+        records_out=records_out,
+    )
+
+
+def _build_cryptex_manifest(
+    *,
+    resolved_staging: Path,
+    manifest_path: Path,
+    resolved_os_root: Path,
+    os_stats: Mapping[str, Any],
+    dsc_info: Mapping[str, Any],
+    patch_meta: Mapping[str, Any],
+    baseband_patch_meta: Mapping[str, Any] | None,
+    app_section: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Assemble deterministic ``hybrid-cryptex-manifest.json`` payload."""
+    total_files = os_stats["fileCount"] + (app_section["fileCount"] if app_section else 0)
+    total_bytes = os_stats["totalBytes"] + (app_section["totalBytes"] if app_section else 0)
+    payload: dict[str, Any] = {
+        "schema": CRYPTEX_SCHEMA,
+        "omit_cryptex1_canary": True,
+        "stagingDir": str(resolved_staging),
+        "manifestPath": str(manifest_path),
+        "layout": {
+            "osTarget": "Cryptexes/OS",
+            "appTarget": "Cryptexes/App" if app_section is not None else None,
+            "systemSymlinkTargets": {
+                "/System/Cryptexes/OS": "../../private/preboot/Cryptexes/OS",
+                "/System/Cryptexes/App": "../../private/preboot/Cryptexes/App",
+            },
+        },
+        "dsc": dict(dsc_info),
+        "dscA12VAMaskPatch": dict(patch_meta),
+        "cryptexOS": {
+            "sourceRoot": str(resolved_os_root),
+            "targetSubpath": "Cryptexes/OS",
+            **os_stats,
+        },
+        "cryptexApp": dict(app_section) if app_section is not None else None,
+        "totalFileCount": total_files,
+        "totalBytes": total_bytes,
+    }
+    if baseband_patch_meta is not None:
+        payload["dscA12BasebandBootStrategyPatch"] = dict(baseband_patch_meta)
+    return payload
 
 
 def plan_cryptex_preboot_staging(
@@ -652,17 +945,51 @@ def plan_cryptex_preboot_staging(
     cryptex_app_root: Path | None,
     staging_dir: Path,
     *,
+    liter8_bin: Path | str | None = None,
     check_only: bool = False,
 ) -> dict[str, Any]:
     """Validate and stage (or dry-run plan) unpacked Cryptex1 Preboot trees.
 
     Omits the ``cryptex1`` canary so iOS 27 ``dyld`` skips ``graftdmg`` when
-    booting above the ``22H390`` A12 kernel.
+    booting above the ``22H390`` A12 kernel. When ``dyld_shared_cache_arm64e.01``
+    or ``.19`` carries the ``b"dyld_v1  arm64e"`` header, invokes Swift
+    ``dsc-a12-va-mask`` / ``dsc-a12-baseband-boot-strategy`` on the staged copy
+    and computes manifest digests after patching.
     """
     os_root = Path(cryptex_os_root)
     resolved_os_root = _require_directory_root(os_root, "Cryptex OS root")
     os_stats = _validate_tree(os_root, resolved_os_root, label="Cryptex OS root")
     dsc_info = _inspect_cryptex_dsc(os_root, resolved_os_root)
+
+    src_dsc01 = _resolve_contained_regular_file(
+        os_root,
+        resolved_os_root,
+        DSC_SUBCACHE_01_RELPATH,
+        label="Cryptex OS root",
+        required=False,
+    )
+    needs_va_mask_patch = False
+    pre_dsc01_head_sha: str | None = None
+    pre_dsc01_bytes_hashed = 0
+    if src_dsc01 is not None:
+        magic = _read_magic_prefix(src_dsc01)
+        pre_dsc01_head_sha, pre_dsc01_bytes_hashed = _sha256_prefix(src_dsc01)
+        needs_va_mask_patch = magic.startswith(DSC_ARM64E_MAGIC)
+
+    src_dsc19 = _resolve_contained_regular_file(
+        os_root,
+        resolved_os_root,
+        DSC_SUBCACHE_19_RELPATH,
+        label="Cryptex OS root",
+        required=False,
+    )
+    needs_baseband_patch = False
+    pre_dsc19_head_sha: str | None = None
+    pre_dsc19_bytes_hashed = 0
+    if src_dsc19 is not None:
+        magic19 = _read_magic_prefix(src_dsc19)
+        pre_dsc19_head_sha, pre_dsc19_bytes_hashed = _sha256_prefix(src_dsc19)
+        needs_baseband_patch = magic19.startswith(DSC_ARM64E_MAGIC)
 
     app_section: dict[str, Any] | None = None
     app_root: Path | None = None
@@ -680,40 +1007,118 @@ def plan_cryptex_preboot_staging(
     _ensure_staging_paths_safe(staging)
     resolved_staging = staging.resolve()
     manifest_path = resolved_staging / CRYPTEX_MANIFEST_NAME
+    final_records_path = resolved_staging / DSC_VA_MASK_RECORDS_NAME
+    final_baseband_records_path = resolved_staging / DSC_BASEBAND_BOOT_STRATEGY_RECORDS_NAME
 
-    total_files = os_stats["fileCount"] + (app_section["fileCount"] if app_section else 0)
-    total_bytes = os_stats["totalBytes"] + (app_section["totalBytes"] if app_section else 0)
+    if check_only:
+        if src_dsc01 is None:
+            patch_meta: dict[str, Any] = {
+                "applied": False,
+                "reason": "absent",
+                "target": DSC_SUBCACHE_01_STAGE_RELPATH,
+                "recordCount": 0,
+                "prePatchHeadSHA256": None,
+                "postPatchHeadSHA256": None,
+                "recordsPath": None,
+            }
+        else:
+            patch_meta = {
+                "applied": False,
+                "reason": "check_only_pending" if needs_va_mask_patch else "non_dsc_magic",
+                "target": DSC_SUBCACHE_01_STAGE_RELPATH,
+                "recordCount": 0,
+                "prePatchHeadSHA256": pre_dsc01_head_sha,
+                "postPatchHeadSHA256": None,
+                "headerBytesHashed": pre_dsc01_bytes_hashed,
+                "recordsPath": None,
+            }
+        if src_dsc19 is None:
+            baseband_patch_meta: dict[str, Any] = {
+                "applied": False,
+                "reason": "absent",
+                "target": DSC_SUBCACHE_19_STAGE_RELPATH,
+                "recordCount": 0,
+                "prePatchHeadSHA256": None,
+                "postPatchHeadSHA256": None,
+                "recordsPath": None,
+            }
+        else:
+            baseband_patch_meta = {
+                "applied": False,
+                "reason": "check_only_pending" if needs_baseband_patch else "non_dsc_magic",
+                "target": DSC_SUBCACHE_19_STAGE_RELPATH,
+                "recordCount": 0,
+                "prePatchHeadSHA256": pre_dsc19_head_sha,
+                "postPatchHeadSHA256": None,
+                "headerBytesHashed": pre_dsc19_bytes_hashed,
+                "recordsPath": None,
+            }
+        manifest = _build_cryptex_manifest(
+            resolved_staging=resolved_staging,
+            manifest_path=manifest_path,
+            resolved_os_root=resolved_os_root,
+            os_stats=os_stats,
+            dsc_info=dsc_info,
+            patch_meta=patch_meta,
+            baseband_patch_meta=baseband_patch_meta,
+            app_section=app_section,
+        )
+        return {**manifest, "checkOnly": True}
 
-    manifest: dict[str, Any] = {
-        "schema": CRYPTEX_SCHEMA,
-        "omit_cryptex1_canary": True,
-        "stagingDir": str(resolved_staging),
-        "manifestPath": str(manifest_path),
-        "layout": {
-            "osTarget": "Cryptexes/OS",
-            "appTarget": "Cryptexes/App" if app_section is not None else None,
-            "systemSymlinkTargets": {
-                "/System/Cryptexes/OS": "../../private/preboot/Cryptexes/OS",
-                "/System/Cryptexes/App": "../../private/preboot/Cryptexes/App",
-            },
-        },
-        "dsc": dsc_info,
-        "cryptexOS": {
-            "sourceRoot": str(resolved_os_root),
-            "targetSubpath": "Cryptexes/OS",
-            **os_stats,
-        },
-        "cryptexApp": app_section,
-        "totalFileCount": total_files,
-        "totalBytes": total_bytes,
-    }
+    # Preflight Swift patcher availability before creating or mutating staging.
+    if needs_va_mask_patch or needs_baseband_patch:
+        _resolve_liter8_executable(liter8_bin)
 
-    if not check_only:
+    token = uuid.uuid4().hex
+    if staging.exists():
+        temp_stage_root = staging / f".cryptex-stage-{token}"
+    else:
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        temp_stage_root = staging.parent / f".{staging.name}.cryptex-stage-{token}"
+
+    try:
+        (temp_stage_root / "Cryptexes").mkdir(parents=True, exist_ok=False)
+        temp_os = temp_stage_root / "Cryptexes" / "OS"
+        _copy_validated_tree(os_root, temp_os)
+
+        temp_records = temp_stage_root / DSC_VA_MASK_RECORDS_NAME
+        patch_meta = apply_dsc_a12_va_mask_patch(
+            temp_stage_root,
+            liter8_bin=liter8_bin,
+            records_out=temp_records,
+        )
+        if patch_meta["applied"]:
+            patch_meta = {**patch_meta, "recordsPath": str(final_records_path)}
+
+        temp_baseband_records = temp_stage_root / DSC_BASEBAND_BOOT_STRATEGY_RECORDS_NAME
+        baseband_patch_meta = apply_dsc_a12_baseband_boot_strategy_patch(
+            temp_stage_root,
+            liter8_bin=liter8_bin,
+            records_out=temp_baseband_records,
+        )
+        if baseband_patch_meta["applied"]:
+            baseband_patch_meta = {**baseband_patch_meta, "recordsPath": str(final_baseband_records_path)}
+
+        resolved_temp_os = temp_os.resolve(strict=True)
+        os_stats = _validate_tree(temp_os, resolved_temp_os, label="Cryptex OS root")
+        dsc_info = _inspect_cryptex_dsc(temp_os, resolved_temp_os)
+
+        manifest = _build_cryptex_manifest(
+            resolved_staging=resolved_staging,
+            manifest_path=manifest_path,
+            resolved_os_root=resolved_os_root,
+            os_stats=os_stats,
+            dsc_info=dsc_info,
+            patch_meta=patch_meta,
+            baseband_patch_meta=baseband_patch_meta,
+            app_section=app_section,
+        )
+
         staging.mkdir(parents=True, exist_ok=True)
         cryptex_parent = staging / "Cryptexes"
         cryptex_parent.mkdir(exist_ok=True)
+        _replace_directory_atomically(temp_os, cryptex_parent / "OS", token=token)
 
-        _stage_directory_atomically(os_root, cryptex_parent / "OS")
         app_target = cryptex_parent / "App"
         if app_root is not None:
             _stage_directory_atomically(app_root, app_target)
@@ -731,9 +1136,30 @@ def plan_cryptex_preboot_staging(
             else:
                 canary.unlink(missing_ok=True)
 
-        _write_json_atomically(manifest_path, manifest)
+        if patch_meta["applied"]:
+            os.replace(temp_records, final_records_path)
+        elif final_records_path.exists():
+            if final_records_path.is_dir():
+                raise HybridRootfsError(
+                    f"patch records path is unexpectedly a directory: {final_records_path}"
+                )
+            final_records_path.unlink(missing_ok=True)
 
-    return {**manifest, "checkOnly": check_only}
+        if baseband_patch_meta["applied"]:
+            os.replace(temp_baseband_records, final_baseband_records_path)
+        elif final_baseband_records_path.exists():
+            if final_baseband_records_path.is_dir():
+                raise HybridRootfsError(
+                    f"patch records path is unexpectedly a directory: {final_baseband_records_path}"
+                )
+            final_baseband_records_path.unlink(missing_ok=True)
+
+        _write_json_atomically(manifest_path, manifest)
+    finally:
+        if temp_stage_root.exists():
+            shutil.rmtree(temp_stage_root, ignore_errors=True)
+
+    return {**manifest, "checkOnly": False}
 
 
 def _collect_validated_files(
@@ -1051,14 +1477,176 @@ def _build_jetsam_section(
     return section, donor_files
 
 
+def _normalize_donor_entry(raw_entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a donor entry (regular file or safe relative symlink)."""
+    if not isinstance(raw_entry, Mapping):
+        raise HybridRootfsError(f"donor entry must be a mapping: {raw_entry!r}")
+    rel = raw_entry.get("relativePath")
+    if not isinstance(rel, str):
+        raise HybridRootfsError(f"donor entry missing relativePath: {raw_entry!r}")
+    _validate_relative_subpath(rel)
+    category = raw_entry.get("category")
+    if not isinstance(category, str) or not category:
+        raise HybridRootfsError(f"donor entry {rel!r} missing category")
+
+    entry_type = raw_entry.get("entryType", "file")
+    normalized = dict(raw_entry)
+    normalized["relativePath"] = "/".join(_validate_relative_subpath(rel))
+
+    if entry_type == "symlink":
+        target = raw_entry.get("linkTarget")
+        if not isinstance(target, str) or not target or "\x00" in target or "\r" in target or "\n" in target:
+            raise HybridRootfsError(f"donor symlink {rel!r} has invalid linkTarget: {target!r}")
+        if os.path.isabs(target):
+            raise HybridRootfsError(f"donor symlink {rel!r} must use a relative target, got {target!r}")
+        parent_rel = Path(normalized["relativePath"]).parent
+        resolved_norm = os.path.normpath(os.path.join(str(parent_rel), target))
+        if resolved_norm == ".." or resolved_norm.startswith("../") or os.path.isabs(resolved_norm):
+            raise HybridRootfsError(
+                f"donor symlink {rel!r} escapes system root via target {target!r}"
+            )
+        normalized["entryType"] = "symlink"
+        normalized["linkTarget"] = target
+        normalized["size"] = 0
+        normalized["sha256"] = hashlib.sha256(target.encode("utf-8")).hexdigest()
+        return normalized
+
+    if entry_type != "file":
+        raise HybridRootfsError(f"unsupported donor entryType {entry_type!r} for {rel!r}")
+    sha = raw_entry.get("sha256")
+    size = raw_entry.get("size")
+    if not isinstance(sha, str) or len(sha) != 64:
+        raise HybridRootfsError(f"donor file {rel!r} has invalid sha256: {sha!r}")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise HybridRootfsError(f"donor file {rel!r} has invalid size: {size!r}")
+    return normalized
+
+
+def _merge_donor_entries(
+    entry_groups: Sequence[Sequence[Mapping[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Merge validated donor entries across sections, rejecting conflicting duplicates."""
+    merged_by_rel: dict[str, dict[str, Any]] = {}
+    for group in entry_groups:
+        for raw_entry in group:
+            entry = _normalize_donor_entry(raw_entry)
+            rel = entry["relativePath"]
+            existing = merged_by_rel.get(rel)
+            if existing is not None:
+                same_type = existing.get("entryType", "file") == entry.get("entryType", "file")
+                same_digest = existing["sha256"] == entry["sha256"] and existing["size"] == entry["size"]
+                same_link = existing.get("linkTarget") == entry.get("linkTarget")
+                if not (same_type and same_digest and same_link):
+                    raise HybridRootfsError(
+                        f"conflicting duplicate donor overlay path {rel!r} "
+                        f"({existing['category']} vs {entry['category']})"
+                    )
+                continue
+            merged_by_rel[rel] = entry
+    return sorted(
+        merged_by_rel.values(),
+        key=lambda item: (item["relativePath"], item["category"]),
+    )
+
+
+def _has_wireless_overlay_inputs(boot_root: Path) -> bool:
+    try:
+        import hybrid_wireless_overlay
+    except ImportError:
+        return False
+    dext = boot_root / hybrid_wireless_overlay.BCMWLAN_DEXT_RELPATH
+    bt = boot_root / hybrid_wireless_overlay.BLUETOOTH_FIRMWARE_DIR_RELPATH
+    return dext.exists() or dext.is_symlink() or bt.exists() or bt.is_symlink()
+
+
+def _collect_wireless_section(
+    boot_root: Path,
+    resolved_boot: Path,
+    userland_root: Path,
+    resolved_userland: Path,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    del resolved_boot, resolved_userland
+    try:
+        import hybrid_wireless_overlay
+    except ImportError as exc:
+        raise HybridRootfsError(
+            f"wireless overlay requested but hybrid_wireless_overlay is unavailable: {exc}"
+        ) from exc
+
+    dext_dir = userland_root / hybrid_wireless_overlay.BCMWLAN_DEXT_RELPATH
+    dext_bin: Path | None = None
+    if dext_dir.exists() or dext_dir.is_symlink():
+        dext_bin = userland_root / hybrid_wireless_overlay.BCMWLAN_DEXT_BINARY_RELPATH
+
+    try:
+        report = hybrid_wireless_overlay.collect_wireless_overlay_entries(
+            boot_root, dext_binary=dext_bin
+        )
+    except hybrid_wireless_overlay.HybridWirelessOverlayError as exc:
+        raise HybridRootfsError(str(exc)) from exc
+
+    donor_files = list(report.get("donorFiles", []))
+    section = {k: v for k, v in report.items() if k != "donorFiles"}
+    return section, donor_files
+
+
+def _collect_board_assets_section(
+    board: str,
+) -> Callable[[Path, Path, Path, Path], tuple[dict[str, Any], list[dict[str, Any]]]]:
+    def _collector(
+        boot_root: Path,
+        resolved_boot: Path,
+        userland_root: Path,
+        resolved_userland: Path,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        del resolved_boot, resolved_userland
+        try:
+            import hybrid_board_assets
+        except ImportError as exc:
+            raise HybridRootfsError(
+                f"board assets overlay requested but hybrid_board_assets is unavailable: {exc}"
+            ) from exc
+
+        try:
+            plan = hybrid_board_assets.plan_board_assets(boot_root, userland_root, board)
+        except hybrid_board_assets.BoardAssetError as exc:
+            raise HybridRootfsError(str(exc)) from exc
+
+        donor_files: list[dict[str, Any]] = []
+        for entry in plan.get("files", []):  # type: ignore[union-attr]
+            donor_files.append(
+                {
+                    "relativePath": entry["path"],
+                    "category": f"board-assets-{entry['category']}",
+                    "size": entry["size"],
+                    "sha256": entry["sha256"],
+                    "mode": entry["mode"],
+                }
+            )
+        section = {k: v for k, v in plan.items() if k != "files"}
+        return section, donor_files
+
+    return _collector
+
+
 def build_donor_overlay_manifest(
     boot_rootfs: Path,
     userland_rootfs: Path,
     output_path: Path | None = None,
     *,
+    extra_collectors: Mapping[
+        str,
+        Callable[
+            [Path, Path, Path, Path],
+            tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]],
+        ],
+    ]
+    | None = None,
+    include_wireless: bool | None = None,
+    board_assets_board: str | None = None,
     check_only: bool = False,
 ) -> dict[str, Any]:
-    """Semantically discover A12 donor graphics and Jetsam deltas missing in userland."""
+    """Semantically discover A12 donor graphics, Jetsam, and extensible overlay deltas."""
     boot_root = Path(boot_rootfs)
     userland_root = Path(userland_rootfs)
     resolved_boot = _require_directory_root(boot_root, "boot rootfs")
@@ -1074,10 +1662,54 @@ def build_donor_overlay_manifest(
         boot_root, resolved_boot, userland_root, resolved_userland
     )
 
-    donor_files = sorted(
-        [*agx_donor_files, *mtl_donor_files, *jetsam_donor_files],
-        key=lambda item: (item["relativePath"], item["category"]),
-    )
+    donor_groups: list[Sequence[Mapping[str, Any]]] = [
+        agx_donor_files,
+        mtl_donor_files,
+        jetsam_donor_files,
+    ]
+    effective_collectors: dict[
+        str,
+        Callable[
+            [Path, Path, Path, Path],
+            tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]],
+        ],
+    ] = dict(extra_collectors or {})
+    if "wirelessOverlay" not in effective_collectors and include_wireless is not False:
+        if include_wireless is True or _has_wireless_overlay_inputs(boot_root):
+            effective_collectors["wirelessOverlay"] = _collect_wireless_section
+    if "boardAssets" not in effective_collectors and board_assets_board:
+        effective_collectors["boardAssets"] = _collect_board_assets_section(board_assets_board)
+
+    extra_sections: dict[str, dict[str, Any]] = {}
+    if effective_collectors:
+        reserved = {
+            "schema",
+            "bootRootfs",
+            "userlandRootfs",
+            "agxBundles",
+            "mtlCompiler",
+            "jetsamProperties",
+            "donorFileCount",
+            "donorTotalBytes",
+            "donorFiles",
+            "machoFix",
+            "outputPath",
+            "checkOnly",
+        }
+        for section_key, collector in effective_collectors.items():
+            if not isinstance(section_key, str) or not section_key or section_key in reserved:
+                raise HybridRootfsError(f"invalid overlay collector section key: {section_key!r}")
+            section_payload, section_files = collector(
+                boot_root, resolved_boot, userland_root, resolved_userland
+            )
+            if not isinstance(section_payload, Mapping):
+                raise HybridRootfsError(
+                    f"overlay collector {section_key!r} must return a mapping section"
+                )
+            extra_sections[section_key] = dict(section_payload)
+            donor_groups.append(section_files)
+
+    donor_files = _merge_donor_entries(donor_groups)
 
     target_output: Path | None = None
     if output_path is not None:
@@ -1104,6 +1736,7 @@ def build_donor_overlay_manifest(
         },
         "mtlCompiler": mtl_section,
         "jetsamProperties": jetsam_section,
+        **extra_sections,
         "donorFileCount": len(donor_files),
         "donorTotalBytes": sum(item["size"] for item in donor_files),
         "donorFiles": donor_files,
@@ -1119,6 +1752,637 @@ def build_donor_overlay_manifest(
     }
 
 
+def _root_owned_tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Force root:wheel (uid=0, gid=0) ownership while preserving mode and linkname."""
+    tarinfo.uid = 0
+    tarinfo.gid = 0
+    tarinfo.uname = "root"
+    tarinfo.gname = "wheel"
+    tarinfo.pax_headers.clear()
+    return tarinfo
+
+
+def _collect_tar_entries(
+    src_root: Path,
+    resolved_src: Path,
+    files: Sequence[str] | None,
+) -> list[tuple[Path, str]]:
+    """Validate and collect deterministic ``(host_path, archive_relpath)`` pairs."""
+    entries_by_rel: dict[str, Path] = {}
+
+    if files is None:
+        _validate_tree(src_root, resolved_src, label="tar source directory")
+        for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            base = Path(dirpath)
+            for name in [*dirnames, *filenames]:
+                entry = base / name
+                rel = entry.relative_to(src_root).as_posix()
+                entries_by_rel[rel] = entry
+        return sorted(((path, rel) for rel, path in entries_by_rel.items()), key=lambda item: item[1])
+
+    for raw_rel in files:
+        if not isinstance(raw_rel, str):
+            raise HybridRootfsError(f"tar file list entry must be a string: {raw_rel!r}")
+        parts = _validate_relative_subpath(raw_rel)
+        current = src_root
+        for index, part in enumerate(parts):
+            current = current / part
+            is_last = index == len(parts) - 1
+            rel = current.relative_to(src_root).as_posix()
+            if not is_last:
+                if current.is_symlink():
+                    _check_symlink_containment(
+                        current, src_root, resolved_src, label="tar source directory"
+                    )
+                    raise HybridRootfsError(
+                        f"tar source intermediate component must not be a symbolic link: {current}"
+                    )
+                if not current.exists():
+                    raise HybridRootfsError(f"tar source is missing directory {rel}: {current}")
+                if not current.is_dir():
+                    raise HybridRootfsError(f"tar source expected directory at {current}")
+                try:
+                    if not current.resolve(strict=True).is_relative_to(resolved_src):
+                        raise HybridRootfsError(f"tar source path escapes root: {current}")
+                except (OSError, RuntimeError) as error:
+                    raise HybridRootfsError(
+                        f"could not resolve tar source directory {current}: {error}"
+                    ) from error
+                entries_by_rel.setdefault(rel, current)
+                continue
+
+            if current.is_symlink():
+                _check_symlink_containment(
+                    current, src_root, resolved_src, label="tar source directory"
+                )
+                entries_by_rel[rel] = current
+            elif not current.exists():
+                raise HybridRootfsError(f"tar source is missing {rel}: {current}")
+            else:
+                mode = current.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    _validate_tree(current, resolved_src, label="tar source directory")
+                    entries_by_rel[rel] = current
+                    for dirpath, dirnames, filenames in os.walk(current, followlinks=False):
+                        dirnames.sort()
+                        filenames.sort()
+                        sub_base = Path(dirpath)
+                        for sub_name in [*dirnames, *filenames]:
+                            sub_entry = sub_base / sub_name
+                            sub_rel = sub_entry.relative_to(src_root).as_posix()
+                            entries_by_rel[sub_rel] = sub_entry
+                elif stat.S_ISREG(mode):
+                    try:
+                        if not current.resolve(strict=True).is_relative_to(resolved_src):
+                            raise HybridRootfsError(f"tar source file escapes root: {current}")
+                    except (OSError, RuntimeError) as error:
+                        raise HybridRootfsError(
+                            f"could not resolve tar source file {current}: {error}"
+                        ) from error
+                    entries_by_rel[rel] = current
+                else:
+                    raise HybridRootfsError(
+                        f"unsupported special file in tar source: {current}"
+                    )
+
+    return sorted(((path, rel) for rel, path in entries_by_rel.items()), key=lambda item: item[1])
+
+
+def _load_manifest_relative_paths(manifest_path: Path) -> list[str]:
+    """Load relative paths from an overlay/file-list JSON manifest."""
+    if manifest_path.is_symlink():
+        raise HybridRootfsError(f"manifest path must not be a symbolic link: {manifest_path}")
+    if not manifest_path.is_file():
+        raise HybridRootfsError(f"manifest file does not exist: {manifest_path}")
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise HybridRootfsError(f"could not read manifest JSON {manifest_path}: {error}") from error
+
+    raw_items: Any
+    if isinstance(loaded, list):
+        raw_items = loaded
+    elif isinstance(loaded, dict):
+        if isinstance(loaded.get("donorFiles"), list):
+            raw_items = loaded["donorFiles"]
+        elif isinstance(loaded.get("files"), list):
+            raw_items = loaded["files"]
+        else:
+            raise HybridRootfsError(
+                f"manifest JSON must contain 'donorFiles' or 'files' array: {manifest_path}"
+            )
+    else:
+        raise HybridRootfsError(f"manifest JSON must be a list or object: {manifest_path}")
+
+    paths: list[str] = []
+    for item in raw_items:
+        if isinstance(item, str):
+            rel = item
+        elif isinstance(item, Mapping) and isinstance(item.get("relativePath"), str):
+            rel = item["relativePath"]
+        else:
+            raise HybridRootfsError(
+                f"manifest entry must be a relative path string or object with relativePath: {item!r}"
+            )
+        _validate_relative_subpath(rel)
+        paths.append(rel)
+    return paths
+
+
+def _write_tar_entries(tf: tarfile.TarFile, entries: Sequence[tuple[Path, str]]) -> None:
+    """Add validated entries to ``tf`` with forced ``root:wheel`` ownership."""
+    for host_path, arcname in entries:
+        tf.add(
+            host_path,
+            arcname=arcname,
+            recursive=False,
+            filter=_root_owned_tar_filter,
+        )
+
+
+def stream_root_owned_tar(
+    source_dir: Path | str,
+    output_stream: Any = None,
+    *,
+    files: Sequence[str] | None = None,
+    gzip_compress: bool = False,
+) -> dict[str, Any]:
+    """Stream a ``root:wheel`` (uid=0, gid=0) GNU tar archive to a binary stream."""
+    src_root = Path(source_dir)
+    resolved_src = _require_directory_root(src_root, "tar source directory")
+    entries = _collect_tar_entries(src_root, resolved_src, files)
+    stream = sys.stdout.buffer if output_stream is None else output_stream
+    mode = "w|gz" if gzip_compress else "w|"
+
+    with tarfile.open(fileobj=stream, mode=mode, format=tarfile.GNU_FORMAT, dereference=False) as tf:
+        _write_tar_entries(tf, entries)
+
+    return {
+        "output": "-",
+        "memberCount": len(entries),
+        "gzip": gzip_compress,
+        "streamed": True,
+    }
+
+
+def create_root_owned_tar(
+    source_dir: Path | str,
+    output_tar_path: Path | str | None,
+    *,
+    files: Sequence[str] | None = None,
+    gzip_compress: bool = False,
+) -> dict[str, Any]:
+    """Create (or stream to ``'-'``) a tar archive with ``uid=0, gid=0, root:wheel`` on every entry.
+
+    Preserves exact file modes and symlink targets while avoiding macOS
+    ``hdiutil attach -owners off`` UID 501 (``mobile:staff``) ownership leaks.
+    """
+    if output_tar_path is None or str(output_tar_path) == "-":
+        return stream_root_owned_tar(
+            source_dir,
+            files=files,
+            gzip_compress=gzip_compress,
+        )
+
+    src_root = Path(source_dir)
+    resolved_src = _require_directory_root(src_root, "tar source directory")
+    entries = _collect_tar_entries(src_root, resolved_src, files)
+
+    out_path = Path(output_tar_path)
+    if out_path.is_symlink():
+        raise HybridRootfsError(f"tar output path must not be a symbolic link: {out_path}")
+    if out_path.exists() and out_path.is_dir():
+        raise HybridRootfsError(f"tar output path must be a file, not a directory: {out_path}")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_parent = out_path.parent.resolve(strict=True)
+    resolved_out = resolved_parent / out_path.name
+    mode = "w:gz" if gzip_compress else "w:"
+
+    temporary: Path | None = None
+    try:
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=f".{out_path.name}.tmp-",
+            dir=resolved_parent,
+        )
+        os.close(descriptor)
+        temporary = Path(temp_name)
+        with tarfile.open(
+            temporary,
+            mode=mode,
+            format=tarfile.GNU_FORMAT,
+            dereference=False,
+        ) as tf:
+            _write_tar_entries(tf, entries)
+        os.replace(temporary, resolved_out)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+    return {
+        "output": str(resolved_out),
+        "memberCount": len(entries),
+        "gzip": gzip_compress,
+        "streamed": False,
+        "size": resolved_out.stat().st_size,
+    }
+
+
+def _stage_donor_entry(
+    entry: Mapping[str, Any],
+    resolved_boot: Path,
+    temp_donor_dir: Path,
+) -> None:
+    """Stage a validated regular file or relative symlink from ``resolved_boot`` into ``temp_donor_dir``."""
+    rel = entry["relativePath"]
+    rel_parts = _validate_relative_subpath(rel)
+    resolved_stage = temp_donor_dir.resolve(strict=True)
+    cur = temp_donor_dir
+    for parent_part in rel_parts[:-1]:
+        cur = cur / parent_part
+        if cur.is_symlink():
+            raise HybridRootfsError(f"staged donor parent path must not be a symlink: {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise HybridRootfsError(f"staged donor parent path is not a directory: {cur}")
+        cur.mkdir(exist_ok=True)
+    dst = cur / rel_parts[-1]
+    if dst.exists() or dst.is_symlink():
+        raise HybridRootfsError(f"duplicate staged donor target path: {rel}")
+    if not dst.parent.resolve(strict=True).is_relative_to(resolved_stage):
+        raise HybridRootfsError(f"staged donor parent escapes staging directory: {rel}")
+    entry_type = entry.get("entryType", "file")
+
+    if entry_type == "symlink":
+        target = entry["linkTarget"]
+        src = resolved_boot.joinpath(*rel_parts)
+        if src.is_symlink():
+            actual_target = os.readlink(src)
+            if actual_target != target:
+                raise HybridRootfsError(
+                    f"donor symlink target mismatch for {rel}: expected {target!r}, got {actual_target!r}"
+                )
+        os.symlink(target, dst)
+        if os.readlink(dst) != target:
+            raise HybridRootfsError(f"staged donor symlink target mismatch for {rel}")
+        return
+
+    src_override = entry.get("sourcePath")
+    src = Path(src_override) if isinstance(src_override, str) and src_override else resolved_boot.joinpath(*rel_parts)
+    if src.is_symlink() or not src.is_file():
+        raise HybridRootfsError(f"donor source file is missing or symlinked for {rel}: {src}")
+    shutil.copy2(src, dst, follow_symlinks=False)
+    actual_sha = sha256_file(dst)
+    if actual_sha != entry["sha256"]:
+        raise HybridRootfsError(
+            f"donor file SHA-256 mismatch after staging {rel}: "
+            f"expected {entry['sha256']}, got {actual_sha}"
+        )
+
+
+def _refresh_staged_donor_entries(
+    temp_donor_dir: Path,
+    overlay: dict[str, Any],
+) -> None:
+    """Recompute SHA-256 and byte sizes in ``overlay`` after post-stage donor transforms."""
+    resolved_stage = temp_donor_dir.resolve(strict=True)
+    refreshed: list[dict[str, Any]] = []
+    for raw_entry in overlay["donorFiles"]:
+        entry = dict(raw_entry)
+        entry.pop("sourcePath", None)
+        rel = entry["relativePath"]
+        rel_parts = _validate_relative_subpath(rel)
+        staged = temp_donor_dir.joinpath(*rel_parts)
+        entry_type = entry.get("entryType", "file")
+
+        if entry_type == "symlink":
+            if not staged.is_symlink():
+                raise HybridRootfsError(f"staged donor symlink missing after transforms: {rel}")
+            actual_target = os.readlink(staged)
+            if actual_target != entry["linkTarget"]:
+                raise HybridRootfsError(
+                    f"staged donor symlink target changed unexpectedly for {rel}: "
+                    f"{actual_target!r} != {entry['linkTarget']!r}"
+                )
+            refreshed.append(entry)
+            continue
+
+        if staged.is_symlink() or not staged.is_file():
+            raise HybridRootfsError(f"staged donor file missing or symlinked after transforms: {rel}")
+        resolved_staged = staged.resolve(strict=True)
+        if not resolved_staged.is_relative_to(resolved_stage):
+            raise HybridRootfsError(f"staged donor file escapes staging directory: {rel}")
+        actual_sha = _sha256_file_checked(staged)
+        actual_size = staged.lstat().st_size
+        if actual_sha != entry["sha256"] or actual_size != entry["size"]:
+            entry.setdefault("bootSHA256", entry["sha256"])
+            entry.setdefault("bootSize", entry["size"])
+            entry["sha256"] = actual_sha
+            entry["size"] = actual_size
+        refreshed.append(entry)
+
+    overlay["donorFiles"] = refreshed
+    overlay["donorFileCount"] = len(refreshed)
+    overlay["donorTotalBytes"] = sum(item["size"] for item in refreshed)
+
+
+def _import_hybrid_macho_fix() -> Any:
+    try:
+        import hybrid_macho_fix
+    except ImportError as exc:
+        raise HybridRootfsError(
+            f"hybrid_macho_fix module is unavailable: {exc}"
+        ) from exc
+    return hybrid_macho_fix
+
+
+def _resolve_boot_dsc_dir(boot_cryptex_os: Path | str) -> tuple[Path, Path]:
+    boot_cryptex_root = Path(boot_cryptex_os)
+    resolved_cryptex = _require_directory_root(boot_cryptex_root, "boot Cryptex OS root")
+    dsc_dir = _resolve_contained_optional_dir(
+        boot_cryptex_root,
+        resolved_cryptex,
+        DYLD_CACHE_DIR_RELPATH,
+        label="boot Cryptex OS root",
+    )
+    if dsc_dir is None:
+        raise HybridRootfsError(
+            f"boot Cryptex OS root is missing {DYLD_CACHE_DIR_RELPATH}: {boot_cryptex_root}"
+        )
+    resolved_dsc = dsc_dir.resolve(strict=True)
+    _resolve_contained_regular_file(
+        dsc_dir,
+        resolved_dsc,
+        DSC_PRIMARY_NAME,
+        label="boot Cryptex DSC",
+        required=True,
+    )
+    return resolved_cryptex, resolved_dsc
+
+
+def _ensure_safe_staged_target(temp_donor_dir: Path, rel_path: str) -> Path:
+    rel_parts = _validate_relative_subpath(rel_path)
+    cur = temp_donor_dir
+    for part in rel_parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise HybridRootfsError(
+                f"donor staging ancestor directory must not be a symbolic link: {cur}"
+            )
+        if cur.exists():
+            if not cur.is_dir():
+                raise HybridRootfsError(
+                    f"donor staging ancestor path is not a directory: {cur}"
+                )
+        else:
+            cur.mkdir(mode=0o755)
+    dest = cur / rel_parts[-1]
+    if dest.is_symlink():
+        raise HybridRootfsError(f"staged donor target must not be a symbolic link: {rel_path}")
+    if dest.exists() and not dest.is_file():
+        raise HybridRootfsError(f"staged donor target is not a regular file: {rel_path}")
+    return dest
+
+
+def _is_thin_macho64(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as handle:
+        head = handle.read(4)
+    return len(head) == 4 and int.from_bytes(head, "little") == 0xFEEDFACF
+
+
+def _has_incomplete_agx_a12_bundle(overlay: Mapping[str, Any]) -> bool:
+    has_bundle_member = False
+    has_binary = False
+    bundle_prefix = f"{EXTENSIONS_DIR_RELPATH}/{AGX_A12_BUNDLE_NAME}/"
+    for item in overlay.get("donorFiles", ()):
+        rel = item.get("relativePath")
+        if not isinstance(rel, str):
+            continue
+        if rel == AGX_A12_IMAGE_RELPATH and item.get("entryType", "file") != "symlink":
+            has_binary = True
+        elif rel.startswith(bundle_prefix):
+            has_bundle_member = True
+    return has_bundle_member and not has_binary
+
+
+def _stage_reconstructed_agx_from_dsc(
+    hmf: Any,
+    boot_dsc_dir: Path,
+    temp_donor_dir: Path,
+    overlay: dict[str, Any],
+) -> dict[str, Any]:
+    dest = _ensure_safe_staged_target(temp_donor_dir, AGX_A12_IMAGE_RELPATH)
+    for item in overlay["donorFiles"]:
+        if item.get("relativePath") == AGX_A12_IMAGE_RELPATH:
+            if item.get("entryType", "file") == "symlink":
+                raise HybridRootfsError(
+                    f"cannot overwrite symlink donor entry with DSC reconstruction: {AGX_A12_IMAGE_RELPATH}"
+                )
+            break
+
+    try:
+        report = hmf.reconstruct_dsc_macho(
+            boot_dsc_dir,
+            f"/{AGX_A12_IMAGE_RELPATH}",
+            dest,
+        )
+    except hmf.HybridMachOError as exc:
+        raise HybridRootfsError(
+            f"failed to reconstruct {AGX_A12_IMAGE_RELPATH} from boot Cryptex DSC: {exc}"
+        ) from exc
+
+    os.chmod(dest, 0o755)
+    sha = _sha256_file_checked(dest)
+    size = dest.lstat().st_size
+
+    existing = next(
+        (item for item in overlay["donorFiles"] if item.get("relativePath") == AGX_A12_IMAGE_RELPATH),
+        None,
+    )
+    if existing is None:
+        overlay["donorFiles"].append(
+            {
+                "relativePath": AGX_A12_IMAGE_RELPATH,
+                "category": "agx_metal_bundle",
+                "entryType": "file",
+                "source": "bootCryptexDSC",
+                "sha256": sha,
+                "size": size,
+            }
+        )
+        overlay["donorFiles"].sort(key=lambda item: item["relativePath"])
+
+    return {
+        "relativePath": AGX_A12_IMAGE_RELPATH,
+        "sourceImage": report.get("source_image"),
+        "fileSize": size,
+        "sha256": sha,
+        "stats": dict(report.get("stats", {})),
+    }
+
+
+def _apply_default_macho_fixes(
+    temp_donor_dir: Path,
+    overlay: dict[str, Any],
+    *,
+    resolved_boot_cryptex: Path | None,
+    boot_dsc_dir: Path | None,
+) -> dict[str, Any] | None:
+    if boot_dsc_dir is None and _has_incomplete_agx_a12_bundle(overlay):
+        raise HybridRootfsError(
+            f"{AGX_A12_BUNDLE_NAME} is staged without {AGX_A12_IMAGE_RELPATH}; "
+            "pass --boot-cryptex-os <boot Cryptex1,SystemOS> to reconstruct it from dyld_shared_cache "
+            "(or --no-macho-fix to bypass)"
+        )
+
+    hmf = _import_hybrid_macho_fix()
+    reconstructed: list[dict[str, Any]] = []
+    reconstructed_rels: set[str] = set()
+    if boot_dsc_dir is not None:
+        reconstructed.append(
+            _stage_reconstructed_agx_from_dsc(hmf, boot_dsc_dir, temp_donor_dir, overlay)
+        )
+        reconstructed_rels.add(AGX_A12_IMAGE_RELPATH)
+
+    repaired: list[dict[str, Any]] = []
+    for item in overlay["donorFiles"]:
+        if item.get("entryType", "file") == "symlink":
+            continue
+        rel = item["relativePath"]
+        if rel in reconstructed_rels:
+            continue
+        rel_parts = _validate_relative_subpath(rel)
+        staged = temp_donor_dir.joinpath(*rel_parts)
+        if not _is_thin_macho64(staged):
+            continue
+        audit_rep = hmf.audit_macho(staged)
+        if not audit_rep.get("ok"):
+            try:
+                fixed_rep = hmf.fix_macho_segment_layout(staged, staged)
+            except hmf.HybridMachOError as exc:
+                raise HybridRootfsError(
+                    f"failed to repair staged donor Mach-O {rel}: {exc}"
+                ) from exc
+            os.chmod(staged, 0o755)
+            repaired.append(
+                {
+                    "relativePath": rel,
+                    "fileSize": fixed_rep.get("file_size"),
+                    "sha256": fixed_rep.get("sha256"),
+                    "priorIssues": list(audit_rep.get("issues", [])),
+                }
+            )
+
+    try:
+        audit_results = hmf.audit_tree(temp_donor_dir)
+    except hmf.HybridMachOError as exc:
+        raise HybridRootfsError(f"staged donor Mach-O audit failed: {exc}") from exc
+
+    resolved_stage = temp_donor_dir.resolve(strict=True)
+    audited_entries: list[dict[str, Any]] = []
+    for rep in audit_results:
+        rel_audited = Path(rep["path"]).resolve(strict=True).relative_to(resolved_stage).as_posix()
+        if not rep.get("ok"):
+            raise HybridRootfsError(
+                f"staged donor Mach-O failed dyld4 audit ({rel_audited}): {rep.get('issues')}"
+            )
+        audited_entries.append(
+            {
+                "relativePath": rel_audited,
+                "fileSize": rep["file_size"],
+                "sha256": rep["sha256"],
+                "ok": True,
+            }
+        )
+
+    if boot_dsc_dir is None and not reconstructed and not repaired and not audited_entries:
+        return None
+
+    return {
+        "tool": "hybrid_macho_fix",
+        "bootCryptexOS": str(resolved_boot_cryptex) if resolved_boot_cryptex is not None else None,
+        "bootDscDir": str(boot_dsc_dir) if boot_dsc_dir is not None else None,
+        "reconstructedFromDsc": reconstructed,
+        "repairedStandalone": repaired,
+        "auditedMachOCount": len(audited_entries),
+        "auditedMachOs": audited_entries,
+        "checkOnly": False,
+    }
+
+
+def _check_default_macho_fixes(
+    resolved_boot: Path,
+    overlay: Mapping[str, Any],
+    *,
+    resolved_boot_cryptex: Path | None,
+    boot_dsc_dir: Path | None,
+) -> dict[str, Any] | None:
+    if boot_dsc_dir is None and _has_incomplete_agx_a12_bundle(overlay):
+        raise HybridRootfsError(
+            f"{AGX_A12_BUNDLE_NAME} requires {AGX_A12_IMAGE_RELPATH}; "
+            "pass --boot-cryptex-os <boot Cryptex1,SystemOS> to reconstruct it from dyld_shared_cache "
+            "(or --no-macho-fix to bypass)"
+        )
+
+    hmf = _import_hybrid_macho_fix()
+    reconstruct_targets: list[str] = []
+    if boot_dsc_dir is not None:
+        try:
+            with hmf.DyldSharedCache(boot_dsc_dir) as dsc:
+                resolved_img = dsc.find_image_path(f"/{AGX_A12_IMAGE_RELPATH}")
+            reconstruct_targets.append(resolved_img)
+        except hmf.HybridMachOError as exc:
+            raise HybridRootfsError(
+                f"boot Cryptex DSC check failed for /{AGX_A12_IMAGE_RELPATH}: {exc}"
+            ) from exc
+
+    audited_entries: list[dict[str, Any]] = []
+    needs_repair: list[str] = []
+    for item in overlay.get("donorFiles", ()):
+        if item.get("entryType", "file") == "symlink":
+            continue
+        rel = item["relativePath"]
+        if boot_dsc_dir is not None and rel == AGX_A12_IMAGE_RELPATH:
+            continue
+        src = resolved_boot.joinpath(*_validate_relative_subpath(rel))
+        if not _is_thin_macho64(src):
+            continue
+        rep = hmf.audit_macho(src)
+        audited_entries.append(
+            {
+                "relativePath": rel,
+                "fileSize": rep["file_size"],
+                "sha256": rep["sha256"],
+                "ok": bool(rep.get("ok")),
+                "issues": list(rep.get("issues", [])),
+            }
+        )
+        if not rep.get("ok"):
+            if (rep.get("flags", 0) & hmf.MH_DYLIB_IN_CACHE) != 0 or not rep.get("has_chained_fixups"):
+                raise HybridRootfsError(
+                    f"boot donor Mach-O requires DSC reconstruction ({rel}): {rep.get('issues')}"
+                )
+            needs_repair.append(rel)
+
+    if boot_dsc_dir is None and not audited_entries:
+        return None
+
+    return {
+        "tool": "hybrid_macho_fix",
+        "bootCryptexOS": str(resolved_boot_cryptex) if resolved_boot_cryptex is not None else None,
+        "bootDscDir": str(boot_dsc_dir) if boot_dsc_dir is not None else None,
+        "reconstructFromDscTargets": reconstruct_targets,
+        "standaloneNeedsRepair": needs_repair,
+        "auditedMachOCount": len(audited_entries),
+        "auditedMachOs": audited_entries,
+        "checkOnly": True,
+    }
+
+
 def prepare_hybrid_bundle(
     boot_rootfs: Path,
     userland_rootfs: Path,
@@ -1126,8 +2390,22 @@ def prepare_hybrid_bundle(
     staging_dir: Path,
     guards: Mapping[str, Any],
     *,
+    boot_cryptex_os: Path | None = None,
     cryptex_app: Path | None = None,
     patch_setup_path: Path | None = None,
+    liter8_bin: Path | str | None = None,
+    extra_collectors: Mapping[
+        str,
+        Callable[
+            [Path, Path, Path, Path],
+            tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]],
+        ],
+    ]
+    | None = None,
+    macho_fixer: Callable[[Path, list[dict[str, Any]], bool], Mapping[str, Any] | None] | None = None,
+    apply_macho_fixes: bool = True,
+    include_wireless: bool | None = None,
+    board_assets_board: str | None = None,
     check_only: bool = False,
 ) -> dict[str, Any]:
     """Validate userland guards, stage Cryptex1 Preboot, and materialize donor overlay bundle."""
@@ -1136,63 +2414,325 @@ def prepare_hybrid_bundle(
     if staging_dir.is_symlink():
         raise HybridRootfsError(f"bundle staging directory must not be a symlink: {staging_dir}")
 
+    resolved_boot_cryptex: Path | None = None
+    boot_dsc_dir: Path | None = None
+    if boot_cryptex_os is not None:
+        resolved_boot_cryptex, boot_dsc_dir = _resolve_boot_dsc_dir(boot_cryptex_os)
+
     validation = validate_hybrid_userland_rootfs(
         userland_rootfs, guards, patch_setup_path=patch_setup_path
     )
     preboot_dir = staging_dir / "preboot-stage"
     cryptex = plan_cryptex_preboot_staging(
-        cryptex_os, cryptex_app, preboot_dir, check_only=check_only
+        cryptex_os,
+        cryptex_app,
+        preboot_dir,
+        liter8_bin=liter8_bin,
+        check_only=check_only,
     )
     overlay_manifest_path = staging_dir / OVERLAY_MANIFEST_NAME
+    # Build in memory first so post-stage Mach-O transforms update digests BEFORE
+    # writing hybrid-overlay-manifest.json atomically.
     overlay = build_donor_overlay_manifest(
-        boot_rootfs, userland_rootfs, overlay_manifest_path, check_only=check_only
+        boot_rootfs,
+        userland_rootfs,
+        None,
+        extra_collectors=extra_collectors,
+        include_wireless=include_wireless,
+        board_assets_board=board_assets_board,
+        check_only=True,
     )
+    overlay.pop("outputPath", None)
+    overlay.pop("checkOnly", None)
 
     resolved_boot = _require_directory_root(boot_rootfs, "boot rootfs")
     donor_stage_dir = staging_dir / "donor-overlay"
+    if donor_stage_dir.is_symlink():
+        raise HybridRootfsError(f"donor overlay staging dir must not be a symlink: {donor_stage_dir}")
+    if donor_stage_dir.exists() and not donor_stage_dir.is_dir():
+        raise HybridRootfsError(f"donor overlay staging path must be a directory: {donor_stage_dir}")
+
     staged_donor_count = 0
+    macho_fix_report: dict[str, Any] | None = None
     if not check_only:
         staging_dir.mkdir(parents=True, exist_ok=True)
-        if donor_stage_dir.is_symlink():
-            raise HybridRootfsError(f"donor overlay staging dir must not be a symlink: {donor_stage_dir}")
-        donor_stage_dir.mkdir(parents=True, exist_ok=True)
-        for entry in overlay["donorFiles"]:
-            rel_parts = _validate_relative_subpath(entry["relativePath"])
-            src = resolved_boot.joinpath(*rel_parts)
-            dst = donor_stage_dir.joinpath(*rel_parts)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            actual_sha = sha256_file(dst)
-            if actual_sha != entry["sha256"]:
-                raise HybridRootfsError(
-                    f"donor file SHA-256 mismatch after staging {entry['relativePath']}: "
-                    f"expected {entry['sha256']}, got {actual_sha}"
-                )
-            staged_donor_count += 1
+        token = uuid.uuid4().hex
+        temp_donor_dir = staging_dir / f".donor-overlay.staging-{token}"
+        try:
+            temp_donor_dir.mkdir(parents=False, exist_ok=False)
+            for entry in overlay["donorFiles"]:
+                _stage_donor_entry(entry, resolved_boot, temp_donor_dir)
+                staged_donor_count += 1
+
+            if apply_macho_fixes:
+                if macho_fixer is not None:
+                    if boot_dsc_dir is not None:
+                        _stage_reconstructed_agx_from_dsc(
+                            _import_hybrid_macho_fix(),
+                            boot_dsc_dir,
+                            temp_donor_dir,
+                            overlay,
+                        )
+                    raw_report = macho_fixer(temp_donor_dir, overlay["donorFiles"], False)
+                    if raw_report is not None:
+                        if not isinstance(raw_report, Mapping):
+                            raise HybridRootfsError("donor macho fixer must return a mapping or None")
+                        macho_fix_report = dict(raw_report)
+                        overlay["machoFix"] = macho_fix_report
+                else:
+                    default_report = _apply_default_macho_fixes(
+                        temp_donor_dir,
+                        overlay,
+                        resolved_boot_cryptex=resolved_boot_cryptex,
+                        boot_dsc_dir=boot_dsc_dir,
+                    )
+                    if default_report is not None:
+                        macho_fix_report = default_report
+                        overlay["machoFix"] = macho_fix_report
+
+            _refresh_staged_donor_entries(temp_donor_dir, overlay)
+            _replace_directory_atomically(temp_donor_dir, donor_stage_dir, token=token)
+        finally:
+            if temp_donor_dir.exists():
+                shutil.rmtree(temp_donor_dir, ignore_errors=True)
+        _write_json_atomically(overlay_manifest_path, overlay)
+    elif apply_macho_fixes:
+        if macho_fixer is not None:
+            raw_report = macho_fixer(resolved_boot, overlay["donorFiles"], True)
+            if raw_report is not None:
+                if not isinstance(raw_report, Mapping):
+                    raise HybridRootfsError("donor macho fixer must return a mapping or None")
+                macho_fix_report = dict(raw_report)
+                overlay["machoFix"] = macho_fix_report
+        else:
+            default_report = _check_default_macho_fixes(
+                resolved_boot,
+                overlay,
+                resolved_boot_cryptex=resolved_boot_cryptex,
+                boot_dsc_dir=boot_dsc_dir,
+            )
+            if default_report is not None:
+                macho_fix_report = default_report
+                overlay["machoFix"] = macho_fix_report
 
     bundle: dict[str, Any] = {
         "schema": BUNDLE_SCHEMA,
         "omit_cryptex1_canary": True,
+        "applyMachoFixes": apply_macho_fixes,
         "validation": validation,
         "cryptexManifest": str((preboot_dir / CRYPTEX_MANIFEST_NAME).resolve()),
         "overlayManifest": str(overlay_manifest_path.resolve()),
         "donorStageDir": str(donor_stage_dir.resolve()),
         "donorFileCount": overlay["donorFileCount"],
         "donorTotalBytes": overlay["donorTotalBytes"],
-        "stagedDonorFiles": staged_donor_count if not check_only else 0,
+        "stagedDonorFiles": len(overlay["donorFiles"]) if not check_only else 0,
         "cryptexSummary": {
-            "totalFiles": cryptex.get("totalFiles", 0),
+            "totalFiles": cryptex.get("totalFileCount", 0),
             "totalBytes": cryptex.get("totalBytes", 0),
             "omit_cryptex1_canary": cryptex.get("omit_cryptex1_canary", True),
         },
         "checkOnly": check_only,
     }
+    if macho_fix_report is not None:
+        bundle["machoFix"] = macho_fix_report
     bundle_path = staging_dir / BUNDLE_MANIFEST_NAME
     if not check_only:
         _write_json_atomically(bundle_path, bundle)
     return {
         **bundle,
         "bundleManifest": str(bundle_path.resolve()),
+    }
+
+
+def verify_staged_bundle(bundle_dir: Path | str) -> dict[str, Any]:
+    """Independently verify a materialized hybrid bundle directory and all staged SHA-256 digests."""
+    bdir = Path(bundle_dir)
+    resolved_bdir = _require_directory_root(bdir, "hybrid bundle")
+
+    bundle_path = _resolve_contained_regular_file(
+        bdir, resolved_bdir, BUNDLE_MANIFEST_NAME, label="hybrid bundle", required=True
+    )
+    assert bundle_path is not None
+    try:
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise HybridRootfsError(f"could not parse {bundle_path}: {error}") from error
+    if not isinstance(bundle, dict) or bundle.get("schema") != BUNDLE_SCHEMA:
+        raise HybridRootfsError(f"unsupported hybrid-bundle.json schema in {bundle_path}")
+    if bundle.get("omit_cryptex1_canary") is not True:
+        raise HybridRootfsError(f"hybrid-bundle.json must set omit_cryptex1_canary=true: {bundle_path}")
+    if bundle.get("checkOnly") is True:
+        raise HybridRootfsError(f"hybrid-bundle.json is a --check dry-run manifest: {bundle_path}")
+
+    overlay_path = _resolve_contained_regular_file(
+        bdir, resolved_bdir, OVERLAY_MANIFEST_NAME, label="hybrid bundle", required=True
+    )
+    assert overlay_path is not None
+    try:
+        overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise HybridRootfsError(f"could not parse {overlay_path}: {error}") from error
+    if not isinstance(overlay, dict) or overlay.get("schema") != OVERLAY_SCHEMA:
+        raise HybridRootfsError(f"unsupported hybrid-overlay-manifest.json schema in {overlay_path}")
+
+    raw_files = overlay.get("donorFiles")
+    if not isinstance(raw_files, list):
+        raise HybridRootfsError(f"hybrid-overlay-manifest.json donorFiles must be a list: {overlay_path}")
+
+    donor_dir = _resolve_contained_optional_dir(
+        bdir, resolved_bdir, "donor-overlay", label="hybrid bundle"
+    )
+    if raw_files and donor_dir is None:
+        raise HybridRootfsError(f"hybrid bundle declares donor files but donor-overlay is missing: {bdir}")
+
+    verified_files = 0
+    verified_symlinks = 0
+    total_bytes = 0
+    seen_rels: set[str] = set()
+    if donor_dir is not None:
+        resolved_donor = donor_dir.resolve(strict=True)
+        for raw_entry in raw_files:
+            entry = _normalize_donor_entry(raw_entry)
+            rel = entry["relativePath"]
+            if rel in seen_rels:
+                raise HybridRootfsError(f"duplicate donorFiles entry {rel!r} in {overlay_path}")
+            seen_rels.add(rel)
+            rel_parts = _validate_relative_subpath(rel)
+            staged = donor_dir.joinpath(*rel_parts)
+            if entry.get("entryType", "file") == "symlink":
+                if not staged.is_symlink():
+                    raise HybridRootfsError(f"missing donor symlink in donor-overlay: {rel}")
+                actual_target = os.readlink(staged)
+                if actual_target != entry["linkTarget"]:
+                    raise HybridRootfsError(
+                        f"donor symlink target mismatch for {rel}: {actual_target!r} != {entry['linkTarget']!r}"
+                    )
+                verified_symlinks += 1
+            else:
+                resolved_staged = _resolve_contained_regular_file(
+                    donor_dir, resolved_donor, rel, label="donor-overlay", required=True
+                )
+                assert resolved_staged is not None
+                actual_sha = _sha256_file_checked(resolved_staged)
+                actual_size = resolved_staged.lstat().st_size
+                if actual_sha != entry["sha256"] or actual_size != entry["size"]:
+                    raise HybridRootfsError(
+                        f"donor file verification failed for {rel}: "
+                        f"got size={actual_size} sha={actual_sha}, expected size={entry['size']} sha={entry['sha256']}"
+                    )
+                verified_files += 1
+                total_bytes += actual_size
+
+    if len(seen_rels) != bundle.get("donorFileCount"):
+        raise HybridRootfsError(
+            f"hybrid-bundle.json donorFileCount={bundle.get('donorFileCount')!r} != {len(seen_rels)}"
+        )
+    if total_bytes != bundle.get("donorTotalBytes"):
+        raise HybridRootfsError(
+            f"hybrid-bundle.json donorTotalBytes={bundle.get('donorTotalBytes')!r} != {total_bytes}"
+        )
+
+    board_assets_meta = overlay.get("boardAssets")
+    if board_assets_meta is not None:
+        if not isinstance(board_assets_meta, Mapping):
+            raise HybridRootfsError(f"hybrid-overlay-manifest.json boardAssets must be an object: {overlay_path}")
+        board_entries = [
+            entry
+            for entry in (_normalize_donor_entry(item) for item in raw_files)
+            if isinstance(entry.get("category"), str) and entry["category"].startswith("board-assets-")
+        ]
+        expected_board_count = board_assets_meta.get("missingCount")
+        expected_board_bytes = board_assets_meta.get("totalMissingBytes")
+        actual_board_bytes = sum(entry["size"] for entry in board_entries)
+        if expected_board_count != len(board_entries):
+            raise HybridRootfsError(
+                f"boardAssets missingCount={expected_board_count!r} != {len(board_entries)} staged board-assets entries"
+            )
+        if expected_board_bytes != actual_board_bytes:
+            raise HybridRootfsError(
+                f"boardAssets totalMissingBytes={expected_board_bytes!r} != {actual_board_bytes}"
+            )
+        allowed_cats = board_assets_meta.get("categories")
+        if isinstance(allowed_cats, list):
+            allowed_set = {f"board-assets-{cat}" for cat in allowed_cats if isinstance(cat, str)}
+            unexpected = sorted({entry["category"] for entry in board_entries if entry["category"] not in allowed_set})
+            if unexpected:
+                raise HybridRootfsError(
+                    f"boardAssets contains unexpected categories in donorFiles: {unexpected}"
+                )
+
+    preboot_dir = _resolve_contained_optional_dir(
+        bdir, resolved_bdir, "preboot-stage", label="hybrid bundle"
+    )
+    cryptex_checked = False
+    if preboot_dir is not None:
+        resolved_preboot = preboot_dir.resolve(strict=True)
+        for canary_rel in ("cryptex1", "Cryptexes/cryptex1"):
+            canary = preboot_dir / canary_rel
+            if canary.exists() or canary.is_symlink():
+                raise HybridRootfsError(f"forbidden cryptex1 canary inside preboot-stage: {canary}")
+        cryptex_manifest_path = _resolve_contained_regular_file(
+            preboot_dir, resolved_preboot, CRYPTEX_MANIFEST_NAME, label="preboot-stage", required=False
+        )
+        if cryptex_manifest_path is not None:
+            cryptex_manifest = json.loads(cryptex_manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(cryptex_manifest, dict) or cryptex_manifest.get("omit_cryptex1_canary") is not True:
+                raise HybridRootfsError(f"invalid preboot cryptex manifest: {cryptex_manifest_path}")
+            dsc_meta = cryptex_manifest.get("dsc")
+            if isinstance(dsc_meta, Mapping) and isinstance(dsc_meta.get("primaryFile"), str):
+                primary_rel = f"Cryptexes/OS/{dsc_meta['primaryFile']}"
+                primary_file = _resolve_contained_regular_file(
+                    preboot_dir, resolved_preboot, primary_rel, label="preboot-stage", required=True
+                )
+                assert primary_file is not None
+                actual_head, _ = _sha256_prefix(primary_file)
+                if actual_head != dsc_meta.get("primaryHeaderSHA256"):
+                    raise HybridRootfsError(
+                        f"staged primary DSC header SHA-256 mismatch in {primary_rel}"
+                    )
+                va_patch = cryptex_manifest.get("dscA12VAMaskPatch")
+                if isinstance(va_patch, Mapping) and va_patch.get("applied") is True:
+                    target_rel = va_patch.get("target")
+                    if isinstance(target_rel, str):
+                        dsc01 = _resolve_contained_regular_file(
+                            preboot_dir, resolved_preboot, target_rel, label="preboot-stage", required=True
+                        )
+                        assert dsc01 is not None
+                        actual_01_head, _ = _sha256_prefix(dsc01)
+                        if actual_01_head != va_patch.get("postPatchHeadSHA256"):
+                            raise HybridRootfsError(
+                                f"staged VA-masked subcache .01 header mismatch in {target_rel}"
+                            )
+            cryptex_checked = True
+
+    macho_audit_count = 0
+    if donor_dir is not None and bundle.get("applyMachoFixes") is not False:
+        hmf = _import_hybrid_macho_fix()
+        try:
+            audit_results = hmf.audit_tree(donor_dir)
+        except hmf.HybridMachOError as exc:
+            raise HybridRootfsError(f"bundle donor Mach-O audit failed: {exc}") from exc
+        for item in audit_results:
+            if not item.get("ok"):
+                raise HybridRootfsError(
+                    f"bundle donor Mach-O failed dyld4 audit ({item['path']}): {item.get('issues')}"
+                )
+        macho_audit_count = len(audit_results)
+        recorded_fix = bundle.get("machoFix")
+        if isinstance(recorded_fix, Mapping) and isinstance(recorded_fix.get("auditedMachOCount"), int):
+            if macho_audit_count != recorded_fix["auditedMachOCount"]:
+                raise HybridRootfsError(
+                    f"staged Mach-O count mismatch: got {macho_audit_count}, expected {recorded_fix['auditedMachOCount']}"
+                )
+
+    return {
+        "verified": True,
+        "bundleDir": str(resolved_bdir),
+        "donorFileCount": verified_files,
+        "donorSymlinkCount": verified_symlinks,
+        "donorTotalBytes": total_bytes,
+        "machoAuditCount": macho_audit_count,
+        "cryptexVerified": cryptex_checked,
     }
 
 
@@ -1259,6 +2799,11 @@ def main(argv: list[str] | None = None) -> int:
     stage_cmd.add_argument("--cryptex-os", required=True, type=Path, help="Unpacked Cryptex1,SystemOS root")
     stage_cmd.add_argument("--cryptex-app", type=Path, help="Optional unpacked Cryptex1,AppOS root")
     stage_cmd.add_argument("--staging-dir", required=True, type=Path, help="Preboot staging directory")
+    stage_cmd.add_argument(
+        "--liter8-bin",
+        type=Path,
+        help="Optional path to liter8 executable for dsc-a12-va-mask (defaults to LITER8_SELF)",
+    )
     stage_cmd.add_argument("--check", action="store_true", help="Dry-run validate without writing")
 
     overlay_cmd = subparsers.add_parser(
@@ -1268,6 +2813,28 @@ def main(argv: list[str] | None = None) -> int:
     overlay_cmd.add_argument("--boot-rootfs", required=True, type=Path, help="Boot IPSW rootfs mount")
     overlay_cmd.add_argument("--userland-rootfs", required=True, type=Path, help="Userland IPSW rootfs mount")
     overlay_cmd.add_argument("--output", type=Path, help="Manifest JSON output path")
+    overlay_wl = overlay_cmd.add_mutually_exclusive_group()
+    overlay_wl.add_argument(
+        "--wireless-overlay",
+        dest="include_wireless",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Require Wi-Fi/Bluetooth donor overlay collection",
+    )
+    overlay_wl.add_argument(
+        "--no-wireless-overlay",
+        dest="include_wireless",
+        action="store_const",
+        const=False,
+        help="Skip Wi-Fi/Bluetooth donor overlay collection",
+    )
+    overlay_cmd.add_argument(
+        "--board-assets",
+        dest="board_assets_board",
+        default=None,
+        help="Optional donor board tag (e.g. D331p) for missing audio/camera/platform board assets",
+    )
     overlay_cmd.add_argument("--check", action="store_true", help="Dry-run without writing manifest")
 
     bundle_cmd = subparsers.add_parser(
@@ -1277,6 +2844,12 @@ def main(argv: list[str] | None = None) -> int:
     bundle_cmd.add_argument("--boot-rootfs", required=True, type=Path, help="Boot IPSW rootfs mount")
     bundle_cmd.add_argument("--userland-rootfs", required=True, type=Path, help="Userland IPSW rootfs mount")
     bundle_cmd.add_argument("--cryptex-os", required=True, type=Path, help="Unpacked Cryptex1,SystemOS root")
+    bundle_cmd.add_argument(
+        "--boot-cryptex-os",
+        type=Path,
+        default=None,
+        help="Optional unpacked boot OS Cryptex1,SystemOS root (e.g. 22H390 SystemCryptex for DSC Mach-O reconstruction)",
+    )
     bundle_cmd.add_argument("--cryptex-app", type=Path, help="Optional unpacked Cryptex1,AppOS root")
     bundle_cmd.add_argument("--staging-dir", required=True, type=Path, help="Hybrid bundle staging directory")
     bundle_cmd.add_argument("--guards-json", type=Path, help="JSON file with reviewed guard fields")
@@ -1287,7 +2860,69 @@ def main(argv: list[str] | None = None) -> int:
     bundle_cmd.add_argument("--patch-setup", type=Path, help="Optional path to device/patch_setup.py")
     bundle_cmd.add_argument("--product-version", help="Optional expected ProductVersion")
     bundle_cmd.add_argument("--build", help="Optional expected ProductBuildVersion")
+    bundle_cmd.add_argument(
+        "--liter8-bin",
+        type=Path,
+        help="Optional path to liter8 executable for dsc-a12-va-mask (defaults to LITER8_SELF)",
+    )
+    bundle_wl = bundle_cmd.add_mutually_exclusive_group()
+    bundle_wl.add_argument(
+        "--wireless-overlay",
+        dest="include_wireless",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Require Wi-Fi/Bluetooth donor overlay collection",
+    )
+    bundle_wl.add_argument(
+        "--no-wireless-overlay",
+        dest="include_wireless",
+        action="store_const",
+        const=False,
+        help="Skip Wi-Fi/Bluetooth donor overlay collection",
+    )
+    bundle_mf = bundle_cmd.add_mutually_exclusive_group()
+    bundle_mf.add_argument(
+        "--macho-fix",
+        dest="apply_macho_fixes",
+        action="store_const",
+        const=True,
+        default=True,
+        help="Reconstruct/audit donor Mach-O binaries using hybrid_macho_fix (default)",
+    )
+    bundle_mf.add_argument(
+        "--no-macho-fix",
+        dest="apply_macho_fixes",
+        action="store_const",
+        const=False,
+        help="Skip automatic donor Mach-O reconstruction/auditing",
+    )
+    bundle_cmd.add_argument(
+        "--board-assets",
+        dest="board_assets_board",
+        default=None,
+        help="Optional donor board tag (e.g. D331p) for missing audio/camera/platform board assets",
+    )
     bundle_cmd.add_argument("--check", action="store_true", help="Dry-run without writing files")
+
+    tar_cmd = subparsers.add_parser(
+        "pack-root-tar",
+        help="Create or stream a root:wheel (uid=0, gid=0) tar archive from a validated directory.",
+    )
+    tar_cmd.add_argument("--src", required=True, type=Path, help="Source directory to archive")
+    tar_cmd.add_argument("--out", required=True, help="Output tar file path or '-' for stdout stream")
+    tar_cmd.add_argument(
+        "--files-from-manifest",
+        type=Path,
+        help="Optional JSON manifest selecting relative paths under --src",
+    )
+    tar_cmd.add_argument("--gzip", action="store_true", help="Compress output archive with gzip")
+
+    verify_cmd = subparsers.add_parser(
+        "verify-bundle",
+        help="Verify a materialized hybrid bundle directory and all staged SHA-256 digests.",
+    )
+    verify_cmd.add_argument("--bundle", required=True, type=Path, help="Hybrid bundle staging directory")
 
     args = parser.parse_args(argv)
     if args.command == "validate-userland":
@@ -1297,11 +2932,20 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.command == "stage-cryptex":
         result = plan_cryptex_preboot_staging(
-            args.cryptex_os, args.cryptex_app, args.staging_dir, check_only=args.check
+            args.cryptex_os,
+            args.cryptex_app,
+            args.staging_dir,
+            liter8_bin=args.liter8_bin,
+            check_only=args.check,
         )
     elif args.command == "donor-overlay":
         result = build_donor_overlay_manifest(
-            args.boot_rootfs, args.userland_rootfs, args.output, check_only=args.check
+            args.boot_rootfs,
+            args.userland_rootfs,
+            args.output,
+            include_wireless=args.include_wireless,
+            board_assets_board=args.board_assets_board,
+            check_only=args.check,
         )
     elif args.command == "prepare-bundle":
         guards = _load_guards_for_cli(args)
@@ -1311,10 +2955,31 @@ def main(argv: list[str] | None = None) -> int:
             args.cryptex_os,
             args.staging_dir,
             guards,
+            boot_cryptex_os=args.boot_cryptex_os,
             cryptex_app=args.cryptex_app,
             patch_setup_path=args.patch_setup,
+            liter8_bin=args.liter8_bin,
+            apply_macho_fixes=args.apply_macho_fixes,
+            include_wireless=args.include_wireless,
+            board_assets_board=args.board_assets_board,
             check_only=args.check,
         )
+    elif args.command == "pack-root-tar":
+        selected_files = (
+            _load_manifest_relative_paths(args.files_from_manifest)
+            if args.files_from_manifest is not None
+            else None
+        )
+        result = create_root_owned_tar(
+            args.src,
+            args.out,
+            files=selected_files,
+            gzip_compress=args.gzip,
+        )
+        if args.out == "-":
+            return 0
+    elif args.command == "verify-bundle":
+        result = verify_staged_bundle(args.bundle)
     else:
         raise HybridRootfsError(f"unsupported command: {args.command}")
 
