@@ -43,6 +43,18 @@
  *      conforms to AppleKeyStoreUserClient / AppleKeyStore, retries with
  *      inputCnt = 4 (and if 4 also returns kIOReturnBadArgument, retries once
  *      with inputCnt = 3).
+ *
+ *   3. IOServiceMatching:
+ *      Bridges iOS 27 AudioToolbox HapticServerManager readiness check against
+ *      22H390 AppleHapticsSupportCallan (PROJECT:AppleHapticsSupport-9.21).
+ *      24B156 AudioToolbox calls IOServiceMatching("AHSFirmwareReadyNotifier")
+ *      at two sites (IOServiceGetMatchingService + IOServiceFirstMatch) and
+ *      only checks for presence before calling IOObjectRelease() and
+ *      setFWReady(true). 22H390 Callan has no AHSFirmwareReadyNotifier class
+ *      (introduced in AppleHapticsSupportLEAP / 11.6), so com.apple.audio.hapticd
+ *      never activates. When the marker is active and "AHSFirmwareReadyNotifier"
+ *      is absent while "AppleHapticsSupportCallan" is present, returns
+ *      stock IOServiceMatching("AppleHapticsSupportCallan").
  */
 
 #include <errno.h>
@@ -166,6 +178,8 @@ typedef kern_return_t (*l8_ioconnect_struct_fn)(
 typedef boolean_t (*l8_ioobject_conforms_fn)(io_object_t, const io_name_t);
 typedef kern_return_t (*l8_ioconnect_get_service_fn)(io_connect_t, io_service_t *);
 typedef kern_return_t (*l8_ioobject_release_fn)(io_object_t);
+typedef void *(*l8_ioservice_matching_fn)(const char *);
+typedef io_service_t (*l8_ioservice_get_matching_fn)(mach_port_t, void *);
 
 static l8_sysctlbyname_fn l8_test_stock_sysctlbyname = NULL;
 static l8_ioconnect_method_fn l8_test_stock_IOConnectCallMethod = NULL;
@@ -174,6 +188,8 @@ static l8_ioconnect_struct_fn l8_test_stock_IOConnectCallStructMethod = NULL;
 static l8_ioobject_conforms_fn l8_test_stock_IOObjectConformsTo = NULL;
 static l8_ioconnect_get_service_fn l8_test_stock_IOConnectGetService = NULL;
 static l8_ioobject_release_fn l8_test_stock_IOObjectRelease = NULL;
+static l8_ioservice_matching_fn l8_test_stock_IOServiceMatching = NULL;
+static l8_ioservice_get_matching_fn l8_test_stock_IOServiceGetMatchingService = NULL;
 
 static bool l8hybrid27_copy_path(char *out, size_t out_cap, const char *src)
 {
@@ -310,6 +326,25 @@ static kern_return_t l8_stock_IOObjectRelease(io_object_t object)
     return KERN_SUCCESS;
 }
 
+typedef void *l8_matching_dict_t;
+
+static l8_matching_dict_t l8_stock_IOServiceMatching(const char *name)
+{
+    if (l8_test_stock_IOServiceMatching != NULL) {
+        return l8_test_stock_IOServiceMatching(name);
+    }
+    return NULL;
+}
+
+static io_service_t l8_stock_IOServiceGetMatchingService(mach_port_t mainPort,
+                                                         l8_matching_dict_t matching)
+{
+    if (l8_test_stock_IOServiceGetMatchingService != NULL) {
+        return l8_test_stock_IOServiceGetMatchingService(mainPort, matching);
+    }
+    return IO_OBJECT_NULL;
+}
+
 #else /* !LITER8_HYBRID27_TEST */
 
 static bool l8hybrid27_resolve_marker_path(char *out, size_t out_cap)
@@ -385,6 +420,19 @@ static kern_return_t l8_stock_IOObjectRelease(io_object_t object)
     return IOObjectRelease(object);
 }
 
+typedef CFMutableDictionaryRef l8_matching_dict_t;
+
+static l8_matching_dict_t l8_stock_IOServiceMatching(const char *name)
+{
+    return IOServiceMatching(name);
+}
+
+static io_service_t l8_stock_IOServiceGetMatchingService(mach_port_t mainPort,
+                                                         l8_matching_dict_t matching)
+{
+    return IOServiceGetMatchingService(mainPort, matching);
+}
+
 #endif /* LITER8_HYBRID27_TEST */
 
 static pthread_mutex_t g_mempath_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -392,6 +440,10 @@ static bool g_mempath_set = false;
 static char g_mempath_buf[L8HYBRID27_MEMPATH_MAX_LEN + 1];
 
 static __thread bool g_in_ioconnect = false;
+static __thread bool g_in_ioservice_matching = false;
+
+#define L8HYBRID27_AHS_READY_CLASS "AHSFirmwareReadyNotifier"
+#define L8HYBRID27_AHS_CALLAN_CLASS "AppleHapticsSupportCallan"
 
 static bool l8hybrid27_trusted_marker_file(const char *path)
 {
@@ -853,11 +905,57 @@ static kern_return_t l8_IOConnectCallStructMethod(
     return rc;
 }
 
+static l8_matching_dict_t l8_IOServiceMatching(const char *name)
+{
+    if (g_in_ioservice_matching || name == NULL ||
+        strcmp(name, L8HYBRID27_AHS_READY_CLASS) != 0) {
+        return l8_stock_IOServiceMatching(name);
+    }
+
+    if (!l8hybrid27_marker_enabled()) {
+        return l8_stock_IOServiceMatching(name);
+    }
+
+    g_in_ioservice_matching = true;
+
+    /* Preserve real AHSFirmwareReadyNotifier on kernels that publish it. */
+    l8_matching_dict_t ready_probe = l8_stock_IOServiceMatching(L8HYBRID27_AHS_READY_CLASS);
+    if (ready_probe != NULL) {
+        io_service_t ready_svc = l8_stock_IOServiceGetMatchingService(MACH_PORT_NULL, ready_probe);
+        if (ready_svc != IO_OBJECT_NULL) {
+            (void)l8_stock_IOObjectRelease(ready_svc);
+            l8_matching_dict_t result = l8_stock_IOServiceMatching(name);
+            g_in_ioservice_matching = false;
+            return result;
+        }
+    } else {
+        g_in_ioservice_matching = false;
+        return NULL;
+    }
+
+    /* Fall back to AppleHapticsSupportCallan only when Callan is live on this kernel. */
+    l8_matching_dict_t callan_probe = l8_stock_IOServiceMatching(L8HYBRID27_AHS_CALLAN_CLASS);
+    if (callan_probe != NULL) {
+        io_service_t callan_svc = l8_stock_IOServiceGetMatchingService(MACH_PORT_NULL, callan_probe);
+        if (callan_svc != IO_OBJECT_NULL) {
+            (void)l8_stock_IOObjectRelease(callan_svc);
+            l8_matching_dict_t result = l8_stock_IOServiceMatching(L8HYBRID27_AHS_CALLAN_CLASS);
+            g_in_ioservice_matching = false;
+            return result;
+        }
+    }
+
+    l8_matching_dict_t result = l8_stock_IOServiceMatching(name);
+    g_in_ioservice_matching = false;
+    return result;
+}
+
 #ifndef LITER8_HYBRID27_TEST
 DYLD_INTERPOSE(l8_sysctlbyname, sysctlbyname)
 DYLD_INTERPOSE(l8_IOConnectCallMethod, IOConnectCallMethod)
 DYLD_INTERPOSE(l8_IOConnectCallScalarMethod, IOConnectCallScalarMethod)
 DYLD_INTERPOSE(l8_IOConnectCallStructMethod, IOConnectCallStructMethod)
+DYLD_INTERPOSE(l8_IOServiceMatching, IOServiceMatching)
 #endif
 
 #ifdef LITER8_HYBRID27_TEST
@@ -867,6 +965,15 @@ static int g_sysctl_calls = 0;
 static int g_io_method_calls = 0;
 static int g_io_scalar_calls = 0;
 static int g_io_struct_calls = 0;
+static int g_matching_calls = 0;
+static int g_get_matching_calls = 0;
+static int g_release_calls = 0;
+static bool g_mock_ahs_ready_present = false;
+static bool g_mock_ahs_callan_present = false;
+static bool g_mock_matching_oom = false;
+static char g_mock_dict_ready[] = "AHSFirmwareReadyNotifier";
+static char g_mock_dict_callan[] = "AppleHapticsSupportCallan";
+static char g_mock_dict_other[] = "OTHER";
 static uint32_t g_last_io_input_cnt = 0;
 static uint32_t g_last_io_selector = 0;
 static size_t g_last_io_struct_cnt = 0;
@@ -1101,7 +1208,37 @@ static kern_return_t mock_stock_IOConnectGetService(io_connect_t connect, io_ser
 static kern_return_t mock_stock_IOObjectRelease(io_object_t object)
 {
     (void)object;
+    g_release_calls++;
     return KERN_SUCCESS;
+}
+
+static l8_matching_dict_t mock_stock_IOServiceMatching(const char *name)
+{
+    g_matching_calls++;
+    if (g_mock_matching_oom || name == NULL) {
+        return NULL;
+    }
+    if (strcmp(name, L8HYBRID27_AHS_READY_CLASS) == 0) {
+        return g_mock_dict_ready;
+    }
+    if (strcmp(name, L8HYBRID27_AHS_CALLAN_CLASS) == 0) {
+        return g_mock_dict_callan;
+    }
+    return g_mock_dict_other;
+}
+
+static io_service_t mock_stock_IOServiceGetMatchingService(mach_port_t mainPort,
+                                                           l8_matching_dict_t matching)
+{
+    (void)mainPort;
+    g_get_matching_calls++;
+    if (matching == g_mock_dict_ready && g_mock_ahs_ready_present) {
+        return 0x301u;
+    }
+    if (matching == g_mock_dict_callan && g_mock_ahs_callan_present) {
+        return 0x302u;
+    }
+    return IO_OBJECT_NULL;
 }
 
 #ifndef LITER8_HYBRID27_NO_MAIN
@@ -1114,6 +1251,8 @@ int main(void)
     l8_test_stock_IOObjectConformsTo = mock_stock_IOObjectConformsTo;
     l8_test_stock_IOConnectGetService = mock_stock_IOConnectGetService;
     l8_test_stock_IOObjectRelease = mock_stock_IOObjectRelease;
+    l8_test_stock_IOServiceMatching = mock_stock_IOServiceMatching;
+    l8_test_stock_IOServiceGetMatchingService = mock_stock_IOServiceGetMatchingService;
 
     char marker[L8_JBROOT_SCRATCH_MAX];
     char product_cfg[L8_JBROOT_SCRATCH_MAX];
@@ -1496,8 +1635,68 @@ int main(void)
     check("IOMFB SwapEnd wrong size (0x400) is NOT retried",
           (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_struct_calls == 1);
 
+    /* 5b. IOServiceMatching AHSFirmwareReadyNotifier -> AppleHapticsSupportCallan. */
+    g_mock_ahs_ready_present = false;
+    g_mock_ahs_callan_present = true;
+    g_mock_matching_oom = false;
+    g_matching_calls = 0;
+    g_get_matching_calls = 0;
+    g_release_calls = 0;
+    l8_matching_dict_t md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
+    check("AHS notifier absent + Callan live falls back to Callan",
+          md == g_mock_dict_callan && g_get_matching_calls == 2 &&
+          g_release_calls == 1 && !g_in_ioservice_matching);
+
+    g_mock_ahs_ready_present = true;
+    g_mock_ahs_callan_present = true;
+    g_matching_calls = 0;
+    g_get_matching_calls = 0;
+    g_release_calls = 0;
+    md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
+    check("AHS notifier live preserves stock AHSFirmwareReadyNotifier",
+          md == g_mock_dict_ready && g_get_matching_calls == 1 &&
+          g_release_calls == 1 && !g_in_ioservice_matching);
+
+    g_mock_ahs_ready_present = false;
+    g_mock_ahs_callan_present = false;
+    g_matching_calls = 0;
+    g_get_matching_calls = 0;
+    g_release_calls = 0;
+    md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
+    check("AHS notifier and Callan both absent returns stock notifier",
+          md == g_mock_dict_ready && g_get_matching_calls == 2 &&
+          g_release_calls == 0 && !g_in_ioservice_matching);
+
+    g_matching_calls = 0;
+    g_get_matching_calls = 0;
+    md = l8_IOServiceMatching("IOHIDEventService");
+    check("unrelated IOServiceMatching passes through without probing",
+          md == g_mock_dict_other && g_matching_calls == 1 && g_get_matching_calls == 0);
+
+    g_matching_calls = 0;
+    g_get_matching_calls = 0;
+    md = l8_IOServiceMatching(NULL);
+    check("NULL IOServiceMatching passes through without probing",
+          md == NULL && g_matching_calls == 1 && g_get_matching_calls == 0);
+
+    g_mock_matching_oom = true;
+    g_matching_calls = 0;
+    g_get_matching_calls = 0;
+    md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
+    check("IOServiceMatching OOM returns NULL without probing",
+          md == NULL && g_matching_calls == 1 && g_get_matching_calls == 0 &&
+          !g_in_ioservice_matching);
+    g_mock_matching_oom = false;
+
     /* 6. Removing marker immediately restores stock pass-through. */
     unlink(marker);
+    g_mock_ahs_ready_present = false;
+    g_mock_ahs_callan_present = true;
+    g_matching_calls = 0;
+    g_get_matching_calls = 0;
+    md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
+    check("marker removed: IOServiceMatching stock pass-through",
+          md == g_mock_dict_ready && g_matching_calls == 1 && g_get_matching_calls == 0);
     g_mock_sysctl_mode = MOCK_STOCK_ENOENT;
     errno = 0;
     len = sizeof(buf);

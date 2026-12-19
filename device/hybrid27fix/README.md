@@ -58,6 +58,20 @@ any executable pages.
      which checks `scalarInputCount == 3`).
    - Non-AKS clients, other selectors, other input counts, and non-`kIOReturnBadArgument`
      errors pass through untouched.
+3. **`IOServiceMatching`**
+   - Always forwards straight to stock `IOServiceMatching(name)` unless the
+     marker is active and `name` is exactly `"AHSFirmwareReadyNotifier"`.
+   - `24B156` `AudioToolbox` (`HapticServerManager::Initialize`) queries
+     `"AHSFirmwareReadyNotifier"` via `IOServiceGetMatchingService` and
+     `IOServiceAddMatchingNotification(..., "IOServiceFirstMatch", ...)` solely
+     as a presence signal (`IOObjectRelease` + `setFWReady(true)`), blocking
+     `com.apple.audio.hapticd` activation on `22H390` `AppleHapticsSupportCallan`
+     (`AppleHapticsSupport-9.21`), which lacks that class.
+   - When the marker is active, probes `"AHSFirmwareReadyNotifier"` first
+     (preserving real `AHSFirmwareReadyNotifier` on `AppleHapticsSupportLEAP`
+     kernels) and only falls back to `"AppleHapticsSupportCallan"` when
+     `"AHSFirmwareReadyNotifier"` is absent and `"AppleHapticsSupportCallan"` is
+     live.
 
 ## Build & Host Verification
 

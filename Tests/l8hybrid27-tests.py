@@ -98,6 +98,13 @@ class L8Hybrid27Tests(unittest.TestCase):
             "IOMFB SwapEnd via IOConnectCallMethod (service-conforms) succeeds",
             "IOMFB SwapEnd non-IOMFB client is NOT retried",
             "IOMFB SwapEnd wrong size (0x400) is NOT retried",
+            "AHS notifier absent + Callan live falls back to Callan",
+            "AHS notifier live preserves stock AHSFirmwareReadyNotifier",
+            "AHS notifier and Callan both absent returns stock notifier",
+            "unrelated IOServiceMatching passes through without probing",
+            "NULL IOServiceMatching passes through without probing",
+            "IOServiceMatching OOM returns NULL without probing",
+            "marker removed: IOServiceMatching stock pass-through",
             "marker removed: IOMFB SwapEnd stock pass-through",
         ):
             self.assertIn(expected_check, res.stdout)
@@ -137,6 +144,9 @@ class L8Hybrid27Tests(unittest.TestCase):
         self.assertIn('"AppleKeyStoreUserClient"', no_comments)
         self.assertIn('"IOMobileFramebuffer"', no_comments)
         self.assertIn('"IOMobileFramebufferUserClient"', no_comments)
+        self.assertIn('"AHSFirmwareReadyNotifier"', no_comments)
+        self.assertIn('"AppleHapticsSupportCallan"', no_comments)
+        self.assertIn("IOServiceMatching", no_comments)
 
         # Test override env vars must only appear inside LITER8_HYBRID27_TEST blocks.
         parts = no_comments.split("#ifdef LITER8_HYBRID27_TEST")
