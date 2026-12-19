@@ -4,7 +4,7 @@ import Foundation
 /// `com.apple.security.sandbox` on `22H390` (`xnu-11417`) when paired with an
 /// iOS 27 (`24A446`/`24B156`) userland.
 ///
-/// Why two surgical patches instead of stubbing `mpc_ops` slots or mutating
+/// Why three surgical patches instead of stubbing `mpc_ops` slots or mutating
 /// existing `boot-sep` resolvers:
 /// 1. iOS 27 inserts 13 Seatbelt operations starting at index 2 (209 vs 198
 ///    ops on `22H390`), shifting almost every compiled profile operation ID.
@@ -27,6 +27,15 @@ import Foundation
 ///    mask field directly to its own `MOV W0, #0; B epilogue` tail keeps
 ///    all syscall mask pointers cleared on zero-allocated profiles and
 ///    returns success cleanly.
+/// 3. iOS 27 (`24B156`) removed the kernel-to-`containermanagerd` Mach upcall
+///    (`HOST_CONTAINERD_PORT`), so `24B156` userspace never registers special
+///    port `25`. Inside `mpo_cred_label_update_execve`, `22H390` `Sandbox.kext`
+///    still invokes `container_upcall(cred, &ctx)` for binaries with a named
+///    profile and container entitlements, fails (`0x4a`), and kills 31+ system
+///    daemons with `OS_REASON_EXEC` (`9 / 0x8`). Replacing that `BL` call site
+///    with `MOV W0, #0` (`0x5280_0000`) immediately before `CBZ W0` flows into
+///    `sandbox_apply` while preserving `check_container_entitlements`, the
+///    `cs_identity != NULL` guard, and all PAC/BTI landing pads.
 public struct KernelHybridSandboxResolver: Sendable {
     public static let name = "kernel-hybrid-sandbox"
 
@@ -36,7 +45,8 @@ public struct KernelHybridSandboxResolver: Sendable {
         let layout = try MachOLayout(image: image)
         let evalPatch = try resolveEvalAllowPatch(in: image, layout: layout)
         let syscallMasksPatch = try resolveSkipSyscallMasksPatch(in: image, layout: layout)
-        return [evalPatch, syscallMasksPatch]
+        let containerUpcallPatch = try resolveSkipContainerUpcallPatch(in: image, layout: layout)
+        return [evalPatch, syscallMasksPatch, containerUpcallPatch]
     }
 
     // MARK: - Central Seatbelt evaluator (`eval`)
@@ -627,7 +637,318 @@ public struct KernelHybridSandboxResolver: Sendable {
         )
     }
 
+    // MARK: - Container upcall bypass (`mpo_cred_label_update_execve`)
+
+    /// Skips `container_upcall(cred, &ctx)` inside `Sandbox.kext`'s
+    /// `mpo_cred_label_update_execve` by rewriting the `BL container_upcall`
+    /// call site to `MOV W0, #0`.
+    ///
+    /// ### Decoded instructions (`22H390` @ `0x2f91ec8`)
+    /// - Original: `0x9400_3dce` (LE `ce3d0094`) -> `bl container_upcall`
+    ///   - Fixed `[31:26] = 100101` (`BL`), variable `[25:0] = imm26` signed
+    ///     word displacement (`+0xf738` -> `0x2fa1600`).
+    /// - Replacement: `0x5280_0000` (LE `00008052`, `ARM64.movW0Zero`) -> `mov w0, #0`
+    ///   - `MOVZ W0, #0`: `sf=0`, `opc=10`, `100101`, `hw=00`, `imm16=0`, `Rd=0`.
+    ///   - All 32 bits are PC-independent constants; zero-extends `w0 = 0` into `x0`.
+    ///
+    /// ### BTI/PAC & ABI safety
+    /// - Modifies a single interior `BL` instruction, leaving `pacibsp` at entry,
+    ///   `retab` epilogues, and `cbz w0, <sandbox_apply>` branch targets intact.
+    /// - No `BTI` landing pad is removed or introduced.
+    /// - `x0` (`cred`) and `x1` (`&ctx`) held arguments strictly for the removed
+    ///   call; immediately following `cbz w0` consumes `w0 == 0` and jumps to
+    ///   the `sandbox_apply` path using only `sp` and callee-saved `x21`/`x22`.
+    /// - Preserves `check_container_entitlements` and the `cs_identity != NULL`
+    ///   guard ahead of the upcall, while avoiding dead Mach packet allocation
+    ///   and `HOST_CONTAINERD_PORT` log spam.
+    private func resolveSkipContainerUpcallPatch(
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> PatchRecord {
+        let upcallErrorAnchor = "failed to upcall to containermanagerd for a platform app"
+        let upcallStrings = image.findAll(utf8: upcallErrorAnchor, nulTerminated: true)
+        guard let upcallStringOffset = upcallStrings.only else {
+            if upcallStrings.isEmpty {
+                throw PatchfinderError.missingAnchor(upcallErrorAnchor)
+            }
+            throw PatchfinderError.ambiguousAnchor(upcallErrorAnchor, count: upcallStrings.count)
+        }
+
+        let upcallRefs = collapseADRPAddReferences(
+            try layout.adrpAddReferences(toFileOffset: upcallStringOffset)
+        )
+        guard let upcallRef = upcallRefs.only else {
+            if upcallRefs.isEmpty {
+                throw PatchfinderError.missingAnchor("\(upcallErrorAnchor) xref")
+            }
+            throw PatchfinderError.ambiguousAnchor("\(upcallErrorAnchor) xref", count: upcallRefs.count)
+        }
+
+        let adrpOffset = upcallRef.adrpOffset
+        let addOffset = upcallRef.addOffset
+        guard adrpOffset >= 16,
+              let execRange = executableRange(containing: adrpOffset, in: layout),
+              let fnStart = ARM64.functionStart(beforeOrAt: adrpOffset, in: image, layout: layout)
+        else {
+            throw PatchfinderError.missingAnchor("mpo_cred_label_update_execve function around \(adrpOffset.hex)")
+        }
+
+        let fnEnd = ARM64.nextFunctionStart(after: fnStart, in: image, layout: layout, limit: 0x6000)
+        let arg0Offset = adrpOffset - 16
+        let arg1Offset = adrpOffset - 12
+        let blOffset = adrpOffset - 8
+        let cbzOffset = adrpOffset - 4
+        let errBranchOffset = addOffset + 4
+
+        guard execRange.contains(fnStart),
+              arg0Offset > fnStart,
+              errBranchOffset + 4 <= min(fnEnd, execRange.upperBound)
+        else {
+            throw PatchfinderError.missingAnchor("mpo_cred_label_update_execve upcall site window")
+        }
+
+        // Immediately after `blOffset`:
+        //   cbz w0, <sandbox_apply>      (jumps back before `blOffset` inside `fnStart..<blOffset`)
+        //   adrp/add <upcallErrorAnchor>
+        //   b <error_exit>               (unconditional B inside `fnStart..<fnEnd`)
+        let cbzWord = try image.readUInt32(at: cbzOffset)
+        guard Self.isCBZW0(cbzWord),
+              let cbzVA = layout.virtualAddress(forFileOffset: cbzOffset),
+              let successTargetVA = ARM64.conditionalTarget(instruction: cbzWord, at: cbzVA),
+              let successTarget = layout.fileOffset(forVirtualAddress: successTargetVA),
+              successTarget > fnStart,
+              successTarget < blOffset
+        else {
+            throw PatchfinderError.missingAnchor("container_upcall CBZ W0 success branch")
+        }
+
+        let errBranchWord = try image.readUInt32(at: errBranchOffset)
+        guard Self.isUnconditionalDirectBranch(errBranchWord),
+              let errBranchVA = layout.virtualAddress(forFileOffset: errBranchOffset),
+              let failTargetVA = ARM64.directBranchTarget(instruction: errBranchWord, at: errBranchVA),
+              let failTarget = layout.fileOffset(forVirtualAddress: failTargetVA),
+              failTarget > fnStart,
+              failTarget < fnEnd,
+              failTarget != errBranchOffset
+        else {
+            throw PatchfinderError.missingAnchor("container_upcall error exit branch")
+        }
+
+        // Argument setup immediately ahead of `blOffset` (either instruction order):
+        //   add x1, sp, #imm12   (&ctx)
+        //   mov x0, x<cred>      (cred, non-zero / non-SP)
+        let argWord0 = try image.readUInt32(at: arg0Offset)
+        let argWord1 = try image.readUInt32(at: arg1Offset)
+        let hasExpectedArgSetup =
+            (Self.isAddX1SPImmediate(argWord0) && Self.isMovX0FromNonZeroGPR(argWord1))
+            || (Self.isMovX0FromNonZeroGPR(argWord0) && Self.isAddX1SPImmediate(argWord1))
+        guard hasExpectedArgSetup else {
+            throw PatchfinderError.missingAnchor("container_upcall argument setup (x0=cred, x1=&ctx)")
+        }
+
+        // Secondary domain cross-check: `"attempting to use a container without a code signing identity."`
+        // must also exist uniquely and have a unique ADRP+ADD xref inside `fnStart..<fnEnd`.
+        let csIdentityAnchor = "attempting to use a container without a code signing identity."
+        let csStrings = image.findAll(utf8: csIdentityAnchor, nulTerminated: true)
+        guard let csStringOffset = csStrings.only else {
+            if csStrings.isEmpty {
+                throw PatchfinderError.missingAnchor(csIdentityAnchor)
+            }
+            throw PatchfinderError.ambiguousAnchor(csIdentityAnchor, count: csStrings.count)
+        }
+
+        let csRefs = collapseADRPAddReferences(
+            try layout.adrpAddReferences(toFileOffset: csStringOffset)
+        ).filter { $0.adrpOffset > fnStart && $0.addOffset < fnEnd }
+        guard let csRef = csRefs.only else {
+            if csRefs.isEmpty {
+                throw PatchfinderError.missingAnchor("\(csIdentityAnchor) xref in \(fnStart.hex)")
+            }
+            throw PatchfinderError.ambiguousAnchor("\(csIdentityAnchor) xref", count: csRefs.count)
+        }
+
+        // Verify patch site pre-image: clean `BL container_upcall` or already-patched `MOV W0, #0`.
+        let patchWord = try image.readUInt32(at: blOffset)
+        let expectedOriginalWord: UInt32
+        let upcallTargetDescription: String
+
+        if let blVA = layout.virtualAddress(forFileOffset: blOffset),
+           let targetVA = ARM64.branchLinkTarget(instruction: patchWord, at: blVA),
+           let target = layout.fileOffset(forVirtualAddress: targetVA),
+           target != fnStart,
+           executableRange(containing: target, in: layout) != nil
+        {
+            expectedOriginalWord = patchWord
+            upcallTargetDescription = target.hex
+        } else if patchWord == ARM64.movW0Zero {
+            if let recovered = try recoverContainerUpcallCall(
+                at: blOffset,
+                callerStart: fnStart,
+                in: image,
+                layout: layout
+            ) {
+                expectedOriginalWord = recovered.originalBLWord
+                upcallTargetDescription = recovered.target.hex
+            } else {
+                expectedOriginalWord = ARM64.movW0Zero
+                upcallTargetDescription = "already-patched"
+            }
+        } else {
+            throw PatchfinderError.missingAnchor("container_upcall BL at \(blOffset.hex)")
+        }
+
+        return PatchRecord(
+            id: "kernel.hybrid-sandbox.skip-container-upcall",
+            component: "kernelcache",
+            offset: blOffset,
+            original: expectedOriginalWord,
+            replacement: ARM64.movW0Zero,
+            summary: "Skip dead containermanagerd Mach upcall in mpo_cred_label_update_execve",
+            evidence: [
+                "upcall error xref @ \(adrpOffset.hex) in \(fnStart.hex)..<\(fnEnd.hex)",
+                "cs_identity error xref @ \(csRef.adrpOffset.hex)",
+                "bl \(upcallTargetDescription) -> mov w0, #0 before cbz w0 @ \(cbzOffset.hex)",
+            ]
+        )
+    }
+
+    /// Semantically recovers `container_upcall` when `blOffset` already holds
+    /// `MOV W0, #0` by tracing `"Failed to get the HOST_CONTAINERD_PORT port: %d"`
+    /// -> `container_manager_get_process_containers` and isolating its unique
+    /// caller outside `mpc_syscall` (`"container list get: ..."`).
+    /// Returns `nil` if the `HOST_CONTAINERD_PORT` diagnostic string is absent
+    /// (allowing minimal already-patched synthetic inputs to resolve cleanly),
+    /// while still failing closed on ambiguous anchors or callers.
+    private func recoverContainerUpcallCall(
+        at blOffset: UInt64,
+        callerStart: UInt64,
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> (target: UInt64, originalBLWord: UInt32)? {
+        let hostPortAnchor = "Failed to get the HOST_CONTAINERD_PORT port: %d"
+        let hostPortStrings = image.findAll(utf8: hostPortAnchor, nulTerminated: true)
+        guard !hostPortStrings.isEmpty else {
+            return nil
+        }
+        guard let hostPortString = hostPortStrings.only else {
+            throw PatchfinderError.ambiguousAnchor(hostPortAnchor, count: hostPortStrings.count)
+        }
+
+        let hostPortRefs = collapseADRPAddReferences(
+            try layout.adrpAddReferences(toFileOffset: hostPortString)
+        )
+        guard let hostPortRef = hostPortRefs.only else {
+            if hostPortRefs.isEmpty {
+                throw PatchfinderError.missingAnchor("\(hostPortAnchor) xref")
+            }
+            throw PatchfinderError.ambiguousAnchor("\(hostPortAnchor) xref", count: hostPortRefs.count)
+        }
+
+        guard let cmGetContainers = ARM64.functionStart(
+            beforeOrAt: hostPortRef.adrpOffset,
+            in: image,
+            layout: layout
+        ),
+        let cmGetContainersVA = layout.virtualAddress(forFileOffset: cmGetContainers)
+        else {
+            throw PatchfinderError.missingAnchor("container_manager_get_process_containers")
+        }
+
+        var mpcSyscallStart: UInt64?
+        let listAnchor = "container list get:"
+        let listStrings = image.findAll(utf8: listAnchor, nulTerminated: false)
+        if listStrings.count > 1 {
+            throw PatchfinderError.ambiguousAnchor(listAnchor, count: listStrings.count)
+        }
+        if let listSubstring = listStrings.only {
+            let listCString = Self.containingCStringStart(beforeOrAt: listSubstring, in: image)
+            let listRefs = collapseADRPAddReferences(
+                try layout.adrpAddReferences(toFileOffset: listCString)
+            )
+            guard let listRef = listRefs.only else {
+                if listRefs.isEmpty {
+                    throw PatchfinderError.missingAnchor("\(listAnchor) xref")
+                }
+                throw PatchfinderError.ambiguousAnchor("\(listAnchor) xref", count: listRefs.count)
+            }
+            guard let listFn = ARM64.functionStart(
+                beforeOrAt: listRef.adrpOffset,
+                in: image,
+                layout: layout
+            ) else {
+                throw PatchfinderError.missingAnchor("mpc_syscall container list get function")
+            }
+            mpcSyscallStart = listFn
+        }
+
+        var callerEntries: Set<UInt64> = []
+        for range in layout.executableFileRanges {
+            var cursor = (range.lowerBound + 3) & ~UInt64(3)
+            let limit = min(range.upperBound, UInt64(image.count))
+            while cursor + 4 <= limit {
+                let word = try image.readUInt32(at: cursor)
+                if (word & 0xFC00_0000) == 0x9400_0000,
+                   let callVA = layout.virtualAddress(forFileOffset: cursor),
+                   let targetVA = ARM64.branchLinkTarget(instruction: word, at: callVA),
+                   targetVA == cmGetContainersVA,
+                   let entry = ARM64.functionStart(beforeOrAt: cursor, in: image, layout: layout),
+                   entry != mpcSyscallStart
+                {
+                    callerEntries.insert(entry)
+                }
+                cursor += 4
+            }
+        }
+
+        guard let upcallEntry = callerEntries.only else {
+            if callerEntries.isEmpty {
+                throw PatchfinderError.missingAnchor("container_upcall caller of container_manager_get_process_containers")
+            }
+            throw PatchfinderError.ambiguousAnchor(
+                "container_upcall caller of container_manager_get_process_containers",
+                count: callerEntries.count
+            )
+        }
+
+        guard upcallEntry != callerStart,
+              let blVA = layout.virtualAddress(forFileOffset: blOffset),
+              let upcallVA = layout.virtualAddress(forFileOffset: upcallEntry),
+              let encodedBL = ARM64.encodeDirectBranch(link: true, instructionOffset: blVA, target: upcallVA)
+        else {
+            throw PatchfinderError.missingAnchor("container_upcall BL encoding at \(blOffset.hex)")
+        }
+
+        return (upcallEntry, encodedBL)
+    }
+
     // MARK: - Helpers
+
+    /// `MachOLayout.adrpAddReferences` pairs any `ADRP` within 8 instructions
+    /// of a matching-register `ADD`. When two `ADRP`s targeting the same page
+    /// and register sit within that window (e.g., adjacent error blocks in
+    /// `mpo_cred_label_update_execve`), keep only the closest preceding `ADRP`
+    /// for each distinct `ADD` instruction.
+    private func collapseADRPAddReferences(_ refs: [ADRPAddReference]) -> [ADRPAddReference] {
+        var byAddOffset: [UInt64: ADRPAddReference] = [:]
+        for ref in refs {
+            if let existing = byAddOffset[ref.addOffset] {
+                if ref.adrpOffset > existing.adrpOffset {
+                    byAddOffset[ref.addOffset] = ref
+                }
+            } else {
+                byAddOffset[ref.addOffset] = ref
+            }
+        }
+        return byAddOffset.values.sorted { $0.addOffset < $1.addOffset }
+    }
+
+    private static func containingCStringStart(beforeOrAt offset: UInt64, in image: BinaryImage) -> UInt64 {
+        var cursor = Int(offset)
+        while cursor > 0, image.data[cursor - 1] != 0 {
+            cursor -= 1
+        }
+        return UInt64(cursor)
+    }
 
     /// Resolve either an unchained kernel virtual address (`0xFFFF_...`) or a
     /// chained fixup pointer whose low 32 bits store the file offset (as in
@@ -697,6 +1018,23 @@ public struct KernelHybridSandboxResolver: Sendable {
     /// `CBZ W0, #imm19`: sf=0, op=0, fixed 011010 (`0x3400_0000`), Rt=W0 (`0`).
     private static func isCBZW0(_ word: UInt32) -> Bool {
         (word & 0xFF00_001F) == 0x3400_0000
+    }
+
+    /// Unconditional direct `B #imm26`: op=0 (`0x1400_0000`), fixed `[31:26]=000101`.
+    private static func isUnconditionalDirectBranch(_ word: UInt32) -> Bool {
+        (word & 0xFC00_0000) == 0x1400_0000
+    }
+
+    /// `ADD X1, SP, #imm12` (`sf=1, op=0, S=0, 10001, sh[23]=0, Rn=31 (SP), Rd=1 (X1)`).
+    private static func isAddX1SPImmediate(_ word: UInt32) -> Bool {
+        (word & 0xFF80_03FF) == 0x9100_03E1
+    }
+
+    /// `MOV X0, Xn` (`ORR X0, XZR, Xn`: `0xAA00_03E0 | (Rn << 16)`), rejecting `X0` and `XZR`/`SP`.
+    private static func isMovX0FromNonZeroGPR(_ word: UInt32) -> Bool {
+        guard (word & 0xFFE0_FFE0) == 0xAA00_03E0 else { return false }
+        let rn = (word >> 16) & 0x1F
+        return rn != 0 && rn != 31
     }
 
     /// `MOV Xd, #0x100000001` (`ORR Xd, XZR, #0x100000001`, 32-bit repeating

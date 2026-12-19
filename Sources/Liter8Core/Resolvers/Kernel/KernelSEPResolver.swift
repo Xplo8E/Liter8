@@ -109,9 +109,9 @@ public struct KernelAKSResolver: Sendable {
 /// directly to live hardware SEPOS.
 public struct KernelAKSSelector7PassthroughResolver: Sendable {
     public static let name = "kernel-aks-selector7-passthrough"
-    private static let pacibsp: UInt32 = 0xD503_237F
+    static let pacibsp: UInt32 = 0xD503_237F
     private static let codeWordCount: Int = 51
-    private static let derByteCount: Int = 120
+    static let derByteCount: Int = 120
     private static let shimWordCount: UInt64 = UInt64(codeWordCount + derByteCount / 4)
 
     /// Exact 120-byte DER dictionary captured from live A12 hardware SEPOS
@@ -119,7 +119,7 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
     /// no-PIN keybag, with `bh` (bag handle) set to `0` (`device_keybag_handle`):
     /// `bh=0, mua=11, sb=0, sfa=0, sgs=0, sls=3 (kMobileKeyBagDisabled),
     /// sms=0, srcd=0, ss=0x04000006 (noPin|beenUnlocked), uuuid=16x00`.
-    private static let unlockedDisabledStateDER: [UInt8] = [
+    static let unlockedDisabledStateDER: [UInt8] = [
         0x31, 0x76,
         0x30, 0x07, 0x0c, 0x02, 0x62, 0x68, 0x02, 0x01, 0x00,
         0x30, 0x08, 0x0c, 0x03, 0x6d, 0x75, 0x61, 0x02, 0x01, 0x0b,
@@ -160,7 +160,13 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
             )
         }
 
-        let cave = try resolvePaddingCave(near: branchSite, in: image, layout: layout)
+        let cave = try Self.resolvePaddingCave(
+            near: branchSite,
+            shimWordCount: Self.shimWordCount,
+            in: image,
+            layout: layout,
+            failureReason: "reachable unclaimed padding cave for AKS selector-7 passthrough"
+        )
         let passthroughIndex = 49
         let derBlobIndex = Self.codeWordCount
         let toCave = try Self.encodeUnconditionalBranch(
@@ -177,20 +183,13 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         )
 
         func bCond(_ cond: UInt32, from: Int, to: Int) -> UInt32 {
-            let delta = Int32(to - from)
-            return 0x5400_0000 | ((UInt32(bitPattern: delta) & 0x7_FFFF) << 5) | (cond & 0xF)
+            Self.bCond(cond, from: from, to: to)
         }
         func cbz(is64: Bool, nz: Bool, reg: UInt32, from: Int, to: Int) -> UInt32 {
-            let delta = Int32(to - from)
-            let base: UInt32 = (is64 ? 0xB400_0000 : 0x3400_0000) | (nz ? 0x0100_0000 : 0)
-            return base | ((UInt32(bitPattern: delta) & 0x7_FFFF) << 5) | (reg & 0x1F)
+            Self.cbz(is64: is64, nz: nz, reg: reg, from: from, to: to)
         }
         func adr(reg: UInt32, from: Int, to: Int) -> UInt32 {
-            let byteDelta = Int32((to - from) * 4)
-            let raw = UInt32(bitPattern: byteDelta)
-            let immlo = raw & 0x3
-            let immhi = (raw >> 2) & 0x7_FFFF
-            return 0x1000_0000 | (immlo << 29) | (immhi << 5) | (reg & 0x1F)
+            Self.adr(reg: reg, from: from, to: to)
         }
 
         let sel17CheckOut = 15
@@ -268,12 +267,7 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         shimWords[1] = (bCond(0, from: 1, to: 31), "B.EQ sel7")
         _ = sel17Loop
 
-        for wordIndex in 0..<(Self.derByteCount / 4) {
-            let base = wordIndex * 4
-            let word = UInt32(Self.unlockedDisabledStateDER[base])
-                | (UInt32(Self.unlockedDisabledStateDER[base + 1]) << 8)
-                | (UInt32(Self.unlockedDisabledStateDER[base + 2]) << 16)
-                | (UInt32(Self.unlockedDisabledStateDER[base + 3]) << 24)
+        for (wordIndex, word) in Self.unlockedDisabledStateDERWords().enumerated() {
             shimWords.append((word, "SEPOS unlocked/disabled state DER word \(wordIndex)"))
         }
         precondition(UInt64(shimWords.count) == Self.shimWordCount)
@@ -306,7 +300,39 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         return patches
     }
 
-    private static func isSafeRelocatablePrologue(_ word: UInt32) -> Bool {
+    static func unlockedDisabledStateDERWords() -> [UInt32] {
+        (0..<(derByteCount / 4)).map { wordIndex in
+            let base = wordIndex * 4
+            return UInt32(unlockedDisabledStateDER[base])
+                | (UInt32(unlockedDisabledStateDER[base + 1]) << 8)
+                | (UInt32(unlockedDisabledStateDER[base + 2]) << 16)
+                | (UInt32(unlockedDisabledStateDER[base + 3]) << 24)
+        }
+    }
+
+    static func bCond(_ cond: UInt32, from: Int, to: Int) -> UInt32 {
+        let delta = Int32(to - from)
+        precondition(delta >= -(1 << 18) && delta < (1 << 18), "B.cond target out of imm19 range")
+        return 0x5400_0000 | ((UInt32(bitPattern: delta) & 0x7_FFFF) << 5) | (cond & 0xF)
+    }
+
+    static func cbz(is64: Bool, nz: Bool, reg: UInt32, from: Int, to: Int) -> UInt32 {
+        let delta = Int32(to - from)
+        precondition(delta >= -(1 << 18) && delta < (1 << 18), "CBZ/CBNZ target out of imm19 range")
+        let base: UInt32 = (is64 ? 0xB400_0000 : 0x3400_0000) | (nz ? 0x0100_0000 : 0)
+        return base | ((UInt32(bitPattern: delta) & 0x7_FFFF) << 5) | (reg & 0x1F)
+    }
+
+    static func adr(reg: UInt32, from: Int, to: Int) -> UInt32 {
+        let byteDelta = Int32((to - from) * 4)
+        precondition(byteDelta >= -(1 << 20) && byteDelta < (1 << 20), "ADR target out of imm21 range")
+        let raw = UInt32(bitPattern: byteDelta)
+        let immlo = raw & 0x3
+        let immhi = (raw >> 2) & 0x7_FFFF
+        return 0x1000_0000 | (immlo << 29) | (immhi << 5) | (reg & 0x1F)
+    }
+
+    static func isSafeRelocatablePrologue(_ word: UInt32) -> Bool {
         // SUB SP, SP, #imm12 (with optional LSL #12): 0xD100_03FF mask 0xFF80_03FF
         if (word & 0xFF80_03FF) == 0xD100_03FF {
             return true
@@ -318,7 +344,7 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         return false
     }
 
-    private static func encodeUnconditionalBranch(
+    static func encodeUnconditionalBranch(
         from sourceOffset: UInt64,
         to targetOffset: UInt64,
         layout: MachOLayout,
@@ -340,12 +366,17 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         return 0x1400_0000 | UInt32(truncatingIfNeeded: wordDelta & 0x03FF_FFFF)
     }
 
-    private func resolvePaddingCave(
+    static func resolvePaddingCave(
         near anchor: UInt64,
+        shimWordCount: UInt64,
+        returnBranchWordIndex: Int? = nil,
+        resumeSite: UInt64? = nil,
+        checkConditionalBranches: Bool = false,
         in image: BinaryImage,
-        layout: MachOLayout
+        layout: MachOLayout,
+        failureReason: String
     ) throws -> UInt64 {
-        let minimumWords = Self.shimWordCount * 2
+        let minimumWords = shimWordCount * 2
         let scanRanges = try normalKernelExecutableRanges(in: image, layout: layout)
         var candidates: [(offset: UInt64, words: UInt64)] = []
 
@@ -373,9 +404,9 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         candidates.sort { $0.words == $1.words ? $0.offset < $1.offset : $0.words < $1.words }
 
         for candidate in candidates {
-            let cave = candidate.offset + (candidate.words - Self.shimWordCount) * 4
-            let reserved = cave..<(cave + Self.shimWordCount * 4)
-            guard (try? Self.encodeUnconditionalBranch(
+            let cave = candidate.offset + (candidate.words - shimWordCount) * 4
+            let reserved = cave..<(cave + shimWordCount * 4)
+            guard (try? encodeUnconditionalBranch(
                 from: anchor,
                 to: cave,
                 layout: layout,
@@ -383,18 +414,33 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
             )) != nil else {
                 continue
             }
-            if try isUnclaimedCave(reserved, in: image, layout: layout) {
+            if let returnWordIndex = returnBranchWordIndex, let resumeSite {
+                guard (try? encodeUnconditionalBranch(
+                    from: cave + UInt64(returnWordIndex * 4),
+                    to: resumeSite,
+                    layout: layout,
+                    description: "return reachability check"
+                )) != nil else {
+                    continue
+                }
+            }
+            if try isUnclaimedCave(
+                reserved,
+                checkConditionalBranches: checkConditionalBranches,
+                in: image,
+                layout: layout
+            ) {
                 return cave
             }
         }
-        throw PatchfinderError.noCandidate("reachable unclaimed padding cave for AKS selector-7 passthrough")
+        throw PatchfinderError.noCandidate(failureReason)
     }
 
     /// Returns normal EL1 executable ranges from the `com.apple.kernel`
     /// `LC_FILESET_ENTRY` when present so the cave never lands in `__PPLTEXT`
     /// (which sits between `com.apple.kernel` and kexts inside the top-level
     /// fileset `__TEXT_EXEC` segment and faults on normal EL1 execution).
-    private func normalKernelExecutableRanges(
+    static func normalKernelExecutableRanges(
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> [Range<UInt64>] {
@@ -447,8 +493,9 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         return ranges.isEmpty ? layout.executableFileRanges : ranges
     }
 
-    private func isUnclaimedCave(
+    static func isUnclaimedCave(
         _ reserved: Range<UInt64>,
+        checkConditionalBranches: Bool = false,
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> Bool {
@@ -456,12 +503,15 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
             var offset = (range.lowerBound + 3) & ~UInt64(3)
             while offset + 4 <= range.upperBound {
                 let instruction = try image.readUInt32(at: offset)
-                if let sourceAddress = layout.virtualAddress(forFileOffset: offset),
-                   let targetAddress = ARM64.directBranchTarget(instruction: instruction, at: sourceAddress),
-                   let target = layout.fileOffset(forVirtualAddress: targetAddress),
-                   reserved.contains(target)
-                {
-                    return false
+                if let sourceAddress = layout.virtualAddress(forFileOffset: offset) {
+                    let targetAddress = ARM64.directBranchTarget(instruction: instruction, at: sourceAddress)
+                        ?? (checkConditionalBranches ? ARM64.anyConditionalTarget(instruction: instruction, at: sourceAddress) : nil)
+                    if let targetAddress,
+                       let target = layout.fileOffset(forVirtualAddress: targetAddress),
+                       reserved.contains(target)
+                    {
+                        return false
+                    }
                 }
                 offset += 4
             }
@@ -707,6 +757,43 @@ public struct KernelSEPResolver: Sendable {
 
 // MARK: - Relocation-masked semantic patterns
 
+extension KernelAKSResolver {
+    // PACIBSP; allocate 0x1a0-byte frame; save X28..X19 and FP/LR;
+    // establish FP; MOV X21,X2; MOV X20,X1; MOV X22,X0.
+    static let externalMethod = MaskedInstructionPattern(
+        name: "AKSUserClient::externalMethod",
+        values: [0xD503237F, 0xD10683FF, 0xA9146FFC, 0xA91567FA, 0xA9165FF8, 0xA91757F6, 0xA9184FF4, 0xA9197BFD, 0x910643FD, 0xAA0203F5, 0xAA0103F4, 0xAA0003F6],
+        masks: Array(repeating: 0xFFFF_FFFF, count: 12)
+    )
+
+    // Unchanged from the 27 shape except for the stack frame: 11417 allocates
+    // 0x190 and saves from 0x130, where the 27 build allocates 0x1a0 and saves
+    // from 0x140. The three argument moves are identical.
+    //
+    // The selector-7 shim is unaffected by that drift: it overwrites the whole
+    // prologue from +4, allocates no frame of its own, and every exit is a
+    // RETAB taken against the entry stack pointer, so the recorded 0x1a0 frame
+    // is never allocated nor unwound. Entry +0 stays PACIBSP.
+    static let externalMethodA12 = MaskedInstructionPattern(
+        name: "AKSUserClient::externalMethod (xnu-11417 / A12)",
+        values: [
+            0xD503_237F, // PACIBSP - preserved entry, the shim starts at +4
+            0xD106_43FF, // SUB SP,SP,#0x190 - 27 uses #0x1a0
+            0xA913_6FFC, // STP X28,X27,[SP,#0x130] - 27 uses #0x140
+            0xA914_67FA, // STP X26,X25,[SP,#0x140] - 27 uses #0x150
+            0xA915_5FF8, // STP X24,X23,[SP,#0x150] - 27 uses #0x160
+            0xA916_57F6, // STP X22,X21,[SP,#0x160] - 27 uses #0x170
+            0xA917_4FF4, // STP X20,X19,[SP,#0x170] - 27 uses #0x180
+            0xA918_7BFD, // STP X29,X30,[SP,#0x180] - 27 uses #0x190
+            0x9106_03FD, // ADD X29,SP,#0x180 - 27 uses #0x190
+            0xAA02_03F5, // MOV X21,X2 - arguments pointer
+            0xAA01_03F4, // MOV X20,X1 - selector
+            0xAA00_03F6, // MOV X22,X0 - self
+        ],
+        masks: Array(repeating: 0xFFFF_FFFF, count: 12)
+    )
+}
+
 private extension KernelAKSResolver {
     // Each value array below is a reference ARM64 instruction sequence. Branch
     // destinations and other build-dependent fields are cleared by the paired
@@ -737,14 +824,6 @@ private extension KernelAKSResolver {
         "AKSUserClient::start SEP call",
         [0xD73F0910, 0x7941E268, 0x37200008, 0xF9406E60, 0xB4000000, 0x94000000, 0x7941E268, 0x321C0109],
         [0xFFFFFFFF, 0xFFFFFFFF, 0xFFF8001F, 0xFFFFFFFF, 0xFF00001F, 0xFC000000, 0xFFFFFFFF, 0xFFFFFFFF]
-    )
-
-    // PACIBSP; allocate 0x1a0-byte frame; save X28..X19 and FP/LR;
-    // establish FP; MOV X21,X2; MOV X20,X1; MOV X22,X0.
-    static let externalMethod = pattern(
-        "AKSUserClient::externalMethod",
-        [0xD503237F, 0xD10683FF, 0xA9146FFC, 0xA91567FA, 0xA9165FF8, 0xA91757F6, 0xA9184FF4, 0xA9197BFD, 0x910643FD, 0xAA0203F5, 0xAA0103F4, 0xAA0003F6],
-        Array(repeating: 0xFFFF_FFFF, count: 12)
     )
 
     // BL <target>; LDR W8,[X25]; TST W8,#0xfffffff7; B.EQ <target>;
@@ -794,33 +873,6 @@ private extension KernelAKSResolver {
     // 181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782.
     // Each primary shape above has zero hits on that image; these variants are
     // tried only after the primary reports no candidate at all.
-
-    // Unchanged from the 27 shape except for the stack frame: 11417 allocates
-    // 0x190 and saves from 0x130, where the 27 build allocates 0x1a0 and saves
-    // from 0x140. The three argument moves are identical.
-    //
-    // The selector-7 shim is unaffected by that drift: it overwrites the whole
-    // prologue from +4, allocates no frame of its own, and every exit is a
-    // RETAB taken against the entry stack pointer, so the recorded 0x1a0 frame
-    // is never allocated nor unwound. Entry +0 stays PACIBSP.
-    static let externalMethodA12 = pattern(
-        "AKSUserClient::externalMethod (xnu-11417 / A12)",
-        [
-            0xD503_237F, // PACIBSP - preserved entry, the shim starts at +4
-            0xD106_43FF, // SUB SP,SP,#0x190 - 27 uses #0x1a0
-            0xA913_6FFC, // STP X28,X27,[SP,#0x130] - 27 uses #0x140
-            0xA914_67FA, // STP X26,X25,[SP,#0x140] - 27 uses #0x150
-            0xA915_5FF8, // STP X24,X23,[SP,#0x150] - 27 uses #0x160
-            0xA916_57F6, // STP X22,X21,[SP,#0x160] - 27 uses #0x170
-            0xA917_4FF4, // STP X20,X19,[SP,#0x170] - 27 uses #0x180
-            0xA918_7BFD, // STP X29,X30,[SP,#0x180] - 27 uses #0x190
-            0x9106_03FD, // ADD X29,SP,#0x180 - 27 uses #0x190
-            0xAA02_03F5, // MOV X21,X2 - arguments pointer
-            0xAA01_03F4, // MOV X20,X1 - selector
-            0xAA00_03F6, // MOV X22,X0 - self
-        ],
-        Array(repeating: 0xFFFF_FFFF, count: 12)
-    )
 
     // The first setPowerState gate. 11417 writes the state test as
     // CMP W8,#1; B.NE instead of the 27 build's TBZ W8,#0 (equivalent for a

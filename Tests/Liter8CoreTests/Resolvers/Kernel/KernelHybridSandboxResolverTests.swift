@@ -23,22 +23,28 @@ final class KernelHybridSandboxResolverTests: XCTestCase {
         let image = builder.build()
 
         let records = try KernelHybridSandboxResolver().resolve(in: image)
-        XCTAssertEqual(records.count, 2)
+        XCTAssertEqual(records.count, 3)
         XCTAssertEqual(records.map(\.id), [
             "kernel.hybrid-sandbox.eval-allow",
             "kernel.hybrid-sandbox.skip-syscall-masks",
+            "kernel.hybrid-sandbox.skip-container-upcall",
         ])
+        XCTAssertEqual(Set(records.map(\.offset)).count, 3)
         XCTAssertEqual(records[0].offset, builder.evalCBZOffset)
         XCTAssertEqual(records[0].originalWord, builder.expectedEvalOriginalWord)
         XCTAssertEqual(records[0].replacementWord, builder.expectedEvalReplacementWord)
         XCTAssertEqual(records[1].offset, builder.syscallBranchOffset)
         XCTAssertEqual(records[1].originalWord, builder.expectedSyscallOriginalWord)
         XCTAssertEqual(records[1].replacementWord, builder.expectedSyscallReplacementWord)
+        XCTAssertEqual(records[2].offset, builder.upcallBLOffset)
+        XCTAssertEqual(records[2].originalWord, builder.expectedUpcallOriginalWord)
+        XCTAssertEqual(records[2].replacementWord, ARM64.movW0Zero)
 
         let first = try GuardedPatchApplier.apply(records, to: image)
         XCTAssertEqual(first.dispositions, [
             "kernel.hybrid-sandbox.eval-allow": .applied,
             "kernel.hybrid-sandbox.skip-syscall-masks": .applied,
+            "kernel.hybrid-sandbox.skip-container-upcall": .applied,
         ])
 
         let patched = BinaryImage(data: first.data)
@@ -59,14 +65,66 @@ final class KernelHybridSandboxResolverTests: XCTestCase {
         let image = builder.build()
 
         let records = try KernelHybridSandboxResolver().resolve(in: image)
-        XCTAssertEqual(records.count, 2)
+        XCTAssertEqual(records.count, 3)
         XCTAssertEqual(records[0].offset, builder.evalCBZOffset)
         XCTAssertEqual(records[1].offset, builder.syscallBranchOffset)
+        XCTAssertEqual(records[2].offset, builder.upcallBLOffset)
+        XCTAssertEqual(records[2].originalWord, builder.expectedUpcallOriginalWord)
+        XCTAssertEqual(records[2].replacementWord, ARM64.movW0Zero)
 
         let applied = try GuardedPatchApplier.apply(records, to: image)
         let reapplied = try GuardedPatchApplier.apply(records, to: BinaryImage(data: applied.data))
         XCTAssertEqual(reapplied.data, applied.data)
         XCTAssertTrue(reapplied.dispositions.values.allSatisfy { $0 == .alreadyApplied })
+    }
+
+    func testResolvesContainerUpcallWithSwappedArgOrderAndMinimalAlreadyAppliedFallback() throws {
+        var builder = SyntheticHybridSandboxKernel()
+        builder.swapUpcallArgOrder = true
+        let image = builder.build()
+
+        let records = try KernelHybridSandboxResolver().resolve(in: image)
+        XCTAssertEqual(records.count, 3)
+        XCTAssertEqual(records[2].id, "kernel.hybrid-sandbox.skip-container-upcall")
+        XCTAssertEqual(records[2].offset, builder.upcallBLOffset)
+        XCTAssertEqual(records[2].replacementWord, ARM64.movW0Zero)
+
+        // Minimal already-patched image without HOST_CONTAINERD_PORT still resolves
+        // and applies cleanly as a byte-identical no-op.
+        let cleanApplied = try GuardedPatchApplier.apply(records, to: image)
+        var minimalPatched = builder
+        minimalPatched.omitHostContainerdString = true
+        let minimalBase = minimalPatched.build()
+        let firstMinimal = try GuardedPatchApplier.apply(records, to: minimalBase)
+        XCTAssertEqual(firstMinimal.data[Int(builder.upcallBLOffset)..<Int(builder.upcallBLOffset + 4)],
+                       cleanApplied.data[Int(builder.upcallBLOffset)..<Int(builder.upcallBLOffset + 4)])
+        let patchedImage = BinaryImage(data: firstMinimal.data)
+        let patchedRecords = try KernelHybridSandboxResolver().resolve(in: patchedImage)
+        XCTAssertEqual(patchedRecords.count, 3)
+        XCTAssertEqual(patchedRecords[2].replacementWord, ARM64.movW0Zero)
+        let reapplied = try GuardedPatchApplier.apply(patchedRecords, to: patchedImage)
+        XCTAssertEqual(reapplied.data, patchedImage.data)
+    }
+
+    func testNonRegressionOnExistingHybridSandboxRecords() throws {
+        let builder = SyntheticHybridSandboxKernel()
+        let image = builder.build()
+        let records = try KernelHybridSandboxResolver().resolve(in: image)
+
+        XCTAssertEqual(records.count, 3)
+        XCTAssertEqual(records[0].id, "kernel.hybrid-sandbox.eval-allow")
+        XCTAssertEqual(records[0].component, "kernelcache")
+        XCTAssertEqual(records[0].offset, builder.evalCBZOffset)
+        XCTAssertEqual(records[0].originalWord, builder.expectedEvalOriginalWord)
+        XCTAssertEqual(records[0].replacementWord, builder.expectedEvalReplacementWord)
+
+        XCTAssertEqual(records[1].id, "kernel.hybrid-sandbox.skip-syscall-masks")
+        XCTAssertEqual(records[1].component, "kernelcache")
+        XCTAssertEqual(records[1].offset, builder.syscallBranchOffset)
+        XCTAssertEqual(records[1].originalWord, builder.expectedSyscallOriginalWord)
+        XCTAssertEqual(records[1].replacementWord, builder.expectedSyscallReplacementWord)
+
+        XCTAssertEqual(Set(records.map(\.offset)).count, 3)
     }
 
     func testHybridSandboxPatchesAreDisjointFromCompatibilitySandboxPatches() throws {
@@ -165,6 +223,132 @@ final class KernelHybridSandboxResolverTests: XCTestCase {
         }
     }
 
+    func testRejectsMissingContainerUpcallAnchorString() throws {
+        var builder = SyntheticHybridSandboxKernel()
+        builder.omitContainerUpcallString = true
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: builder.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+    }
+
+    func testRejectsAmbiguousContainerUpcallStringAndXref() throws {
+        var dupString = SyntheticHybridSandboxKernel()
+        dupString.duplicateContainerUpcallString = true
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: dupString.build())) {
+            if case .ambiguousAnchor = $0 { return true } else { return false }
+        }
+
+        var dupXref = SyntheticHybridSandboxKernel()
+        dupXref.duplicateContainerUpcallXref = true
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: dupXref.build())) {
+            if case .ambiguousAnchor = $0 { return true } else { return false }
+        }
+    }
+
+    func testRejectsUnexpectedContainerUpcallCFGAndPreimage() throws {
+        // 1. Non-BL (e.g., NOP) at adrpOffset - 8
+        var nonBL = SyntheticHybridSandboxKernel()
+        nonBL.upcallBLWordOverride = ARM64.nop
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: nonBL.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        // 2. Recursive BL targeting enclosing function entry
+        var selfBL = SyntheticHybridSandboxKernel()
+        selfBL.upcallBLWordOverride = ARM64.encodeDirectBranch(
+            link: true,
+            instructionOffset: selfBL.upcallBLOffset,
+            target: selfBL.execvePrologue
+        )
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: selfBL.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        // 3. CBNZ W0 instead of CBZ W0 at adrpOffset - 4
+        var cbnzInsteadOfCbz = SyntheticHybridSandboxKernel()
+        cbnzInsteadOfCbz.upcallCBZWordOverride = ARM64.encodeCompareBranch(
+            like: 0x3500_0000,
+            at: cbnzInsteadOfCbz.upcallCBZOffset,
+            target: cbnzInsteadOfCbz.execveSuccessTarget
+        )
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: cbnzInsteadOfCbz.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        // 4. Out-of-function CBZ W0 target
+        var externalCBZ = SyntheticHybridSandboxKernel()
+        externalCBZ.upcallCBZWordOverride = ARM64.encodeCompareBranch(
+            like: 0x3400_0000,
+            at: externalCBZ.upcallCBZOffset,
+            target: SyntheticHybridSandboxKernel.execFileBase + 0x100
+        )
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: externalCBZ.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        // 5. Missing ADD X1, SP, #imm / MOV X0, Xn setup
+        var missingArgAdd = SyntheticHybridSandboxKernel()
+        missingArgAdd.upcallArg0WordOverride = ARM64.nop
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: missingArgAdd.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        var zeroSourceMov = SyntheticHybridSandboxKernel()
+        zeroSourceMov.upcallArg1WordOverride = 0xAA1F_03E0 // mov x0, xzr
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: zeroSourceMov.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        // 6. Non-B (BL) or external B at addOffset + 4
+        var blInsteadOfB = SyntheticHybridSandboxKernel()
+        blInsteadOfB.upcallErrBranchWordOverride = ARM64.encodeDirectBranch(
+            link: true,
+            instructionOffset: blInsteadOfB.upcallErrBranchOffset,
+            target: blInsteadOfB.execveFailTarget
+        )
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: blInsteadOfB.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        var externalB = SyntheticHybridSandboxKernel()
+        externalB.upcallErrBranchWordOverride = ARM64.encodeDirectBranch(
+            link: false,
+            instructionOffset: externalB.upcallErrBranchOffset,
+            target: SyntheticHybridSandboxKernel.execFileBase + 0x100
+        )
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: externalB.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        // 7. Missing or outside-function secondary CS-identity anchor
+        var missingCSString = SyntheticHybridSandboxKernel()
+        missingCSString.omitCsIdentityString = true
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: missingCSString.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        var externalCSXref = SyntheticHybridSandboxKernel()
+        externalCSXref.moveCsIdentityRefOutsideFunc = true
+        assertPatchfinderError(try KernelHybridSandboxResolver().resolve(in: externalCSXref.build())) {
+            if case .missingAnchor = $0 { return true } else { return false }
+        }
+
+        // 8. GuardedPatchApplier rejects corrupted pre-image at upcallBLOffset
+        let clean = SyntheticHybridSandboxKernel()
+        let cleanImage = clean.build()
+        let records = try KernelHybridSandboxResolver().resolve(in: cleanImage)
+        var corrupted = cleanImage.data
+        let site = Int(clean.upcallBLOffset)
+        corrupted[site] ^= 0x01
+        assertPatchfinderError(try GuardedPatchApplier.apply(records, to: BinaryImage(data: corrupted))) {
+            if case .preimageMismatch(id: "kernel.hybrid-sandbox.skip-container-upcall", _, _, _) = $0 {
+                return true
+            } else {
+                return false
+            }
+        }
+    }
+
     private func assertPatchfinderError<T>(
         _ expression: @autoclosure () throws -> T,
         file: StaticString = #filePath,
@@ -196,11 +380,25 @@ final class KernelHybridSandboxResolverTests: XCTestCase {
 
         let image = try BinaryImage(contentsOf: kcURL)
         let hybridRecords = try KernelHybridSandboxResolver().resolve(in: image)
-        XCTAssertEqual(hybridRecords.count, 2)
+        XCTAssertEqual(hybridRecords.count, 3)
         XCTAssertEqual(hybridRecords.map(\.id), [
             "kernel.hybrid-sandbox.eval-allow",
             "kernel.hybrid-sandbox.skip-syscall-masks",
+            "kernel.hybrid-sandbox.skip-container-upcall",
         ])
+        XCTAssertEqual(Set(hybridRecords.map(\.offset)).count, 3)
+        XCTAssertEqual(hybridRecords[2].replacementWord, ARM64.movW0Zero)
+        XCTAssertEqual(hybridRecords[2].replacementBytes, Data([0x00, 0x00, 0x80, 0x52]))
+        XCTAssertNotNil(
+            ARM64.branchLinkTarget(
+                instruction: try XCTUnwrap(hybridRecords[2].originalWord),
+                at: hybridRecords[2].offset
+            )
+        )
+
+        let compatRecords = try KernelSandboxCompatibilityResolver().resolve(in: image)
+        let hybridOffsets = Set(hybridRecords.map(\.offset))
+        XCTAssertTrue(hybridOffsets.isDisjoint(with: Set(compatRecords.map(\.offset))))
 
         let first = try GuardedPatchApplier.apply(hybridRecords, to: image)
         XCTAssertTrue(first.dispositions.values.allSatisfy { $0 == .applied })
@@ -246,6 +444,12 @@ private struct SyntheticHybridSandboxKernel {
     static let sbUnpackProfileOffset: UInt64 = execFileBase + 0xC80
     static let dupSyscallRefOffset: UInt64 = execFileBase + 0xD40
     static let cavePredecessorOffset: UInt64 = execFileBase + 0xE00
+    static let execveHookOffset: UInt64 = execFileBase + 0x1000
+    static let dupExecveUpcallRefOffset: UInt64 = execFileBase + 0x1200
+    static let containerManagerGetContainersOffset: UInt64 = execFileBase + 0x1300
+    static let containerUpcallOffset: UInt64 = execFileBase + 0x1400
+    static let mpcSyscallOffset: UInt64 = execFileBase + 0x1500
+    static let externalCsIdentityRefOffset: UInt64 = execFileBase + 0x1600
 
     // Data offsets inside `__DATA_CONST`
     static let sandboxStringOffset: UInt64 = dataFileBase + 0x100
@@ -254,6 +458,11 @@ private struct SyntheticHybridSandboxKernel {
     static let policyConfOffset: UInt64 = dataFileBase + 0x200
     static let dupPolicyConfOffset: UInt64 = dataFileBase + 0x240
     static let mpcOpsOffset: UInt64 = dataFileBase + 0x400
+    static let upcallErrStringOffset: UInt64 = dataFileBase + 0x1000
+    static let csIdentityErrStringOffset: UInt64 = dataFileBase + 0x1040
+    static let dupUpcallErrStringOffset: UInt64 = dataFileBase + 0x1080
+    static let hostContainerdPortStringOffset: UInt64 = dataFileBase + 0x1100
+    static let containerListGetStringOffset: UInt64 = dataFileBase + 0x1140
     static let dummyProcGlobalOffset: UInt64 = dataFileBase + 0x1800
 
     var pointerStyle: PointerStyle = .chainedFixup
@@ -271,6 +480,19 @@ private struct SyntheticHybridSandboxKernel {
     var duplicateSyscallLogRef = false
     var corruptSyscallAdd = false
 
+    var omitContainerUpcallString = false
+    var duplicateContainerUpcallString = false
+    var duplicateContainerUpcallXref = false
+    var omitCsIdentityString = false
+    var moveCsIdentityRefOutsideFunc = false
+    var omitHostContainerdString = false
+    var swapUpcallArgOrder = false
+    var upcallArg0WordOverride: UInt32?
+    var upcallArg1WordOverride: UInt32?
+    var upcallBLWordOverride: UInt32?
+    var upcallCBZWordOverride: UInt32?
+    var upcallErrBranchWordOverride: UInt32?
+
     // Exact derived offsets in our synthetic eval/syscall functions
     var evalEntry: UInt64 { Self.evalOffset }
     var evalPrologue: UInt64 { useBTIPads ? Self.evalOffset + 4 : Self.evalOffset }
@@ -284,6 +506,17 @@ private struct SyntheticHybridSandboxKernel {
     var syscallBranchOffset: UInt64 { syscallPrologue + 4 * 4 } // pacibsp, mov x19,x0, str [sp], str [x0], add x2,sp,#0x10
     var syscallEpilogueOffset: UInt64 { syscallBranchOffset + 8 * 4 }
     var syscallZeroTail: UInt64 { syscallEpilogueOffset + 2 * 4 }
+
+    var execvePrologue: UInt64 { useBTIPads ? Self.execveHookOffset + 4 : Self.execveHookOffset }
+    var execveFailTarget: UInt64 { execvePrologue + 4 }
+    var execveSuccessTarget: UInt64 { execvePrologue + 12 }
+    var upcallArg0Offset: UInt64 { execvePrologue + 24 }
+    var upcallArg1Offset: UInt64 { execvePrologue + 28 }
+    var upcallBLOffset: UInt64 { execvePrologue + 32 }
+    var upcallCBZOffset: UInt64 { execvePrologue + 36 }
+    var upcallADRPOffset: UInt64 { execvePrologue + 40 }
+    var upcallADDOffset: UInt64 { execvePrologue + 44 }
+    var upcallErrBranchOffset: UInt64 { execvePrologue + 48 }
 
     var expectedEvalOriginalWord: UInt32 {
         ARM64.encodeCompareBranch(like: 0x3400_0000, at: evalCBZOffset, target: evalStockBodyTarget)!
@@ -299,6 +532,10 @@ private struct SyntheticHybridSandboxKernel {
 
     var expectedSyscallReplacementWord: UInt32 {
         ARM64.encodeDirectBranch(link: false, instructionOffset: syscallBranchOffset, target: syscallZeroTail)!
+    }
+
+    var expectedUpcallOriginalWord: UInt32 {
+        ARM64.encodeDirectBranch(link: true, instructionOffset: upcallBLOffset, target: Self.containerUpcallOffset)!
     }
 
     func virtualAddress(_ fileOffset: UInt64) -> UInt64 {
@@ -336,6 +573,14 @@ private struct SyntheticHybridSandboxKernel {
         writeSbUnpackProfile(at: Self.sbUnpackProfileOffset, target: Self.sbUnpackSyscallMasksOffset, into: &data)
         if duplicateSyscallLogRef {
             writeSbUnpackProfile(at: Self.dupSyscallRefOffset, target: Self.sbUnpackSyscallMasksOffset, into: &data)
+        }
+        writeContainerUpcallHelpers(into: &data)
+        writeContainerUpcallSite(into: &data)
+        if duplicateContainerUpcallXref {
+            writeDuplicateUpcallXref(at: Self.dupExecveUpcallRefOffset, into: &data)
+        }
+        if moveCsIdentityRefOutsideFunc {
+            writeCSIdentityXrefFunction(at: Self.externalCsIdentityRefOffset, into: &data)
         }
         if includeCompatSandboxOps {
             writeCompatSandboxExtras(into: &data)
@@ -413,6 +658,39 @@ private struct SyntheticHybridSandboxKernel {
                 at: Self.syscallLogStringOffset
             )
         }
+        if !omitContainerUpcallString {
+            writeCString(
+                "failed to upcall to containermanagerd for a platform app",
+                into: &data,
+                at: Self.upcallErrStringOffset
+            )
+        }
+        if duplicateContainerUpcallString {
+            writeCString(
+                "failed to upcall to containermanagerd for a platform app",
+                into: &data,
+                at: Self.dupUpcallErrStringOffset
+            )
+        }
+        if !omitCsIdentityString {
+            writeCString(
+                "attempting to use a container without a code signing identity.",
+                into: &data,
+                at: Self.csIdentityErrStringOffset
+            )
+        }
+        if !omitHostContainerdString {
+            writeCString(
+                "Failed to get the HOST_CONTAINERD_PORT port: %d",
+                into: &data,
+                at: Self.hostContainerdPortStringOffset
+            )
+        }
+        writeCString(
+            "container list get: %s, %s, %llu",
+            into: &data,
+            at: Self.containerListGetStringOffset
+        )
     }
 
     private func writePolicyStructs(into data: inout Data) {
@@ -581,6 +859,130 @@ private struct SyntheticHybridSandboxKernel {
         let skipLogOff = base + UInt64(words.count * 4)
         words.append(0xD65F_0FFF) // retab
         words[3] = ARM64.encodeCompareBranch(like: 0x3400_0000, at: cbzOff, target: skipLogOff)!
+        storeWords(words, into: &data, at: base)
+    }
+
+    private func writeContainerUpcallHelpers(into data: inout Data) {
+        // 1. `container_manager_get_process_containers` referencing HOST_CONTAINERD_PORT
+        var cmWords: [UInt32] = []
+        if useBTIPads { cmWords.append(ARM64.btiC) }
+        cmWords.append(ARM64.pacibsp)
+        let hostPortVA = virtualAddress(Self.hostContainerdPortStringOffset)
+        let hostAdrpOff = Self.containerManagerGetContainersOffset + UInt64(cmWords.count * 4)
+        cmWords.append(ARM64.encodeADRP(register: 3, instructionOffset: virtualAddress(hostAdrpOff), target: hostPortVA)!)
+        cmWords.append(ARM64.encodeAddImmediate(destination: 3, source: 3, immediate: UInt32(hostPortVA & 0xFFF))!)
+        cmWords.append(0x5280_0940) // mov w0, #0x4a
+        cmWords.append(0xD65F_0FFF) // retab
+        storeWords(cmWords, into: &data, at: Self.containerManagerGetContainersOffset)
+
+        // 2. `container_upcall` calling `container_manager_get_process_containers`
+        var upcallWords: [UInt32] = []
+        if useBTIPads { upcallWords.append(ARM64.btiC) }
+        upcallWords.append(ARM64.pacibsp)
+        let upcallBLOff = Self.containerUpcallOffset + UInt64(upcallWords.count * 4)
+        upcallWords.append(ARM64.encodeDirectBranch(
+            link: true,
+            instructionOffset: upcallBLOff,
+            target: Self.containerManagerGetContainersOffset
+        )!)
+        upcallWords.append(0xD65F_0FFF) // retab
+        storeWords(upcallWords, into: &data, at: Self.containerUpcallOffset)
+
+        // 3. `mpc_syscall` referencing `"container list get: ..."` and calling `container_manager_get_process_containers`
+        var mpcWords: [UInt32] = []
+        if useBTIPads { mpcWords.append(ARM64.btiC) }
+        mpcWords.append(ARM64.pacibsp)
+        let listVA = virtualAddress(Self.containerListGetStringOffset)
+        let listAdrpOff = Self.mpcSyscallOffset + UInt64(mpcWords.count * 4)
+        mpcWords.append(ARM64.encodeADRP(register: 3, instructionOffset: virtualAddress(listAdrpOff), target: listVA)!)
+        mpcWords.append(ARM64.encodeAddImmediate(destination: 3, source: 3, immediate: UInt32(listVA & 0xFFF))!)
+        let mpcBLOff = Self.mpcSyscallOffset + UInt64(mpcWords.count * 4)
+        mpcWords.append(ARM64.encodeDirectBranch(
+            link: true,
+            instructionOffset: mpcBLOff,
+            target: Self.containerManagerGetContainersOffset
+        )!)
+        mpcWords.append(0xD65F_0FFF) // retab
+        storeWords(mpcWords, into: &data, at: Self.mpcSyscallOffset)
+    }
+
+    private func writeContainerUpcallSite(into data: inout Data) {
+        let upcallVA = virtualAddress(Self.upcallErrStringOffset)
+        let csVA = virtualAddress(Self.csIdentityErrStringOffset)
+        var words: [UInt32] = []
+        if useBTIPads { words.append(ARM64.btiC) }
+        words.append(ARM64.pacibsp) // execvePrologue
+
+        // execveFailTarget (execvePrologue + 4):
+        words.append(ARM64.movW0One)
+        words.append(0xD65F_0FFF) // retab
+
+        // execveSuccessTarget (execvePrologue + 12):
+        words.append(ARM64.nop)
+        words.append(ARM64.movW0Zero)
+        words.append(0xD65F_0FFF) // retab
+
+        // Upcall stanza (execvePrologue + 24):
+        let defaultArg0 = swapUpcallArgOrder
+            ? UInt32(0xAA15_03E0) // mov x0, x21
+            : ARM64.encodeAddImmediate(destination: 1, source: 31, immediate: 0x60)! // add x1, sp, #0x60
+        let defaultArg1 = swapUpcallArgOrder
+            ? ARM64.encodeAddImmediate(destination: 1, source: 31, immediate: 0x70)! // add x1, sp, #0x70
+            : UInt32(0xAA16_03E0) // mov x0, x22
+        words.append(upcallArg0WordOverride ?? defaultArg0)
+        words.append(upcallArg1WordOverride ?? defaultArg1)
+        words.append(upcallBLWordOverride ?? expectedUpcallOriginalWord)
+        words.append(
+            upcallCBZWordOverride ?? ARM64.encodeCompareBranch(
+                like: 0x3400_0000,
+                at: upcallCBZOffset,
+                target: execveSuccessTarget
+            )!
+        )
+        words.append(ARM64.encodeADRP(register: 8, instructionOffset: virtualAddress(upcallADRPOffset), target: upcallVA)!)
+        words.append(ARM64.encodeAddImmediate(destination: 8, source: 8, immediate: UInt32(upcallVA & 0xFFF))!)
+        words.append(
+            upcallErrBranchWordOverride ?? ARM64.encodeDirectBranch(
+                link: false,
+                instructionOffset: upcallErrBranchOffset,
+                target: execveFailTarget
+            )!
+        )
+
+        // Secondary CS-identity error block immediately after (same register `x8`, same page),
+        // exercising `ADRP+ADD` pairing disambiguation just like `22H390`.
+        if !moveCsIdentityRefOutsideFunc {
+            let csAdrpOff = Self.execveHookOffset + UInt64(words.count * 4)
+            words.append(ARM64.encodeADRP(register: 8, instructionOffset: virtualAddress(csAdrpOff), target: csVA)!)
+            words.append(ARM64.encodeAddImmediate(destination: 8, source: 8, immediate: UInt32(csVA & 0xFFF))!)
+            let csBranchOff = Self.execveHookOffset + UInt64(words.count * 4)
+            words.append(ARM64.encodeDirectBranch(link: false, instructionOffset: csBranchOff, target: execveFailTarget)!)
+        }
+
+        storeWords(words, into: &data, at: Self.execveHookOffset)
+    }
+
+    private func writeDuplicateUpcallXref(at base: UInt64, into data: inout Data) {
+        let upcallVA = virtualAddress(Self.upcallErrStringOffset)
+        var words: [UInt32] = []
+        if useBTIPads { words.append(ARM64.btiC) }
+        words.append(ARM64.pacibsp)
+        let adrpOff = base + UInt64(words.count * 4)
+        words.append(ARM64.encodeADRP(register: 8, instructionOffset: virtualAddress(adrpOff), target: upcallVA)!)
+        words.append(ARM64.encodeAddImmediate(destination: 8, source: 8, immediate: UInt32(upcallVA & 0xFFF))!)
+        words.append(0xD65F_0FFF) // retab
+        storeWords(words, into: &data, at: base)
+    }
+
+    private func writeCSIdentityXrefFunction(at base: UInt64, into data: inout Data) {
+        let csVA = virtualAddress(Self.csIdentityErrStringOffset)
+        var words: [UInt32] = []
+        if useBTIPads { words.append(ARM64.btiC) }
+        words.append(ARM64.pacibsp)
+        let adrpOff = base + UInt64(words.count * 4)
+        words.append(ARM64.encodeADRP(register: 8, instructionOffset: virtualAddress(adrpOff), target: csVA)!)
+        words.append(ARM64.encodeAddImmediate(destination: 8, source: 8, immediate: UInt32(csVA & 0xFFF))!)
+        words.append(0xD65F_0FFF) // retab
         storeWords(words, into: &data, at: base)
     }
 
