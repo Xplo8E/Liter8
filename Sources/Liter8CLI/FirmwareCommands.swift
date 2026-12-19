@@ -847,8 +847,7 @@ struct Firmware: ParsableCommand {
             Use `status` to inspect dual-container and leak state, `blacklist` to \
             manage per-app hiding and RootHideConfig.plist policy, `varclean` to \
             scan or clean stock-/var traces, and `rerandomize` to rotate \
-            .jbroot-<16HEX> without DFU. All on-device RootHide actions remain \
-            hardware-unverified.
+            .jbroot-<16HEX> without DFU.
             """,
             subcommands: [
                 Status.self,

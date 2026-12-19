@@ -111,14 +111,15 @@ works without exporting PATH. Dropbear's fixed PATH names `/tmp/bin` and
 `/tmp/usr/bin`, and the boot job links them to `/var/jb/usr/bin` and
 `/var/jb/usr/sbin` every boot.
 
-## RootHide mode (`--jb-mode roothide`, hardware-unverified)
+## RootHide mode (`--jb-mode roothide`, device-tested)
 
-> [!WARNING]
+> [!NOTE]
 > Rootless (`/var/jb`) remains the default. `--jb-mode roothide` is an explicit
-> opt-in (`fw bootstrap`, `fw provision`, `fw finalize`, `fw setup-shell`,
-> `fw setup-debugger`, `fw userspace-reboot`) whose on-device execution is
-> **hardware-unverified** across all targets. See [RootHide mode](ROOTHIDE_MODE.md)
-> for full architecture, pinned SHA-256 inputs, and workflow steps.
+> opt-in (`fw bootstrap`, `fw provision`, `fw hybrid-provision`, `fw finalize`,
+> `fw setup-shell`, `fw setup-debugger`, `fw userspace-reboot`) that is
+> **device-tested** with full feature parity with rootless mode. See
+> [RootHide mode](ROOTHIDE_MODE.md) for full architecture, pinned SHA-256 inputs,
+> and workflow steps.
 
 When provisioned with `--jb-mode roothide`:
 

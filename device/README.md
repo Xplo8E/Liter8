@@ -277,15 +277,16 @@ marker-gated domestic software passcode using PPL-safe Objective-C
   Protection or effaceable storage), and hardware SEP passcode enrollment and
   hardware Apple Pay remain unsupported.
 
-### Opt-in RootHide mode (`--jb-mode roothide`, hardware-unverified)
+### Opt-in RootHide mode (`--jb-mode roothide`, device-tested)
 
 Default mode across all device commands remains rootless (`/var/jb`). Passing
-`--jb-mode roothide` (supported only on `fw bootstrap`, `fw provision`,
-`fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot`)
-selects a RootHide layout anchored inside a randomized, XOR-checksummed
+`--jb-mode roothide` (supported on `fw bootstrap`, `fw provision`,
+`fw hybrid-provision`, `fw finalize`, `fw setup-shell`, `fw setup-debugger`,
+and `fw userspace-reboot`) selects a RootHide layout anchored inside a
+randomized, XOR-checksummed
 `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>` directory.
-**All on-device RootHide execution is hardware-unverified** (host/compile/mocked-SSH
-tests only); see [docs/ROOTHIDE_MODE.md](../docs/ROOTHIDE_MODE.md) for the full
+**RootHide mode is device-tested with full feature parity with rootless mode**;
+see [docs/ROOTHIDE_MODE.md](../docs/ROOTHIDE_MODE.md) for the full
 specification and operator sequence.
 
 Key behavioral differences from rootless mode:
