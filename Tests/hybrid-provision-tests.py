@@ -810,6 +810,52 @@ exec /usr/bin/tar "$@"
             self.assertIn("integrity mismatch", bad_stage.stderr)
             self.assertFalse(agx_dst.exists())
 
+    def test_roothide_arms_localauth_cleanly_and_skips_when_stale_passcode_db_present(self):
+        with tempfile.TemporaryDirectory(prefix="l8-htransplant-la-") as td:
+            tmp = Path(td)
+            boot_root, user_root, cryptex_os, guards = _make_fake_trees(tmp)
+            stage = tmp / "bundle"
+            hybrid_rootfs.prepare_hybrid_bundle(
+                boot_root, user_root, cryptex_os, stage, guards, check_only=False
+            )
+
+            mnt_root, mock_ssh, mock_scp, log_file, fake_bin = self._setup_fs_mock_ssh(tmp)
+            jb_name = ".jbroot-A1B2C3D4E5F60710"
+            jbroot = mnt_root / f"mnt2/containers/Bundle/Application/{jb_name}"
+            (jbroot / "usr/lib/TweakInject").mkdir(parents=True)
+            (jbroot / "usr/lib/TweakInject/l8localauth.dylib").write_bytes(b"MOCK-LOCALAUTH")
+
+            env = {
+                **os.environ,
+                "LITER8_RESOURCE_DIR": str(ROOT),
+                "LITER8_HYBRID_BUNDLE": str(stage),
+                "LITER8_SSH_BIN": str(mock_ssh),
+                "LITER8_SCP_BIN": str(mock_scp),
+                "FAKE_MNT_ROOT": str(mnt_root),
+                "FAKE_SSH_LOG": str(log_file),
+                "FAKE_BIN_DIR": str(fake_bin),
+                "LITER8_JB_MODE": "roothide",
+                "LITER8_JBROOT_SKIP_UID_CHECK": "1",
+            }
+
+            # 1. Fresh install (no com.liter8.passcode.db): arms <jbroot>/.liter8-localauth
+            rc = device_hybrid_provision.run_hybrid_provision(env)
+            self.assertEqual(rc, 0)
+            self.assertTrue((jbroot / ".liter8-localauth").is_file())
+
+            # 2. Existing stale com.liter8.passcode.db with disarmed marker: leaves disarmed
+            (jbroot / ".liter8-localauth").unlink()
+            stale_db = (
+                mnt_root
+                / f"mnt2/mobile/Containers/Shared/AppGroup/{jb_name}/var/mobile/Library/Preferences/com.liter8.passcode.db"
+            )
+            stale_db.parent.mkdir(parents=True, exist_ok=True)
+            stale_db.write_bytes(b"STALE-PASSCODE-DB")
+
+            rc2 = device_hybrid_provision.run_hybrid_provision(env)
+            self.assertEqual(rc2, 0)
+            self.assertFalse((jbroot / ".liter8-localauth").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
