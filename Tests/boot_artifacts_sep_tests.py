@@ -115,9 +115,17 @@ class BootArtifactsSEPTests(unittest.TestCase):
         self.assertEqual(devicetree_plan("normal"), "normal")
         self.assertEqual(devicetree_plan("normal", with_sep=False), "normal")
         self.assertEqual(devicetree_plan("normal", with_sep=True), "normal-sep")
+        self.assertEqual(
+            devicetree_plan("normal", with_sep=True, hybrid_ios27=True),
+            "normal-hybrid-sep",
+        )
         self.assertEqual(devicetree_plan("restore"), "restore")
+        with self.assertRaisesRegex(WorkflowError, "LITER8_WITH_SEP=1"):
+            devicetree_plan("normal", with_sep=False, hybrid_ios27=True)
         with self.assertRaisesRegex(WorkflowError, "restore boot does not support --with-sep"):
             devicetree_plan("restore", with_sep=True)
+        with self.assertRaisesRegex(WorkflowError, "restore boot does not support --hybrid-ios27"):
+            devicetree_plan("restore", hybrid_ios27=True)
         with self.assertRaisesRegex(WorkflowError, "unsupported boot mode"):
             devicetree_plan("invalid")
 
@@ -272,7 +280,7 @@ class BootArtifactsSEPTests(unittest.TestCase):
             build_normal_boot()
 
         mock_create.assert_not_called()
-        self.assertIn(("devicetree", "normal-sep", ".DeviceTree.im4p"), context.apply_calls)
+        self.assertIn(("devicetree", "normal-hybrid-sep", ".DeviceTree.im4p"), context.apply_calls)
         self.assertIn(("kernel", "boot-hybrid-sep", ".Kernelcache.im4p"), context.apply_calls)
         manifest = json.loads((self.work / "Ramdisk" / "liter8-boot.json").read_text())
         self.assertEqual(manifest["schema"], 2)

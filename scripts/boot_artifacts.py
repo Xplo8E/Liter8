@@ -138,13 +138,23 @@ def normal_boot_plans(
     return kernel_plan, "boot-permissive" if patch_txm else None
 
 
-def devicetree_plan(mode: str, *, with_sep: bool = False) -> str:
+def devicetree_plan(
+    mode: str, *, with_sep: bool = False, hybrid_ios27: bool = False
+) -> str:
     """Select the DeviceTree patch plan for a boot mode."""
     if mode == "normal":
+        if hybrid_ios27:
+            if not with_sep:
+                raise WorkflowError(
+                    "LITER8_HYBRID_IOS27=1 requires LITER8_WITH_SEP=1 (--with-sep)"
+                )
+            return "normal-hybrid-sep"
         return "normal-sep" if with_sep else "normal"
     if mode == "restore":
         if with_sep:
             raise WorkflowError("restore boot does not support --with-sep")
+        if hybrid_ios27:
+            raise WorkflowError("restore boot does not support --hybrid-ios27")
         return "restore"
     raise WorkflowError(f"unsupported boot mode: {mode}")
 
@@ -339,7 +349,7 @@ def build_normal_boot() -> None:
         with_sep=with_sep,
         hybrid_ios27=hybrid_ios27,
     )
-    dt_plan = devicetree_plan("normal", with_sep=with_sep)
+    dt_plan = devicetree_plan("normal", with_sep=with_sep, hybrid_ios27=hybrid_ios27)
     unsigned: dict[str, str] = {
         "iBEC": "iBEC.im4p",
         "DeviceTree": "DeviceTree.im4p",

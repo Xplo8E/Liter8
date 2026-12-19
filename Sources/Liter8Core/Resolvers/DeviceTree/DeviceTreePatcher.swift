@@ -7,10 +7,18 @@ import Foundation
 /// `normalWithSEP` keeps hardware SEPOS active by removing content protection,
 /// retaining `/defaults/no-effaceable-storage=1` and `/chosen/ephemeral-storage=1`,
 /// and omitting `/product/boot-ios-diagnostics=1`.
+/// `normalHybridSEP` extends `normalWithSEP` for iOS 27 userlands booted on older
+/// donor DeviceTrees by deriving `/product/unique-model` from the root node's
+/// first `compatible` entry (`<board>AP\0` / `<board>DEV\0`), which iOS 27
+/// `libMobileGestalt` requires for `HWModelDescriptionForAnalytics`,
+/// `HWModelDescriptionForCamera`, `HWModelDescriptionForAudio`,
+/// `HWModelDescriptionForAutomatedTesting`, `HWModelDescriptionForPowerPerf`,
+/// and `HWModelDescriptionForUserVisibility`.
 public enum DeviceTreePatchPlan: String, CaseIterable, Sendable {
     case restore = "devicetree-restore"
     case normal = "devicetree-normal"
     case normalWithSEP = "devicetree-normal-sep"
+    case normalHybridSEP = "devicetree-normal-hybrid-sep"
 }
 
 public enum DeviceTreeChangeDisposition: String, Sendable {
@@ -131,7 +139,7 @@ public enum DeviceTreePatcher {
         }
 
         var changes: [DeviceTreeChange] = []
-        for operation in operations(for: plan) {
+        for operation in try operations(for: plan, root: root) {
             changes.append(try apply(operation, to: root))
         }
 
@@ -143,7 +151,7 @@ public enum DeviceTreePatcher {
     /// Verify a previously patched DeviceTree without modifying it.
     public static func verify(_ data: Data, plan: DeviceTreePatchPlan) throws {
         let root = try parsePayload(data)
-        for operation in operations(for: plan) {
+        for operation in try operations(for: plan, root: root) {
             switch operation {
             case let .remove(nodePath, propertyName):
                 let node = try resolveNode(root, path: nodePath)
@@ -159,7 +167,7 @@ public enum DeviceTreePatcher {
         }
     }
 
-    private static func operations(for plan: DeviceTreePatchPlan) -> [Operation] {
+    private static func operations(for plan: DeviceTreePatchPlan, root: Node) throws -> [Operation] {
         var operations: [Operation] = [
             // Without SEP (and when normal-booting with unencrypted /private/var),
             // remove content-protect so the boot flow does not demand an
@@ -192,6 +200,16 @@ public enum DeviceTreePatcher {
                 .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
                 .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
             ]
+        case .normalHybridSEP:
+            // Same SEP + unencrypted /private/var properties as `normalWithSEP`, plus
+            // `/product/unique-model` derived strictly from root `/compatible[0]` so
+            // iOS 27 `libMobileGestalt` resolves all `HWModelDescriptionFor*` queries
+            // (Camera, Audio, Analytics, AutomatedTesting, PowerPerf, UserVisibility).
+            operations += [
+                .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
+                .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
+                .set(nodePath: "/product", property: "unique-model", value: try deriveUniqueModel(from: root)),
+            ]
         }
 
         if APDemotion.isRequested {
@@ -215,6 +233,38 @@ public enum DeviceTreePatcher {
     private static var littleEndianOne: Data {
         var value = UInt32(1).littleEndian
         return withUnsafeBytes(of: &value) { Data($0) }
+    }
+
+    /// Derive the NUL-terminated `/product/unique-model` value from the root node's
+    /// first `compatible` entry (e.g. `D331pAP\0iPhone11,6\0AppleARM\0` -> `D331pAP\0`),
+    /// matching `24B156` `d421ap`/`d431ap` DeviceTrees. Fails closed if `compatible`
+    /// is missing, malformed, or does not start with a valid `<board>AP`/`<board>DEV` token.
+    private static func deriveUniqueModel(from root: Node) throws -> Data {
+        guard let compat = root.properties.first(where: { $0.name == "compatible" }) else {
+            throw PatchfinderError.invalidDeviceTree("missing root compatible property required for /product/unique-model")
+        }
+        guard let nulIndex = compat.value.firstIndex(of: 0) else {
+            throw PatchfinderError.invalidDeviceTree("root compatible property is not NUL-terminated")
+        }
+        let firstEntry = compat.value[compat.value.startIndex..<nulIndex]
+        guard firstEntry.count >= 3, firstEntry.count < propertyNameSize else {
+            throw PatchfinderError.invalidDeviceTree("root compatible[0] length out of range for /product/unique-model")
+        }
+        let isASCIIAlnum = firstEntry.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+        }
+        guard isASCIIAlnum else {
+            throw PatchfinderError.invalidDeviceTree("root compatible[0] contains non-alphanumeric bytes")
+        }
+        let model = String(decoding: firstEntry, as: UTF8.self)
+        guard model.hasSuffix("AP") || model.hasSuffix("DEV") else {
+            throw PatchfinderError.invalidDeviceTree("root compatible[0] (\(model)) does not end with AP or DEV")
+        }
+        var result = Data(firstEntry)
+        result.append(0)
+        return result
     }
 
     private static func apply(_ operation: Operation, to root: Node) throws -> DeviceTreeChange {

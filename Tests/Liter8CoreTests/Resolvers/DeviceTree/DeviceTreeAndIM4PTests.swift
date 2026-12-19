@@ -221,8 +221,111 @@ final class DeviceTreeAndIM4PTests: XCTestCase {
         XCTAssertNil(parsed["defaults"]?["content-protect"])
         XCTAssertEqual(parsed["defaults"]?["no-effaceable-storage"], littleEndianOne)
         XCTAssertNil(parsed["product"]?["boot-ios-diagnostics"])
+        XCTAssertNil(parsed["product"]?["unique-model"])
         XCTAssertEqual(parsed["chosen"]?["ephemeral-storage"], littleEndianOne)
         XCTAssertEqual(parsed["chosen"]?["effective-security-mode-sep"], littleEndianOne)
+    }
+
+    func testNormalHybridSEPDeviceTreeDerivesUniqueModelFromCompatible() throws {
+        let priorDemote = ProcessInfo.processInfo.environment[APDemotion.environmentKey]
+        unsetenv(APDemotion.environmentKey)
+        defer { restoreEnvironment(APDemotion.environmentKey, value: priorDemote) }
+
+        XCTAssertEqual(DeviceTreePatchPlan.normalHybridSEP.rawValue, "devicetree-normal-hybrid-sep")
+
+        let source = makeSyntheticDeviceTree(
+            root: [("compatible", Data("D331pAP\0iPhone11,6\0AppleARM\0".utf8))],
+            defaults: [("content-protect", littleEndianOne)],
+            product: [("product-name", Data("iPhone XS Max\0".utf8))],
+            chosen: []
+        )
+
+        // Non-hybrid `.normalWithSEP` must NOT gain `/product/unique-model`.
+        let nonHybrid = try DeviceTreePatcher.patch(source, plan: .normalWithSEP)
+        XCTAssertNil(try parseSyntheticDeviceTree(nonHybrid.data)["product"]?["unique-model"])
+
+        let hybrid = try DeviceTreePatcher.patch(source, plan: .normalHybridSEP)
+        XCTAssertEqual(hybrid.changes, [
+            DeviceTreeChange(operation: "del-prop", path: "/defaults/content-protect", disposition: .removed),
+            DeviceTreeChange(operation: "set-prop", path: "/defaults/no-effaceable-storage", disposition: .added),
+            DeviceTreeChange(operation: "set-prop", path: "/chosen/ephemeral-storage", disposition: .added),
+            DeviceTreeChange(operation: "set-prop", path: "/product/unique-model", disposition: .added),
+        ])
+        try DeviceTreePatcher.verify(hybrid.data, plan: .normalHybridSEP)
+
+        let parsed = try parseSyntheticDeviceTree(hybrid.data)
+        XCTAssertNil(parsed["defaults"]?["content-protect"])
+        XCTAssertEqual(parsed["defaults"]?["no-effaceable-storage"], littleEndianOne)
+        XCTAssertEqual(parsed["chosen"]?["ephemeral-storage"], littleEndianOne)
+        XCTAssertNil(parsed["product"]?["boot-ios-diagnostics"])
+        XCTAssertEqual(parsed["product"]?["unique-model"], Data("D331pAP\0".utf8))
+        XCTAssertEqual(parsed["product"]?["product-name"], Data("iPhone XS Max\0".utf8))
+
+        // Idempotent on re-application.
+        let second = try DeviceTreePatcher.patch(hybrid.data, plan: .normalHybridSEP)
+        XCTAssertEqual(second.data, hybrid.data)
+        XCTAssertTrue(second.changes.allSatisfy { $0.disposition == .alreadyApplied })
+
+        // Verify accepts DEV suffix boards as well.
+        let devTree = makeSyntheticDeviceTree(
+            root: [("compatible", Data("N104DEV\0iPhone12,1\0AppleARM\0".utf8))],
+            defaults: [],
+            product: [],
+            chosen: []
+        )
+        let devResult = try DeviceTreePatcher.patch(devTree, plan: .normalHybridSEP)
+        XCTAssertEqual(try parseSyntheticDeviceTree(devResult.data)["product"]?["unique-model"], Data("N104DEV\0".utf8))
+    }
+
+    func testNormalHybridSEPDeviceTreeGuardsInvalidAndMismatchedUniqueModel() throws {
+        let priorDemote = ProcessInfo.processInfo.environment[APDemotion.environmentKey]
+        unsetenv(APDemotion.environmentKey)
+        defer { restoreEnvironment(APDemotion.environmentKey, value: priorDemote) }
+
+        let invalidTrees: [(String, [(String, Data)])] = [
+            ("missing compatible", []),
+            ("unterminated compatible", [("compatible", Data("D331pAP".utf8))]),
+            ("non-AP/DEV suffix", [("compatible", Data("iPhone11,6\0AppleARM\0".utf8))]),
+            ("non-alphanumeric token", [("compatible", Data("D331-AP\0AppleARM\0".utf8))]),
+            ("too short", [("compatible", Data("AP\0".utf8))]),
+        ]
+        for (label, rootProps) in invalidTrees {
+            let tree = makeSyntheticDeviceTree(root: rootProps, defaults: [], product: [], chosen: [])
+            XCTAssertThrowsError(try DeviceTreePatcher.patch(tree, plan: .normalHybridSEP), label)
+        }
+
+        // Verify fails when unique-model is absent or mismatched, and patch corrects a stale value.
+        let missingUM = makeSyntheticDeviceTree(
+            root: [("compatible", Data("D331pAP\0iPhone11,6\0AppleARM\0".utf8))],
+            defaults: [("no-effaceable-storage", littleEndianOne)],
+            product: [],
+            chosen: [("ephemeral-storage", littleEndianOne)]
+        )
+        XCTAssertThrowsError(try DeviceTreePatcher.verify(missingUM, plan: .normalHybridSEP)) { error in
+            XCTAssertEqual(
+                error as? PatchfinderError,
+                .deviceTreeVerificationFailed("/product/unique-model")
+            )
+        }
+
+        let mismatchedUM = makeSyntheticDeviceTree(
+            root: [("compatible", Data("D331pAP\0iPhone11,6\0AppleARM\0".utf8))],
+            defaults: [("no-effaceable-storage", littleEndianOne)],
+            product: [("unique-model", Data("D431AP\0".utf8))],
+            chosen: [("ephemeral-storage", littleEndianOne)]
+        )
+        XCTAssertThrowsError(try DeviceTreePatcher.verify(mismatchedUM, plan: .normalHybridSEP)) { error in
+            XCTAssertEqual(
+                error as? PatchfinderError,
+                .deviceTreeVerificationFailed("/product/unique-model")
+            )
+        }
+        let repaired = try DeviceTreePatcher.patch(mismatchedUM, plan: .normalHybridSEP)
+        XCTAssertEqual(
+            repaired.changes.last,
+            DeviceTreeChange(operation: "set-prop", path: "/product/unique-model", disposition: .updated)
+        )
+        XCTAssertEqual(try parseSyntheticDeviceTree(repaired.data)["product"]?["unique-model"], Data("D331pAP\0".utf8))
     }
 
     // MARK: - Synthetic DeviceTree helpers
@@ -243,6 +346,7 @@ final class DeviceTreeAndIM4PTests: XCTestCase {
     }
 
     private func makeSyntheticDeviceTree(
+        root: [(String, Data)] = [],
         defaults: [(String, Data)],
         product: [(String, Data)],
         chosen: [(String, Data)]
@@ -278,7 +382,7 @@ final class DeviceTreeAndIM4PTests: XCTestCase {
             encodeNode(name: "product", properties: product, children: []),
             encodeNode(name: "chosen", properties: chosen, children: []),
         ]
-        return encodeNode(name: "device-tree", properties: [], children: children)
+        return encodeNode(name: "device-tree", properties: root, children: children)
     }
 
     private func parseSyntheticDeviceTree(_ data: Data) throws -> [String: [String: Data]] {
