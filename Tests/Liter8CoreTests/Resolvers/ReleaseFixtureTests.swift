@@ -403,9 +403,10 @@ final class Release22H390FixtureTests: XCTestCase {
                 (name("kernel-sep-silence"), .sepSilence, 7),
                 (name("kernel-valeria"), .valeria, 15),
                 (name("kernel-mount-suid"), .mountSuid, 3),
+                (name("kernel-exec-setuid"), .execSetuid, 77),
                 (name("kernel-tfp0"), .tfp0, 5),
                 (name("kernel-diagnostic"), .diagnostic, 44),
-                (name("kernel-boot-jit"), .bootJIT, 137),
+                (name("kernel-boot-jit"), .bootJIT, 214),
             ],
             other: [
                 (name("ibss-validate"), iBoot, 2),
@@ -470,7 +471,7 @@ final class Release22H390FixtureTests: XCTestCase {
                 checked += records.count
             }
         }
-        XCTAssertEqual(checked, 776, "every 22H390 record must be covered")
+        XCTAssertEqual(checked, 1084, "every 22H390 record must be covered")
     }
 
     /// One kernelcache, two iBoot payloads - asserted, not assumed.
@@ -566,7 +567,7 @@ final class Release22H390FixtureTests: XCTestCase {
         )
         let snapshot = try await KernelFixtureStore.shared.snapshot(for: identity)
         let records = try KernelBootWithSEPTFP0Resolver().resolve(in: snapshot.image)
-        XCTAssertEqual(records.count, 202)
+        XCTAssertEqual(records.count, 279)
         XCTAssertEqual(
             records.suffix(5).map(\.id), [
                 "kernel.tfp0.task-conversion",
@@ -577,15 +578,19 @@ final class Release22H390FixtureTests: XCTestCase {
             ]
         )
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 202)
+        XCTAssertEqual(applied.dispositions.count, 279)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
     }
 
     /// The composed 22H390 hybrid plan (`boot-hybrid-sep`) composes `boot-sep`
-    /// with `KernelHybridSandboxResolver` (`eval-allow` and `skip-syscall-masks`),
+    /// (with `KernelHybridAKSPassthroughResolver` replacing the handle-0-only
+    /// AKS shim) with `KernelHybridSandboxResolver` (`eval-allow`,
+    /// `skip-syscall-masks`, and `skip-container-upcall`),
     /// `KernelHybridSharedRegionResolver` (`create-size` and `exception-bounds`),
-    /// and `KernelHybridMachMsgResolver` verification with strictly disjoint
-    /// patch sites and idempotent re-application.
+    /// `KernelHybridMachMsgResolver` verification,
+    /// `KernelHybridMachPortGuardResolver` (`connection-port-construct` and
+    /// `connection-port-copyout`), and `KernelHybridSysctlResolver` with strictly
+    /// disjoint patch sites and idempotent re-application.
     func test22H390BootHybridSEPComposesAndAppliesAllRecords() async throws {
         let kernelURL = binary("kernelcache.release.iphone11.bin", build: "22H390")
         guard FileManager.default.fileExists(atPath: kernelURL.path) else {
@@ -599,18 +604,25 @@ final class Release22H390FixtureTests: XCTestCase {
         XCTAssertTrue(machMsgRecords.isEmpty)
 
         let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
-        XCTAssertEqual(records.count, 201)
+        XCTAssertEqual(records.count, 964)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
-        XCTAssertEqual(
-            records.suffix(4).map(\.id), [
-                "kernel.hybrid-sandbox.eval-allow",
-                "kernel.hybrid-sandbox.skip-syscall-masks",
-                "kernel.hybrid-shared-region.create-size",
-                "kernel.hybrid-shared-region.exception-bounds",
-            ]
-        )
+        let ids = Set(records.map(\.id))
+        for requiredID in [
+            "kernel.hybrid-sandbox.eval-allow",
+            "kernel.hybrid-sandbox.skip-syscall-masks",
+            "kernel.hybrid-sandbox.skip-container-upcall",
+            "kernel.hybrid-shared-region.create-size",
+            "kernel.hybrid-shared-region.exception-bounds",
+            "kernel.hybrid-mach-port-guard.connection-port-construct",
+            "kernel.hybrid-mach-port-guard.connection-port-copyout",
+            "kernel.hybrid-skywalk-schema.init.csm-ver",
+            "kernel.hybrid-priv-grant.hook",
+            "kernel.hybrid-workloop-flag.cave.0",
+        ] {
+            XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
+        }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 201)
+        XCTAssertEqual(applied.dispositions.count, 964)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

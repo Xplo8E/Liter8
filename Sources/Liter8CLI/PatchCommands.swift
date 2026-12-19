@@ -23,14 +23,20 @@ COMPONENTS AND PLANS:
               ibec-restore, ibss-ramdisk, ibss-skip-display-init,
               ibec-ignore-pinot-failure, ibec-force-pinot-id
   kernel      restore, ppl-trust-cache, boot-policy, aks, sep-silence, sep,
-              credential-manager, sandbox, sandbox-public, hybrid-sandbox, ppl-allow-invalid,
-              vm-fault-cs-bypass, vm-map-protect, valeria, exception-port,
-              mount-suid, tfp0, boot, boot-public, boot-jit, boot-tfp0, boot-sep,
-              boot-sep-tfp0, boot-hybrid-sep,
-              diagnostic
+              credential-manager, sandbox, sandbox-public, hybrid-sandbox,
+              hybrid-shared-region, hybrid-mach-port-guard, hybrid-sysctl,
+              hybrid-aks-passthrough, hybrid-iomfb, hybrid-corecapture,
+              hybrid-hid-event, hybrid-iogpu, hybrid-posix-spawn,
+              hybrid-skywalk-schema, hybrid-skywalk-metadata,
+              hybrid-priv-grant, hybrid-iosurface, hybrid-battery-pack,
+              hybrid-workloop-flag, ppl-allow-invalid, vm-fault-cs-bypass,
+              vm-map-protect, valeria, exception-port, mount-suid,
+              exec-setuid, tfp0, boot, boot-public, boot-jit, boot-tfp0,
+              boot-sep, boot-sep-tfp0, boot-hybrid-sep, diagnostic
   txm         restore, boot, debug-mapping, boot-debug, permissive-flags,
               boot-permissive
-  userland    restored-fdr, asr, coreauthd, ctkd, mobileactivationd, commcenter
+  userland    restored-fdr, asr, coreauthd, ctkd, mobileactivationd,
+              commcenter, dsc-a12-va-mask, dsc-a12-baseband-boot-strategy
   devicetree  restore, normal, normal-sep
 """
 

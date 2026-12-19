@@ -948,6 +948,27 @@ for pkg_action in bootstrap provision finalize; do
         --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
     assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager "$pkg_action" irisin
 done
+
+#     - After fw get-rd overwrites Ramdisk/liter8-boot.json with mode=restore, fallback
+#       manifests under hybrid-bundle/ or boot/liter8-boot.json keep default irisin.
+printf '{"schema": 2, "mode": "restore"}\n' > "$D331_DUAL_WORK_DIR/Ramdisk/liter8-boot.json"
+mkdir -p "$D331_DUAL_WORK_DIR/hybrid-bundle"
+printf '{"schema": 1}\n' > "$D331_DUAL_WORK_DIR/hybrid-bundle/hybrid-bundle.json"
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+"$PATCHER" fw provision --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager provision irisin
+rm -rf "$D331_DUAL_WORK_DIR/hybrid-bundle"
+mkdir -p "$D331_DUAL_WORK_DIR/boot"
+printf '{"schema": 2, "kernelPlan": "boot-hybrid-sep"}\n' > "$D331_DUAL_WORK_DIR/boot/liter8-boot.json"
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
+"$PATCHER" fw provision --work-dir "$D331_DUAL_WORK_DIR" \
+    --board d331pap --experimental \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" pkg-manager provision irisin
+rm -rf "$D331_DUAL_WORK_DIR/boot"
+printf '{"schema": 2, "kernelPlan": "boot-hybrid-sep"}\n' > "$D331_DUAL_WORK_DIR/Ramdisk/liter8-boot.json"
 rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
 "$PATCHER" fw provision --pkg-manager both --work-dir "$D331_DUAL_WORK_DIR" \
     --board d331pap --experimental \

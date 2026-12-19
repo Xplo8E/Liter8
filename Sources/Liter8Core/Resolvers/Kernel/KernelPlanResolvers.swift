@@ -152,19 +152,50 @@ public struct KernelBootWithSEPTFP0Resolver: Sendable {
     }
 }
 
-/// Opt-in normal-boot kernel plan combining live hardware SEPOS (`boot-sep`)
-/// with the hybrid-userland compatibility patches (`kernel-hybrid-sandbox`,
-/// `kernel-hybrid-shared-region`, and `kernel-hybrid-mach-msg` ABI verification)
-/// for booting iOS 27 userland on `22H390`.
+/// Opt-in normal-boot kernel plan combining live hardware SEPOS (`boot-sep`,
+/// with `KernelHybridAKSPassthroughResolver` replacing the handle-0-only AKS
+/// shim so iOS 27 `LocalAuthenticationCore` user-keybag `handle <= -10` calls
+/// succeed) with the hybrid-userland compatibility patches
+/// (`kernel-hybrid-sandbox`, `kernel-hybrid-shared-region`,
+/// `kernel-hybrid-mach-msg` ABI verification, `kernel-hybrid-mach-port-guard`,
+/// and `kernel-hybrid-sysctl` `name2oid` aliasing) for booting iOS 27 userland
+/// on `22H390`.
 public struct KernelBootHybridSEPResolver: Sendable {
     public static let name = "kernel-boot-hybrid-sep"
     public init() {}
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
-        var combined = try KernelBootWithSEPResolver().resolve(in: image)
+        var combined = try KernelBootPlanComposer.compose(
+            restore: KernelRestoreResolver().resolve(in: image),
+            bootPolicy: KernelBootPolicyResolver().resolve(in: image),
+            sep: KernelHybridAKSPassthroughResolver().resolve(in: image)
+                + KernelSEPSilenceResolver().resolve(in: image),
+            credentialManager: KernelCredentialManagerResolver().resolve(in: image),
+            sandbox: KernelSandboxCompatibilityResolver().resolve(in: image),
+            valeria: KernelValeriaResolver.compositeRecords(in: image)
+        )
+            + KernelCodeSigningResolver.requiredRecords(in: image)
+            + KernelPPLRestrictedEntitlementsResolver.requiredRecords(in: image)
+            + KernelMountSuidResolver.requiredRecords(in: image)
+            + KernelExecSetuidResolver.requiredRecords(in: image)
+            + KernelExceptionPortResolver().resolve(in: image)
+
         let extensions = try KernelHybridSandboxResolver().resolve(in: image)
             + KernelHybridSharedRegionResolver().resolve(in: image)
             + KernelHybridMachMsgResolver().resolve(in: image)
+            + KernelHybridMachPortGuardResolver().resolve(in: image)
+            + KernelHybridSysctlResolver().resolve(in: image)
+            + KernelHybridIOMFBResolver().resolve(in: image)
+            + KernelHybridCoreCaptureResolver().resolve(in: image)
+            + KernelHybridHIDEventResolver().resolve(in: image)
+            + KernelHybridIOGPUResolver().resolve(in: image)
+            + KernelHybridPosixSpawnResolver().resolve(in: image)
+            + KernelHybridSkywalkSchemaResolver().resolve(in: image)
+            + KernelHybridSkywalkMetadataResolver().resolve(in: image)
+            + KernelHybridPrivGrantResolver().resolve(in: image)
+            + KernelHybridIOSurfaceResolver().resolve(in: image)
+            + KernelHybridBatteryPackResolver().resolve(in: image)
+            + KernelHybridWorkloopFlagResolver().resolve(in: image)
 
         var seenOffsets = Set(combined.map(\.offset))
         for record in extensions {
