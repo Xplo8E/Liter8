@@ -21,13 +21,22 @@ import Foundation
 ///   1-second auth spinner (`setIsAuthSpinner:YES`).
 ///
 /// ## Fix (hybrid-only; non-hybrid `boot-sep` stays unchanged)
-/// All three hooks share one 83-word (`332`-byte) cave inside the longest zero run
+/// All four hooks share one 130-word (`520`-byte) cave inside the longest zero run
 /// of `com.apple.kernel.__TEXT_EXEC,__text` at `headSlackWords = 2304`,
 /// `tailReserveWords = 896`, disjoint from `KernelHybridSysctlResolver` (`64`),
 /// `KernelHybridIOMFBResolver` (`256`), `KernelHybridHIDEventResolver` (`512`),
 /// `KernelHybridIOGPUResolver` (`1024`), `KernelHybridPrivGrantResolver` (`1536`),
 /// `KernelHybridWorkloopFlagResolver` (`1792`), `KernelHybridIOSurfaceResolver` (`2048`),
-/// and tail-allocated `KernelExecSetuidResolver`:
+/// `KernelHybridSkywalkSysctlsResolver` (`2560`), and tail-allocated `KernelExecSetuidResolver`:
+///
+/// 4. **Mirror top-level `"VirtualTemperature"` into `"BatteryData"`:**
+///    Hooks `AppleSmartBattery`'s unique `IORegistryEntry::setProperty(this, kBatteryDataSym, newDict)`
+///    call. `24B156` `dasd` (`batteryTemperatureReader`) matches `AppleSmartBatteryPack` and reads
+///    `BatteryData[@"VirtualTemperature"]`, whereas `22H390` publishes `"VirtualTemperature"` only
+///    at the top level of `AppleSmartBattery`. The shim fetches `this->getProperty(kVirtualTempSym)`
+///    (vtable `+0x108`, PAC `0x82eb`), writes it into the freshly constructed, unpublished `newDict`
+///    via `OSDictionary::setObject` (vtable `+0xf0`, PAC `0x8d9e`), and tail-branches to
+///    `IORegistryEntry::setProperty(OSSymbol const*, OSObject*)`.
 ///
 /// 1. **Insert `"AppleSmartBatteryPack"` into `AppleSmartBattery`'s superclass chain:**
 ///    Hooks `AppleSmartBattery::gMetaClass`'s `BL OSMetaClass::OSMetaClass` call so it
@@ -61,6 +70,8 @@ public struct KernelHybridBatteryPackResolver: Sendable {
     private static let abaClassName = "AppleBatteryAuth"
     private static let userClientClassName = "AppleSmartBatteryUserClient"
     private static let wakeSecondsProperty = "BatteryInvalidWakeSeconds"
+    private static let batteryDataProperty = "BatteryData"
+    private static let virtualTemperatureProperty = "VirtualTemperature"
 
     private static let metaShimOffsetWords: UInt64 = 0     // 27 words [0..26]
     private static let asbStartShimOffsetWords: UInt64 = 27 // 23 words [27..49]
@@ -68,7 +79,9 @@ public struct KernelHybridBatteryPackResolver: Sendable {
     private static let packStringOffsetWords: UInt64 = 73   // 6 words  [73..78] "AppleSmartBatteryPack\0\0\0"
     private static let idStringOffsetWords: UInt64 = 79     // 1 word   [79]     "ID\0\0"
     private static let packIdxStringOffsetWords: UInt64 = 80 // 3 words [80..82] "PackIndex\0\0\0"
-    static let shimWordCount: UInt64 = 83
+    private static let batteryDataShimOffsetWords: UInt64 = 83 // 47 words [83..129]
+    static let batteryDataShimWordCount: UInt64 = 47
+    static let shimWordCount: UInt64 = 130
 
     /// Disjoint from `Sysctl` (64), `IOMFB` (256), `HIDEvent` (512),
     /// `IOGPU` (1024), `PrivGrant` (1536), `WorkloopFlag` (1792),
@@ -82,9 +95,13 @@ public struct KernelHybridBatteryPackResolver: Sendable {
     private static let brkC472: UInt32 = 0xD438_8E40
     private static let osMetaClassSize: UInt32 = 0x28
 
-    /// C++ vtable slots observed in `22H390` `IORegistryEntry` / `IOService`.
+    /// C++ vtable slots observed in `22H390` `IORegistryEntry` / `IOService` / `OSDictionary`.
     private static let setPropertyU64VtabOffset: UInt32 = 0xE0
     private static let setPropertyU64PACDisc: UInt16 = 0x13F6
+    private static let getPropertySymVtabOffset: UInt32 = 0x108
+    private static let getPropertySymPACDisc: UInt16 = 0x82EB
+    private static let dictSetObjectVtabOffset: UInt32 = 0xF0
+    private static let dictSetObjectPACDisc: UInt16 = 0x8D9E
     private static let registerServiceVtabOffset: UInt32 = 0x2A0
     private static let registerServicePACDisc: UInt16 = 0x7D59
     private static let superStartVtabOffset: UInt32 = 0x2C0
@@ -143,10 +160,17 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             layout: layout,
             label: "AppleBatteryAuth::start"
         )
+        let batteryDataPatch = try encodeBranch(
+            link: true,
+            from: site.batteryDataSetCallOffset,
+            to: cave + Self.batteryDataShimOffsetWords * 4,
+            layout: layout,
+            label: "AppleSmartBattery BatteryData VirtualTemperature"
+        )
 
         let existingOrigZero = Data(count: 4)
         var records: [PatchRecord] = []
-        records.reserveCapacity(Int(Self.shimWordCount) + 3)
+        records.reserveCapacity(Int(Self.shimWordCount) + 4)
 
         for (index, word) in shimWords.enumerated() {
             let wordOff = cave + UInt64(index * 4)
@@ -208,6 +232,20 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             ]
         ))
 
+        records.append(PatchRecord(
+            id: "kernel.hybrid-battery-pack.batterydata-virtualtemp",
+            component: "kernel",
+            offset: site.batteryDataSetCallOffset,
+            original: site.origBatteryDataSetCallWord,
+            replacement: batteryDataPatch,
+            summary: "Mirror top-level VirtualTemperature into BatteryData before publishing BatteryData on AppleSmartBattery.",
+            evidence: [
+                "Original BL target (IORegistryEntry::setProperty): \(site.setPropertySymVA.hex)",
+                "BatteryData OSSymbol global: \(site.batteryDataSymVA.hex)",
+                "VirtualTemperature OSSymbol global: \(site.virtualTempSymVA.hex)",
+            ]
+        ))
+
         return records
     }
 
@@ -225,6 +263,11 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         let origAsbStartHookWord: UInt32
         let abaStartVA: UInt64
         let abaStartHookOffset: UInt64
+        let batteryDataSetCallOffset: UInt64
+        let origBatteryDataSetCallWord: UInt32
+        let setPropertySymVA: UInt64
+        let batteryDataSymVA: UInt64
+        let virtualTempSymVA: UInt64
         let existingCave: UInt64?
     }
 
@@ -252,11 +295,15 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         let abaStrOff = try uniqueCStringOffset(Self.abaClassName, in: kextRanges.cstring, image: image)
         let ucStrOff = try uniqueCStringOffset(Self.userClientClassName, in: kextRanges.cstring, image: image)
         let wakeStrOff = try uniqueCStringOffset(Self.wakeSecondsProperty, in: kextRanges.cstring, image: image)
+        let batteryDataStrOff = try uniqueCStringOffset(Self.batteryDataProperty, in: kextRanges.cstring, image: image)
+        let virtualTempStrOff = try uniqueCStringOffset(Self.virtualTemperatureProperty, in: kextRanges.cstring, image: image)
 
         guard let asbStrVA = layout.virtualAddress(forFileOffset: asbStrOff),
               let abaStrVA = layout.virtualAddress(forFileOffset: abaStrOff),
               let ucStrVA = layout.virtualAddress(forFileOffset: ucStrOff),
-              let wakeStrVA = layout.virtualAddress(forFileOffset: wakeStrOff)
+              let wakeStrVA = layout.virtualAddress(forFileOffset: wakeStrOff),
+              let batteryDataStrVA = layout.virtualAddress(forFileOffset: batteryDataStrOff),
+              let virtualTempStrVA = layout.virtualAddress(forFileOffset: virtualTempStrOff)
         else {
             throw PatchfinderError.noCandidate("missing virtual address for battery kext cstrings")
         }
@@ -319,9 +366,30 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             in: image,
             layout: layout
         )
-
-        // Distinguish clean vs already-applied state consistently across all 3 sites.
+        let batteryDataSymVA = try locateUniqueLoadedSymbolGlobal(
+            cstringVA: batteryDataStrVA,
+            label: Self.batteryDataProperty,
+            in: kextRanges.textExec,
+            image: image,
+            layout: layout
+        )
+        let virtualTempSymVA = try locateUniqueLoadedSymbolGlobal(
+            cstringVA: virtualTempStrVA,
+            label: Self.virtualTemperatureProperty,
+            in: kextRanges.textExec,
+            image: image,
+            layout: layout
+        )
         let kernelTextRanges = try filesetExecutableTextRanges(bundleID: Self.kernelKextID, in: image)
+        let batteryDataSetInfo = try locateBatteryDataSetCall(
+            batteryDataSymVA: batteryDataSymVA,
+            in: kextRanges.textExec,
+            kernelTextRanges: kernelTextRanges,
+            image: image,
+            layout: layout
+        )
+
+        // Distinguish clean vs already-applied state consistently across all 4 sites.
         let metaAlreadyPatched = isPotentialCaveBranch(
             targetVA: asbMeta.blTargetVA,
             expectedOffsetWithinCave: Self.metaShimOffsetWords * 4,
@@ -332,6 +400,7 @@ public struct KernelHybridBatteryPackResolver: Sendable {
 
         let asbPatchedCave = asbStartInfo.existingCave
         let abaPatchedCave = abaStartInfo.existingCave
+        let bdPatchedCave = batteryDataSetInfo.existingCave
         let metaPatchedCave: UInt64? = metaAlreadyPatched
             ? layout.fileOffset(forVirtualAddress: asbMeta.blTargetVA).map { $0 - Self.metaShimOffsetWords * 4 }
             : nil
@@ -340,25 +409,32 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         let osMetaClassCtorVA: UInt64
         let origAsbMetaCallWord: UInt32
         let origAsbStartHookWord: UInt32
+        let setPropertySymVA: UInt64
+        let origBatteryDataSetCallWord: UInt32
 
-        let patchedCount = [metaPatchedCave, asbPatchedCave, abaPatchedCave].compactMap { $0 }.count
+        let patchedCount = [metaPatchedCave, asbPatchedCave, abaPatchedCave, bdPatchedCave].compactMap { $0 }.count
         if patchedCount == 0 {
             existingCave = nil
             osMetaClassCtorVA = asbMeta.blTargetVA
             origAsbMetaCallWord = try image.readUInt32(at: asbMeta.callOffset)
             origAsbStartHookWord = asbStartInfo.hookWord
-        } else if patchedCount == 3,
+            setPropertySymVA = batteryDataSetInfo.targetVA
+            origBatteryDataSetCallWord = batteryDataSetInfo.callWord
+        } else if patchedCount == 4,
                   let mCave = metaPatchedCave,
                   let sCave = asbPatchedCave,
                   let aCave = abaPatchedCave,
+                  let bCave = bdPatchedCave,
                   mCave == sCave,
-                  sCave == aCave {
+                  sCave == aCave,
+                  aCave == bCave {
             // Confirm mCave starts with pacibsp and recover the original OSMetaClass ctor target from word [22].
             let caveByteLen = Self.shimWordCount * 4
             guard (mCave & 3) == 0,
                   kernelTextRanges.contains(where: { $0.lowerBound <= mCave && mCave + caveByteLen <= $0.upperBound }),
                   let caveVA = layout.virtualAddress(forFileOffset: mCave),
-                  let metaCallVA = layout.virtualAddress(forFileOffset: asbMeta.callOffset)
+                  let metaCallVA = layout.virtualAddress(forFileOffset: asbMeta.callOffset),
+                  let bdCallVA = layout.virtualAddress(forFileOffset: batteryDataSetInfo.callOffset)
             else {
                 throw PatchfinderError.noCandidate("hybrid battery-pack already-applied cave out of bounds")
             }
@@ -372,13 +448,24 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             guard Self.isStrhWzrX19(displacedStrh) else {
                 throw PatchfinderError.noCandidate("hybrid battery-pack displaced STRH mismatch: \(displacedStrh.hex)")
             }
+            let setPropTailWord = try image.readUInt32(at: mCave + (Self.batteryDataShimOffsetWords + 46) * 4)
+            guard let recoveredSetPropVA = ARM64.directBranchTarget(
+                instruction: setPropTailWord,
+                at: caveVA + (Self.batteryDataShimOffsetWords + 46) * 4
+            ),
+                  let encodedOrigBdCall = ARM64.encodeDirectBranch(link: true, instructionOffset: bdCallVA, target: recoveredSetPropVA)
+            else {
+                throw PatchfinderError.noCandidate("hybrid battery-pack could not recover original BatteryData setProperty target")
+            }
             existingCave = mCave
             osMetaClassCtorVA = recoveredCtorVA
             origAsbMetaCallWord = encodedOrigMetaCall
             origAsbStartHookWord = displacedStrh
+            setPropertySymVA = recoveredSetPropVA
+            origBatteryDataSetCallWord = encodedOrigBdCall
         } else {
             throw PatchfinderError.noCandidate(
-                "hybrid battery-pack found inconsistent partial patch state (meta=\(metaPatchedCave?.hex ?? "clean"), asb=\(asbPatchedCave?.hex ?? "clean"), aba=\(abaPatchedCave?.hex ?? "clean"))"
+                "hybrid battery-pack found inconsistent partial patch state (meta=\(metaPatchedCave?.hex ?? "clean"), asb=\(asbPatchedCave?.hex ?? "clean"), aba=\(abaPatchedCave?.hex ?? "clean"), bd=\(bdPatchedCave?.hex ?? "clean"))"
             )
         }
 
@@ -388,6 +475,7 @@ public struct KernelHybridBatteryPackResolver: Sendable {
                 "OSMetaClass ctor mismatch: ASB \(osMetaClassCtorVA.hex) vs ABA \(abaMeta.blTargetVA.hex)"
             )
         }
+        try validateSetPropertySymPrologue(atVA: setPropertySymVA, in: image, layout: layout)
 
         return BatterySite(
             asbMetaCallOffset: asbMeta.callOffset,
@@ -401,6 +489,11 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             origAsbStartHookWord: origAsbStartHookWord,
             abaStartVA: abaStartVA,
             abaStartHookOffset: abaStartInfo.hookOffset,
+            batteryDataSetCallOffset: batteryDataSetInfo.callOffset,
+            origBatteryDataSetCallWord: origBatteryDataSetCallWord,
+            setPropertySymVA: setPropertySymVA,
+            batteryDataSymVA: batteryDataSymVA,
+            virtualTempSymVA: virtualTempSymVA,
             existingCave: existingCave
         )
     }
@@ -881,9 +974,255 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         let idStrWords = packCStringWords("ID", expectedWords: 1)
         let packIdxStrWords = packCStringWords("PackIndex", expectedWords: 3)
 
-        let combined = metaWords + asbWords + abaWords + packStrWords + idStrWords + packIdxStrWords
+        // [83..129]: Mirror top-level VirtualTemperature into BatteryData before setProperty (47 words)
+        let batteryDataBaseVA = caveVA + Self.batteryDataShimOffsetWords * 4
+        let batteryDataWords = try buildBatteryDataVirtualTempShim(
+            baseVA: batteryDataBaseVA,
+            batteryDataSymVA: site.batteryDataSymVA,
+            virtualTempSymVA: site.virtualTempSymVA,
+            setPropertySymVA: site.setPropertySymVA
+        )
+
+        let combined = metaWords + asbWords + abaWords + packStrWords + idStrWords + packIdxStrWords + batteryDataWords
         precondition(UInt64(combined.count) == Self.shimWordCount)
         return combined
+    }
+
+    private func buildBatteryDataVirtualTempShim(
+        baseVA: UInt64,
+        batteryDataSymVA: UInt64,
+        virtualTempSymVA: UInt64,
+        setPropertySymVA: UInt64
+    ) throws -> [UInt32] {
+        guard (virtualTempSymVA & 7) == 0, (batteryDataSymVA & 7) == 0 else {
+            throw PatchfinderError.noCandidate("unaligned OSSymbol global for BatteryData/VirtualTemperature")
+        }
+        let vtAdrp1 = try encodeADRP(register: 8, at: baseVA + 2 * 4, target: virtualTempSymVA, label: "vtSym adrp 1")
+        let vtLdr1 = UInt32(0xF940_0101) | (UInt32((virtualTempSymVA & 0xFFF) >> 3) << 10)
+        let vtAdrp2 = try encodeADRP(register: 8, at: baseVA + 24 * 4, target: virtualTempSymVA, label: "vtSym adrp 2")
+        let vtLdr2 = UInt32(0xF940_0101) | (UInt32((virtualTempSymVA & 0xFFF) >> 3) << 10)
+        let bdAdrp = try encodeADRP(register: 8, at: baseVA + 41 * 4, target: batteryDataSymVA, label: "bdSym adrp")
+        let bdLdr = UInt32(0xF940_0101) | (UInt32((batteryDataSymVA & 0xFFF) >> 3) << 10)
+        let bSetProp = try encodeBranchVA(link: false, from: baseVA + 46 * 4, to: setPropertySymVA, label: "BatteryData setProperty tail")
+
+        let movkVtab = UInt32(0xF2E0_0011) | (UInt32(Self.vtableAuthPACDisc) << 5)
+        let movGetPropOff = UInt32(0xD280_0011) | (Self.getPropertySymVtabOffset << 5)
+        let movkGetProp = UInt32(0xF2E0_0011) | (UInt32(Self.getPropertySymPACDisc) << 5)
+        let ldrSetObjSlot = UInt32(0xF840_0E08) | ((Self.dictSetObjectVtabOffset & 0x1FF) << 12)
+        let movkSetObj = UInt32(0xF2E0_0011) | (UInt32(Self.dictSetObjectPACDisc) << 5)
+
+        let words: [UInt32] = [
+            0xA9BF_7BFD,     // [0]  stp   x29, x30, [sp, #-0x10]!
+            0x9100_03FD,     // [1]  mov   x29, sp
+            vtAdrp1,         // [2]  adrp  x8, vtSym@PAGE
+            vtLdr1,          // [3]  ldr   x1, [x8, vtSym@PAGEOFF]
+            0xB400_04A1,     // [4]  cbz   x1, +37 (-> [41])
+            0xF940_0290,     // [5]  ldr   x16, [x20]            ; AppleSmartBattery* vtable
+            0xAA14_03F1,     // [6]  mov   x17, x20
+            movkVtab,        // [7]  movk  x17, #0xcda1, lsl #48
+            0xDAC1_1A30,     // [8]  autda x16, x17
+            0xAA10_03F1,     // [9]  mov   x17, x16
+            0xDAC1_47F1,     // [10] xpacd x17
+            0xEB11_021F,     // [11] cmp   x16, x17
+            0x5400_0040,     // [12] b.eq  +2 (-> [14])
+            Self.brkC472,    // [13] brk   #0xc472
+            movGetPropOff,   // [14] mov   x17, #0x108           ; IORegistryEntry::getProperty(OSSymbol const*)
+            0x8B11_0210,     // [15] add   x16, x16, x17
+            0xF940_0208,     // [16] ldr   x8, [x16]
+            0xAA10_03E9,     // [17] mov   x9, x16
+            0xAA14_03E0,     // [18] mov   x0, x20
+            0xAA09_03F1,     // [19] mov   x17, x9
+            movkGetProp,     // [20] movk  x17, #0x82eb, lsl #48
+            0xD73F_0911,     // [21] blraa x8, x17
+            0xB400_0260,     // [22] cbz   x0, +19 (-> [41])
+            0xAA00_03E2,     // [23] mov   x2, x0                ; value = VirtualTemperature OSNumber*
+            vtAdrp2,         // [24] adrp  x8, vtSym@PAGE
+            vtLdr2,          // [25] ldr   x1, [x8, vtSym@PAGEOFF]
+            Self.ldrX16FromX19, // [26] ldr x16, [x19]          ; fresh BatteryData OSDictionary* vtable
+            0xAA13_03F1,     // [27] mov   x17, x19
+            movkVtab,        // [28] movk  x17, #0xcda1, lsl #48
+            0xDAC1_1A30,     // [29] autda x16, x17
+            0xAA10_03F1,     // [30] mov   x17, x16
+            0xDAC1_47F1,     // [31] xpacd x17
+            0xEB11_021F,     // [32] cmp   x16, x17
+            0x5400_0040,     // [33] b.eq  +2 (-> [35])
+            Self.brkC472,    // [34] brk   #0xc472
+            ldrSetObjSlot,   // [35] ldr   x8, [x16, #0xf0]!     ; OSDictionary::setObject(OSSymbol*, OSMetaClassBase*)
+            0xAA10_03E9,     // [36] mov   x9, x16
+            0xAA13_03E0,     // [37] mov   x0, x19
+            0xAA09_03F1,     // [38] mov   x17, x9
+            movkSetObj,      // [39] movk  x17, #0x8d9e, lsl #48
+            0xD73F_0911,     // [40] blraa x8, x17
+            bdAdrp,          // [41] adrp  x8, bdSym@PAGE
+            bdLdr,           // [42] ldr   x1, [x8, bdSym@PAGEOFF]
+            0xAA14_03E0,     // [43] mov   x0, x20
+            0xAA13_03E2,     // [44] mov   x2, x19
+            0xA8C1_7BFD,     // [45] ldp   x29, x30, [sp], #0x10
+            bSetProp,        // [46] b     IORegistryEntry::setProperty(OSSymbol const*, OSObject*)
+        ]
+        precondition(UInt64(words.count) == Self.batteryDataShimWordCount)
+        return words
+    }
+
+    private func locateUniqueLoadedSymbolGlobal(
+        cstringVA: UInt64,
+        label: String,
+        in textRanges: [Range<UInt64>],
+        image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> UInt64 {
+        let refs = try ARM64.adrpAddReferences(
+            in: image,
+            to: cstringVA,
+            maximumInstructionGap: 2,
+            scanRanges: textRanges,
+            addressForFileOffset: { layout.virtualAddress(forFileOffset: $0) ?? $0 }
+        )
+        var initGlobals: Set<UInt64> = []
+        for ref in refs {
+            guard ref.addOffset == ref.adrpOffset + 4 else { continue }
+            let addW = try image.readUInt32(at: ref.addOffset)
+            guard (addW & 0x1F) == 0 else { continue } // x0 = cstring
+            guard ref.addOffset + 16 <= UInt64(image.count) else { continue }
+            let blW = try image.readUInt32(at: ref.addOffset + 4)
+            let pAdrp = try image.readUInt32(at: ref.addOffset + 8)
+            let pStr = try image.readUInt32(at: ref.addOffset + 12)
+            guard (blW & 0xFC00_0000) == 0x9400_0000,
+                  (pAdrp & 0x9F00_0000) == 0x9000_0000,
+                  (pStr & 0xFFC0_001F) == 0xF900_0000,
+                  let pAdrpVA = layout.virtualAddress(forFileOffset: ref.addOffset + 8)
+            else { continue }
+            let adrpRd = pAdrp & 0x1F
+            let strRn = (pStr >> 5) & 0x1F
+            guard adrpRd == strRn else { continue }
+            let symVA = ARM64.adrpTarget(instruction: pAdrp, at: pAdrpVA)
+                &+ UInt64((pStr >> 10) & 0xFFF) * 8
+            initGlobals.insert(symVA)
+        }
+        guard !initGlobals.isEmpty else {
+            throw PatchfinderError.noCandidate("OSSymbol global init for \(label)")
+        }
+        if initGlobals.count == 1 {
+            return initGlobals.first!
+        }
+        // Multiple init sites exist (e.g. VirtualTemperature has a second write-only slot):
+        // pick the unique global that is actually loaded via ADRP+LDR in __TEXT_EXEC,__text.
+        var loaded: [UInt64] = []
+        for symVA in initGlobals.sorted() {
+            let loadCount = try countAdrpLdrReferences(to: symVA, in: textRanges, image: image, layout: layout)
+            if loadCount > 0 {
+                loaded.append(symVA)
+            }
+        }
+        guard loaded.count == 1 else {
+            if loaded.isEmpty {
+                throw PatchfinderError.noCandidate("loaded OSSymbol global for \(label)")
+            }
+            throw PatchfinderError.ambiguousAnchor("loaded OSSymbol global for \(label)", count: loaded.count)
+        }
+        return loaded[0]
+    }
+
+    private func countAdrpLdrReferences(
+        to targetVA: UInt64,
+        in textRanges: [Range<UInt64>],
+        image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> Int {
+        let targetPage = targetVA & ~UInt64(0xFFF)
+        let targetOff = targetVA & 0xFFF
+        guard (targetOff & 7) == 0 else { return 0 }
+        let scaledImm = UInt32(targetOff >> 3)
+        var count = 0
+        for range in textRanges {
+            var off = (range.lowerBound + 3) & ~UInt64(3)
+            while off + 8 <= range.upperBound {
+                let w0 = try image.readUInt32(at: off)
+                if (w0 & 0x9F00_0000) == 0x9000_0000,
+                   let pcVA = layout.virtualAddress(forFileOffset: off),
+                   ARM64.adrpTarget(instruction: w0, at: pcVA) == targetPage {
+                    let rd = w0 & 0x1F
+                    let w1 = try image.readUInt32(at: off + 4)
+                    if (w1 & 0xFFC0_0000) == 0xF940_0000,
+                       ((w1 >> 5) & 0x1F) == rd,
+                       ((w1 >> 10) & 0xFFF) == scaledImm {
+                        count += 1
+                    }
+                }
+                off += 4
+            }
+        }
+        return count
+    }
+
+    private func locateBatteryDataSetCall(
+        batteryDataSymVA: UInt64,
+        in textRanges: [Range<UInt64>],
+        kernelTextRanges: [Range<UInt64>],
+        image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> (callOffset: UInt64, callWord: UInt32, targetVA: UInt64, existingCave: UInt64?) {
+        let scaledImm = UInt32((batteryDataSymVA & 0xFFF) >> 3)
+        var candidates: [(UInt64, UInt32, UInt64, UInt64?)] = []
+        for range in textRanges {
+            var off = (range.lowerBound + 3) & ~UInt64(3)
+            while off + 16 <= range.upperBound {
+                let w0 = try image.readUInt32(at: off)      // ldr x1, [xB, #bdSymPageOff]
+                let w1 = try image.readUInt32(at: off + 4)  // mov x0, x20
+                let w2 = try image.readUInt32(at: off + 8)  // mov x2, x19
+                let w3 = try image.readUInt32(at: off + 12) // bl setProperty / batteryDataShim
+                if (w0 & 0xFFC0_001F) == 0xF940_0001,
+                   ((w0 >> 10) & 0xFFF) == scaledImm,
+                   w1 == 0xAA14_03E0,
+                   w2 == 0xAA13_03E2,
+                   let blVA = layout.virtualAddress(forFileOffset: off + 12),
+                   let tgtVA = ARM64.branchLinkTarget(instruction: w3, at: blVA) {
+                    let isCave = isPotentialCaveBranch(
+                        targetVA: tgtVA,
+                        expectedOffsetWithinCave: Self.batteryDataShimOffsetWords * 4,
+                        kernelTextRanges: kernelTextRanges,
+                        image: image,
+                        layout: layout
+                    )
+                    let caveOff: UInt64? = isCave
+                        ? layout.fileOffset(forVirtualAddress: tgtVA).map { $0 - Self.batteryDataShimOffsetWords * 4 }
+                        : nil
+                    candidates.append((off + 12, w3, tgtVA, caveOff))
+                }
+                off += 4
+            }
+        }
+        guard candidates.count == 1 else {
+            if candidates.isEmpty {
+                throw PatchfinderError.noCandidate("AppleSmartBattery BatteryData setProperty callsite")
+            }
+            throw PatchfinderError.ambiguousAnchor("AppleSmartBattery BatteryData setProperty callsite", count: candidates.count)
+        }
+        return candidates[0]
+    }
+
+    private func validateSetPropertySymPrologue(
+        atVA targetVA: UInt64,
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws {
+        guard let off = layout.fileOffset(forVirtualAddress: targetVA),
+              off + 32 <= UInt64(image.count)
+        else {
+            throw PatchfinderError.noCandidate("missing file offset for IORegistryEntry::setProperty(OSSymbol*, OSObject*) at \(targetVA.hex)")
+        }
+        // Expect PACIBSP; STP x22,x21; STP x20,x19; STP x29,x30; ADD x29,sp,#0x20; CBZ x1,...; MOV x19,x2; CBZ x2,...
+        let w0 = try image.readUInt32(at: off)
+        let w5 = try image.readUInt32(at: off + 20)
+        let w6 = try image.readUInt32(at: off + 24)
+        let w7 = try image.readUInt32(at: off + 28)
+        guard w0 == Self.pacibsp,
+              (w5 & 0xFF00_001F) == 0xB400_0001, // cbz x1, ...
+              w6 == 0xAA02_03F3,                 // mov x19, x2
+              (w7 & 0xFF00_001F) == 0xB400_0002  // cbz x2, ...
+        else {
+            throw PatchfinderError.noCandidate("unexpected IORegistryEntry::setProperty(OSSymbol*, OSObject*) prologue at \(targetVA.hex)")
+        }
     }
 
     private func buildSetPropertyShim(
@@ -982,7 +1321,8 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             if (try? buildShim(site: site, cave: cave, layout: layout)) != nil,
                (try? encodeBranch(link: true, from: site.asbMetaCallOffset, to: cave + Self.metaShimOffsetWords * 4, layout: layout, label: "meta")) != nil,
                (try? encodeBranch(link: false, from: site.asbStartHookOffset, to: cave + Self.asbStartShimOffsetWords * 4, layout: layout, label: "asb")) != nil,
-               (try? encodeBranch(link: false, from: site.abaStartHookOffset, to: cave + Self.abaStartShimOffsetWords * 4, layout: layout, label: "aba")) != nil {
+               (try? encodeBranch(link: false, from: site.abaStartHookOffset, to: cave + Self.abaStartShimOffsetWords * 4, layout: layout, label: "aba")) != nil,
+               (try? encodeBranch(link: true, from: site.batteryDataSetCallOffset, to: cave + Self.batteryDataShimOffsetWords * 4, layout: layout, label: "batterydata")) != nil {
                 return cave
             }
         }

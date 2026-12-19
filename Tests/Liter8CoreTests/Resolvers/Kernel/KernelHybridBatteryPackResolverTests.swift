@@ -13,15 +13,16 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let resolver = KernelHybridBatteryPackResolver()
 
         let records = try resolver.resolve(in: image)
-        XCTAssertEqual(records.count, Int(KernelHybridBatteryPackResolver.shimWordCount) + 3)
+        XCTAssertEqual(records.count, Int(KernelHybridBatteryPackResolver.shimWordCount) + 4)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
 
         let expectedCave = builder.longCaveOffset + KernelHybridBatteryPackResolver.headSlackWords * 4
         XCTAssertEqual(records[0].offset, expectedCave)
         XCTAssertEqual(records[0].id, "kernel.hybrid-battery-pack.shim.0")
-        XCTAssertEqual(records[83].id, "kernel.hybrid-battery-pack.asb-metaclass-ctor")
-        XCTAssertEqual(records[84].id, "kernel.hybrid-battery-pack.asb-start-id")
-        XCTAssertEqual(records[85].id, "kernel.hybrid-battery-pack.aba-start-packindex")
+        XCTAssertEqual(records[130].id, "kernel.hybrid-battery-pack.asb-metaclass-ctor")
+        XCTAssertEqual(records[131].id, "kernel.hybrid-battery-pack.asb-start-id")
+        XCTAssertEqual(records[132].id, "kernel.hybrid-battery-pack.aba-start-packindex")
+        XCTAssertEqual(records[133].id, "kernel.hybrid-battery-pack.batterydata-virtualtemp")
 
         // Verify inline NUL-terminated strings in the cave.
         let packBytes = (73..<79).reduce(into: Data()) { $0.append(records[$1].replacementBytes) }
@@ -76,18 +77,43 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
 
         // Partial patch (revert only the ABA hook).
         var partial = applied.data
-        let abaRec = records[85]
+        let abaRec = records[132]
         partial.replaceSubrange(
             Int(abaRec.offset)..<Int(abaRec.offset + 4),
             with: abaRec.originalBytes
         )
         XCTAssertThrowsError(try resolver.resolve(in: BinaryImage(data: partial)))
 
+        // Partial patch (revert only the BatteryData VirtualTemperature hook).
+        var partialBD = applied.data
+        let bdRec = records[133]
+        partialBD.replaceSubrange(
+            Int(bdRec.offset)..<Int(bdRec.offset + 4),
+            with: bdRec.originalBytes
+        )
+        XCTAssertThrowsError(try resolver.resolve(in: BinaryImage(data: partialBD)))
+
         // Corrupted shim word in cave.
         var corrupt = applied.data
         let shimWordOff = Int(records[5].offset)
         corrupt.replaceSubrange(shimWordOff..<(shimWordOff + 4), with: Data([0x1F, 0x20, 0x03, 0xD5]))
         XCTAssertThrowsError(try resolver.resolve(in: BinaryImage(data: corrupt)))
+    }
+
+    func testFailsClosedOnMissingVirtualTempOrUnexpectedSetPropertyPrologue() throws {
+        let resolver = KernelHybridBatteryPackResolver()
+
+        var noVT = SyntheticBatteryKernel()
+        noVT.includeVirtualTemperature = false
+        XCTAssertThrowsError(try resolver.resolve(in: noVT.buildImage()))
+
+        var badPrologue = SyntheticBatteryKernel()
+        badPrologue.corruptSetPropertyPrologue = true
+        XCTAssertThrowsError(try resolver.resolve(in: badPrologue.buildImage()))
+
+        var dupSymLoad = SyntheticBatteryKernel()
+        dupSymLoad.duplicateLoadedVirtualTempGlobal = true
+        XCTAssertThrowsError(try resolver.resolve(in: dupSymLoad.buildImage()))
     }
 
     func testReal22H390Kernelcache() throws {
@@ -97,8 +123,8 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let image = try BinaryImage(contentsOf: URL(fileURLWithPath: Self.real22H390Path))
         let resolver = KernelHybridBatteryPackResolver()
         let records = try resolver.resolve(in: image)
-        XCTAssertEqual(records.count, 86)
-        XCTAssertEqual(Set(records.map(\.offset)).count, 86)
+        XCTAssertEqual(records.count, 134)
+        XCTAssertEqual(Set(records.map(\.offset)).count, 134)
 
         // Guarded apply + idempotent re-resolve/re-apply.
         let first = try GuardedPatchApplier.apply(records, to: image)
@@ -148,6 +174,9 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
 private struct SyntheticBatteryKernel {
     var includeBatteryKext = true
     var duplicateASBCString = false
+    var includeVirtualTemperature = true
+    var corruptSetPropertyPrologue = false
+    var duplicateLoadedVirtualTempGlobal = false
     var kallocViewSize: UInt32 = 0xE8
     var caveWords = 3354
 
@@ -157,6 +186,8 @@ private struct SyntheticBatteryKernel {
     let longCaveOffset: UInt64 = 0x1800
     private let osMetaCtorOff: UInt64 = 0x1100
     private let osObjectNewOff: UInt64 = 0x1200
+    private let setPropertySymOff: UInt64 = 0x1300
+    private let internSymOff: UInt64 = 0x1400
 
     private let kextCStrOff: UInt64 = 0xA000
     private let kextCStrSize: UInt64 = 0x200
@@ -251,6 +282,12 @@ private struct SyntheticBatteryKernel {
         writeU32(osMetaCtorOff + 4, 0xD65F_0FFF)
         writeU32(osObjectNewOff, 0xD503_237F) // pacibsp
         writeU32(osObjectNewOff + 4, 0xD65F_0FFF)
+        writeU32(internSymOff, 0xD503_237F) // pacibsp
+        writeU32(internSymOff + 4, 0xD65F_0FFF)
+        writeU32(setPropertySymOff + 0, corruptSetPropertyPrologue ? ARM64.nop : 0xD503_237F) // pacibsp
+        writeU32(setPropertySymOff + 20, 0xB400_0061) // cbz x1, ...
+        writeU32(setPropertySymOff + 24, 0xAA02_03F3) // mov x19, x2
+        writeU32(setPropertySymOff + 28, 0xB400_0022) // cbz x2, ...
 
         guard includeBatteryKext else {
             return BinaryImage(data: buf)
@@ -281,11 +318,19 @@ private struct SyntheticBatteryKernel {
         let abaStrOff = kextCStrOff + 0x20
         let ucStrOff = kextCStrOff + 0x40
         let wakeStrOff = kextCStrOff + 0x70
+        let bdStrOff = kextCStrOff + 0xD0
+        let vtStrOff = kextCStrOff + 0xF0
         writeCStr(asbStrOff, "AppleSmartBattery")
         if duplicateASBCString { writeCStr(kextCStrOff + 0xB0, "AppleSmartBattery") }
         writeCStr(abaStrOff, "AppleBatteryAuth")
         writeCStr(ucStrOff, "AppleSmartBatteryUserClient")
         writeCStr(wakeStrOff, "BatteryInvalidWakeSeconds")
+        writeCStr(bdStrOff, "BatteryData")
+        if includeVirtualTemperature { writeCStr(vtStrOff, "VirtualTemperature") }
+
+        let bdSymGlobal = dataOff + 0x900
+        let vtSymGlobal1 = dataOff + 0x908
+        let vtSymGlobal2 = dataOff + 0x910
 
         // Data tables: metaVtabs, instance vtables, kalloc_type_view.
         let asbMetaVtab = dataOff + 0x000
@@ -393,6 +438,36 @@ private struct SyntheticBatteryKernel {
 
         writeU32(ucNewCallerOff + 0, ARM64.encodeMOVZ32(destination: 0, immediate: 0xE8)!)
         writeU32(ucNewCallerOff + 4, ARM64.encodeDirectBranch(link: true, instructionOffset: va(ucNewCallerOff + 4), target: va(ucNewHelperOff))!)
+
+        // BatteryData / VirtualTemperature OSSymbol global initializers, loads, and setProperty callsite.
+        func emitSymInit(at off: UInt64, cstrOff: UInt64, symGlobalOff: UInt64) {
+            writeU32(off + 0, ARM64.encodeADRP(register: 0, instructionOffset: va(off + 0), target: va(cstrOff))!)
+            writeU32(off + 4, ARM64.encodeAddImmediate(destination: 0, source: 0, immediate: UInt32(va(cstrOff) & 0xFFF))!)
+            writeU32(off + 8, ARM64.encodeDirectBranch(link: true, instructionOffset: va(off + 8), target: va(internSymOff))!)
+            writeU32(off + 12, ARM64.encodeADRP(register: 8, instructionOffset: va(off + 12), target: va(symGlobalOff))!)
+            let strImm = UInt32((va(symGlobalOff) & 0xFFF) / 8)
+            writeU32(off + 16, 0xF900_0100 | (strImm << 10))
+        }
+        emitSymInit(at: kextTextOff + 0x700, cstrOff: bdStrOff, symGlobalOff: bdSymGlobal)
+        if includeVirtualTemperature {
+            emitSymInit(at: kextTextOff + 0x720, cstrOff: vtStrOff, symGlobalOff: vtSymGlobal1)
+            // Secondary write-only VirtualTemperature global (disambiguated by ADRP+LDR load count).
+            emitSymInit(at: kextTextOff + 0x740, cstrOff: vtStrOff, symGlobalOff: vtSymGlobal2)
+            let vtLdrImm1 = UInt32((va(vtSymGlobal1) & 0xFFF) / 8)
+            writeU32(kextTextOff + 0x760, ARM64.encodeADRP(register: 8, instructionOffset: va(kextTextOff + 0x760), target: va(vtSymGlobal1))!)
+            writeU32(kextTextOff + 0x764, 0xF940_0101 | (vtLdrImm1 << 10))
+            if duplicateLoadedVirtualTempGlobal {
+                let vtLdrImm2 = UInt32((va(vtSymGlobal2) & 0xFFF) / 8)
+                writeU32(kextTextOff + 0x770, ARM64.encodeADRP(register: 8, instructionOffset: va(kextTextOff + 0x770), target: va(vtSymGlobal2))!)
+                writeU32(kextTextOff + 0x774, 0xF940_0101 | (vtLdrImm2 << 10))
+            }
+        }
+        let bdLdrImm = UInt32((va(bdSymGlobal) & 0xFFF) / 8)
+        let bdCallOff = kextTextOff + 0x780
+        writeU32(bdCallOff + 0, 0xF940_0321 | (bdLdrImm << 10)) // ldr x1, [x25, #bdSymPageOff]
+        writeU32(bdCallOff + 4, 0xAA14_03E0) // mov x0, x20
+        writeU32(bdCallOff + 8, 0xAA13_03E2) // mov x2, x19
+        writeU32(bdCallOff + 12, ARM64.encodeDirectBranch(link: true, instructionOffset: va(bdCallOff + 12), target: va(setPropertySymOff))!)
 
         return BinaryImage(data: buf)
     }
