@@ -848,10 +848,13 @@ class PfwatchRebootWatchTests(unittest.TestCase):
         self.assertIn("failure_backoff_ms(", pfw_text)
         self.assertIn("kWatchLogBackup", pfw_text)
         self.assertIn("O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW", pfw_text)
-        self.assertIn(
-            "(void)pfwatch_reboot_poll_if_due(&reboot_state);\n        usleep(sleep_us);",
-            pfw_text,
-        )
+        self.assertIn("EVFILT_VNODE", pfw_text)
+        self.assertIn("EVFILT_PROC", pfw_text)
+        self.assertIn("NOTE_EXIT", pfw_text)
+        self.assertIn("kevent(", pfw_text)
+        self.assertIn("(void)pfwatch_reboot_poll_if_due(&reboot_state);", pfw_text)
+        self.assertIn("discovery_backoff_ms(", pfw_text)
+        self.assertNotIn("idle_ticks", pfw_text)
         undef_pos = pfw_text.index("#undef main")
         inc_pos = pfw_text.index('#include "pfwatch_reboot.h"')
         self.assertLess(undef_pos, inc_pos)

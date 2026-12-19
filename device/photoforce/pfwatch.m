@@ -9,13 +9,16 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/file.h>
 #include <sys/param.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,11 +39,88 @@ static const char *kWatchLog = "/private/var/mobile/pfwatch.log";
 static const char *kWatchLogBackup = "/private/var/mobile/pfwatch.log.1";
 static const char *kWatchLock = "/private/var/tmp/liter8-pfwatch.lock";
 static const off_t kWatchLogMaxBytes = 256 * 1024;
+static const uint64_t kSteadyStateRefreshMs = 60000ULL;
+static const uint64_t kFallbackPollMs = 2000ULL;
+static const uint64_t kDiscoveryFastWindowNs = 15000000000ULL;
+static const uint64_t kDiscoveryFastMs = 250ULL;
+static const uint64_t kDiscoveryMaxMs = 5000ULL;
+
+#ifndef O_EVTONLY
+#define O_EVTONLY O_RDONLY
+#endif
 
 static uint64_t monotonic_now_ns(void) {
     struct timespec ts = {0, 0};
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
+        return 0;
+    }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static bool pfwatch_parent_dir(const char *path, char *out, size_t out_size) {
+    if (!path || !out || out_size < 2) return false;
+    const char *slash = strrchr(path, '/');
+    if (!slash) return false;
+    size_t len = (slash == path) ? 1u : (size_t)(slash - path);
+    if (len >= out_size) return false;
+    memcpy(out, path, len);
+    out[len] = '\0';
+    return true;
+}
+
+static int open_watch_dir_fd(const char *dir_path) {
+    if (!dir_path || dir_path[0] == '\0') return -1;
+    int fd = open(dir_path, O_EVTONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool kq_set_vnode_watch(int kq, int dir_fd, uint16_t action_flags) {
+    if (kq < 0 || dir_fd < 0) return false;
+    struct kevent kev;
+    EV_SET(&kev, (uintptr_t)dir_fd, EVFILT_VNODE, action_flags,
+           NOTE_WRITE | NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE | NOTE_LINK,
+           0, NULL);
+    return kevent(kq, &kev, 1, NULL, 0, NULL) == 0;
+}
+
+static int kq_attach_proc_exit(int kq, pid_t pid) {
+    if (kq < 0 || pid <= 1) return EINVAL;
+    struct kevent kev;
+    EV_SET(&kev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(kq, &kev, 1, NULL, 0, NULL) == 0) {
+        return 0;
+    }
+    return errno != 0 ? errno : EIO;
+}
+
+static void kq_detach_proc_exit(int kq, pid_t pid) {
+    if (kq < 0 || pid <= 1) return;
+    struct kevent kev;
+    EV_SET(&kev, (uintptr_t)pid, EVFILT_PROC, EV_DELETE, 0, 0, NULL);
+    (void)kevent(kq, &kev, 1, NULL, 0, NULL);
+}
+
+static uint64_t discovery_backoff_ms(uint64_t elapsed_ns, unsigned slow_steps) {
+    if (elapsed_ns < kDiscoveryFastWindowNs) {
+        return kDiscoveryFastMs;
+    }
+    if (slow_steps >= 4) return kDiscoveryMaxMs;
+    uint64_t ms = 500ULL << slow_steps;
+    return ms > kDiscoveryMaxMs ? kDiscoveryMaxMs : ms;
+}
+
+static void sleep_fallback_ns(uint64_t wait_ns) {
+    struct timespec req;
+    req.tv_sec = (time_t)(wait_ns / 1000000000ULL);
+    req.tv_nsec = (long)(wait_ns % 1000000000ULL);
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) {
+    }
 }
 
 static BOOL is_live_posterboard(pid_t pid) {
@@ -229,7 +309,8 @@ struct watch_state {
     int last_logged_result;
     unsigned suppressed_count;
     uint64_t next_retry_ns;
-    unsigned idle_ticks;
+    uint64_t discovery_started_ns;
+    unsigned discovery_slow_steps;
 };
 
 static void set_watch_target(struct watch_state *st, pid_t new_target) {
@@ -290,37 +371,155 @@ int main(void) {
 
     watch_logf("[pfwatch] pid %d started\n", getpid());
 
+    char req_dir[MAXPATHLEN];
+    bool have_req_dir = pfwatch_parent_dir(PFWATCH_REQUEST_PATH, req_dir, sizeof(req_dir));
+
+    int kq = kqueue();
+    int req_dir_fd = -1;
+    bool req_vnode_active = false;
+    bool req_vnode_paused = false;
+    bool reboot_check_pending = true;
+    pid_t watched_pid = 0;
+    bool proc_watch_active = false;
+
     struct watch_state st = {0};
+    st.discovery_started_ns = monotonic_now_ns();
     pfwatch_reboot_state_t reboot_state = {0};
+    bool need_target_scan = true;
+    bool need_target_check = false;
 
     for (;;) {
-        BOOL target_live = st.target > 1 && is_live_posterboard(st.target);
-        if (st.last_repaired_pid > 1) {
-            BOOL repaired_live = (st.last_repaired_pid == st.target)
-                ? target_live
-                : is_live_posterboard(st.last_repaired_pid);
-            if (!repaired_live) {
-                st.last_repaired_pid = 0;
+        if (kq >= 0 && have_req_dir && req_dir_fd < 0) {
+            req_dir_fd = open_watch_dir_fd(req_dir);
+            if (req_dir_fd >= 0) {
+                req_vnode_active = kq_set_vnode_watch(kq, req_dir_fd, EV_ADD | EV_CLEAR);
+                req_vnode_paused = false;
+                if (!req_vnode_active) {
+                    close(req_dir_fd);
+                    req_dir_fd = -1;
+                }
             }
-        }
-        if (st.target > 1 && !target_live) {
-            if (!st.repaired && st.suppressed_count > 0) {
-                watch_logf("[pfwatch] target %d exited (suppressed %u identical failures)\n",
-                           st.target, st.suppressed_count);
-            }
-            set_watch_target(&st, 0);
         }
 
-        if (st.target == 0) {
+        uint64_t now_ns = monotonic_now_ns();
+        uint64_t reboot_wait_ns = UINT64_MAX;
+        if (reboot_check_pending) {
+            bool cooldown_ready =
+                !reboot_state.has_polled ||
+                now_ns < reboot_state.last_poll_ns ||
+                (now_ns - reboot_state.last_poll_ns) >= (uint64_t)PFWATCH_REBOOT_POLL_NS;
+            if (cooldown_ready) {
+                /* Re-arm EVFILT_VNODE before polling so a request created right
+                 * after ENOENT cannot slip past an edge-triggered window. */
+                if (req_vnode_active && req_vnode_paused) {
+                    if (kq_set_vnode_watch(kq, req_dir_fd, EV_ENABLE | EV_CLEAR)) {
+                        req_vnode_paused = false;
+                    } else {
+                        close(req_dir_fd);
+                        req_dir_fd = -1;
+                        req_vnode_active = false;
+                        req_vnode_paused = false;
+                    }
+                }
+                (void)pfwatch_reboot_poll_if_due(&reboot_state);
+                reboot_check_pending = false;
+            } else {
+                reboot_wait_ns =
+                    (uint64_t)PFWATCH_REBOOT_POLL_NS - (now_ns - reboot_state.last_poll_ns);
+                if (req_vnode_active && !req_vnode_paused) {
+                    if (kq_set_vnode_watch(kq, req_dir_fd, EV_DISABLE)) {
+                        req_vnode_paused = true;
+                    }
+                }
+            }
+        }
+
+        if (need_target_check && st.target > 1) {
+            BOOL target_live = is_live_posterboard(st.target);
+            if (st.last_repaired_pid > 1) {
+                BOOL repaired_live = (st.last_repaired_pid == st.target)
+                    ? target_live
+                    : is_live_posterboard(st.last_repaired_pid);
+                if (!repaired_live) {
+                    st.last_repaired_pid = 0;
+                }
+            }
+            if (!target_live) {
+                if (!st.repaired && st.suppressed_count > 0) {
+                    watch_logf("[pfwatch] target %d exited (suppressed %u identical failures)\n",
+                               st.target, st.suppressed_count);
+                }
+                if (watched_pid > 1) {
+                    kq_detach_proc_exit(kq, watched_pid);
+                    watched_pid = 0;
+                    proc_watch_active = false;
+                }
+                set_watch_target(&st, 0);
+                st.discovery_started_ns = monotonic_now_ns();
+                st.discovery_slow_steps = 0;
+                need_target_scan = true;
+            }
+            need_target_check = false;
+        }
+
+        if (st.target == 0 && need_target_scan) {
             refresh_target(&st);
-        } else if (st.repaired && ++st.idle_ticks >= 10) {
-            st.idle_ticks = 0;
+            need_target_scan = false;
+        } else if (st.target > 1 && st.repaired && need_target_scan) {
             refresh_target(&st);
+            need_target_scan = false;
+        }
+
+        if (st.target != watched_pid) {
+            if (watched_pid > 1) {
+                kq_detach_proc_exit(kq, watched_pid);
+                watched_pid = 0;
+                proc_watch_active = false;
+            }
+            if (st.target > 1 && kq >= 0) {
+                int attach_err = kq_attach_proc_exit(kq, st.target);
+                if (attach_err == 0) {
+                    watched_pid = st.target;
+                    proc_watch_active = true;
+                    /* Close the attach/PID-reuse race immediately after registering. */
+                    if (!is_live_posterboard(st.target)) {
+                        kq_detach_proc_exit(kq, watched_pid);
+                        watched_pid = 0;
+                        proc_watch_active = false;
+                        if (!st.repaired && st.suppressed_count > 0) {
+                            watch_logf(
+                                "[pfwatch] target %d exited (suppressed %u identical failures)\n",
+                                st.target, st.suppressed_count);
+                        }
+                        if (st.last_repaired_pid == st.target) {
+                            st.last_repaired_pid = 0;
+                        }
+                        set_watch_target(&st, 0);
+                        st.discovery_started_ns = monotonic_now_ns();
+                        st.discovery_slow_steps = 0;
+                        need_target_scan = true;
+                    }
+                } else if (attach_err == ESRCH) {
+                    if (!st.repaired && st.suppressed_count > 0) {
+                        watch_logf(
+                            "[pfwatch] target %d exited (suppressed %u identical failures)\n",
+                            st.target, st.suppressed_count);
+                    }
+                    if (st.last_repaired_pid == st.target) {
+                        st.last_repaired_pid = 0;
+                    }
+                    set_watch_target(&st, 0);
+                    st.discovery_started_ns = monotonic_now_ns();
+                    st.discovery_slow_steps = 0;
+                    need_target_scan = true;
+                } else {
+                    proc_watch_active = false;
+                }
+            }
         }
 
         if (st.target > 1 && !st.repaired) {
-            st.idle_ticks = 0;
-            uint64_t now_ns = monotonic_now_ns();
+            now_ns = monotonic_now_ns();
             if (now_ns >= st.next_retry_ns) {
                 int result = ensure_repaired(st.target, st.has_logged_result,
                                              st.last_logged_result,
@@ -341,18 +540,111 @@ int main(void) {
             }
         }
 
-        useconds_t sleep_us = 100000;
-        if (st.target > 1 && !st.repaired) {
-            uint64_t now_ns = monotonic_now_ns();
+        now_ns = monotonic_now_ns();
+        uint64_t wait_ns = kFallbackPollMs * 1000000ULL;
+        if (st.target == 0) {
+            uint64_t elapsed_ns =
+                now_ns >= st.discovery_started_ns ? (now_ns - st.discovery_started_ns) : 0;
+            uint64_t delay_ms = discovery_backoff_ms(elapsed_ns, st.discovery_slow_steps);
+            wait_ns = delay_ms * 1000000ULL;
+        } else if (!st.repaired) {
             if (st.next_retry_ns <= now_ns) {
-                sleep_us = 10000;
+                wait_ns = 10000000ULL;
             } else {
-                uint64_t rem_us = (st.next_retry_ns - now_ns + 999ULL) / 1000ULL;
-                sleep_us = rem_us > 500000ULL ? 500000 : (useconds_t)rem_us;
-                if (sleep_us == 0) sleep_us = 1000;
+                wait_ns = st.next_retry_ns - now_ns;
+                if (!proc_watch_active && wait_ns > kFallbackPollMs * 1000000ULL) {
+                    wait_ns = kFallbackPollMs * 1000000ULL;
+                }
+            }
+        } else {
+            wait_ns = (proc_watch_active ? kSteadyStateRefreshMs : kFallbackPollMs) * 1000000ULL;
+        }
+
+        if (reboot_wait_ns < wait_ns) {
+            wait_ns = reboot_wait_ns;
+        }
+        if (!req_vnode_active && wait_ns > kFallbackPollMs * 1000000ULL) {
+            wait_ns = kFallbackPollMs * 1000000ULL;
+        }
+
+        if (kq < 0) {
+            sleep_fallback_ns(wait_ns);
+            reboot_check_pending = true;
+            need_target_check = true;
+            need_target_scan = true;
+            continue;
+        }
+
+        struct timespec timeout;
+        timeout.tv_sec = (time_t)(wait_ns / 1000000000ULL);
+        timeout.tv_nsec = (long)(wait_ns % 1000000000ULL);
+
+        struct kevent events[4];
+        int nev = kevent(kq, NULL, 0, events, 4, &timeout);
+        if (nev < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            sleep_fallback_ns(kFallbackPollMs * 1000000ULL);
+            reboot_check_pending = true;
+            need_target_check = true;
+            need_target_scan = true;
+            continue;
+        }
+
+        if (nev == 0) {
+            if (!req_vnode_active || reboot_check_pending) {
+                reboot_check_pending = true;
+            }
+            if (st.target == 0) {
+                uint64_t after_ns = monotonic_now_ns();
+                if (after_ns >= st.discovery_started_ns &&
+                    (after_ns - st.discovery_started_ns) >= kDiscoveryFastWindowNs &&
+                    st.discovery_slow_steps < 4) {
+                    st.discovery_slow_steps++;
+                }
+                need_target_scan = true;
+            } else if (st.repaired) {
+                need_target_check = true;
+                need_target_scan = true;
+            } else if (!proc_watch_active) {
+                need_target_check = true;
+            }
+            continue;
+        }
+
+        for (int i = 0; i < nev; i++) {
+            const struct kevent *ev = &events[i];
+            if (ev->filter == EVFILT_VNODE &&
+                req_dir_fd >= 0 && ev->ident == (uintptr_t)req_dir_fd) {
+                reboot_check_pending = true;
+                if ((ev->fflags & (NOTE_DELETE | NOTE_REVOKE)) != 0) {
+                    close(req_dir_fd);
+                    req_dir_fd = -1;
+                    req_vnode_active = false;
+                    req_vnode_paused = false;
+                }
+            } else if (ev->filter == EVFILT_PROC &&
+                       watched_pid > 1 && ev->ident == (uintptr_t)watched_pid &&
+                       (ev->fflags & NOTE_EXIT) != 0) {
+                pid_t exited_pid = watched_pid;
+                watched_pid = 0;
+                proc_watch_active = false;
+                if (st.last_repaired_pid == exited_pid) {
+                    st.last_repaired_pid = 0;
+                }
+                if (st.target == exited_pid) {
+                    if (!st.repaired && st.suppressed_count > 0) {
+                        watch_logf(
+                            "[pfwatch] target %d exited (suppressed %u identical failures)\n",
+                            st.target, st.suppressed_count);
+                    }
+                    set_watch_target(&st, 0);
+                    st.discovery_started_ns = monotonic_now_ns();
+                    st.discovery_slow_steps = 0;
+                    need_target_scan = true;
+                }
             }
         }
-        (void)pfwatch_reboot_poll_if_due(&reboot_state);
-        usleep(sleep_us);
     }
 }

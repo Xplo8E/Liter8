@@ -95,6 +95,121 @@ static IMP gOrigLSDOpenURLOptions = NULL;
 /* Re-entrancy guard when our own lsd hook queries LSApplicationWorkspace. */
 static __thread int gL8InSchemeLookup = 0;
 
+/* Reusable DSO-first jbroot cache helper (tested directly in host self-tests). */
+typedef int (*l8_rh_jbroot_lookup_fn)(const void *addr, char *out, size_t out_size, int *out_is_rh);
+
+typedef struct {
+    pthread_once_t dso_once;
+    int dso_ready;
+    int dso_is_roothide;
+    char dso_jbroot[L8_JBROOT_SCRATCH_MAX];
+    size_t dso_jbroot_len;
+    char dso_marker_path[L8_JBROOT_SCRATCH_MAX];
+    int dso_marker_ready;
+    char dso_hybrid27_marker_path[L8_JBROOT_SCRATCH_MAX];
+    int dso_hybrid27_marker_ready;
+    pthread_mutex_t disc_lock;
+    int disc_ready;
+    int disc_is_roothide;
+    char disc_jbroot[L8_JBROOT_SCRATCH_MAX];
+    size_t disc_jbroot_len;
+} l8_rh_jbroot_cache_t;
+
+#define L8_RH_JBROOT_CACHE_INIT { \
+    .dso_once = PTHREAD_ONCE_INIT, \
+    .dso_ready = 0, \
+    .dso_is_roothide = 0, \
+    .dso_jbroot = {0}, \
+    .dso_jbroot_len = 0, \
+    .dso_marker_path = {0}, \
+    .dso_marker_ready = 0, \
+    .dso_hybrid27_marker_path = {0}, \
+    .dso_hybrid27_marker_ready = 0, \
+    .disc_lock = PTHREAD_MUTEX_INITIALIZER, \
+    .disc_ready = 0, \
+    .disc_is_roothide = 0, \
+    .disc_jbroot = {0}, \
+    .disc_jbroot_len = 0, \
+}
+
+static void l8_rh_populate_dso_cache(
+    l8_rh_jbroot_cache_t *cache,
+    l8_rh_jbroot_lookup_fn dso_lookup,
+    const void *addr_in_image
+) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_rh = 0;
+    if (!dso_lookup || dso_lookup(addr_in_image, jbroot, sizeof(jbroot), &is_rh) != 0) {
+        return;
+    }
+    size_t len = strlen(jbroot);
+    if (len == 0 || len >= sizeof(cache->dso_jbroot)) {
+        return;
+    }
+    memcpy(cache->dso_jbroot, jbroot, len + 1);
+    cache->dso_jbroot_len = len;
+    cache->dso_is_roothide = is_rh;
+    if (l8_jbroot_join(cache->dso_marker_path, sizeof(cache->dso_marker_path),
+                       jbroot, ".liter8-roothide-hooks") == 0) {
+        cache->dso_marker_ready = 1;
+    }
+    if (l8_jbroot_join(cache->dso_hybrid27_marker_path, sizeof(cache->dso_hybrid27_marker_path),
+                       jbroot, ".liter8-hybrid27") == 0) {
+        cache->dso_hybrid27_marker_ready = 1;
+    }
+    __atomic_store_n(&cache->dso_ready, 1, __ATOMIC_RELEASE);
+}
+
+static int l8_rh_copy_cached_disc(
+    l8_rh_jbroot_cache_t *cache,
+    char *out,
+    size_t out_size,
+    int *out_is_roothide
+) {
+    if (__atomic_load_n(&cache->disc_ready, __ATOMIC_ACQUIRE) == 0) {
+        return -1;
+    }
+    pthread_mutex_lock(&cache->disc_lock);
+    int rc = -1;
+    if (cache->disc_ready) {
+        if (l8_jbroot_copy_out(out, out_size, cache->disc_jbroot, cache->disc_jbroot_len) == 0) {
+            if (out_is_roothide) *out_is_roothide = cache->disc_is_roothide;
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&cache->disc_lock);
+    return rc;
+}
+
+static int l8_rh_discover_and_cache(
+    l8_rh_jbroot_cache_t *cache,
+    char *out,
+    size_t out_size,
+    int *out_is_roothide
+) {
+    if (l8_rh_copy_cached_disc(cache, out, out_size, out_is_roothide) == 0) {
+        return 0;
+    }
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_rh = 0;
+    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_rh) != 0) {
+        return -1;
+    }
+    size_t len = strlen(jbroot);
+    if (len > 0 && len < sizeof(cache->disc_jbroot)) {
+        pthread_mutex_lock(&cache->disc_lock);
+        if (!cache->disc_ready) {
+            memcpy(cache->disc_jbroot, jbroot, len + 1);
+            cache->disc_jbroot_len = len;
+            cache->disc_is_roothide = is_rh;
+            __atomic_store_n(&cache->disc_ready, 1, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&cache->disc_lock);
+    }
+    if (out_is_roothide) *out_is_roothide = is_rh;
+    return l8_jbroot_copy_out(out, out_size, jbroot, len);
+}
+
 #ifdef LITER8_ROOTHIDEHOOKS_TEST
 static const char *gL8TestProgname = NULL;
 static char gL8TestJBRoot[L8_JBROOT_SCRATCH_MAX] = {0};
@@ -132,16 +247,32 @@ static int l8_rh_pidpath(pid_t pid, char *buf, size_t buf_size) {
 static int l8_rh_marker_uid_ok(uid_t uid) {
     return gL8TestRequireRootOwner ? (uid == 0u) : 1;
 }
+
+static BOOL l8_rh_marker_path_trusted(const char *marker);
 #else
+static l8_rh_jbroot_cache_t gL8JBRootCache = L8_RH_JBROOT_CACHE_INIT;
+
 static const char *l8_rh_progname(void) {
     return getprogname();
 }
 
+static int l8_rh_dso_lookup_adapter(const void *addr, char *out, size_t out_size, int *out_is_rh) {
+    return l8_jbroot_from_dso(addr, out, out_size, out_is_rh);
+}
+
+static void l8_rh_init_dso_jbroot(void) {
+    l8_rh_populate_dso_cache(&gL8JBRootCache, l8_rh_dso_lookup_adapter,
+                             (const void *)&l8_rh_init_dso_jbroot);
+}
+
 static int l8_rh_get_jbroot(char *out, size_t out_size, int *out_is_roothide) {
-    if (l8_jbroot_from_dso((const void *)&l8_rh_get_jbroot, out, out_size, out_is_roothide) == 0) {
-        return 0;
+    pthread_once(&gL8JBRootCache.dso_once, l8_rh_init_dso_jbroot);
+    if (__atomic_load_n(&gL8JBRootCache.dso_ready, __ATOMIC_ACQUIRE) != 0) {
+        if (out_is_roothide) *out_is_roothide = gL8JBRootCache.dso_is_roothide;
+        return l8_jbroot_copy_out(out, out_size, gL8JBRootCache.dso_jbroot,
+                                  gL8JBRootCache.dso_jbroot_len);
     }
-    return l8_jbroot_discover(out, out_size, out_is_roothide);
+    return l8_rh_discover_and_cache(&gL8JBRootCache, out, out_size, out_is_roothide);
 }
 
 static int l8_rh_pidpath(pid_t pid, char *buf, size_t buf_size) {
@@ -154,9 +285,43 @@ static int l8_rh_marker_uid_ok(uid_t uid) {
 }
 #endif
 
+static BOOL l8_rh_marker_path_trusted(const char *marker) {
+    if (!marker || marker[0] == '\0') {
+        return NO;
+    }
+    struct stat st;
+    if (lstat(marker, &st) != 0 || !S_ISREG(st.st_mode) ||
+        !l8_rh_marker_uid_ok(st.st_uid) ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return NO;
+    }
+    return YES;
+}
+
 /* Per-call fail-closed marker check: requires a root-owned, non-symlink regular
- * file at <jbroot>/.liter8-roothide-hooks that is not group- or other-writable. */
+ * file at <jbroot>/.liter8-roothide-hooks that is not group- or other-writable.
+ * Uses the cached DSO jbroot path (dladdr runs at most once per process). */
 static BOOL l8_rh_marker_armed(char *jbroot_out, size_t jbroot_size, int *out_is_roothide) {
+#ifndef LITER8_ROOTHIDEHOOKS_TEST
+    pthread_once(&gL8JBRootCache.dso_once, l8_rh_init_dso_jbroot);
+    if (__atomic_load_n(&gL8JBRootCache.dso_ready, __ATOMIC_ACQUIRE) != 0 &&
+        gL8JBRootCache.dso_marker_ready) {
+        if (!l8_rh_marker_path_trusted(gL8JBRootCache.dso_marker_path)) {
+            return NO;
+        }
+        if (jbroot_out && jbroot_size > 0) {
+            if (l8_jbroot_copy_out(jbroot_out, jbroot_size,
+                                   gL8JBRootCache.dso_jbroot,
+                                   gL8JBRootCache.dso_jbroot_len) != 0) {
+                return NO;
+            }
+        }
+        if (out_is_roothide) {
+            *out_is_roothide = gL8JBRootCache.dso_is_roothide;
+        }
+        return YES;
+    }
+#endif
     char jbroot[L8_JBROOT_SCRATCH_MAX];
     int is_rh = 0;
     if (l8_rh_get_jbroot(jbroot, sizeof(jbroot), &is_rh) != 0) {
@@ -166,10 +331,7 @@ static BOOL l8_rh_marker_armed(char *jbroot_out, size_t jbroot_size, int *out_is
     if (l8_jbroot_join(marker, sizeof(marker), jbroot, ".liter8-roothide-hooks") != 0) {
         return NO;
     }
-    struct stat st;
-    if (lstat(marker, &st) != 0 || !S_ISREG(st.st_mode) ||
-        !l8_rh_marker_uid_ok(st.st_uid) ||
-        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    if (!l8_rh_marker_path_trusted(marker)) {
         return NO;
     }
     if (jbroot_out && jbroot_size > 0) {
@@ -187,6 +349,13 @@ static BOOL l8_rh_marker_armed(char *jbroot_out, size_t jbroot_size, int *out_is
  * compatibility guards (separate from .liter8-roothide-hooks so non-hybrid
  * RootHide boots remain 100% stock pass-through). */
 static BOOL l8_rh_hybrid27_marker_armed(void) {
+#ifndef LITER8_ROOTHIDEHOOKS_TEST
+    pthread_once(&gL8JBRootCache.dso_once, l8_rh_init_dso_jbroot);
+    if (__atomic_load_n(&gL8JBRootCache.dso_ready, __ATOMIC_ACQUIRE) != 0 &&
+        gL8JBRootCache.dso_hybrid27_marker_ready) {
+        return l8_rh_marker_path_trusted(gL8JBRootCache.dso_hybrid27_marker_path);
+    }
+#endif
     char jbroot[L8_JBROOT_SCRATCH_MAX];
     if (l8_rh_get_jbroot(jbroot, sizeof(jbroot), NULL) != 0) {
         return NO;
@@ -195,13 +364,7 @@ static BOOL l8_rh_hybrid27_marker_armed(void) {
     if (l8_jbroot_join(marker, sizeof(marker), jbroot, ".liter8-hybrid27") != 0) {
         return NO;
     }
-    struct stat st;
-    if (lstat(marker, &st) != 0 || !S_ISREG(st.st_mode) ||
-        !l8_rh_marker_uid_ok(st.st_uid) ||
-        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-        return NO;
-    }
-    return YES;
+    return l8_rh_marker_path_trusted(marker);
 }
 
 /* On hybrid iOS 27 (24B156) over 22H390 A12 AOP/SPU, CMWakeGestureManager
@@ -259,6 +422,7 @@ static BOOL l8_rh_is_sensitive_app_id(const char *ident) {
         "org.coolstar.SileoStore",
         "com.roothide.manager",
         "com.roothide.patcher",
+        "wiki.qaq.umbra.patcher",
         "xyz.willy.Zebra",
         "com.opa334.TrollStore",
         "com.opa334.TrollStoreLite",
@@ -1192,6 +1356,18 @@ static void write_file_str(const char *path, const char *content, mode_t mode) {
     chmod(path, mode);
 }
 
+static int gMockDsoLookupCalls = 0;
+static l8_rh_jbroot_cache_t gMockDsoCache = L8_RH_JBROOT_CACHE_INIT;
+static int mock_dso_lookup_ok(const void *addr, char *out, size_t out_size, int *out_is_rh) {
+    (void)addr;
+    gMockDsoLookupCalls++;
+    if (out_is_rh) *out_is_rh = 1;
+    return l8_jbroot_copy_out(out, out_size, gL8TestJBRoot, strlen(gL8TestJBRoot));
+}
+static void mock_dso_once_init(void) {
+    l8_rh_populate_dso_cache(&gMockDsoCache, mock_dso_lookup_ok, (const void *)&mock_dso_once_init);
+}
+
 int main(void) {
     @autoreleasepool {
         char tmpl[] = "/tmp/l8roothidehooks-test.XXXXXX";
@@ -1457,6 +1633,35 @@ int main(void) {
         unlink(marker);
         check("kill-switch unlink: lsd sileo:// returns to stock immediately",
               [mgr canOpenURL:[NSURL URLWithString:@"sileo://"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == YES);
+
+        /* DSO jbroot cache invokes lookup exactly once across repeated calls */
+        gMockDsoLookupCalls = 0;
+        for (int i = 0; i < 10; i++) {
+            pthread_once(&gMockDsoCache.dso_once, mock_dso_once_init);
+        }
+        char want_marker[L8_JBROOT_SCRATCH_MAX];
+        char want_h27_marker[L8_JBROOT_SCRATCH_MAX];
+        l8_jbroot_join(want_marker, sizeof(want_marker), jbroot, ".liter8-roothide-hooks");
+        l8_jbroot_join(want_h27_marker, sizeof(want_h27_marker), jbroot, ".liter8-hybrid27");
+        check("dso jbroot cache invokes dladdr lookup exactly once",
+              gMockDsoLookupCalls == 1 &&
+              gMockDsoCache.dso_ready == 1 &&
+              gMockDsoCache.dso_is_roothide == 1 &&
+              strcmp(gMockDsoCache.dso_jbroot, jbroot) == 0 &&
+              gMockDsoCache.dso_marker_ready == 1 &&
+              strcmp(gMockDsoCache.dso_marker_path, want_marker) == 0 &&
+              gMockDsoCache.dso_hybrid27_marker_ready == 1 &&
+              strcmp(gMockDsoCache.dso_hybrid27_marker_path, want_h27_marker) == 0);
+
+        char disc_out[L8_JBROOT_SCRATCH_MAX];
+        int disc_is_rh = 0;
+        int disc_rc1 = l8_rh_discover_and_cache(&gMockDsoCache, disc_out, sizeof(disc_out), &disc_is_rh);
+        int disc_rc2 = l8_rh_discover_and_cache(&gMockDsoCache, disc_out, sizeof(disc_out), &disc_is_rh);
+        check("discover jbroot cache stores and reuses discovered path",
+              disc_rc1 == 0 && disc_rc2 == 0 &&
+              gMockDsoCache.disc_ready == 1 &&
+              disc_is_rh == 1 &&
+              strcmp(disc_out, jbroot) == 0);
 
         [gMockJBAppPath release];
         char rmcmd[PATH_MAX + 32];

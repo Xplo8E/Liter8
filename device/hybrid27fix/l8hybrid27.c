@@ -80,6 +80,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../common/l8_jbroot.h"
@@ -108,6 +109,7 @@
 #define L8HYBRID27_DEFAULT_PRODUCT "iPhone12,5"
 #define L8HYBRID27_PRODUCT_MAX_LEN 63u
 #define L8HYBRID27_MEMPATH_MAX_LEN 1024u
+#define L8HYBRID27_JBROOT_CACHE_TTL_NS (60ULL * 1000000000ULL)
 #define L8HYBRID27_AKS_UNLOCK_BAG_SELECTOR 12u
 #define L8HYBRID27_AKS_INPUT_CNT_IOS27 5u
 #define L8HYBRID27_AKS_INPUT_CNT_IOS26 4u
@@ -143,6 +145,94 @@
 #define L8HYBRID27_INSERT_SCRUB_MAX 4096u
 
 typedef void (*l8_ave_register_fn)(void);
+typedef const char *(*l8_jbroot_fn_t)(void);
+
+static pthread_once_t g_jbroot_sym_once = PTHREAD_ONCE_INIT;
+static l8_jbroot_fn_t g_jbroot_sym_fn = NULL;
+
+static pthread_mutex_t g_jbroot_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_jbroot_cache_valid = false;
+static char g_jbroot_cache[L8_JBROOT_SCRATCH_MAX];
+static size_t g_jbroot_cache_len = 0;
+static uint64_t g_jbroot_cache_ts_ns = 0;
+
+#ifdef LITER8_HYBRID27_TEST
+static int g_jbroot_discover_calls = 0;
+static int g_product_open_calls = 0;
+static bool g_test_use_fake_clock = false;
+static uint64_t g_test_fake_now_ns = 0;
+#endif
+
+static uint64_t l8hybrid27_monotonic_now_ns(void)
+{
+#ifdef LITER8_HYBRID27_TEST
+    if (g_test_use_fake_clock) {
+        return g_test_fake_now_ns;
+    }
+#endif
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void l8hybrid27_init_jbroot_sym(void)
+{
+    g_jbroot_sym_fn = (l8_jbroot_fn_t)dlsym(RTLD_DEFAULT, "liter8_jbroot_path");
+}
+
+static bool l8hybrid27_resolve_jbroot_cached(char *out, size_t out_cap)
+{
+    if (out == NULL || out_cap == 0) {
+        errno = EINVAL;
+        return false;
+    }
+
+    uint64_t now_ns = l8hybrid27_monotonic_now_ns();
+    pthread_mutex_lock(&g_jbroot_cache_lock);
+    if (g_jbroot_cache_valid &&
+        now_ns >= g_jbroot_cache_ts_ns &&
+        (now_ns - g_jbroot_cache_ts_ns) < L8HYBRID27_JBROOT_CACHE_TTL_NS) {
+        int copy_rc = l8_jbroot_copy_out(out, out_cap, g_jbroot_cache, g_jbroot_cache_len);
+        pthread_mutex_unlock(&g_jbroot_cache_lock);
+        return copy_rc == 0;
+    }
+    pthread_mutex_unlock(&g_jbroot_cache_lock);
+
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    int is_roothide = 0;
+#ifdef LITER8_HYBRID27_TEST
+    g_jbroot_discover_calls++;
+#endif
+    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_roothide) != 0) {
+        int discover_errno = errno;
+        if (discover_errno != EPERM && discover_errno != EACCES && discover_errno != ENOENT) {
+            errno = discover_errno;
+            return false;
+        }
+        pthread_once(&g_jbroot_sym_once, l8hybrid27_init_jbroot_sym);
+        const char *in_proc = g_jbroot_sym_fn ? g_jbroot_sym_fn() : NULL;
+        if (!in_proc || in_proc[0] == '\0' || !l8_jbroot_is_valid_path(in_proc, &is_roothide) ||
+            l8_jbroot_copy_out(jbroot, sizeof(jbroot), in_proc, strlen(in_proc)) != 0) {
+            errno = discover_errno;
+            return false;
+        }
+    }
+    (void)is_roothide;
+
+    size_t len = strlen(jbroot);
+    if (len > 0 && len < sizeof(g_jbroot_cache)) {
+        uint64_t store_ns = l8hybrid27_monotonic_now_ns();
+        pthread_mutex_lock(&g_jbroot_cache_lock);
+        memcpy(g_jbroot_cache, jbroot, len + 1u);
+        g_jbroot_cache_len = len;
+        g_jbroot_cache_ts_ns = store_ns;
+        g_jbroot_cache_valid = true;
+        pthread_mutex_unlock(&g_jbroot_cache_lock);
+    }
+    return l8_jbroot_copy_out(out, out_cap, jbroot, len) == 0;
+}
 
 static bool l8hybrid27_resolve_jbroot_file(const char *rel_name, char *out, size_t out_cap)
 {
@@ -151,23 +241,9 @@ static bool l8hybrid27_resolve_jbroot_file(const char *rel_name, char *out, size
         return false;
     }
     char jbroot[L8_JBROOT_SCRATCH_MAX];
-    int is_roothide = 0;
-    if (l8_jbroot_discover(jbroot, sizeof(jbroot), &is_roothide) != 0) {
-        int discover_errno = errno;
-        if (discover_errno != EPERM && discover_errno != EACCES && discover_errno != ENOENT) {
-            errno = discover_errno;
-            return false;
-        }
-        typedef const char *(*l8_jbroot_fn_t)(void);
-        l8_jbroot_fn_t fn = (l8_jbroot_fn_t)dlsym(RTLD_DEFAULT, "liter8_jbroot_path");
-        const char *in_proc = fn ? fn() : NULL;
-        if (!in_proc || in_proc[0] == '\0' || !l8_jbroot_is_valid_path(in_proc, &is_roothide) ||
-            l8_jbroot_copy_out(jbroot, sizeof(jbroot), in_proc, strlen(in_proc)) != 0) {
-            errno = discover_errno;
-            return false;
-        }
+    if (!l8hybrid27_resolve_jbroot_cached(jbroot, sizeof(jbroot))) {
+        return false;
     }
-    (void)is_roothide;
     return l8_jbroot_join(out, out_cap, jbroot, rel_name) == 0;
 }
 
@@ -489,12 +565,24 @@ static char g_mempath_buf[L8HYBRID27_MEMPATH_MAX_LEN + 1];
 static pthread_mutex_t g_ave_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_ave_registered = false;
 
+static pthread_mutex_t g_product_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_product_cache_valid = false;
+static char g_product_cache_path[L8_JBROOT_SCRATCH_MAX];
+static dev_t g_product_cache_dev = 0;
+static ino_t g_product_cache_ino = 0;
+static off_t g_product_cache_size = 0;
+static mode_t g_product_cache_mode = 0;
+static uid_t g_product_cache_uid = 0;
+static struct timespec g_product_cache_mtime = {0, 0};
+static struct timespec g_product_cache_ctime = {0, 0};
+static char g_product_cache_val[L8HYBRID27_PRODUCT_MAX_LEN + 1];
+
 static __thread bool g_in_ioconnect = false;
 static __thread bool g_in_dlopen = false;
 
 static bool l8hybrid27_trusted_marker_file(const char *path)
 {
-    if (path == NULL || access(path, F_OK) != 0) {
+    if (path == NULL) {
         return false;
     }
     struct stat st;
@@ -542,6 +630,42 @@ static bool l8hybrid27_product_string_valid(const char *s, size_t len)
     return true;
 }
 
+static bool l8hybrid27_stat_matches_product_cache(const char *path, const struct stat *st)
+{
+    return g_product_cache_valid &&
+           strcmp(g_product_cache_path, path) == 0 &&
+           g_product_cache_dev == st->st_dev &&
+           g_product_cache_ino == st->st_ino &&
+           g_product_cache_size == st->st_size &&
+           g_product_cache_mode == st->st_mode &&
+           g_product_cache_uid == st->st_uid &&
+           g_product_cache_mtime.tv_sec == st->st_mtimespec.tv_sec &&
+           g_product_cache_mtime.tv_nsec == st->st_mtimespec.tv_nsec &&
+           g_product_cache_ctime.tv_sec == st->st_ctimespec.tv_sec &&
+           g_product_cache_ctime.tv_nsec == st->st_ctimespec.tv_nsec;
+}
+
+static void l8hybrid27_store_product_cache(const char *path, const struct stat *st, const char *val)
+{
+    size_t plen = strlen(path);
+    size_t vlen = strlen(val);
+    if (plen >= sizeof(g_product_cache_path) || vlen >= sizeof(g_product_cache_val)) {
+        return;
+    }
+    pthread_mutex_lock(&g_product_cache_lock);
+    memcpy(g_product_cache_path, path, plen + 1u);
+    g_product_cache_dev = st->st_dev;
+    g_product_cache_ino = st->st_ino;
+    g_product_cache_size = st->st_size;
+    g_product_cache_mode = st->st_mode;
+    g_product_cache_uid = st->st_uid;
+    g_product_cache_mtime = st->st_mtimespec;
+    g_product_cache_ctime = st->st_ctimespec;
+    memcpy(g_product_cache_val, val, vlen + 1u);
+    g_product_cache_valid = true;
+    pthread_mutex_unlock(&g_product_cache_lock);
+}
+
 static void l8hybrid27_read_product(char *out, size_t out_cap)
 {
     if (out == NULL || out_cap < sizeof(L8HYBRID27_DEFAULT_PRODUCT)) {
@@ -553,6 +677,32 @@ static void l8hybrid27_read_product(char *out, size_t out_cap)
     if (!l8hybrid27_resolve_product_path(path, sizeof(path))) {
         return;
     }
+
+    struct stat lst;
+    if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode) ||
+        !l8hybrid27_uid_trusted(lst.st_uid) ||
+        (lst.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+        lst.st_size <= 0 || lst.st_size > 128) {
+        pthread_mutex_lock(&g_product_cache_lock);
+        g_product_cache_valid = false;
+        pthread_mutex_unlock(&g_product_cache_lock);
+        return;
+    }
+
+    pthread_mutex_lock(&g_product_cache_lock);
+    if (l8hybrid27_stat_matches_product_cache(path, &lst)) {
+        size_t clen = strlen(g_product_cache_val);
+        if (clen + 1u <= out_cap) {
+            memcpy(out, g_product_cache_val, clen + 1u);
+        }
+        pthread_mutex_unlock(&g_product_cache_lock);
+        return;
+    }
+    pthread_mutex_unlock(&g_product_cache_lock);
+
+#ifdef LITER8_HYBRID27_TEST
+    g_product_open_calls++;
+#endif
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return;
@@ -560,6 +710,7 @@ static void l8hybrid27_read_product(char *out, size_t out_cap)
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_dev != lst.st_dev || st.st_ino != lst.st_ino ||
         !l8hybrid27_uid_trusted(st.st_uid) ||
         (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
         st.st_size <= 0 || st.st_size > 128) {
@@ -586,6 +737,7 @@ static void l8hybrid27_read_product(char *out, size_t out_cap)
     close(fd);
 
     if (total == 0 || total > 128 || memchr(raw, '\0', total) != NULL) {
+        l8hybrid27_store_product_cache(path, &st, L8HYBRID27_DEFAULT_PRODUCT);
         return;
     }
 
@@ -593,10 +745,12 @@ static void l8hybrid27_read_product(char *out, size_t out_cap)
         total--;
     }
     if (!l8hybrid27_product_string_valid(raw, total) || total + 1 > out_cap) {
+        l8hybrid27_store_product_cache(path, &st, L8HYBRID27_DEFAULT_PRODUCT);
         return;
     }
     memcpy(out, raw, total);
     out[total] = '\0';
+    l8hybrid27_store_product_cache(path, &st, out);
 }
 
 static int l8hybrid27_serve_string(const char *value, void *oldp, size_t *oldlenp)
@@ -1590,10 +1744,16 @@ int main(void)
 
     /* 3d. Custom product override file + malformed/oversized fallback. */
     write_file_bytes(product_cfg, "N104\n", 5, 0644);
+    g_product_open_calls = 0;
     len = sizeof(buf);
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
     check("custom product override N104 honored",
-          rc == 0 && len == 5 && strcmp(buf, "N104") == 0);
+          rc == 0 && len == 5 && strcmp(buf, "N104") == 0 && g_product_open_calls == 1);
+
+    len = sizeof(buf);
+    rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
+    check("unchanged product override served from stat cache",
+          rc == 0 && len == 5 && strcmp(buf, "N104") == 0 && g_product_open_calls == 1);
 
     char max63[65];
     memset(max63, 'A', 63);

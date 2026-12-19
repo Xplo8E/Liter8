@@ -82,6 +82,7 @@ class L8Hybrid27Tests(unittest.TestCase):
             "product_type short buffer -> ENOMEM + required len 11",
             "product_type full buffer -> iPhone12,5 + NUL",
             "custom product override N104 honored",
+            "unchanged product override served from stat cache",
             "64-byte oversized product override falls back to iPhone12,5",
             "hw.mempath read-only synthesizes \"1\" (CTLTYPE_STRING)",
             "hw.mempath write (24A446 launchd path) succeeds",
@@ -357,6 +358,35 @@ int main(int argc, char **argv)
         return g_dyn_failures ? 1 : 0;
     }
 
+    if (strcmp(argv[1], "roothide_cache") == 0) {
+        g_test_use_fake_clock = true;
+        g_test_fake_now_ns = 1000000000ULL;
+        g_jbroot_discover_calls = 0;
+
+        dyn_check("jbroot cache miss calls discover once",
+                  l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) &&
+                  strcmp(path_buf, TEST_RH_MARKER) == 0 &&
+                  g_jbroot_discover_calls == 1);
+
+        g_test_fake_now_ns += 1000000000ULL;
+        for (int i = 0; i < 10; i++) {
+            if (!l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) ||
+                strcmp(path_buf, TEST_RH_MARKER) != 0) {
+                dyn_check("jbroot cache hit returns cached marker path", false);
+                return 1;
+            }
+        }
+        dyn_check("jbroot cache reuses path across repeated calls",
+                  g_jbroot_discover_calls == 1);
+
+        g_test_fake_now_ns = 1000000000ULL + L8HYBRID27_JBROOT_CACHE_TTL_NS;
+        dyn_check("jbroot cache expires after TTL and rediscovers",
+                  l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) &&
+                  strcmp(path_buf, TEST_RH_MARKER) == 0 &&
+                  g_jbroot_discover_calls == 2);
+        return g_dyn_failures ? 1 : 0;
+    }
+
     if (strcmp(argv[1], "roothide_unarmed") == 0) {
         dyn_check("roothide path resolves even when marker file absent",
                   l8hybrid27_resolve_marker_path(path_buf, sizeof(path_buf)) &&
@@ -495,6 +525,7 @@ int main(int argc, char **argv)
             rh1_product.write_text("N104_RH\n", encoding="utf-8")
             rh1_product.chmod(0o644)
             run_case(bin_skip_uid, "roothide")
+            run_case(bin_skip_uid, "roothide_cache")
 
             # 4. Mixed-mode (var/jb + .jbroot-*) fails closed with EEXIST even if sys marker is set
             var_jb.mkdir()
