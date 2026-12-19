@@ -28,8 +28,10 @@ COMPONENTS AND PLANS:
               hybrid-aks-passthrough, hybrid-iomfb, hybrid-corecapture,
               hybrid-hid-event, hybrid-iogpu, hybrid-posix-spawn,
               hybrid-skywalk-schema, hybrid-skywalk-metadata,
-              hybrid-priv-grant, hybrid-iosurface, hybrid-battery-pack,
-              hybrid-workloop-flag, ppl-allow-invalid, vm-fault-cs-bypass,
+              hybrid-skywalk-sysctls, hybrid-skywalk-pbufpool,
+              hybrid-priv-grant, hybrid-iosurface, hybrid-iosurface-shared,
+              hybrid-battery-pack, hybrid-workloop-flag, hybrid-devmotion,
+              hybrid-vm-flags, ppl-allow-invalid, vm-fault-cs-bypass,
               vm-map-protect, valeria, exception-port, mount-suid,
               exec-setuid, tfp0, boot, boot-public, boot-jit, boot-tfp0,
               boot-sep, boot-sep-tfp0, boot-hybrid-sep, diagnostic
@@ -37,7 +39,7 @@ COMPONENTS AND PLANS:
               boot-permissive
   userland    restored-fdr, asr, coreauthd, ctkd, mobileactivationd,
               commcenter, dsc-a12-va-mask, dsc-a12-baseband-boot-strategy
-  devicetree  restore, normal, normal-sep
+  devicetree  restore, normal, normal-sep, normal-hybrid-sep
 """
 
 struct Resolve: ParsableCommand {

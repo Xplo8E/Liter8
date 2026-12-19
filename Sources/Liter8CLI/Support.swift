@@ -61,10 +61,15 @@ let resolverGroups: [String: [String: String]] = [
         "hybrid-posix-spawn": KernelHybridPosixSpawnResolver.name,
         "hybrid-skywalk-schema": KernelHybridSkywalkSchemaResolver.name,
         "hybrid-skywalk-metadata": KernelHybridSkywalkMetadataResolver.name,
+        "hybrid-skywalk-sysctls": KernelHybridSkywalkSysctlsResolver.name,
+        "hybrid-skywalk-pbufpool": KernelHybridSkywalkPbufpoolResolver.name,
         "hybrid-priv-grant": KernelHybridPrivGrantResolver.name,
         "hybrid-iosurface": KernelHybridIOSurfaceResolver.name,
+        "hybrid-iosurface-shared": KernelHybridIOSurfaceSharedResolver.name,
         "hybrid-battery-pack": KernelHybridBatteryPackResolver.name,
         "hybrid-workloop-flag": KernelHybridWorkloopFlagResolver.name,
+        "hybrid-devmotion": KernelHybridDevMotionResolver.name,
+        "hybrid-vm-flags": KernelHybridVMFlagsResolver.name,
         "ppl-allow-invalid": KernelPPLAllowInvalidResolver.name,
         "vm-fault-cs-bypass": KernelVMFaultCSBypassResolver.name,
         "vm-map-protect": KernelVMMapProtectResolver.name,
@@ -106,6 +111,7 @@ let resolverGroups: [String: [String: String]] = [
         "restore": DeviceTreePatchPlan.restore.rawValue,
         "normal": DeviceTreePatchPlan.normal.rawValue,
         "normal-sep": DeviceTreePatchPlan.normalWithSEP.rawValue,
+        "normal-hybrid-sep": DeviceTreePatchPlan.normalHybridSEP.rawValue,
     ],
 ]
 
@@ -311,18 +317,33 @@ func resolveRecords(
     case KernelHybridSkywalkMetadataResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridSkywalkMetadataResolver().resolve(in: image)
+    case KernelHybridSkywalkSysctlsResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSkywalkSysctlsResolver().resolve(in: image)
+    case KernelHybridSkywalkPbufpoolResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSkywalkPbufpoolResolver().resolve(in: image)
     case KernelHybridPrivGrantResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridPrivGrantResolver().resolve(in: image)
     case KernelHybridIOSurfaceResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridIOSurfaceResolver().resolve(in: image)
+    case KernelHybridIOSurfaceSharedResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridIOSurfaceSharedResolver().resolve(in: image)
     case KernelHybridBatteryPackResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridBatteryPackResolver().resolve(in: image)
     case KernelHybridWorkloopFlagResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridWorkloopFlagResolver().resolve(in: image)
+    case KernelHybridDevMotionResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridDevMotionResolver().resolve(in: image)
+    case KernelHybridVMFlagsResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridVMFlagsResolver().resolve(in: image)
     case KernelPPLAllowInvalidResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelPPLAllowInvalidResolver().resolve(in: image)

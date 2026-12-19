@@ -192,10 +192,15 @@ public struct KernelBootHybridSEPResolver: Sendable {
             + KernelHybridPosixSpawnResolver().resolve(in: image)
             + KernelHybridSkywalkSchemaResolver().resolve(in: image)
             + KernelHybridSkywalkMetadataResolver().resolve(in: image)
+            + KernelHybridSkywalkSysctlsResolver().resolve(in: image)
+            + KernelHybridSkywalkPbufpoolResolver().resolve(in: image)
             + KernelHybridPrivGrantResolver().resolve(in: image)
             + KernelHybridIOSurfaceResolver().resolve(in: image)
+            + KernelHybridIOSurfaceSharedResolver().resolve(in: image)
             + KernelHybridBatteryPackResolver().resolve(in: image)
             + KernelHybridWorkloopFlagResolver().resolve(in: image)
+            + KernelHybridDevMotionResolver().resolve(in: image)
+            + KernelHybridVMFlagsResolver().resolve(in: image)
 
         var seenOffsets = Set(combined.map(\.offset))
         for record in extensions {

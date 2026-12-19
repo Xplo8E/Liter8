@@ -604,7 +604,7 @@ final class Release22H390FixtureTests: XCTestCase {
         XCTAssertTrue(machMsgRecords.isEmpty)
 
         let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
-        XCTAssertEqual(records.count, 964)
+        XCTAssertEqual(records.count, 1339)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -616,13 +616,18 @@ final class Release22H390FixtureTests: XCTestCase {
             "kernel.hybrid-mach-port-guard.connection-port-construct",
             "kernel.hybrid-mach-port-guard.connection-port-copyout",
             "kernel.hybrid-skywalk-schema.init.csm-ver",
+            "kernel.hybrid-skywalk-sysctls.init.keepinit",
+            "kernel.hybrid-skywalk-pbufpool.md-type-default",
             "kernel.hybrid-priv-grant.hook",
+            "kernel.hybrid-iosurface-shared.alloc-size",
             "kernel.hybrid-workloop-flag.cave.0",
+            "kernel.hybrid-devmotion.prepare-hook",
+            "kernel.hybrid-vm-flags.mach-vm-allocate-kernel",
         ] {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 964)
+        XCTAssertEqual(applied.dispositions.count, 1339)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.
