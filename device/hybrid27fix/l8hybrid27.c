@@ -44,19 +44,29 @@
  *      inputCnt = 4 (and if 4 also returns kIOReturnBadArgument, retries once
  *      with inputCnt = 3).
  *
- *   3. IOServiceMatching:
- *      Bridges iOS 27 AudioToolbox HapticServerManager readiness check against
- *      22H390 AppleHapticsSupportCallan (PROJECT:AppleHapticsSupport-9.21).
- *      24B156 AudioToolbox calls IOServiceMatching("AHSFirmwareReadyNotifier")
- *      at two sites (IOServiceGetMatchingService + IOServiceFirstMatch) and
- *      only checks for presence before calling IOObjectRelease() and
- *      setFWReady(true). 22H390 Callan has no AHSFirmwareReadyNotifier class
- *      (introduced in AppleHapticsSupportLEAP / 11.6), so com.apple.audio.hapticd
- *      never activates. When the marker is active and "AHSFirmwareReadyNotifier"
- *      is absent while "AppleHapticsSupportCallan" is present, returns
- *      stock IOServiceMatching("AppleHapticsSupportCallan").
+ *   3. dlopen:
+ *      Bridges 24B156 VideoToolbox loading of virtual dyld-shared-cache image
+ *      "/System/Library/VideoCodecs/ave.videoencoder" onto the staged 22H390
+ *      AppleVideoEncoder.bundle donor when the kernel is 22H390 (where
+ *      AppleAVE2UserClient selectors 1, 4, and 5 differ from 24B156).
+ *      When the marker is active and path matches exactly, opens
+ *      "/System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/AppleVideoEncoder"
+ *      with RTLD_NOW (preserving RTLD_LOCAL/RTLD_GLOBAL) and, when not
+ *      RTLD_NOLOAD, resolves and calls H264H9EncoderRegister() and
+ *      H9EncoderRegister() once under a reentrancy guard. If the donor or
+ *      either symbol is absent, closes any partial handle and falls back to
+ *      stock dlopen(path, mode).
+ *
+ *   Constructor (solo-load env scrub):
+ *      When DYLD_INSERT_LIBRARIES contains "/usr/lib/l8hybrid27.dylib" without
+ *      "/usr/lib/lhook" (or "/usr/lib/lhook.dylib"), strips only the
+ *      "/usr/lib/l8hybrid27.dylib" token in-process (unsetting the variable if
+ *      empty) so grandchildren spawned without lhook do not inherit it. Reads
+ *      environ via _NSGetEnviron() to avoid importing getenv in production.
  */
 
+#include <crt_externs.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/boolean.h>
@@ -120,6 +130,20 @@
 #define L8HYBRID27_IOMFB_LAYER_FLAGS_OFF_IOS27 0x52eu
 #define L8HYBRID27_IOMFB_LAYER_FLAGS_LEN 4u
 
+#define L8HYBRID27_AVE_DSC_PATH "/System/Library/VideoCodecs/ave.videoencoder"
+#define L8HYBRID27_AVE_DONOR_PATH \
+    "/System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/AppleVideoEncoder"
+#define L8HYBRID27_AVE_REG_AVC_SYM "H264H9EncoderRegister"
+#define L8HYBRID27_AVE_REG_HEVC_SYM "H9EncoderRegister"
+#define L8HYBRID27_SELF_PATH "/usr/lib/l8hybrid27.dylib"
+#define L8HYBRID27_LHOOK_PATH "/usr/lib/lhook"
+#define L8HYBRID27_LHOOK_DYLIB_PATH "/usr/lib/lhook.dylib"
+#define L8HYBRID27_INSERT_KEY_EQ "DYLD_INSERT_LIBRARIES="
+#define L8HYBRID27_INSERT_ENV_NAME "DYLD_INSERT_LIBRARIES"
+#define L8HYBRID27_INSERT_SCRUB_MAX 4096u
+
+typedef void (*l8_ave_register_fn)(void);
+
 static bool l8hybrid27_resolve_jbroot_file(const char *rel_name, char *out, size_t out_cap)
 {
     if (rel_name == NULL || out == NULL || out_cap == 0) {
@@ -178,8 +202,9 @@ typedef kern_return_t (*l8_ioconnect_struct_fn)(
 typedef boolean_t (*l8_ioobject_conforms_fn)(io_object_t, const io_name_t);
 typedef kern_return_t (*l8_ioconnect_get_service_fn)(io_connect_t, io_service_t *);
 typedef kern_return_t (*l8_ioobject_release_fn)(io_object_t);
-typedef void *(*l8_ioservice_matching_fn)(const char *);
-typedef io_service_t (*l8_ioservice_get_matching_fn)(mach_port_t, void *);
+typedef void *(*l8_dlopen_fn)(const char *, int);
+typedef void *(*l8_dlsym_fn)(void *, const char *);
+typedef int (*l8_dlclose_fn)(void *);
 
 static l8_sysctlbyname_fn l8_test_stock_sysctlbyname = NULL;
 static l8_ioconnect_method_fn l8_test_stock_IOConnectCallMethod = NULL;
@@ -188,8 +213,9 @@ static l8_ioconnect_struct_fn l8_test_stock_IOConnectCallStructMethod = NULL;
 static l8_ioobject_conforms_fn l8_test_stock_IOObjectConformsTo = NULL;
 static l8_ioconnect_get_service_fn l8_test_stock_IOConnectGetService = NULL;
 static l8_ioobject_release_fn l8_test_stock_IOObjectRelease = NULL;
-static l8_ioservice_matching_fn l8_test_stock_IOServiceMatching = NULL;
-static l8_ioservice_get_matching_fn l8_test_stock_IOServiceGetMatchingService = NULL;
+static l8_dlopen_fn l8_test_stock_dlopen = NULL;
+static l8_dlsym_fn l8_test_stock_dlsym = NULL;
+static l8_dlclose_fn l8_test_stock_dlclose = NULL;
 
 static bool l8hybrid27_copy_path(char *out, size_t out_cap, const char *src)
 {
@@ -241,6 +267,15 @@ static bool l8hybrid27_resolve_product_path(char *out, size_t out_cap)
     }
 #endif
     return l8hybrid27_resolve_jbroot_file(".liter8-hybrid27-product", out, out_cap);
+}
+
+static const char *l8hybrid27_ave_donor_path(void)
+{
+    const char *env = getenv("LITER8_HYBRID27_AVE_DONOR_PATH");
+    if (env != NULL && env[0] != '\0') {
+        return env;
+    }
+    return L8HYBRID27_AVE_DONOR_PATH;
 }
 
 static bool l8hybrid27_uid_trusted(uid_t uid)
@@ -326,23 +361,28 @@ static kern_return_t l8_stock_IOObjectRelease(io_object_t object)
     return KERN_SUCCESS;
 }
 
-typedef void *l8_matching_dict_t;
-
-static l8_matching_dict_t l8_stock_IOServiceMatching(const char *name)
+static void *l8_stock_dlopen(const char *path, int mode)
 {
-    if (l8_test_stock_IOServiceMatching != NULL) {
-        return l8_test_stock_IOServiceMatching(name);
+    if (l8_test_stock_dlopen != NULL) {
+        return l8_test_stock_dlopen(path, mode);
     }
     return NULL;
 }
 
-static io_service_t l8_stock_IOServiceGetMatchingService(mach_port_t mainPort,
-                                                         l8_matching_dict_t matching)
+static void *l8_stock_dlsym(void *handle, const char *symbol)
 {
-    if (l8_test_stock_IOServiceGetMatchingService != NULL) {
-        return l8_test_stock_IOServiceGetMatchingService(mainPort, matching);
+    if (l8_test_stock_dlsym != NULL) {
+        return l8_test_stock_dlsym(handle, symbol);
     }
-    return IO_OBJECT_NULL;
+    return NULL;
+}
+
+static int l8_stock_dlclose(void *handle)
+{
+    if (l8_test_stock_dlclose != NULL) {
+        return l8_test_stock_dlclose(handle);
+    }
+    return 0;
 }
 
 #else /* !LITER8_HYBRID27_TEST */
@@ -360,6 +400,11 @@ static const char *l8hybrid27_sys_marker_path(void)
 static bool l8hybrid27_resolve_product_path(char *out, size_t out_cap)
 {
     return l8hybrid27_resolve_jbroot_file(".liter8-hybrid27-product", out, out_cap);
+}
+
+static const char *l8hybrid27_ave_donor_path(void)
+{
+    return L8HYBRID27_AVE_DONOR_PATH;
 }
 
 static bool l8hybrid27_uid_trusted(uid_t uid)
@@ -420,17 +465,19 @@ static kern_return_t l8_stock_IOObjectRelease(io_object_t object)
     return IOObjectRelease(object);
 }
 
-typedef CFMutableDictionaryRef l8_matching_dict_t;
-
-static l8_matching_dict_t l8_stock_IOServiceMatching(const char *name)
+static void *l8_stock_dlopen(const char *path, int mode)
 {
-    return IOServiceMatching(name);
+    return dlopen(path, mode);
 }
 
-static io_service_t l8_stock_IOServiceGetMatchingService(mach_port_t mainPort,
-                                                         l8_matching_dict_t matching)
+static void *l8_stock_dlsym(void *handle, const char *symbol)
 {
-    return IOServiceGetMatchingService(mainPort, matching);
+    return dlsym(handle, symbol);
+}
+
+static int l8_stock_dlclose(void *handle)
+{
+    return dlclose(handle);
 }
 
 #endif /* LITER8_HYBRID27_TEST */
@@ -439,11 +486,11 @@ static pthread_mutex_t g_mempath_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_mempath_set = false;
 static char g_mempath_buf[L8HYBRID27_MEMPATH_MAX_LEN + 1];
 
-static __thread bool g_in_ioconnect = false;
-static __thread bool g_in_ioservice_matching = false;
+static pthread_mutex_t g_ave_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_ave_registered = false;
 
-#define L8HYBRID27_AHS_READY_CLASS "AHSFirmwareReadyNotifier"
-#define L8HYBRID27_AHS_CALLAN_CLASS "AppleHapticsSupportCallan"
+static __thread bool g_in_ioconnect = false;
+static __thread bool g_in_dlopen = false;
 
 static bool l8hybrid27_trusted_marker_file(const char *path)
 {
@@ -905,57 +952,165 @@ static kern_return_t l8_IOConnectCallStructMethod(
     return rc;
 }
 
-static l8_matching_dict_t l8_IOServiceMatching(const char *name)
+static void *l8_dlopen(const char *path, int mode)
 {
-    if (g_in_ioservice_matching || name == NULL ||
-        strcmp(name, L8HYBRID27_AHS_READY_CLASS) != 0) {
-        return l8_stock_IOServiceMatching(name);
+    if (g_in_dlopen || path == NULL ||
+        strcmp(path, L8HYBRID27_AVE_DSC_PATH) != 0) {
+        return l8_stock_dlopen(path, mode);
     }
 
     if (!l8hybrid27_marker_enabled()) {
-        return l8_stock_IOServiceMatching(name);
+        return l8_stock_dlopen(path, mode);
     }
 
-    g_in_ioservice_matching = true;
+    const char *donor_path = l8hybrid27_ave_donor_path();
+    bool is_noload = (mode & RTLD_NOLOAD) != 0;
+    int donor_mode = is_noload ? mode : ((mode & ~RTLD_LAZY) | RTLD_NOW);
 
-    /* Preserve real AHSFirmwareReadyNotifier on kernels that publish it. */
-    l8_matching_dict_t ready_probe = l8_stock_IOServiceMatching(L8HYBRID27_AHS_READY_CLASS);
-    if (ready_probe != NULL) {
-        io_service_t ready_svc = l8_stock_IOServiceGetMatchingService(MACH_PORT_NULL, ready_probe);
-        if (ready_svc != IO_OBJECT_NULL) {
-            (void)l8_stock_IOObjectRelease(ready_svc);
-            l8_matching_dict_t result = l8_stock_IOServiceMatching(name);
-            g_in_ioservice_matching = false;
-            return result;
+    bool was_in = g_in_dlopen;
+    g_in_dlopen = true;
+
+    void *handle = l8_stock_dlopen(donor_path, donor_mode);
+    if (handle == NULL) {
+        void *fallback = l8_stock_dlopen(path, mode);
+        g_in_dlopen = was_in;
+        return fallback;
+    }
+
+    l8_ave_register_fn reg_avc =
+        (l8_ave_register_fn)l8_stock_dlsym(handle, L8HYBRID27_AVE_REG_AVC_SYM);
+    l8_ave_register_fn reg_hevc =
+        (l8_ave_register_fn)l8_stock_dlsym(handle, L8HYBRID27_AVE_REG_HEVC_SYM);
+    if (reg_avc == NULL || reg_hevc == NULL) {
+        (void)l8_stock_dlclose(handle);
+        void *fallback = l8_stock_dlopen(path, mode);
+        g_in_dlopen = was_in;
+        return fallback;
+    }
+
+    if (!is_noload) {
+        /* Hold lock across registration so concurrent callers never observe an
+         * unregistered donor handle; g_in_dlopen blocks same-thread reentrancy. */
+        pthread_mutex_lock(&g_ave_reg_lock);
+        if (!g_ave_registered) {
+            reg_avc();
+            reg_hevc();
+            g_ave_registered = true;
         }
-    } else {
-        g_in_ioservice_matching = false;
+        pthread_mutex_unlock(&g_ave_reg_lock);
+    }
+
+    g_in_dlopen = was_in;
+    return handle;
+}
+
+static bool l8hybrid27_tok_eq(const char *start, size_t len, const char *lit)
+{
+    return strlen(lit) == len && memcmp(start, lit, len) == 0;
+}
+
+static const char *l8hybrid27_find_env_value(char *const envp[], const char *key_eq)
+{
+    if (envp == NULL || key_eq == NULL) {
         return NULL;
     }
-
-    /* Fall back to AppleHapticsSupportCallan only when Callan is live on this kernel. */
-    l8_matching_dict_t callan_probe = l8_stock_IOServiceMatching(L8HYBRID27_AHS_CALLAN_CLASS);
-    if (callan_probe != NULL) {
-        io_service_t callan_svc = l8_stock_IOServiceGetMatchingService(MACH_PORT_NULL, callan_probe);
-        if (callan_svc != IO_OBJECT_NULL) {
-            (void)l8_stock_IOObjectRelease(callan_svc);
-            l8_matching_dict_t result = l8_stock_IOServiceMatching(L8HYBRID27_AHS_CALLAN_CLASS);
-            g_in_ioservice_matching = false;
-            return result;
+    size_t klen = strlen(key_eq);
+    const char *val = NULL;
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        if (strncmp(envp[i], key_eq, klen) == 0) {
+            val = envp[i] + klen;
         }
     }
-
-    l8_matching_dict_t result = l8_stock_IOServiceMatching(name);
-    g_in_ioservice_matching = false;
-    return result;
+    return val;
 }
+
+/* Returns true when existing contains l8hybrid27.dylib without lhook and fits
+ * in out_cap; writes "" into out to signal unsetenv, or the cleaned list. */
+static bool l8hybrid27_compute_solo_scrub(const char *existing, char *out, size_t out_cap)
+{
+    if (existing == NULL || existing[0] == '\0' || out == NULL || out_cap == 0) {
+        return false;
+    }
+    size_t existing_len = strlen(existing);
+    if (existing_len >= out_cap) {
+        return false;
+    }
+
+    bool has_self = false;
+    bool has_lhook = false;
+    const char *p = existing;
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        if (l8hybrid27_tok_eq(p, len, L8HYBRID27_SELF_PATH)) {
+            has_self = true;
+        } else if (l8hybrid27_tok_eq(p, len, L8HYBRID27_LHOOK_PATH) ||
+                   l8hybrid27_tok_eq(p, len, L8HYBRID27_LHOOK_DYLIB_PATH)) {
+            has_lhook = true;
+            break;
+        }
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+
+    if (!has_self || has_lhook) {
+        return false;
+    }
+
+    size_t pos = 0;
+    p = existing;
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        if (len > 0 && !l8hybrid27_tok_eq(p, len, L8HYBRID27_SELF_PATH)) {
+            size_t need = len + (pos > 0 ? 1u : 0u);
+            if (pos + need >= out_cap) {
+                return false;
+            }
+            if (pos > 0) {
+                out[pos++] = ':';
+            }
+            memcpy(out + pos, p, len);
+            pos += len;
+        }
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+#ifndef LITER8_HYBRID27_TEST
+__attribute__((constructor))
+static void l8hybrid27_scrub_solo_env(void)
+{
+    int saved_errno = errno;
+    char ***envp_ptr = _NSGetEnviron();
+    const char *existing = (envp_ptr != NULL && *envp_ptr != NULL)
+        ? l8hybrid27_find_env_value(*envp_ptr, L8HYBRID27_INSERT_KEY_EQ)
+        : NULL;
+    char cleaned[L8HYBRID27_INSERT_SCRUB_MAX];
+    if (l8hybrid27_compute_solo_scrub(existing, cleaned, sizeof(cleaned))) {
+        if (cleaned[0] != '\0') {
+            (void)setenv(L8HYBRID27_INSERT_ENV_NAME, cleaned, 1);
+        } else {
+            (void)unsetenv(L8HYBRID27_INSERT_ENV_NAME);
+        }
+    }
+    errno = saved_errno;
+}
+#endif
 
 #ifndef LITER8_HYBRID27_TEST
 DYLD_INTERPOSE(l8_sysctlbyname, sysctlbyname)
 DYLD_INTERPOSE(l8_IOConnectCallMethod, IOConnectCallMethod)
 DYLD_INTERPOSE(l8_IOConnectCallScalarMethod, IOConnectCallScalarMethod)
 DYLD_INTERPOSE(l8_IOConnectCallStructMethod, IOConnectCallStructMethod)
-DYLD_INTERPOSE(l8_IOServiceMatching, IOServiceMatching)
+DYLD_INTERPOSE(l8_dlopen, dlopen)
 #endif
 
 #ifdef LITER8_HYBRID27_TEST
@@ -965,15 +1120,21 @@ static int g_sysctl_calls = 0;
 static int g_io_method_calls = 0;
 static int g_io_scalar_calls = 0;
 static int g_io_struct_calls = 0;
-static int g_matching_calls = 0;
-static int g_get_matching_calls = 0;
-static int g_release_calls = 0;
-static bool g_mock_ahs_ready_present = false;
-static bool g_mock_ahs_callan_present = false;
-static bool g_mock_matching_oom = false;
-static char g_mock_dict_ready[] = "AHSFirmwareReadyNotifier";
-static char g_mock_dict_callan[] = "AppleHapticsSupportCallan";
-static char g_mock_dict_other[] = "OTHER";
+static int g_dlopen_calls = 0;
+static int g_dlopen_stock_calls = 0;
+static int g_dlopen_donor_calls = 0;
+static int g_dlclose_calls = 0;
+static int g_ave_avc_reg_calls = 0;
+static int g_ave_hevc_reg_calls = 0;
+static int g_last_dlopen_mode = 0;
+static char g_last_dlopen_path[256];
+static bool g_mock_donor_present = false;
+static bool g_mock_donor_has_avc = false;
+static bool g_mock_donor_has_hevc = false;
+static bool g_mock_reg_reenter = false;
+static int g_reenter_dlopen_calls = 0;
+static char g_mock_handle_donor = 'D';
+static char g_mock_handle_stock = 'S';
 static uint32_t g_last_io_input_cnt = 0;
 static uint32_t g_last_io_selector = 0;
 static size_t g_last_io_struct_cnt = 0;
@@ -1019,6 +1180,23 @@ static void reset_mempath_state(void)
     g_mempath_set = false;
     memset(g_mempath_buf, 0, sizeof(g_mempath_buf));
     pthread_mutex_unlock(&g_mempath_lock);
+}
+
+static void reset_ave_state(void)
+{
+    pthread_mutex_lock(&g_ave_reg_lock);
+    g_ave_registered = false;
+    pthread_mutex_unlock(&g_ave_reg_lock);
+    g_dlopen_calls = 0;
+    g_dlopen_stock_calls = 0;
+    g_dlopen_donor_calls = 0;
+    g_dlclose_calls = 0;
+    g_ave_avc_reg_calls = 0;
+    g_ave_hevc_reg_calls = 0;
+    g_last_dlopen_mode = 0;
+    g_last_dlopen_path[0] = '\0';
+    g_mock_reg_reenter = false;
+    g_reenter_dlopen_calls = 0;
 }
 
 static void write_file_bytes(const char *path, const void *bytes, size_t len, mode_t mode)
@@ -1208,37 +1386,60 @@ static kern_return_t mock_stock_IOConnectGetService(io_connect_t connect, io_ser
 static kern_return_t mock_stock_IOObjectRelease(io_object_t object)
 {
     (void)object;
-    g_release_calls++;
     return KERN_SUCCESS;
 }
 
-static l8_matching_dict_t mock_stock_IOServiceMatching(const char *name)
+static void mock_ave_avc_register(void)
 {
-    g_matching_calls++;
-    if (g_mock_matching_oom || name == NULL) {
-        return NULL;
+    g_ave_avc_reg_calls++;
+    if (g_mock_reg_reenter) {
+        (void)l8_dlopen(L8HYBRID27_AVE_DSC_PATH, RTLD_LOCAL);
+        g_reenter_dlopen_calls++;
     }
-    if (strcmp(name, L8HYBRID27_AHS_READY_CLASS) == 0) {
-        return g_mock_dict_ready;
-    }
-    if (strcmp(name, L8HYBRID27_AHS_CALLAN_CLASS) == 0) {
-        return g_mock_dict_callan;
-    }
-    return g_mock_dict_other;
 }
 
-static io_service_t mock_stock_IOServiceGetMatchingService(mach_port_t mainPort,
-                                                           l8_matching_dict_t matching)
+static void mock_ave_hevc_register(void)
 {
-    (void)mainPort;
-    g_get_matching_calls++;
-    if (matching == g_mock_dict_ready && g_mock_ahs_ready_present) {
-        return 0x301u;
+    g_ave_hevc_reg_calls++;
+}
+
+static void *mock_stock_dlopen(const char *path, int mode)
+{
+    g_dlopen_calls++;
+    g_last_dlopen_mode = mode;
+    if (path != NULL) {
+        snprintf(g_last_dlopen_path, sizeof(g_last_dlopen_path), "%s", path);
+    } else {
+        g_last_dlopen_path[0] = '\0';
     }
-    if (matching == g_mock_dict_callan && g_mock_ahs_callan_present) {
-        return 0x302u;
+    const char *donor_path = l8hybrid27_ave_donor_path();
+    if (path != NULL && strcmp(path, donor_path) == 0) {
+        g_dlopen_donor_calls++;
+        return g_mock_donor_present ? &g_mock_handle_donor : NULL;
     }
-    return IO_OBJECT_NULL;
+    g_dlopen_stock_calls++;
+    return &g_mock_handle_stock;
+}
+
+static void *mock_stock_dlsym(void *handle, const char *symbol)
+{
+    if (handle != &g_mock_handle_donor || symbol == NULL) {
+        return NULL;
+    }
+    if (strcmp(symbol, L8HYBRID27_AVE_REG_AVC_SYM) == 0) {
+        return g_mock_donor_has_avc ? (void *)mock_ave_avc_register : NULL;
+    }
+    if (strcmp(symbol, L8HYBRID27_AVE_REG_HEVC_SYM) == 0) {
+        return g_mock_donor_has_hevc ? (void *)mock_ave_hevc_register : NULL;
+    }
+    return NULL;
+}
+
+static int mock_stock_dlclose(void *handle)
+{
+    (void)handle;
+    g_dlclose_calls++;
+    return 0;
 }
 
 #ifndef LITER8_HYBRID27_NO_MAIN
@@ -1251,8 +1452,9 @@ int main(void)
     l8_test_stock_IOObjectConformsTo = mock_stock_IOObjectConformsTo;
     l8_test_stock_IOConnectGetService = mock_stock_IOConnectGetService;
     l8_test_stock_IOObjectRelease = mock_stock_IOObjectRelease;
-    l8_test_stock_IOServiceMatching = mock_stock_IOServiceMatching;
-    l8_test_stock_IOServiceGetMatchingService = mock_stock_IOServiceGetMatchingService;
+    l8_test_stock_dlopen = mock_stock_dlopen;
+    l8_test_stock_dlsym = mock_stock_dlsym;
+    l8_test_stock_dlclose = mock_stock_dlclose;
 
     char marker[L8_JBROOT_SCRATCH_MAX];
     char product_cfg[L8_JBROOT_SCRATCH_MAX];
@@ -1635,68 +1837,131 @@ int main(void)
     check("IOMFB SwapEnd wrong size (0x400) is NOT retried",
           (uint32_t)krc == (uint32_t)kIOReturnBadArgument && g_io_struct_calls == 1);
 
-    /* 5b. IOServiceMatching AHSFirmwareReadyNotifier -> AppleHapticsSupportCallan. */
-    g_mock_ahs_ready_present = false;
-    g_mock_ahs_callan_present = true;
-    g_mock_matching_oom = false;
-    g_matching_calls = 0;
-    g_get_matching_calls = 0;
-    g_release_calls = 0;
-    l8_matching_dict_t md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
-    check("AHS notifier absent + Callan live falls back to Callan",
-          md == g_mock_dict_callan && g_get_matching_calls == 2 &&
-          g_release_calls == 1 && !g_in_ioservice_matching);
+    /* 5b. dlopen ave.videoencoder -> 22H390 AppleVideoEncoder.bundle redirect. */
+    reset_ave_state();
+    g_mock_donor_present = false;
+    g_mock_donor_has_avc = false;
+    g_mock_donor_has_hevc = false;
+    void *dh = l8_dlopen(L8HYBRID27_AVE_DSC_PATH, RTLD_LOCAL);
+    check("dlopen missing donor falls back to stock",
+          dh == &g_mock_handle_stock && g_dlopen_donor_calls == 1 &&
+          g_dlopen_stock_calls == 1 && g_last_dlopen_mode == RTLD_LOCAL &&
+          g_ave_avc_reg_calls == 0 && g_ave_hevc_reg_calls == 0 &&
+          !g_ave_registered && !g_in_dlopen);
 
-    g_mock_ahs_ready_present = true;
-    g_mock_ahs_callan_present = true;
-    g_matching_calls = 0;
-    g_get_matching_calls = 0;
-    g_release_calls = 0;
-    md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
-    check("AHS notifier live preserves stock AHSFirmwareReadyNotifier",
-          md == g_mock_dict_ready && g_get_matching_calls == 1 &&
-          g_release_calls == 1 && !g_in_ioservice_matching);
+    reset_ave_state();
+    g_mock_donor_present = true;
+    g_mock_donor_has_avc = true;
+    g_mock_donor_has_hevc = false;
+    dh = l8_dlopen(L8HYBRID27_AVE_DSC_PATH, RTLD_LOCAL);
+    check("dlopen donor missing HEVC symbol closes handle and falls back",
+          dh == &g_mock_handle_stock && g_dlopen_donor_calls == 1 &&
+          g_dlclose_calls == 1 && g_dlopen_stock_calls == 1 &&
+          g_ave_avc_reg_calls == 0 && g_ave_hevc_reg_calls == 0 &&
+          !g_ave_registered && !g_in_dlopen);
 
-    g_mock_ahs_ready_present = false;
-    g_mock_ahs_callan_present = false;
-    g_matching_calls = 0;
-    g_get_matching_calls = 0;
-    g_release_calls = 0;
-    md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
-    check("AHS notifier and Callan both absent returns stock notifier",
-          md == g_mock_dict_ready && g_get_matching_calls == 2 &&
-          g_release_calls == 0 && !g_in_ioservice_matching);
+    reset_ave_state();
+    g_mock_donor_present = true;
+    g_mock_donor_has_avc = false;
+    g_mock_donor_has_hevc = true;
+    dh = l8_dlopen(L8HYBRID27_AVE_DSC_PATH, RTLD_LAZY | RTLD_LOCAL);
+    check("dlopen donor missing AVC symbol closes handle and falls back",
+          dh == &g_mock_handle_stock && g_dlopen_donor_calls == 1 &&
+          g_dlclose_calls == 1 && g_dlopen_stock_calls == 1 &&
+          g_last_dlopen_mode == (RTLD_LAZY | RTLD_LOCAL) &&
+          g_ave_avc_reg_calls == 0 && g_ave_hevc_reg_calls == 0 &&
+          !g_ave_registered && !g_in_dlopen);
 
-    g_matching_calls = 0;
-    g_get_matching_calls = 0;
-    md = l8_IOServiceMatching("IOHIDEventService");
-    check("unrelated IOServiceMatching passes through without probing",
-          md == g_mock_dict_other && g_matching_calls == 1 && g_get_matching_calls == 0);
+    reset_ave_state();
+    g_mock_donor_present = true;
+    g_mock_donor_has_avc = true;
+    g_mock_donor_has_hevc = true;
+    dh = l8_dlopen(L8HYBRID27_AVE_DSC_PATH, RTLD_NOLOAD | RTLD_LOCAL);
+    check("dlopen RTLD_NOLOAD returns donor without running registration",
+          dh == &g_mock_handle_donor && g_dlopen_donor_calls == 1 &&
+          g_last_dlopen_mode == (RTLD_NOLOAD | RTLD_LOCAL) &&
+          g_ave_avc_reg_calls == 0 && g_ave_hevc_reg_calls == 0 &&
+          !g_ave_registered && !g_in_dlopen);
 
-    g_matching_calls = 0;
-    g_get_matching_calls = 0;
-    md = l8_IOServiceMatching(NULL);
-    check("NULL IOServiceMatching passes through without probing",
-          md == NULL && g_matching_calls == 1 && g_get_matching_calls == 0);
+    reset_ave_state();
+    g_mock_donor_present = true;
+    g_mock_donor_has_avc = true;
+    g_mock_donor_has_hevc = true;
+    g_mock_reg_reenter = true;
+    dh = l8_dlopen(L8HYBRID27_AVE_DSC_PATH, RTLD_LAZY | RTLD_LOCAL);
+    check("dlopen valid donor redirects with RTLD_NOW and registers once",
+          dh == &g_mock_handle_donor && g_dlopen_donor_calls == 1 &&
+          g_dlopen_stock_calls == 1 && g_reenter_dlopen_calls == 1 &&
+          g_ave_avc_reg_calls == 1 && g_ave_hevc_reg_calls == 1 &&
+          g_ave_registered && !g_in_dlopen);
 
-    g_mock_matching_oom = true;
-    g_matching_calls = 0;
-    g_get_matching_calls = 0;
-    md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
-    check("IOServiceMatching OOM returns NULL without probing",
-          md == NULL && g_matching_calls == 1 && g_get_matching_calls == 0 &&
-          !g_in_ioservice_matching);
-    g_mock_matching_oom = false;
+    dh = l8_dlopen(L8HYBRID27_AVE_DSC_PATH, RTLD_LOCAL);
+    check("dlopen repeat call reuses donor without re-registering",
+          dh == &g_mock_handle_donor && g_dlopen_donor_calls == 2 &&
+          g_last_dlopen_mode == (RTLD_NOW | RTLD_LOCAL) &&
+          g_ave_avc_reg_calls == 1 && g_ave_hevc_reg_calls == 1 &&
+          !g_in_dlopen);
+
+    reset_ave_state();
+    dh = l8_dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LOCAL);
+    check("unrelated dlopen passes through without donor touch",
+          dh == &g_mock_handle_stock && g_dlopen_donor_calls == 0 &&
+          g_dlopen_stock_calls == 1);
+
+    reset_ave_state();
+    dh = l8_dlopen(NULL, RTLD_LOCAL);
+    check("NULL dlopen passes through without donor touch",
+          dh == &g_mock_handle_stock && g_dlopen_donor_calls == 0 &&
+          g_dlopen_stock_calls == 1);
+
+    /* 5c. Solo-load DYLD_INSERT_LIBRARIES scrub helper tests. */
+    char scrub_out[L8HYBRID27_INSERT_SCRUB_MAX];
+    check("solo scrub: exact self unsets DYLD_INSERT_LIBRARIES",
+          l8hybrid27_compute_solo_scrub("/usr/lib/l8hybrid27.dylib", scrub_out, sizeof(scrub_out)) &&
+          scrub_out[0] == '\0');
+    check("solo scrub: duplicate self with empty segments unsets",
+          l8hybrid27_compute_solo_scrub(":/usr/lib/l8hybrid27.dylib::/usr/lib/l8hybrid27.dylib:",
+                                        scrub_out, sizeof(scrub_out)) &&
+          scrub_out[0] == '\0');
+    check("solo scrub: preserves other entries when lhook absent",
+          l8hybrid27_compute_solo_scrub("/usr/lib/foo.dylib:/usr/lib/l8hybrid27.dylib:/usr/lib/bar.dylib",
+                                        scrub_out, sizeof(scrub_out)) &&
+          strcmp(scrub_out, "/usr/lib/foo.dylib:/usr/lib/bar.dylib") == 0);
+    check("solo scrub: leaves co-loaded lhook untouched",
+          !l8hybrid27_compute_solo_scrub("/usr/lib/lhook:/usr/lib/l8hybrid27.dylib",
+                                         scrub_out, sizeof(scrub_out)));
+    check("solo scrub: leaves co-loaded lhook.dylib untouched",
+          !l8hybrid27_compute_solo_scrub("/usr/lib/lhook.dylib:/usr/lib/l8hybrid27.dylib",
+                                         scrub_out, sizeof(scrub_out)));
+    check("solo scrub: leaves prefix lookalike untouched",
+          !l8hybrid27_compute_solo_scrub("/usr/lib/l8hybrid27.dylib.bak",
+                                         scrub_out, sizeof(scrub_out)));
+    check("solo scrub: leaves absent/empty untouched",
+          !l8hybrid27_compute_solo_scrub(NULL, scrub_out, sizeof(scrub_out)) &&
+          !l8hybrid27_compute_solo_scrub("", scrub_out, sizeof(scrub_out)));
+    check("solo scrub: leaves oversized value untouched",
+          !l8hybrid27_compute_solo_scrub("/usr/lib/l8hybrid27.dylib", scrub_out, 16));
+    char *mock_envp[] = {
+        "FOO=1",
+        "DYLD_INSERT_LIBRARIES=/usr/lib/lhook:/usr/lib/l8hybrid27.dylib",
+        "DYLD_INSERT_LIBRARIES=/usr/lib/l8hybrid27.dylib",
+        NULL
+    };
+    const char *env_val = l8hybrid27_find_env_value(mock_envp, L8HYBRID27_INSERT_KEY_EQ);
+    check("solo scrub: find_env_value returns last matching entry",
+          env_val != NULL && strcmp(env_val, "/usr/lib/l8hybrid27.dylib") == 0);
 
     /* 6. Removing marker immediately restores stock pass-through. */
     unlink(marker);
-    g_mock_ahs_ready_present = false;
-    g_mock_ahs_callan_present = true;
-    g_matching_calls = 0;
-    g_get_matching_calls = 0;
-    md = l8_IOServiceMatching("AHSFirmwareReadyNotifier");
-    check("marker removed: IOServiceMatching stock pass-through",
-          md == g_mock_dict_ready && g_matching_calls == 1 && g_get_matching_calls == 0);
+    reset_ave_state();
+    g_mock_donor_present = true;
+    g_mock_donor_has_avc = true;
+    g_mock_donor_has_hevc = true;
+    dh = l8_dlopen(L8HYBRID27_AVE_DSC_PATH, RTLD_LOCAL);
+    check("marker removed: dlopen stock pass-through",
+          dh == &g_mock_handle_stock && g_dlopen_donor_calls == 0 &&
+          g_dlopen_stock_calls == 1 && g_ave_avc_reg_calls == 0 &&
+          g_ave_hevc_reg_calls == 0);
     g_mock_sysctl_mode = MOCK_STOCK_ENOENT;
     errno = 0;
     len = sizeof(buf);

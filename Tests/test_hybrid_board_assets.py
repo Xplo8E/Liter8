@@ -22,7 +22,7 @@ def _populate_synthetic_donor(root: Path, board: str = "D331p") -> list[str]:
     created: list[str] = []
     for _, rel in hba.asset_roots_for_board(profile):
         p = root / rel
-        if rel.endswith(".plist") or rel.endswith(".afpp"):
+        if rel.endswith(".plist") or rel.endswith(".afpp") or rel.endswith(".metallib"):
             p.parent.mkdir(parents=True, exist_ok=True)
             payload = f"donor:{rel}".encode("utf-8")
             p.write_bytes(payload)
@@ -88,6 +88,42 @@ class HybridBoardAssetsTests(unittest.TestCase):
             planned_paths = [f["path"] for f in plan["files"]]  # type: ignore[index]
             self.assertIn("System/Library/Audio/Tunings/IRs/D331p/sample.bin", planned_paths)
             self.assertTrue(all(f["category"] == "audio" for f in plan["files"]))  # type: ignore[index]
+
+    def test_camera_category_includes_full_disparity_v3_and_ub_bundles_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+
+            # Add unused g12p slice to UB.bundle and verify it is excluded.
+            unused_g12p = donor / "System/Library/VideoProcessors/UB.bundle/g12p/pipelines.g12p"
+            unused_g12p.parent.mkdir(parents=True, exist_ok=True)
+            unused_g12p.write_bytes(b"unused-g12p")
+
+            # Pre-populate 24B156 top-level MetalFilter files to prove we keep target versions.
+            mf = target / "System/Library/VideoProcessors/MetalFilter.bundle"
+            (mf / "_CodeSignature").mkdir(parents=True, exist_ok=True)
+            (mf / "Info.plist").write_bytes(b"target-mf-plist")
+            (mf / "default.metallib").write_bytes(b"target-mf-metallib")
+
+            plan = hba.plan_board_assets(donor, target, "D331p", categories=["camera"])
+            planned_paths = {f["path"] for f in plan["files"]}  # type: ignore[index]
+            for bundle in ("DisparityV3.bundle", "UB.bundle"):
+                prefix = f"System/Library/VideoProcessors/{bundle}"
+                self.assertIn(f"{prefix}/Info.plist", planned_paths)
+                self.assertIn(f"{prefix}/default.metallib", planned_paths)
+                self.assertIn(f"{prefix}/_CodeSignature/sample.bin", planned_paths)
+                self.assertIn(f"{prefix}/g11p/sample.bin", planned_paths)
+            self.assertNotIn("System/Library/VideoProcessors/UB.bundle/g12p/pipelines.g12p", planned_paths)
+            for bundle in ("DepthProcessorV1.bundle", "MattingV2.bundle", "MetalFilter.bundle", "SDOFRenderingV3.bundle", "VideoStabilizationV2.bundle"):
+                prefix = f"System/Library/VideoProcessors/{bundle}"
+                self.assertIn(f"{prefix}/g11p/sample.bin", planned_paths)
+                self.assertNotIn(f"{prefix}/Info.plist", planned_paths)
+                self.assertNotIn(f"{prefix}/default.metallib", planned_paths)
+                self.assertNotIn(f"{prefix}/_CodeSignature/sample.bin", planned_paths)
 
     def test_rejects_unknown_board_missing_donor_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as td:

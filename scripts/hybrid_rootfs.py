@@ -67,6 +67,13 @@ AGX_BUNDLE_PATTERNS = ("AGXMetalG11*.bundle", "AGXMetalA12*.bundle")
 AGX_A12_BUNDLE_NAME = "AGXMetalA12.bundle"
 AGX_A12_IMAGE_RELPATH = f"{EXTENSIONS_DIR_RELPATH}/{AGX_A12_BUNDLE_NAME}/AGXMetalA12"
 MTL_COMPILER_RELPATH = "System/Library/PrivateFrameworks/MTLCompiler.framework"
+VIDEO_PLUGINS_DIR_RELPATH = "System/Library/Video/Plug-Ins"
+VIDEO_ENCODER_BUNDLE_NAME = "AppleVideoEncoder.bundle"
+VIDEO_MCTF_BUNDLE_NAME = "AppleMCTF.bundle"
+VIDEO_PLUGIN_BUNDLES = (
+    (VIDEO_ENCODER_BUNDLE_NAME, "video_encoder_bundle"),
+    (VIDEO_MCTF_BUNDLE_NAME, "video_plugin_bundle"),
+)
 LAUNCH_DAEMONS_RELPATH = "System/Library/LaunchDaemons"
 JETSAM_PREFIX = "com.apple.jetsamproperties."
 JETSAM_SUFFIX = ".plist"
@@ -1629,6 +1636,187 @@ def _collect_board_assets_section(
     return _collector
 
 
+def _has_video_plugin_inputs(boot_root: Path) -> bool:
+    for bundle_name, _ in VIDEO_PLUGIN_BUNDLES:
+        candidate = boot_root / VIDEO_PLUGINS_DIR_RELPATH / bundle_name
+        if candidate.exists() or candidate.is_symlink():
+            return True
+    return False
+
+
+def _validate_bundle_info_executable(
+    bundle_dir: Path,
+    root: Path,
+    resolved_root: Path,
+    bundle_rel: str,
+    *,
+    label: str,
+) -> str:
+    """Read and validate CFBundleExecutable from a donor video plugin bundle Info.plist."""
+    info_rel = f"{bundle_rel}/Info.plist"
+    info_path = _resolve_contained_regular_file(
+        root, resolved_root, info_rel, label=label, required=True
+    )
+    assert info_path is not None
+    try:
+        info = plistlib.loads(info_path.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ExpatError, ValueError) as exc:
+        raise HybridRootfsError(
+            f"invalid Info.plist in {label} video plugin {bundle_rel}: {exc}"
+        ) from exc
+    if not isinstance(info, dict):
+        raise HybridRootfsError(
+            f"Info.plist in {label} video plugin {bundle_rel} must be a dictionary"
+        )
+    executable = info.get("CFBundleExecutable")
+    if (
+        not isinstance(executable, str)
+        or not executable
+        or "/" in executable
+        or "\\" in executable
+        or "\x00" in executable
+        or executable in (".", "..")
+    ):
+        raise HybridRootfsError(
+            f"invalid CFBundleExecutable {executable!r} in {label} video plugin {bundle_rel}"
+        )
+    exec_rel = f"{bundle_rel}/{executable}"
+    _resolve_contained_regular_file(
+        root, resolved_root, exec_rel, label=label, required=True
+    )
+    if not (bundle_dir / executable).is_file():
+        raise HybridRootfsError(
+            f"missing CFBundleExecutable {exec_rel} in {label}"
+        )
+    return exec_rel
+
+
+def _collect_video_plugins_section(
+    boot_root: Path,
+    resolved_boot: Path,
+    userland_root: Path,
+    resolved_userland: Path,
+    *,
+    require_encoder_bundle: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compare and stage unmodified boot-OS Video/Plug-Ins bundles matching kernel AVE2.
+
+    Always stages the entire bundle (Info.plist, executable, _CodeSignature) when a
+    bundle is missing from or differs from userland so CFBundle/CMFactoryFunction
+    metadata and binaries never mix across OS versions.
+    """
+    bundles_report: list[dict[str, Any]] = []
+    donor_files: list[dict[str, Any]] = []
+    required_files: list[str] = []
+
+    for bundle_name, category in VIDEO_PLUGIN_BUNDLES:
+        bundle_rel = f"{VIDEO_PLUGINS_DIR_RELPATH}/{bundle_name}"
+        is_encoder = bundle_name == VIDEO_ENCODER_BUNDLE_NAME
+        boot_bundle = _resolve_contained_optional_dir(
+            boot_root, resolved_boot, bundle_rel, label="boot rootfs"
+        )
+        if boot_bundle is None:
+            if require_encoder_bundle and is_encoder:
+                raise HybridRootfsError(
+                    f"video plugins overlay requested but boot rootfs is missing {bundle_rel}"
+                )
+            bundles_report.append({
+                "bundleName": bundle_name,
+                "relativePath": bundle_rel,
+                "category": category,
+                "status": "absent_in_boot",
+                "staged": False,
+                "fileCount": 0,
+                "totalBytes": 0,
+            })
+            continue
+
+        exec_rel = _validate_bundle_info_executable(
+            boot_bundle, boot_root, resolved_boot, bundle_rel, label="boot rootfs"
+        )
+        info_rel = f"{bundle_rel}/Info.plist"
+        boot_files, boot_symlinks = _collect_validated_files(
+            boot_bundle, boot_root, resolved_boot, label="boot rootfs"
+        )
+        boot_by_rel = {item["relativePath"]: item for item in boot_files}
+
+        userland_bundle = _resolve_contained_optional_dir(
+            userland_root, resolved_userland, bundle_rel, label="userland rootfs"
+        )
+        missing_in_userland: list[str] = []
+        modified_from_boot: list[str] = []
+        only_in_userland: list[str] = []
+
+        if userland_bundle is None:
+            status = "missing_in_userland"
+            missing_in_userland = sorted(boot_by_rel)
+            should_stage = True
+        else:
+            userland_files, _ = _collect_validated_files(
+                userland_bundle, userland_root, resolved_userland, label="userland rootfs"
+            )
+            userland_by_rel = {item["relativePath"]: item for item in userland_files}
+            for rel in sorted(boot_by_rel):
+                u_item = userland_by_rel.get(rel)
+                if u_item is None:
+                    missing_in_userland.append(rel)
+                elif u_item["sha256"] != boot_by_rel[rel]["sha256"]:
+                    modified_from_boot.append(rel)
+            only_in_userland = sorted(set(userland_by_rel) - set(boot_by_rel))
+            should_stage = bool(missing_in_userland or modified_from_boot)
+            status = "delta" if should_stage else "identical"
+
+        if should_stage:
+            for item in boot_files:
+                donor_files.append({**item, "category": category})
+            required_files.extend([info_rel, exec_rel])
+
+        bundles_report.append({
+            "bundleName": bundle_name,
+            "relativePath": bundle_rel,
+            "category": category,
+            "status": status,
+            "staged": should_stage,
+            "executable": exec_rel,
+            "fileCount": len(boot_files) if should_stage else 0,
+            "totalBytes": sum(item["size"] for item in boot_files) if should_stage else 0,
+            "missingInUserlandCount": len(missing_in_userland),
+            "modifiedFromBootCount": len(modified_from_boot),
+            "onlyInUserland": only_in_userland,
+            "bootSymlinks": boot_symlinks,
+        })
+
+    section = {
+        "schemaVersion": 1,
+        "bundles": bundles_report,
+        "requiredFiles": sorted(required_files),
+        "stagedBundleCount": sum(1 for item in bundles_report if item["staged"]),
+        "fileCount": len(donor_files),
+        "totalBytes": sum(item["size"] for item in donor_files),
+    }
+    return section, donor_files
+
+
+def _make_video_plugins_collector(
+    *, require_encoder_bundle: bool
+) -> Callable[[Path, Path, Path, Path], tuple[dict[str, Any], list[dict[str, Any]]]]:
+    def _collector(
+        boot_root: Path,
+        resolved_boot: Path,
+        userland_root: Path,
+        resolved_userland: Path,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return _collect_video_plugins_section(
+            boot_root,
+            resolved_boot,
+            userland_root,
+            resolved_userland,
+            require_encoder_bundle=require_encoder_bundle,
+        )
+
+    return _collector
+
+
 def build_donor_overlay_manifest(
     boot_rootfs: Path,
     userland_rootfs: Path,
@@ -1643,6 +1831,7 @@ def build_donor_overlay_manifest(
     ]
     | None = None,
     include_wireless: bool | None = None,
+    include_video_plugins: bool | None = None,
     board_assets_board: str | None = None,
     check_only: bool = False,
 ) -> dict[str, Any]:
@@ -1677,6 +1866,11 @@ def build_donor_overlay_manifest(
     if "wirelessOverlay" not in effective_collectors and include_wireless is not False:
         if include_wireless is True or _has_wireless_overlay_inputs(boot_root):
             effective_collectors["wirelessOverlay"] = _collect_wireless_section
+    if "videoPlugins" not in effective_collectors and include_video_plugins is not False:
+        if include_video_plugins is True or _has_video_plugin_inputs(boot_root):
+            effective_collectors["videoPlugins"] = _make_video_plugins_collector(
+                require_encoder_bundle=(include_video_plugins is True)
+            )
     if "boardAssets" not in effective_collectors and board_assets_board:
         effective_collectors["boardAssets"] = _collect_board_assets_section(board_assets_board)
 
@@ -2405,6 +2599,7 @@ def prepare_hybrid_bundle(
     macho_fixer: Callable[[Path, list[dict[str, Any]], bool], Mapping[str, Any] | None] | None = None,
     apply_macho_fixes: bool = True,
     include_wireless: bool | None = None,
+    include_video_plugins: bool | None = None,
     board_assets_board: str | None = None,
     check_only: bool = False,
 ) -> dict[str, Any]:
@@ -2439,6 +2634,7 @@ def prepare_hybrid_bundle(
         None,
         extra_collectors=extra_collectors,
         include_wireless=include_wireless,
+        include_video_plugins=include_video_plugins,
         board_assets_board=board_assets_board,
         check_only=True,
     )
@@ -2661,6 +2857,40 @@ def verify_staged_bundle(bundle_dir: Path | str) -> dict[str, Any]:
                     f"boardAssets contains unexpected categories in donorFiles: {unexpected}"
                 )
 
+    video_plugins_meta = overlay.get("videoPlugins")
+    if video_plugins_meta is not None:
+        if not isinstance(video_plugins_meta, Mapping):
+            raise HybridRootfsError(
+                f"hybrid-overlay-manifest.json videoPlugins must be an object: {overlay_path}"
+            )
+        video_cats = {cat for _, cat in VIDEO_PLUGIN_BUNDLES}
+        video_entries = [
+            entry
+            for entry in (_normalize_donor_entry(item) for item in raw_files)
+            if entry.get("category") in video_cats
+        ]
+        expected_video_count = video_plugins_meta.get("fileCount")
+        expected_video_bytes = video_plugins_meta.get("totalBytes")
+        actual_video_bytes = sum(entry["size"] for entry in video_entries)
+        if expected_video_count != len(video_entries):
+            raise HybridRootfsError(
+                f"videoPlugins fileCount={expected_video_count!r} != {len(video_entries)} staged video plugin entries"
+            )
+        if expected_video_bytes != actual_video_bytes:
+            raise HybridRootfsError(
+                f"videoPlugins totalBytes={expected_video_bytes!r} != {actual_video_bytes}"
+            )
+        required_video_files = video_plugins_meta.get("requiredFiles")
+        if isinstance(required_video_files, list):
+            staged_video_rels = {entry["relativePath"] for entry in video_entries}
+            missing_req = sorted(
+                rel for rel in required_video_files if isinstance(rel, str) and rel not in staged_video_rels
+            )
+            if missing_req:
+                raise HybridRootfsError(
+                    f"videoPlugins is missing required staged files in donorFiles: {missing_req}"
+                )
+
     preboot_dir = _resolve_contained_optional_dir(
         bdir, resolved_bdir, "preboot-stage", label="hybrid bundle"
     )
@@ -2829,6 +3059,22 @@ def main(argv: list[str] | None = None) -> int:
         const=False,
         help="Skip Wi-Fi/Bluetooth donor overlay collection",
     )
+    overlay_vp = overlay_cmd.add_mutually_exclusive_group()
+    overlay_vp.add_argument(
+        "--video-plugins",
+        dest="include_video_plugins",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Require boot-OS AppleVideoEncoder.bundle (and AppleMCTF.bundle if present) overlay collection",
+    )
+    overlay_vp.add_argument(
+        "--no-video-plugins",
+        dest="include_video_plugins",
+        action="store_const",
+        const=False,
+        help="Skip boot-OS Video/Plug-Ins overlay collection",
+    )
     overlay_cmd.add_argument(
         "--board-assets",
         dest="board_assets_board",
@@ -2880,6 +3126,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_const",
         const=False,
         help="Skip Wi-Fi/Bluetooth donor overlay collection",
+    )
+    bundle_vp = bundle_cmd.add_mutually_exclusive_group()
+    bundle_vp.add_argument(
+        "--video-plugins",
+        dest="include_video_plugins",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Require boot-OS AppleVideoEncoder.bundle (and AppleMCTF.bundle if present) overlay collection",
+    )
+    bundle_vp.add_argument(
+        "--no-video-plugins",
+        dest="include_video_plugins",
+        action="store_const",
+        const=False,
+        help="Skip boot-OS Video/Plug-Ins overlay collection",
     )
     bundle_mf = bundle_cmd.add_mutually_exclusive_group()
     bundle_mf.add_argument(
@@ -2944,6 +3206,7 @@ def main(argv: list[str] | None = None) -> int:
             args.userland_rootfs,
             args.output,
             include_wireless=args.include_wireless,
+            include_video_plugins=args.include_video_plugins,
             board_assets_board=args.board_assets_board,
             check_only=args.check,
         )
@@ -2961,6 +3224,7 @@ def main(argv: list[str] | None = None) -> int:
             liter8_bin=args.liter8_bin,
             apply_macho_fixes=args.apply_macho_fixes,
             include_wireless=args.include_wireless,
+            include_video_plugins=args.include_video_plugins,
             board_assets_board=args.board_assets_board,
             check_only=args.check,
         )

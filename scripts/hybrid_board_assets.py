@@ -45,14 +45,26 @@ SUPPORTED_BOARDS: Dict[str, BoardProfile] = {
     "D331p": BoardProfile(board_tag="D331p", lower_tag="d331p", gpu_tag="g11p", soc_kpep="a12", has_battery_model=True),
 }
 
-_VIDEO_PROCESSOR_BUNDLES: Tuple[str, ...] = (
-    "DepthProcessorV1.bundle",
+# VideoProcessor bundles removed in 24B156 that 24B156 CMCapture / AppleCVAPhoto
+# still load on A12: stage top-level metadata, Metal library, signature, and
+# target GPU pipeline dir (omitting unused sibling GPU slices such as g12p).
+_FULL_VIDEO_PROCESSOR_BUNDLES: Tuple[str, ...] = (
     "DisparityV3.bundle",
+    "UB.bundle",
+)
+
+# VideoProcessor bundles still shipped by 24B156: keep 24B156's top-level
+# Info.plist / default.metallib / _CodeSignature and add only the donor GPU dir.
+_GPU_ONLY_VIDEO_PROCESSOR_BUNDLES: Tuple[str, ...] = (
+    "DepthProcessorV1.bundle",
     "MattingV2.bundle",
     "MetalFilter.bundle",
     "SDOFRenderingV3.bundle",
-    "UB.bundle",
     "VideoStabilizationV2.bundle",
+)
+
+_VIDEO_PROCESSOR_BUNDLES: Tuple[str, ...] = (
+    _FULL_VIDEO_PROCESSOR_BUNDLES + _GPU_ONLY_VIDEO_PROCESSOR_BUNDLES
 )
 
 
@@ -78,7 +90,13 @@ def asset_roots_for_board(profile: BoardProfile) -> List[Tuple[str, str]]:
         ("platform", f"System/Library/ThermalMonitor/{b}AP-Info.plist"),
         ("platform", f"usr/share/kpep/{profile.soc_kpep}.plist"),
     ]
-    for bundle in _VIDEO_PROCESSOR_BUNDLES:
+    for bundle in _FULL_VIDEO_PROCESSOR_BUNDLES:
+        base = f"System/Library/VideoProcessors/{bundle}"
+        roots.append(("camera", f"{base}/Info.plist"))
+        roots.append(("camera", f"{base}/default.metallib"))
+        roots.append(("camera", f"{base}/_CodeSignature"))
+        roots.append(("camera", f"{base}/{g}"))
+    for bundle in _GPU_ONLY_VIDEO_PROCESSOR_BUNDLES:
         roots.append(("camera", f"System/Library/VideoProcessors/{bundle}/{g}"))
     if profile.has_battery_model:
         roots.append(("platform", f"System/Library/PPM/BatteryModels/{b}"))

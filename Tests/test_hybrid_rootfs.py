@@ -960,9 +960,10 @@ class FinalizeDpkgAndIrisinTests(unittest.TestCase):
         (dev_dir / "setup_shell.sh").chmod(0o755)
         (jbroot / "etc/pwd.db").write_bytes(b"pwd-db")
         (jbroot / "etc/spwd.db").write_bytes(b"spwd-db")
+        mock_hash = "$6$mocksalt$mockhashvalue/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef"
         (jbroot / "etc/master.passwd").write_text(
-            "root:*:0:0::0:0:Admin:/var/root:/usr/bin/zsh\n"
-            "mobile:*:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\n",
+            f"root:{mock_hash}:0:0::0:0:Admin:/var/root:/usr/bin/zsh\n"
+            f"mobile:{mock_hash}:501:501::0:0:Mobile:/var/mobile:/usr/bin/zsh\n",
             encoding="utf-8",
         )
         (jbroot / "etc/profile").write_text(f"export PATH={jbroot}/usr/bin:/bin\n", encoding="utf-8")
@@ -1738,6 +1739,175 @@ class HybridBoardAssetsBundleVerificationTests(unittest.TestCase):
         overlay_path.write_text(json.dumps(bad_overlay3), encoding="utf-8")
         with self.assertRaisesRegex(HybridRootfsError, "unexpected categories"):
             verify_staged_bundle(self.stage)
+
+
+class HybridVideoPluginsOverlayTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.boot = self.root / "boot"
+        self.userland = self.root / "userland"
+        self.cryptex_os = self.root / "cryptex-os"
+        self.stage = self.root / "stage"
+        self.boot.mkdir()
+        self.userland.mkdir()
+        self.cryptex_os.mkdir()
+
+        launchd_sha = _write_file(self.userland / "sbin/launchd", b"launchd-24B156")
+        cache_sha = _write_file(
+            self.userland / "System/Library/xpc/launchd.plist",
+            _make_launchd_cache(3),
+        )
+        _write_file(
+            self.userland / "System/Library/CoreServices/SystemVersion.plist",
+            plistlib.dumps(
+                {"ProductVersion": "27.2.1", "ProductBuildVersion": "24B156"},
+                fmt=plistlib.FMT_XML,
+            ),
+        )
+        self.guards = {
+            "launchdSHA256": launchd_sha,
+            "launchdCacheSHA256": cache_sha,
+            "launchdCacheDaemonCount": 3,
+            "productVersion": "27.2.1",
+            "build": "24B156",
+        }
+        dsc_dir = self.cryptex_os / "System/Library/Caches/com.apple.dyld"
+        _write_file(dsc_dir / "dyld_shared_cache_arm64e", b"dyld_v1   arm64e" + b"\x00" * 64)
+        _write_file(self.boot / "System/Library/Extensions/AGXMetalA12.bundle/Info.plist", b"plist")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_bundle(self, root: Path, name: str, executable: str, tag: bytes) -> None:
+        base = root / "System/Library/Video/Plug-Ins" / name
+        _write_file(
+            base / "Info.plist",
+            plistlib.dumps({"CFBundleExecutable": executable, "Tag": tag.decode()}, fmt=plistlib.FMT_BINARY),
+        )
+        _write_file(base / executable, b"bin-" + tag, mode=0o755)
+        _write_file(base / "_CodeSignature/CodeResources", b"sig-" + tag)
+
+    def test_video_plugins_auto_stage_whole_bundles_and_verify(self) -> None:
+        self._write_bundle(self.boot, "AppleVideoEncoder.bundle", "AppleVideoEncoder", b"22H390")
+        self._write_bundle(self.boot, "AppleMCTF.bundle", "AppleMCTF", b"22H390")
+        # Userland differs on both bundles (matching 24B156 vs 22H390).
+        self._write_bundle(self.userland, "AppleVideoEncoder.bundle", "AppleVideoEncoder", b"24B156")
+        self._write_bundle(self.userland, "AppleMCTF.bundle", "AppleMCTF", b"24B156")
+
+        prepare_hybrid_bundle(
+            self.boot,
+            self.userland,
+            self.cryptex_os,
+            self.stage,
+            self.guards,
+            apply_macho_fixes=False,
+            check_only=False,
+        )
+        verified = verify_staged_bundle(self.stage)
+        self.assertTrue(verified["verified"])
+
+        overlay_path = self.stage / OVERLAY_MANIFEST_NAME
+        overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+        vp = overlay["videoPlugins"]
+        self.assertEqual(vp["stagedBundleCount"], 2)
+        self.assertEqual(vp["fileCount"], 6)
+        by_rel = {item["relativePath"]: item for item in overlay["donorFiles"]}
+        for rel in (
+            "System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/AppleVideoEncoder",
+            "System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/Info.plist",
+            "System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/_CodeSignature/CodeResources",
+        ):
+            self.assertEqual(by_rel[rel]["category"], "video_encoder_bundle")
+        for rel in (
+            "System/Library/Video/Plug-Ins/AppleMCTF.bundle/AppleMCTF",
+            "System/Library/Video/Plug-Ins/AppleMCTF.bundle/Info.plist",
+            "System/Library/Video/Plug-Ins/AppleMCTF.bundle/_CodeSignature/CodeResources",
+        ):
+            self.assertEqual(by_rel[rel]["category"], "video_plugin_bundle")
+
+        # Verify bundle-level Info.plist came from boot (22H390), not userland (24B156).
+        staged_info = plistlib.loads(
+            (self.stage / "donor-overlay/System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/Info.plist").read_bytes()
+        )
+        self.assertEqual(staged_info["Tag"], "22H390")
+
+        # Negative: tampered videoPlugins fileCount fails closed.
+        bad = json.loads(json.dumps(overlay))
+        bad["videoPlugins"]["fileCount"] += 1
+        overlay_path.write_text(json.dumps(bad), encoding="utf-8")
+        with self.assertRaisesRegex(HybridRootfsError, "videoPlugins fileCount"):
+            verify_staged_bundle(self.stage)
+
+        # Negative: tampered videoPlugins totalBytes fails closed.
+        bad2 = json.loads(json.dumps(overlay))
+        bad2["videoPlugins"]["totalBytes"] += 1
+        overlay_path.write_text(json.dumps(bad2), encoding="utf-8")
+        with self.assertRaisesRegex(HybridRootfsError, "videoPlugins totalBytes"):
+            verify_staged_bundle(self.stage)
+
+        # Negative: missing required file in videoPlugins.requiredFiles fails closed.
+        bad3 = json.loads(json.dumps(overlay))
+        bad3["videoPlugins"]["requiredFiles"].append(
+            "System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/MissingExec"
+        )
+        overlay_path.write_text(json.dumps(bad3), encoding="utf-8")
+        with self.assertRaisesRegex(HybridRootfsError, "missing required staged files"):
+            verify_staged_bundle(self.stage)
+
+    def test_video_plugins_opt_out_identical_and_negative_guards(self) -> None:
+        # Absent in boot: auto skips; --video-plugins fails closed.
+        auto_absent = build_donor_overlay_manifest(self.boot, self.userland, check_only=True)
+        self.assertNotIn("videoPlugins", auto_absent)
+        with self.assertRaisesRegex(HybridRootfsError, "missing System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle"):
+            build_donor_overlay_manifest(
+                self.boot, self.userland, include_video_plugins=True, check_only=True
+            )
+
+        # Identical bundles are not redundantly staged; --no-video-plugins omits section.
+        self._write_bundle(self.boot, "AppleVideoEncoder.bundle", "AppleVideoEncoder", b"same")
+        self._write_bundle(self.userland, "AppleVideoEncoder.bundle", "AppleVideoEncoder", b"same")
+        ident = build_donor_overlay_manifest(self.boot, self.userland, check_only=True)
+        self.assertEqual(ident["videoPlugins"]["stagedBundleCount"], 0)
+        self.assertEqual(ident["videoPlugins"]["fileCount"], 0)
+        self.assertEqual(ident["videoPlugins"]["bundles"][0]["status"], "identical")
+        opt_out = build_donor_overlay_manifest(
+            self.boot, self.userland, include_video_plugins=False, check_only=True
+        )
+        self.assertNotIn("videoPlugins", opt_out)
+
+        # Traversal CFBundleExecutable fails closed.
+        bad_boot = self.root / "bad-boot"
+        _write_file(bad_boot / "System/Library/Extensions/AGXMetalA12.bundle/Info.plist", b"plist")
+        _write_file(
+            bad_boot / "System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/Info.plist",
+            plistlib.dumps({"CFBundleExecutable": "../escape"}, fmt=plistlib.FMT_BINARY),
+        )
+        with self.assertRaisesRegex(HybridRootfsError, "invalid CFBundleExecutable"):
+            build_donor_overlay_manifest(bad_boot, self.userland, check_only=True)
+
+        # Missing CFBundleExecutable target fails closed.
+        bad_boot2 = self.root / "bad-boot2"
+        _write_file(bad_boot2 / "System/Library/Extensions/AGXMetalA12.bundle/Info.plist", b"plist")
+        _write_file(
+            bad_boot2 / "System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/Info.plist",
+            plistlib.dumps({"CFBundleExecutable": "AppleVideoEncoder"}, fmt=plistlib.FMT_BINARY),
+        )
+        with self.assertRaisesRegex(HybridRootfsError, "missing System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/AppleVideoEncoder"):
+            build_donor_overlay_manifest(bad_boot2, self.userland, check_only=True)
+
+        # CLI --video-plugins / --no-video-plugins flags work cleanly.
+        cli_buf = io.StringIO()
+        with redirect_stdout(cli_buf):
+            rc = hybrid_rootfs.main([
+                "donor-overlay",
+                "--boot-rootfs", str(self.boot),
+                "--userland-rootfs", str(self.userland),
+                "--no-video-plugins",
+                "--check",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("videoPlugins", json.loads(cli_buf.getvalue()))
 
 
 if __name__ == "__main__":

@@ -98,13 +98,24 @@ class L8Hybrid27Tests(unittest.TestCase):
             "IOMFB SwapEnd via IOConnectCallMethod (service-conforms) succeeds",
             "IOMFB SwapEnd non-IOMFB client is NOT retried",
             "IOMFB SwapEnd wrong size (0x400) is NOT retried",
-            "AHS notifier absent + Callan live falls back to Callan",
-            "AHS notifier live preserves stock AHSFirmwareReadyNotifier",
-            "AHS notifier and Callan both absent returns stock notifier",
-            "unrelated IOServiceMatching passes through without probing",
-            "NULL IOServiceMatching passes through without probing",
-            "IOServiceMatching OOM returns NULL without probing",
-            "marker removed: IOServiceMatching stock pass-through",
+            "dlopen missing donor falls back to stock",
+            "dlopen donor missing HEVC symbol closes handle and falls back",
+            "dlopen donor missing AVC symbol closes handle and falls back",
+            "dlopen RTLD_NOLOAD returns donor without running registration",
+            "dlopen valid donor redirects with RTLD_NOW and registers once",
+            "dlopen repeat call reuses donor without re-registering",
+            "unrelated dlopen passes through without donor touch",
+            "NULL dlopen passes through without donor touch",
+            "solo scrub: exact self unsets DYLD_INSERT_LIBRARIES",
+            "solo scrub: duplicate self with empty segments unsets",
+            "solo scrub: preserves other entries when lhook absent",
+            "solo scrub: leaves co-loaded lhook untouched",
+            "solo scrub: leaves co-loaded lhook.dylib untouched",
+            "solo scrub: leaves prefix lookalike untouched",
+            "solo scrub: leaves absent/empty untouched",
+            "solo scrub: leaves oversized value untouched",
+            "solo scrub: find_env_value returns last matching entry",
+            "marker removed: dlopen stock pass-through",
             "marker removed: IOMFB SwapEnd stock pass-through",
         ):
             self.assertIn(expected_check, res.stdout)
@@ -144,19 +155,30 @@ class L8Hybrid27Tests(unittest.TestCase):
         self.assertIn('"AppleKeyStoreUserClient"', no_comments)
         self.assertIn('"IOMobileFramebuffer"', no_comments)
         self.assertIn('"IOMobileFramebufferUserClient"', no_comments)
-        self.assertIn('"AHSFirmwareReadyNotifier"', no_comments)
-        self.assertIn('"AppleHapticsSupportCallan"', no_comments)
-        self.assertIn("IOServiceMatching", no_comments)
+        self.assertNotIn('"AHSFirmwareReadyNotifier"', no_comments)
+        self.assertNotIn("IOServiceMatching", no_comments)
+        self.assertIn('"/System/Library/VideoCodecs/ave.videoencoder"', no_comments)
+        self.assertIn(
+            '"/System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/AppleVideoEncoder"',
+            no_comments,
+        )
+        self.assertIn('"H264H9EncoderRegister"', no_comments)
+        self.assertIn('"H9EncoderRegister"', no_comments)
+        self.assertIn("DYLD_INTERPOSE(l8_dlopen, dlopen)", no_comments)
+        self.assertIn("_NSGetEnviron", no_comments)
+        self.assertIn("l8hybrid27_scrub_solo_env", no_comments)
 
         # Test override env vars must only appear inside LITER8_HYBRID27_TEST blocks.
         parts = no_comments.split("#ifdef LITER8_HYBRID27_TEST")
         self.assertGreaterEqual(len(parts), 2)
         self.assertNotIn("LITER8_HYBRID27_MARKER_PATH", parts[0])
         self.assertNotIn("LITER8_HYBRID27_PRODUCT_PATH", parts[0])
+        self.assertNotIn("LITER8_HYBRID27_AVE_DONOR_PATH", parts[0])
         if "#else" in parts[1]:
             prod_mid = parts[1].split("#else", 1)[1]
             self.assertNotIn("LITER8_HYBRID27_MARKER_PATH", prod_mid)
             self.assertNotIn("LITER8_HYBRID27_PRODUCT_PATH", prod_mid)
+            self.assertNotIn("LITER8_HYBRID27_AVE_DONOR_PATH", prod_mid)
 
     def test_03_ios_sdk_build_and_signature(self) -> None:
         sdk = resolve_ios_sdk()
@@ -212,6 +234,7 @@ class L8Hybrid27Tests(unittest.TestCase):
             all_strings = subprocess.check_output(["strings", "-a", str(built)], text=True)
             self.assertNotIn("LITER8_HYBRID27_MARKER_PATH", all_strings)
             self.assertNotIn("LITER8_HYBRID27_PRODUCT_PATH", all_strings)
+            self.assertNotIn("LITER8_HYBRID27_AVE_DONOR_PATH", all_strings)
             self.assertNotIn("LITER8_HYBRID27_TEST", all_strings)
             self.assertNotIn("/private/var/jb/.liter8-hybrid27", all_strings)
             self.assertNotIn("/private/var/jb/.liter8-hybrid27-product", all_strings)

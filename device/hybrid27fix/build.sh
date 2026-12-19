@@ -26,6 +26,7 @@ if command -v xcrun >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then
         l8hybrid27.c -o "$TEST_BIN"
     LITER8_HYBRID27_MARKER_PATH="$SANDBOX/marker" \
     LITER8_HYBRID27_PRODUCT_PATH="$SANDBOX/product" \
+    LITER8_HYBRID27_AVE_DONOR_PATH="$SANDBOX/ave-donor" \
         "$TEST_BIN"
 fi
 
@@ -97,7 +98,7 @@ for arch in arm64 arm64e; do
 done
 
 strings -a l8hybrid27.dylib > "$SANDBOX/strings.txt"
-for forbidden in LITER8_HYBRID27_TEST LITER8_HYBRID27_MARKER_PATH LITER8_HYBRID27_SYS_MARKER_PATH LITER8_HYBRID27_PRODUCT_PATH l8_test_stock_; do
+for forbidden in LITER8_HYBRID27_TEST LITER8_HYBRID27_MARKER_PATH LITER8_HYBRID27_SYS_MARKER_PATH LITER8_HYBRID27_PRODUCT_PATH LITER8_HYBRID27_AVE_DONOR_PATH l8_test_stock_; do
     if grep -q "$forbidden" "$SANDBOX/strings.txt"; then
         echo "[!] production dylib contains forbidden test string: $forbidden" >&2
         exit 1

@@ -24,9 +24,10 @@ any executable pages.
   printable ASCII without `/` or `..`, bounded to `1..63` bytes after trailing
   newline trimming; defaults to `"iPhone12,5"` on absence or validation
   failure).
-- **Host-test-only overrides:** `LITER8_HYBRID27_MARKER_PATH` and
-  `LITER8_HYBRID27_PRODUCT_PATH` exist only inside `#ifdef LITER8_HYBRID27_TEST`
-  and are absent from the production dylib.
+- **Host-test-only overrides:** `LITER8_HYBRID27_MARKER_PATH`,
+  `LITER8_HYBRID27_PRODUCT_PATH`, and `LITER8_HYBRID27_AVE_DONOR_PATH` exist
+  only inside `#ifdef LITER8_HYBRID27_TEST` and are absent from the production
+  dylib.
 
 ## Interposed Functions
 
@@ -58,20 +59,29 @@ any executable pages.
      which checks `scalarInputCount == 3`).
    - Non-AKS clients, other selectors, other input counts, and non-`kIOReturnBadArgument`
      errors pass through untouched.
-3. **`IOServiceMatching`**
-   - Always forwards straight to stock `IOServiceMatching(name)` unless the
-     marker is active and `name` is exactly `"AHSFirmwareReadyNotifier"`.
-   - `24B156` `AudioToolbox` (`HapticServerManager::Initialize`) queries
-     `"AHSFirmwareReadyNotifier"` via `IOServiceGetMatchingService` and
-     `IOServiceAddMatchingNotification(..., "IOServiceFirstMatch", ...)` solely
-     as a presence signal (`IOObjectRelease` + `setFWReady(true)`), blocking
-     `com.apple.audio.hapticd` activation on `22H390` `AppleHapticsSupportCallan`
-     (`AppleHapticsSupport-9.21`), which lacks that class.
-   - When the marker is active, probes `"AHSFirmwareReadyNotifier"` first
-     (preserving real `AHSFirmwareReadyNotifier` on `AppleHapticsSupportLEAP`
-     kernels) and only falls back to `"AppleHapticsSupportCallan"` when
-     `"AHSFirmwareReadyNotifier"` is absent and `"AppleHapticsSupportCallan"` is
-     live.
+3. **`dlopen`**
+   - Always forwards straight to stock `dlopen(path, mode)` unless the marker
+     is active and `path` is exactly
+     `"/System/Library/VideoCodecs/ave.videoencoder"`.
+   - Supersedes the removed `IOServiceMatching("AHSFirmwareReadyNotifier")`
+     shim (now handled kernel-natively by `KernelHybridHapticsResolver`).
+   - Redirects `24B156` `VideoToolbox` loading of the virtual DSC image
+     `ave.videoencoder` onto the staged `22H390`
+     `"/System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/AppleVideoEncoder"`
+     donor (opened with `RTLD_NOW`, preserving `RTLD_LOCAL`/`RTLD_GLOBAL`).
+     When `RTLD_NOLOAD` is not set, resolves and invokes
+     `H264H9EncoderRegister()` and `H9EncoderRegister()` once under a mutex
+     and thread-local reentrancy guard. If the donor or either symbol is
+     absent, closes any partial handle and falls back to stock
+     `dlopen(path, mode)`.
+4. **Solo-load `DYLD_INSERT_LIBRARIES` scrub constructor**
+   - Reads `environ` via `_NSGetEnviron()` (keeping `_getenv` out of the
+     production import table). When `DYLD_INSERT_LIBRARIES` contains
+     `"/usr/lib/l8hybrid27.dylib"` without `"/usr/lib/lhook"` (or
+     `"/usr/lib/lhook.dylib"`), strips only `"/usr/lib/l8hybrid27.dylib"`
+     in-process (`unsetenv` if empty, `setenv` otherwise) so grandchildren
+     spawned without `lhook` do not inherit it. Co-loaded `lhook` invocations
+     (including `xpcproxy`) are left untouched.
 
 ## Build & Host Verification
 
@@ -89,5 +99,7 @@ bash device/hybrid27fix/build.sh
 All checks to date are host unit/stub tests and iPhoneOS SDK Mach-O/signature
 verifications. Behavior inside real PID 1 `/sbin/launchd` (including Data
 volume `/private/var/jb` mount timing relative to early `launchd` Jetsam
-setup) and live `22H390` hardware `AppleKeyStore` / SEPOS `aks_unlock_bag`
-execution remains **unverified on device**.
+setup), live `22H390` hardware `AppleKeyStore` / SEPOS `aks_unlock_bag`
+execution, and `videocodecd` loading `l8hybrid27.dylib` + `22H390`
+`AppleVideoEncoder.bundle` under `hardened-process` entitlements remain
+**unverified on device** until deployed and reboot-tested.
