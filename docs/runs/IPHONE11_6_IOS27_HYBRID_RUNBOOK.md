@@ -85,17 +85,11 @@ As verified in current source (`main`):
     [`HybridWorkflowProfile.swift`](../../Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift),
     `FirmwareWorkflowContext.loadHybrid(...)`, and CLI command
     `.build/release/liter8 hybrid-profiles`.
-  - Semantic kernel resolvers `hybrid-sandbox` (`2` records),
-    `hybrid-shared-region` (`2` records expanding `SHARED_REGION_SIZE_ARM64`
-    `0x180000000` -> `0x200000000` to fit `24B156`'s `0x187948000` DSC),
-    `hybrid-mach-msg` (`0` records, verifies `0x0000_001f_0fb7_dbbf`), and
-    `boot-hybrid-sep` (**`201` disjoint records** on `22H390`), wired into
-    `fw get-boot --with-sep --hybrid-ios27 --experimental`.
-  - Host hybrid validation, Cryptex1 Preboot staging, A12 donor overlay, and
-    one-shot `prepare-bundle` in
-    [`scripts/hybrid_rootfs.py`](../../scripts/hybrid_rootfs.py), plus SSHRD
+  - Semantic kernel resolvers wired into `boot-hybrid-sep` (**`2,051` disjoint records** on `22H390`, covering sandbox, shared-region `0x200000000`, `mach_msg2`, `posix_spawn`, `priv_grant`, `sysctl`, `mach_port_guard`, `HIDEvent`, `IOGPU`, `IOMFB`, `IOSurface` + `IOSurfaceShared` `alloc`/`map` stride + `IOSurface` transaction/fence traps, `CoreCapture`, `Skywalk` schema/metadata/sysctls/pbufpool, `AKS` 14-selector zero-trailing-scalar passthrough, `BatteryPack` + `BatteryData.VirtualTemperature`, `WorkloopFlag`, `DevMotion` HID report padding, `VMFlags`, and `Haptics` `AHSFirmwareReadyNotifier`), wired into `fw get-boot --with-sep --hybrid-ios27` alongside the `normal-hybrid-sep` DeviceTree (`/product/unique-model = D331pAP`).
+  - Host hybrid validation, Cryptex1 Preboot staging (`dsc-a12-va-mask` + baseband boot strategy), and one-shot `prepare-bundle` in
+    [`scripts/hybrid_rootfs.py`](../../scripts/hybrid_rootfs.py) (staging A12 `AGXMetalA12` DSC reconstruction, `MTLCompiler`, `JetsamProperties`, `wirelessOverlay`, `AppleVideoEncoder.bundle` + `AppleMCTF.bundle`, `--board-assets D331p` including full `DisparityV3.bundle` + `UB.bundle`, and semantic A12 `VirtualAudio` restoration across all 9 product factories via `hybrid_virtualaudio_fix.py`), plus SSHRD
     transplant / `--check` / `--rollback` automation in
-    [`device/sshrd_hybrid_transplant.sh`](../../device/sshrd_hybrid_transplant.sh),
+    [`device/sshrd_hybrid_transplant.sh`](../../device/sshrd_hybrid_transplant.sh) (which also cleanly arms `<jbroot>/.liter8-localauth` for iOS 27 domestic passcode when `l8localauth.dylib` is installed and no stale `com.liter8.passcode.db` exists),
     [`scripts/device_hybrid_provision.py`](../../scripts/device_hybrid_provision.py),
     and `fw hybrid-provision --experimental --hybrid-bundle <dir> [--jb-mode <rootless|roothide>] [--pkg-manager <sileo|irisin|both>]`:
     - Default `--jb-mode rootless` arms `/mnt2/jb/.liter8-hybrid27`; opt-in `--jb-mode roothide` discovers the unique XOR-validated `.jbroot-<16HEX>` under `/mnt2/containers/Bundle/Application/` (failing closed on `/mnt2/jb` conflicts, symlinks, invalid checksums, or zero/multiple roots) and arms `<jbroot>/.liter8-hybrid27` with zero `/mnt2/jb` leaks.
@@ -204,53 +198,55 @@ As verified in current source (`main`):
      whether adding `/usr/lib/l8hybrid27.dylib` alongside `/usr/lib/lhook` fits
      PID 1's header (or whether `lhook` / target daemons must link/load it).
 
-6. **Validate `24B156` userland guards, Cryptex1 Preboot staging, and A12 donor overlay (`scripts/hybrid_rootfs.py`):**
+6. **Build and verify the complete hybrid bundle (`scripts/hybrid_rootfs.py prepare-bundle`):**
 
-   Run `--check` dry-runs first, then materialize the staging tree and overlay
-   manifest inside `work-d331pap-hybrid27`:
+   Run `--check` first, then materialize the complete staging bundle (`preboot-stage` with `dsc-a12-va-mask`, `AGXMetalA12` DSC reconstruction, `MTLCompiler`, `JetsamProperties`, `wirelessOverlay`, `AppleVideoEncoder.bundle` + `AppleMCTF.bundle`, full `D331p` board assets including `DisparityV3.bundle` + `UB.bundle`, and semantically patched `24B156` `VirtualAudio` restoring A12 `ProductID 24/25` across all 9 factories):
 
    ```sh
-   # 6a. Validate 24B156 (d431ap) exact-build guards against IPSWManifest.swift
-   python3 scripts/hybrid_rootfs.py validate-userland \
-     --rootfs "<24B156-rootfs-mount>" \
+   python3 scripts/hybrid_rootfs.py prepare-bundle \
+     --boot-rootfs "<22H390-rootfs-mount>" \
+     --boot-cryptex-os "<22H390-cryptex-os-mount>" \
+     --userland-rootfs "<24B156-rootfs-mount>" \
+     --cryptex-os "<24B156-cryptex-os-mount>" \
+     --cryptex-app "<24B156-cryptex-app-mount>" \
+     --staging-dir work-d331pap-hybrid27/hybrid-bundle \
+     --board-assets D331p \
      --launchd-sha 0776cff26027264644dbf7a36049e8bc9c10fa296a787d1c62f174ccccaf40d3 \
      --launchd-cache-sha 6f354c7a3e47c45ac08b59c38b97193d1a261e05944f9bfa4ca406663dc7a0cf \
      --launchd-cache-daemons 732 \
      --setup-methods 64 \
      --patch-setup device/patch_setup.py \
      --product-version 27.2.1 \
-     --build 24B156
-
-   # 6b. Dry-run Cryptex1 Preboot staging (verifies DSC + symlink containment + omit_cryptex1_canary)
-   python3 scripts/hybrid_rootfs.py stage-cryptex \
-     --cryptex-os "<24B156-cryptex-os-mount>" \
-     --cryptex-app "<24B156-cryptex-app-mount>" \
-     --staging-dir work-d331pap-hybrid27/preboot-stage \
+     --build 24B156 \
+     --liter8-bin .build/release/liter8 \
      --check
 
-   # Materialize Cryptexes/{OS,App} + hybrid-cryptex-manifest.json (cryptex1 canary omitted)
-   python3 scripts/hybrid_rootfs.py stage-cryptex \
+   python3 scripts/hybrid_rootfs.py prepare-bundle \
+     --boot-rootfs "<22H390-rootfs-mount>" \
+     --boot-cryptex-os "<22H390-cryptex-os-mount>" \
+     --userland-rootfs "<24B156-rootfs-mount>" \
      --cryptex-os "<24B156-cryptex-os-mount>" \
      --cryptex-app "<24B156-cryptex-app-mount>" \
-     --staging-dir work-d331pap-hybrid27/preboot-stage
+     --staging-dir work-d331pap-hybrid27/hybrid-bundle \
+     --board-assets D331p \
+     --launchd-sha 0776cff26027264644dbf7a36049e8bc9c10fa296a787d1c62f174ccccaf40d3 \
+     --launchd-cache-sha 6f354c7a3e47c45ac08b59c38b97193d1a261e05944f9bfa4ca406663dc7a0cf \
+     --launchd-cache-daemons 732 \
+     --setup-methods 64 \
+     --patch-setup device/patch_setup.py \
+     --product-version 27.2.1 \
+     --build 24B156 \
+     --liter8-bin .build/release/liter8
 
-   # 6c. Dry-run and write the 22H390 AGX/MTLCompiler/Jetsam donor overlay manifest
-   python3 scripts/hybrid_rootfs.py donor-overlay \
-     --boot-rootfs "<22H390-rootfs-mount>" \
-     --userland-rootfs "<24B156-rootfs-mount>" \
-     --output work-d331pap-hybrid27/hybrid-overlay-manifest.json \
-     --check
-
-   python3 scripts/hybrid_rootfs.py donor-overlay \
-     --boot-rootfs "<22H390-rootfs-mount>" \
-     --userland-rootfs "<24B156-rootfs-mount>" \
-     --output work-d331pap-hybrid27/hybrid-overlay-manifest.json
+   python3 scripts/hybrid_rootfs.py verify-bundle \
+     --bundle work-d331pap-hybrid27/hybrid-bundle
    ```
 
-   Inspect `work-d331pap-hybrid27/hybrid-overlay-manifest.json` (`agxBundles`,
-   `mtlCompiler`, `jetsamProperties`, `donorFiles` SHA-256 digests).
+   Inspect `work-d331pap-hybrid27/hybrid-bundle/hybrid-bundle.json` and
+   `hybrid-overlay-manifest.json` (`agxBundles`, `mtlCompiler`, `jetsamProperties`,
+   `wirelessOverlay`, `videoPlugins`, `boardAssets`, `virtualAudioFix`, `machoFix`).
 
-7. **Build and host-test `device/hybrid27fix/l8hybrid27.dylib`:**
+7. **Build and host-test `device/hybrid27fix/l8hybrid27.dylib` (and `device/fetch_payloads.sh`):**
 
    ```sh
    bash device/hybrid27fix/build.sh --host-test-only
@@ -260,8 +256,12 @@ As verified in current source (`main`):
 
    Verify output reports universal `arm64 arm64e`, install name
    `/usr/lib/l8hybrid27.dylib`, `Identifier=com.liter8.l8hybrid27`, ad-hoc
-   signing (`flags=0x2(adhoc)`), zero entitlements, and `4` interposers (`0x40`
-   bytes in `__DATA,__interpose`).
+   signing (`flags=0x2(adhoc)`), and zero entitlements. (`device/fetch_payloads.sh`
+   also builds `lhook.dylib`, `systemhook.dylib`, `lhookctl`, `l8roothide`,
+   `l8files.dylib`, and `l8localauth.dylib`; `install_bootstrap.sh` and
+   `finalize.sh` seed `RootHideConfig.plist` with `whitelistMode = true`, merge
+   `launchdhook/lhook.deny`, and sync the locked `root` password in `master.passwd`
+   so `su` works.)
 
 8. **Build the normal-boot artifact set (`fw get-boot --hybrid-ios27`):**
 
@@ -269,12 +269,13 @@ As verified in current source (`main`):
    .build/release/liter8 fw get-boot \
      --work-dir work-d331pap-hybrid27 \
      --board d331pap --experimental \
-     --with-sep --hybrid-ios27 --serial --fresh-ticket
+     --with-sep --hybrid-ios27 --fresh-ticket
    ```
 
-   This builds the `normal-sep` DeviceTree, `iBSS.raw`, `iBEC.im4p`,
-   `StaticTrustCache`, `SEP`, `GFX`, and the `boot-hybrid-sep`-patched
-   `Ramdisk/Kernelcache.im4p`, recording `"kernelPlan": "boot-hybrid-sep"` in
+   This builds the `normal-hybrid-sep` DeviceTree (populating `/product/unique-model`),
+   `iBSS.raw`, `iBEC.im4p`, `StaticTrustCache`, `SEP`, `GFX`, and the
+   `boot-hybrid-sep`-patched `Ramdisk/Kernelcache.im4p` (`2,051` records),
+   recording `"kernelPlan": "boot-hybrid-sep"` in
    `work-d331pap-hybrid27/Ramdisk/liter8-boot.json`.
 
 ---
