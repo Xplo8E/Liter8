@@ -172,8 +172,8 @@ final class KernelHybridSkywalkSysctlsResolverTests: XCTestCase {
 
         // Verify full boot-hybrid-sep composes cleanly with zero overlap.
         let hybrid = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(hybrid.count, 1339)
-        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 1339)
+        XCTAssertEqual(hybrid.count, 2051)
+        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2051)
     }
 
     func testFailsClosedOnReal24B156Kernelcache() throws {

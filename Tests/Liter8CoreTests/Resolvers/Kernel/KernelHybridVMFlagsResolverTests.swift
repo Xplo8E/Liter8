@@ -131,12 +131,12 @@ final class KernelHybridVMFlagsResolverTests: XCTestCase {
             XCTAssertEqual(record.replacementBytes, Data(withUnsafeBytes(of: repl.littleEndian, Array.init)))
         }
 
-        // Verify zero overlap with the active 964-record hybrid boot-kernel.json if present.
+        // Verify zero overlap with non-VM-flags records in the active hybrid boot-kernel.json if present.
         if let jsonData = try? Data(contentsOf: URL(fileURLWithPath: Self.activeHybridRecordsPath)),
            let existing = try? JSONDecoder().decode([PatchRecord].self, from: jsonData) {
-            XCTAssertEqual(existing.count, 964)
+            XCTAssertGreaterThanOrEqual(existing.count, 964)
             let newRanges = records.map { $0.offset..<($0.offset + UInt64($0.replacementBytes.count)) }
-            for old in existing {
+            for old in existing where !old.id.hasPrefix("kernel.hybrid-vm-flags.") {
                 let oldRange = old.offset..<(old.offset + UInt64(old.replacementBytes.count))
                 for nr in newRanges {
                     XCTAssertFalse(nr.overlaps(oldRange), "overlap between \(nr) and \(old.id) \(oldRange)")

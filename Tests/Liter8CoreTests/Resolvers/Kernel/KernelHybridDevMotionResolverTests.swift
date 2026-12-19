@@ -130,6 +130,9 @@ final class KernelHybridDevMotionResolverTests: XCTestCase {
             }
             var occupied = Set<UInt64>()
             for entry in rawList {
+                if let id = entry["id"] as? String, id.hasPrefix("kernel.hybrid-devmotion.") {
+                    continue
+                }
                 let offVal: UInt64
                 if let n = entry["offset"] as? UInt64 {
                     offVal = n

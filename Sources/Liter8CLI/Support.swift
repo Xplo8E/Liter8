@@ -66,7 +66,9 @@ let resolverGroups: [String: [String: String]] = [
         "hybrid-priv-grant": KernelHybridPrivGrantResolver.name,
         "hybrid-iosurface": KernelHybridIOSurfaceResolver.name,
         "hybrid-iosurface-shared": KernelHybridIOSurfaceSharedResolver.name,
+        "hybrid-iosurface-transaction": KernelHybridIOSurfaceTransactionResolver.name,
         "hybrid-battery-pack": KernelHybridBatteryPackResolver.name,
+        "hybrid-haptics": KernelHybridHapticsResolver.name,
         "hybrid-workloop-flag": KernelHybridWorkloopFlagResolver.name,
         "hybrid-devmotion": KernelHybridDevMotionResolver.name,
         "hybrid-vm-flags": KernelHybridVMFlagsResolver.name,
@@ -332,9 +334,15 @@ func resolveRecords(
     case KernelHybridIOSurfaceSharedResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridIOSurfaceSharedResolver().resolve(in: image)
+    case KernelHybridIOSurfaceTransactionResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridIOSurfaceTransactionResolver().resolve(in: image)
     case KernelHybridBatteryPackResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridBatteryPackResolver().resolve(in: image)
+    case KernelHybridHapticsResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridHapticsResolver().resolve(in: image)
     case KernelHybridWorkloopFlagResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridWorkloopFlagResolver().resolve(in: image)
