@@ -33,6 +33,7 @@ enum KernelFixturePlan: Hashable, Sendable {
     case bootJIT
     case pplTrustCache
     case mountSuid
+    case execSetuid
     case tfp0
 
     func resolve(in image: BinaryImage) throws -> [PatchRecord] {
@@ -67,6 +68,8 @@ enum KernelFixturePlan: Hashable, Sendable {
             return try KernelPPLTrustCacheResolver().resolve(in: image)
         case .mountSuid:
             return try KernelMountSuidResolver().resolve(in: image)
+        case .execSetuid:
+            return try KernelExecSetuidResolver().resolve(in: image)
         case .tfp0:
             return try KernelTFP0Resolver().resolve(in: image)
         }

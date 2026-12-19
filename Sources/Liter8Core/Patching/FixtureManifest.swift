@@ -202,6 +202,8 @@ public struct FixtureManifest: Codable, Sendable {
             return try KernelHybridSharedRegionResolver().resolve(in: image)
         case KernelHybridMachMsgResolver.name:
             return try KernelHybridMachMsgResolver().resolve(in: image)
+        case KernelHybridSysctlResolver.name:
+            return try KernelHybridSysctlResolver().resolve(in: image)
         case KernelPPLAllowInvalidResolver.name:
             return try KernelPPLAllowInvalidResolver().resolve(in: image)
         case KernelVMFaultCSBypassResolver.name:

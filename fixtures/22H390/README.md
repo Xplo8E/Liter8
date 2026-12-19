@@ -64,9 +64,11 @@ Kernel plans (`jq -r '.expectedPatches[].id' | sort`):
 | `kernel/sep` | 29 | 29 | 32 | −3 records, see (2) |
 | `kernel/sep-silence` | 7 | 7 | — | the 24A435 count would be 10, see (2) |
 | `kernel/valeria` | 15 | 15 | 15 | identical ID set |
+| `kernel/mount-suid` | 3 | 3 | — | profile-gated `vfs-mount-common-nosuid-xnu11417-v1` signature; resolver-verified |
+| `kernel/exec-setuid` | 77 | 77 | — | profile-gated `exec-handle-sugid-xnu11417-v1` signature (`75` shim words + `2` branch entries); resolver-verified, hardware unverified |
 | `kernel/tfp0` | 5 | 5 | — | profile-gated `ios18_7_12-22H390-tfp0-v1` signature; resolver-verified, hardware unverified |
 | `kernel/diagnostic` | 44 | 44 | — | not fixtured on 24A435 |
-| `kernel/boot-jit` | 137 | 137 | — | first composed boot-plan fixture; the plan `fw get-boot` applies |
+| `kernel/boot-jit` | 214 | 214 | — | first composed boot-plan fixture; the plan `fw get-boot` applies |
 
 iBoot plans, each on its own board's payload (ID sets and replacement words
 equal, offsets differ — see (5)):
@@ -91,8 +93,8 @@ Userland plans, one root filesystem and one restore ramdisk for both boards:
 | `userland/mobileactivationd` | 5 | 5 | 5 |
 | `userland/commcenter` | 3 | 3 | — |
 
-Per board: **388 records** — 352 kernel, 23 iBoot, 13 userland. The suite
-asserts 776 across the pair, so a dropped record fails on a count as well as on
+Per board: **542 records** — 506 kernel, 23 iBoot, 13 userland. The suite
+asserts 1084 across the pair, so a dropped record fails on a count as well as on
 the missing id.
 
 The d331 `ibec-restore` plan carries 3 records, not 6: `IBECRestoreResolver`
@@ -143,7 +145,7 @@ and stays at 6.
    generator used to write a correct manifest and then fail its own read-back
    with `unknown resolver ibss-bootargs`; the fixture switch now names the
    resolver and pins the reviewed normal-boot literal.
-7. **`kernel/restore` is 22, not 20; `diagnostic` 44; `boot-jit` 137; `tfp0` 5.** One of the
+7. **`kernel/restore` is 22, not 20; `diagnostic` 44; `boot-jit` 214; `tfp0` 5.** One of the
    two extra records over `24A435` comes from this site (the other is (8)): on
    this build the compiler emitted a **bare** `PACIBSP` at
    `mpo_proc_check_launch_constraints` (`0x218b588`, no `bti c` in front of it);
@@ -169,7 +171,7 @@ and stays at 6.
    `t8020-loaded-trust-cache-xnu11417-v1` / `loaded-trust-cache-true-v1`, which
    `KernelRestoreResolver` composes via
    `KernelPPLTrustCacheResolver.requiredRecords` (reaching `restore` (22),
-   `diagnostic` (44), `boot-public` (131), and `boot-jit` (137)). Not applicable
+   `diagnostic` (44), `boot-public` (131), and `boot-jit` (214)). Not applicable
    on n104 / T8030.
 
 ## DeviceTree: a whole-artifact oracle, not a `FixtureManifest`
@@ -198,8 +200,9 @@ encoder, fails even though no patch ID moved.
   fail before producing records. They are off the `boot-jit` path. A skip in
   `survey` is a composition decision, not evidence about the binary.
   Concretely, `boot-jit` on this build is `boot-public` (131) plus
-  `kernel-mount-suid` (3), `kernel.exception-port.behavior-enforcement` (1),
-  and the two PPL-restricted-entitlements records (2), for 137;
+  `kernel-mount-suid` (3), `kernel-exec-setuid` (77),
+  `kernel.exception-port.behavior-enforcement` (1),
+  and the two PPL-restricted-entitlements records (2), for 214;
   `kernel.amfi.launch-constraints.landing` and
   `kernel.ppl.loaded-trust-cache-result` also reach this plan, through
   `kernel/restore`, which `boot-public` already composes. It does **not**
@@ -207,11 +210,11 @@ encoder, fails even though no patch ID moved.
   `kernel-codesign-invalid`, so there is no `ppl-allow-invalid`,
   `vm-fault-cs-bypass` or `vm-map-protect` record. Runtime patching of a signed
   page is expected to kill that process with `CODESIGNING / Invalid page`; the
-  pinned 137 records are a plan, not evidence otherwise.
+  pinned 214 records are a plan, not evidence otherwise.
   `docs/runs/IPHONE11_6_22H390_RUNBOOK.md` lists this as unverified on hardware.
 - `kernel-tfp0` is fixtured at 5 records and profile-gated on
   `ios18_7_12-22H390-tfp0-v1` / `task-for-pid-zero-slide-v3`. `boot-sep-tfp0`
-  composes the shared boot plan with those 5 records (202 records on this
+  composes the shared boot plan with those 5 records (279 records on this
   kernelcache). No device runtime run exists yet; the cave location and slide
   readback are resolver-verified only.
 - Nothing in this directory is device evidence. No d331 hardware run exists yet
