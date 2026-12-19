@@ -120,10 +120,11 @@ public enum KernelResolverProfileRegistry {
             // unverified and it is not named here as a hardware-validated
             // capability.
             //
-            // Validation state: static resolution plus partial SSHRD bring-up
-            // (live SSHRD boot reached launchd PID 1 before
-            // com.apple.restored_external failed with OS_REASON_EXEC). No
-            // completed restore, provisioning or normal boot has been recorded.
+            // Validation state: device-tested on iPhone XS Max (iPhone11,6 /
+            // d331pap) across erase restore, SSHRD provisioning, normal boot,
+            // repeat boot, --with-sep live SEPOS/activation/iCloud, domestic
+            // software passcode, and RootHide mode. iPhone XS Max dual-SIM
+            // (iPhone11,4 / d331ap) remains experimental.
             id: "ios18_7_12-22H390-d331",
             productVersion: "18.7.12",
             builds: ["22H390"],

@@ -159,15 +159,18 @@ final class FirmwareProfileTests: XCTestCase {
     /// tfp0 gating is per exact device profile, not per kernel capability.
     ///
     /// 22H390's shared kernelcache has a resolver-verified tfp0 variant, so both
-    /// d331 boards enable it and stay experimental until a device runtime run
-    /// exists. The 27.x Pro boards share an n104 kernel profile that does name
-    /// tfp0, yet their flag must stay false: the runtime evidence is n104-only.
+    /// d331 boards enable it (`d331pap` is reviewed after hardware runs; `d331ap`
+    /// stays experimental). The 27.x Pro boards share an n104 kernel profile that
+    /// does name tfp0, yet their flag must stay false: the runtime evidence is
+    /// n104-only.
     func testTFP0GatingIsLimitedToResolverVerifiedBuilds() throws {
-        for id in ["iphone11,6-d331pap-22H390", "iphone11,4-d331ap-22H390"] {
-            let profile = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first { $0.id == id })
-            XCTAssertTrue(profile.bootPlan.supportsTFP0KernelTaskPort, id)
-            XCTAssertEqual(profile.validationState, .experimental, id)
-        }
+        let pap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first { $0.id == "iphone11,6-d331pap-22H390" })
+        XCTAssertTrue(pap.bootPlan.supportsTFP0KernelTaskPort)
+        XCTAssertEqual(pap.validationState, .reviewed)
+
+        let ap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first { $0.id == "iphone11,4-d331ap-22H390" })
+        XCTAssertTrue(ap.bootPlan.supportsTFP0KernelTaskPort)
+        XCTAssertEqual(ap.validationState, .experimental)
 
         let kernel = try XCTUnwrap(
             KernelResolverProfileRegistry.profiles.first { $0.covers(build: "22H390") }
@@ -795,7 +798,7 @@ final class FirmwareProfileTests: XCTestCase {
         let ap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first {
             $0.id == "iphone11,4-d331ap-22H390"
         })
-        XCTAssertEqual(pap.validationState, .experimental)
+        XCTAssertEqual(pap.validationState, .reviewed)
         XCTAssertEqual(ap.validationState, .experimental)
         XCTAssertEqual(pap.boardID, 0x1A)
         XCTAssertEqual(ap.boardID, 0x0A)
@@ -867,17 +870,25 @@ final class FirmwareProfileTests: XCTestCase {
             ["d331ap", "d331pap"]
         )
 
-        // The IPSW is ambiguous, both rows are experimental, and `--board` is
-        // the only way to select one - the same contract n104 and the Pro
-        // boards already follow.
+        // The IPSW is multi-board: `d331pap` is reviewed and `d331ap` is
+        // experimental, so `profile(for: whole)` without `--board` MUST still
+        // return nil (never silently pick `d331pap`). Naming `--board d331pap`
+        // resolves without `--experimental`; `--board d331ap` still requires
+        // `--experimental`.
         let whole = IPSWIdentity(
             productVersion: "18.7.12",
             build: "22H390",
             productTypes: ["iPhone11,2", "iPhone11,4", "iPhone11,6"],
             buildIdentities: [papIdentity, apIdentity, xsIdentity].flatMap(\.buildIdentities)
         )
-        XCTAssertTrue(DeviceWorkflowRegistry.matchingProfiles(for: whole).isEmpty)
+        XCTAssertEqual(DeviceWorkflowRegistry.matchingProfiles(for: whole).map(\.id), [pap.id])
+        XCTAssertNil(DeviceWorkflowRegistry.profile(for: whole))
         XCTAssertNil(DeviceWorkflowRegistry.profile(for: whole, includeExperimental: true))
+        XCTAssertEqual(
+            DeviceWorkflowRegistry.profile(for: whole, board: "d331pap")?.id,
+            pap.id
+        )
+        XCTAssertNil(DeviceWorkflowRegistry.profile(for: whole, board: "d331ap"))
         for board in ["d331pap", "d331ap"] {
             let offered = DeviceWorkflowRegistry.matchingProfiles(
                 for: whole, includeExperimental: true, board: board

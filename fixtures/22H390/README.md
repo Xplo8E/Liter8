@@ -217,5 +217,8 @@ encoder, fails even though no patch ID moved.
   composes the shared boot plan with those 5 records (279 records on this
   kernelcache). No device runtime run exists yet; the cave location and slide
   readback are resolver-verified only.
-- Nothing in this directory is device evidence. No d331 hardware run exists yet
-  (`docs/runs/IPHONE11_6_22H390_RUNBOOK.md` lists what remains unverified).
+- Nothing in this directory is device evidence (the files here are static
+  binary oracles). iPhone XS Max (`iPhone11,6` / `d331pap`) is hardware-tested
+  and promoted to `.reviewed` in `DeviceWorkflowRegistry`, while `iPhone11,4` /
+  `d331ap` remains `.experimental` (`docs/runs/IPHONE11_6_22H390_RUNBOOK.md`
+  lists what remains unverified).

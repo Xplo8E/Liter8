@@ -211,6 +211,15 @@ enum FirmwareWorkflowRunner {
             return profile.supports(identity) ? profile : nil
         }
         let allMatches = board == nil ? onDisk : onDisk.filter { $0.deviceClass == board }
+        // Refuse multi-board ambiguity before checking `.experimental` (matching
+        // `fw prepare`), so a shared IPSW mixing `.reviewed` (e.g. d331pap) and
+        // `.experimental` (e.g. d331ap) directs the operator to pass `--board`
+        // rather than silently selecting a board or asking for `--experimental`.
+        if allMatches.count > 1 {
+            throw PatchfinderError.invalidFixture(
+                DeviceWorkflowRegistry.ambiguityMessage(allMatches)
+            )
+        }
         if !includeExperimental,
            let candidate = allMatches.first(where: { $0.validationState == .experimental }) {
             throw PatchfinderError.invalidFixture(

@@ -56,34 +56,37 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 6. Verify the output hashes, publish the set atomically.
 7. Send the restore, SSHRD or normal-boot sequence.
 
-For an already-booted jailbroken device, `fw userspace-reboot [--check]` validates the prepared `BuildManifest.plist` via `FirmwareWorkflowRunner` (requiring `--board` on multi-board IPSWs and `--experimental` for experimental profiles, e.g. `--board d331pap --experimental` on A12 / iOS 18.7.12 `22H390`) before dispatching through `scripts/device_userspace_reboot.py` to verify and run `/usr/local/bin/l8reboot` over normal-boot SSH. `l8reboot` checks `uname.version` for `/PATCHED_ARM64_` and restarts userspace via `reboot3(RB2_USERREBOOT)` while preserving the active patched kernel, trustcaches, and PPL/TXM state (permissive TXM on A13 iOS 27; PPL without TXM/SPTM on A12 `T8020`) without the Mac or RP2350. This path is **hardware-unverified** (and `d331pap` / `22H390` itself has not completed a device boot — see [docs/runs/UNTETHERED_RUNBOOK.md](docs/runs/UNTETHERED_RUNBOOK.md)); a full reboot still requires step 7 (`fw boot`) from pwn DFU.
+For an already-booted jailbroken device, `fw userspace-reboot [--check]` validates the prepared `BuildManifest.plist` via `FirmwareWorkflowRunner` (requiring `--board` on multi-board IPSWs, e.g. `--board d331pap` on reviewed iPhone XS Max `22H390`, plus `--experimental` for experimental boards such as `d331ap`) before dispatching through `scripts/device_userspace_reboot.py` to verify and run `/usr/local/bin/l8reboot` over normal-boot SSH. `l8reboot` checks `uname.version` for `/PATCHED_ARM64_` and restarts userspace via `reboot3(RB2_USERREBOOT)` while preserving the active patched kernel, trustcaches, and PPL/TXM state (permissive TXM on A13 iOS 27; PPL without TXM/SPTM on A12 `T8020`) without the Mac or RP2350. The userspace-reboot path itself is **hardware-unverified** (see [docs/runs/UNTETHERED_RUNBOOK.md](docs/runs/UNTETHERED_RUNBOOK.md)); a full reboot still requires step 7 (`fw boot`) from pwn DFU.
 
 Opt-in RootHide mode (`--jb-mode roothide`, **device-tested**, full feature parity with rootless mode; default `rootless`) is scoped to `fw bootstrap`, `fw provision`, `fw hybrid-provision`, `fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot`, plus post-boot management under `fw roothide` (`status`, `blacklist`, `varclean`, `rerandomize`). `device/common/l8_jbroot.h` provides pure-C runtime `<jbroot>` and AppGroup secondary-container discovery (`l8_jbroot_discover`, `l8_jbroot_discover_secondary`) and `dladdr()` shim resolution (`l8_jbroot_from_dso`), `device/launchdhook/lhook_blacklist.h` handles pure-C XML/`bplist00` app blacklisting and `RootHideConfig.plist` whitelist/blacklist policy (`lhookctl blacklist`), `device/roothidehooks/` provides pure-ObjC PPL-safe `SpringBoard`/`lsd` hiding hooks (marker-gated by `<jbroot>/.liter8-roothide-hooks`), `device/cfprefshook/` provides a RootHide-only marker-gated `cfprefsd` preference-redirection hook (`.liter8-cfprefsd-hook`, automatically dormant on A12 `T8020` PPL), `device/libroot/` supplies a `libroot.dylib` compatibility shim, `device/roothide/` provides System-volume `/usr/local/bin/l8roothide` (`status`, `varclean`, `rerandomize`), and `device/roothide_fixlinks.py` / `device/tweaksign/roothide-fixlinks.sh` maintain `@loader_path/.jbroot` symlinks without kernel R/W `dyldhook`; see [docs/ROOTHIDE_MODE.md](docs/ROOTHIDE_MODE.md).
 
 ## Supported builds
 
-Twenty-two `DeviceWorkflowProfile` entries. Ten are iPhone 11 `n104ap`, and all
-ten are `.reviewed` after full device runs:
+Twenty-two `DeviceWorkflowProfile` entries. Eleven are `.reviewed` after full
+device runs — ten iPhone 11 (`n104ap`) iOS 27 builds and iPhone XS Max
+(`iPhone11,6` / `d331pap`) on iOS 18.7.12 (`22H390`, A12 T8020 PPL without
+TXM/SPTM):
 
-| Build | Version | State |
-| --- | --- | --- |
-| `24A5390f` | 27.0 beta 4 | reviewed |
-| `24A435` | 27.0 | reviewed |
-| `24A446` | 27.0.1 | reviewed |
-| `24B5084k` | 27.2 beta 1 | reviewed |
-| `24B5089g` | 27.2 beta 2 | reviewed |
-| `24B5099f` | 27.2 beta 3 | reviewed |
-| `24B5110a` | 27.2 beta 4 | reviewed |
-| `24B119` | 27.2 | reviewed |
-| `24B156` | 27.2.1 | reviewed |
-| `24C5037i` | 27.3 beta 1 | reviewed |
+| Build | Version | Board | State |
+| --- | --- | --- | --- |
+| `22H390` | 18.7.12 | `d331pap` (iPhone XS Max) | reviewed |
+| `24A5390f` | 27.0 beta 4 | `n104ap` (iPhone 11) | reviewed |
+| `24A435` | 27.0 | `n104ap` (iPhone 11) | reviewed |
+| `24A446` | 27.0.1 | `n104ap` (iPhone 11) | reviewed |
+| `24B5084k` | 27.2 beta 1 | `n104ap` (iPhone 11) | reviewed |
+| `24B5089g` | 27.2 beta 2 | `n104ap` (iPhone 11) | reviewed |
+| `24B5099f` | 27.2 beta 3 | `n104ap` (iPhone 11) | reviewed |
+| `24B5110a` | 27.2 beta 4 | `n104ap` (iPhone 11) | reviewed |
+| `24B119` | 27.2 | `n104ap` (iPhone 11) | reviewed |
+| `24B156` | 27.2.1 | `n104ap` (iPhone 11) | reviewed |
+| `24C5037i` | 27.3 beta 1 | `n104ap` (iPhone 11) | reviewed |
 
-Ten more are `.experimental` entries for `d421ap` and `d431ap` on
-`24A437`, `24A446`, `24B119`, `24B156` and `24C5037i`, which have no device run
-on those boards. The remaining two are `.experimental` entries for A12 T8020
-(`iPhone11,6` `d331pap` and `iPhone11,4` `d331ap`) on iOS 18.7.12 (`22H390`,
-PPL without TXM/SPTM), which also require `--board <device-class> --experimental`
-and have not completed a device restore or boot.
+The remaining eleven are `.experimental` entries: ten for `d421ap` and `d431ap`
+on `24A437`, `24A446`, `24B119`, `24B156`, and `24C5037i`, plus one for
+`iPhone11,4` (`d331ap`) on `22H390`. Those boards have no completed device run
+and require `--board <device-class> --experimental`. (Because `22H390` is a
+multi-board IPSW, `d331pap` still requires `--board d331pap`, without
+`--experimental`.)
 
 `supports()` requires an exact build match, so anything else fails at `fw prepare`.
 
@@ -92,9 +95,9 @@ Resolver profiles are a separate list and do not line up one to one. `ios18_7_12
 `.experimental` means the build's exact-build data is recorded and every plan
 resolves, but no restore or boot has been run on that board. `fw prepare` and
 every prepared device action refuse such a build unless `--experimental` is
-passed. The ten `d421ap`/`d431ap` entries and the two `d331pap`/`d331ap` `22H390`
-entries are in that state: their oracles were measured from their own root
-filesystems, but none of those boards have completed a restore and normal boot.
+passed. The ten `d421ap`/`d431ap` entries and the `d331ap` `22H390` entry are
+in that state: their oracles were measured from their own root filesystems, but
+none of those boards have completed a restore and normal boot.
 
 ## Flags and environment
 

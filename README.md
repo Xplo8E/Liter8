@@ -16,7 +16,7 @@ Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone 
 > [!IMPORTANT]
 > **Semi-tethered.** Userspace reboots (`l8reboot` on device, or `liter8 fw userspace-reboot`) keep the patched kernel and jailbreak without the Mac or RP2350, and are **hardware-unverified** (the userspace-reboot path is unverified on every device; see [the userspace reboot runbook](docs/runs/UNTETHERED_RUNBOOK.md)). When `lhook` injection is enabled, **Settings > General > Userspace Reboot** (`l8rebootui.dylib` + `pfwatch`) also triggers a userspace reboot on device (hardware-unverified). A **full reboot** (power-off, battery drain, kernel panic, DFU) drops the patched kernel and requires `fw boot` from pwn DFU with the Mac and RP2350 (whether a provisioned device can cold-boot stock iOS is unverified).
 >
-> **Hardware-tested devices:** iPhone 11 (`iPhone12,1`, `n104ap`, A13 on iOS 27) and iPhone XS Max (`iPhone11,6`, `d331pap`, A12 on iOS `18.7.12` / `22H390`, requiring `--experimental --board d331pap`). Other listed boards (`d331ap`, `d421ap`, `d431ap`) are experimental and unconfirmed on hardware.
+> **Hardware-tested devices:** iPhone 11 (`iPhone12,1`, `n104ap`, A13 on iOS 27) and iPhone XS Max (`iPhone11,6`, `d331pap`, A12 on iOS `18.7.12` / `22H390`, requiring `--board d331pap` for the multi-board IPSW). Other listed boards (`d331ap`, `d421ap`, `d431ap`) are experimental and unconfirmed on hardware.
 
 ## Status
 
@@ -48,7 +48,7 @@ PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27,
 
 | Firmware        | Build      | iPhone 11 (`n104ap`) | 11 Pro (`d421ap`) | 11 Pro Max (`d431ap`) | XS Max (`d331pap`) | XS Max (`d331ap`) |
 | --------------- | ---------- | -------------------- | ----------------- | --------------------- | ------------------ | ----------------- |
-| iOS 18.7.12     | `22H390`   | -                    | -                 | -                     | run (`--experimental`)\* | experimental |
+| iOS 18.7.12     | `22H390`   | -                    | -                 | -                     | run                | experimental |
 | iOS 27.0 beta 4 | `24A5390f` | run                  | -                 | -                     | -                  | -                 |
 | iOS 27.0 RC     | `24A435`   | run                  | -                 | -                     | -                  | -                 |
 | iOS 27.0        | `24A437`   | -                    | experimental      | experimental          | -                  | -                 |
@@ -61,7 +61,7 @@ PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27,
 | iOS 27.2.1      | `24B156`   | run                  | experimental      | experimental          | -                  | -                 |
 | iOS 27.3 beta 1 | `24C5037i` | run                  | experimental      | experimental          | -                  | -                 |
 
-**run**: erase-restored, booted normally, and rebooted back up on real hardware. \*iPhone XS Max (`iPhone11,6` / `d331pap`) on iOS `18.7.12` (`22H390`) is hardware-tested including `--with-sep` live SEPOS, real Apple activation, iCloud sign-in/Keychain sync, and the opt-in domestic software passcode; its profile is currently tagged `.experimental` in `DeviceWorkflowRegistry` and shares a multi-board IPSW, so pass `--experimental --board d331pap`.
+**run**: erase-restored, booted normally, and rebooted back up on real hardware. iPhone XS Max (`iPhone11,6` / `d331pap`) on iOS `18.7.12` (`22H390`) is `.reviewed` and hardware-tested including `--with-sep` live SEPOS, real Apple activation, APNs push, iCloud sign-in/Keychain sync, the opt-in domestic software passcode, and RootHide mode; because `22H390` is a multi-board IPSW, pass `--board d331pap` (no `--experimental` required).
 
 **experimental**: resolves, and you can use it with `--experimental` (and `--board` for multi-board IPSWs), but nobody has confirmed it on that phone/board yet. If you own one and try it, report back and the tag can be updated.
 
@@ -91,7 +91,7 @@ The binary ends up at `.build/release/liter8`.
 
 ## Usage
 
-Everything lands in one work directory: `WORK_DIR`, or `--work-dir`, or the directory you're standing in if you set neither. For experimental multi-board targets such as iPhone XS Max (`d331pap`, `22H390`), pass `--board d331pap --experimental` on every `fw` command (see [the userspace reboot runbook](docs/runs/UNTETHERED_RUNBOOK.md)).
+Everything lands in one work directory: `WORK_DIR`, or `--work-dir`, or the directory you're standing in if you set neither. For multi-board targets such as iPhone XS Max (`d331pap`, `22H390`), pass `--board d331pap` on every `fw` command (add `--experimental` only for experimental boards such as `d331ap`, `d421ap`, or `d431ap`, or for `--hybrid-ios27`).
 
 Run the steps in order, every time. Each one eats the output of the one before it. Coming back to a phone days later, restart from `fw make-cfw` rather than guessing where you left off.
 
@@ -191,7 +191,7 @@ The second `--check` is just so you can see it went through. Once finalized, `li
 .build/release/liter8 fw finalize --with-sep
 ```
 
-On iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`), also pass `--experimental --board d331pap` to each `fw` command. Hardware-validated on `iPhone11,6` / `d331pap` (`22H390`); other boards and builds remain unverified. Hardware SEP device passcode enrollment remains unsupported on unencrypted `/private/var` (for a userspace lock screen and Settings passcode, see the opt-in domestic software passcode under Optional below).
+On iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`), also pass `--board d331pap` to each `fw` command (no `--experimental` required). Hardware-validated on `iPhone11,6` / `d331pap` (`22H390`); other boards and builds remain unverified. Hardware SEP device passcode enrollment remains unsupported on unencrypted `/private/var` (for a userspace lock screen and Settings passcode, see the opt-in domestic software passcode under Optional below).
 
 **TXM and PPL**: on A13 / iOS 27 builds that carry TXM, `fw get-boot` always builds TXM with its code-signing policy flags on (any signature, unrestricted local signing, relaxed profile trust, CS enforcement disabled, unrestricted task_for_pid) plus the patches C function hooks need. CoreTrust stays enforced. The boot manifest records it as `txmPlan: boot-permissive`. On A12 / iOS `18.7.12` (`22H390`), PPL takes the place of TXM and is handled by the T8020 PPL trust-cache and `task_for_pid`/entitlements patches in the kernel plan, with `StaticTrustCache` uploaded on normal boot.
 
@@ -277,7 +277,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 - [Baseband and cellular](docs/design/BASEBAND_AND_CELLULAR.md): how each problem was found, and what failed
 - [iPhone XS Max / XS iOS 18.7.12 (`22H390`) runbook](docs/runs/IPHONE11_6_22H390_RUNBOOK.md)
 - [iPhone XS Max hybrid iOS 27.2.1 (`22H390` + `24B156`) runbook](docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md) (operator-only; experimental, hardware-unverified)
-- [Userspace reboot runbook (iPhone XS Max d331pap 22H390)](docs/runs/UNTETHERED_RUNBOOK.md) (operator-only; experimental, hardware-unverified)
+- [Userspace reboot runbook (iPhone XS Max d331pap 22H390)](docs/runs/UNTETHERED_RUNBOOK.md) (operator-only; userspace-reboot path hardware-unverified)
 - [iOS 27 `24A435` resolver and device evidence](docs/plans/IOS_27_24A435_RC_PATCHES.md)
 - [iPhone 11 beta 4 device run](docs/runs/IOS_27_BETA4_IPHONE11.md)
 - [iPhone 11 `24A446` pairing and watchdog research](docs/runs/IOS_27_24A446_PAIRING_AND_WATCHDOG.md)

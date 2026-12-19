@@ -905,7 +905,12 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: []
             )
         ),
-        // iPhone XS Max on 18.7.12 (22H390), resolver-verified, no device run.
+        // iPhone XS Max on 18.7.12 (22H390), reviewed after full hardware runs
+        // (erase restore, SSHRD provisioning, normal boot, repeat boot,
+        // --with-sep live SEPOS/activation/APNs/iCloud, opt-in domestic
+        // software passcode, and RootHide mode). Shares a multi-board IPSW with
+        // d331ap and d321ap, so `--board d331pap` is still required, while
+        // `--experimental` is no longer needed.
         // One row per board: supports() compares boardID and CFW preparation
         // refuses another profile's build. One kernelcache, one rootfs and one
         // restore ramdisk are shared, so the four guards are shared and were
@@ -916,10 +921,6 @@ public enum DeviceWorkflowRegistry {
         // list is refused by selected_passthrough, while WCHFirmwareUpdater
         // ships and stays mandatory - do not generalise the j171aap note above
         // to "A12".
-        //
-        // tfp0 is resolver-verified on the shared 22H390 kernelcache; no device
-        // runtime run yet, so both profiles stay experimental and hardware boot
-        // is unverified.
         DeviceWorkflowProfile(
             id: "iphone11,6-d331pap-22H390",
             productVersion: "18.7.12",
@@ -929,7 +930,7 @@ public enum DeviceWorkflowRegistry {
             chipID: 0x8020,
             boardID: 0x1A,
             extractedDirectoryName: "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore",
-            validationState: .experimental,
+            validationState: .reviewed,
             launchdSHA256: "e2323c09df447b6d57bc3d9132be82f7186af167a656921212ca9880e29dea06",
             launchdCacheSHA256: "e1a888384a0f465b033634022eb98de76a735bf268c001a7dc2fd2c7557871ae",
             launchdCacheDaemonCount: 628,
@@ -991,11 +992,19 @@ public enum DeviceWorkflowRegistry {
 
     /// The single profile for this IPSW, or nil when none or several match.
     /// Use `matchingProfiles` to tell those two cases apart.
+    ///
+    /// A multi-board IPSW with `board == nil` always returns `nil` even when
+    /// only one of its registered boards is `.reviewed`, so callers never
+    /// silently pick one board out of a shared IPSW.
     public static func profile(
         for identity: IPSWIdentity,
         includeExperimental: Bool = false,
         board: String? = nil
     ) -> DeviceWorkflowProfile? {
+        if board == nil,
+           matchingProfiles(for: identity, includeExperimental: true).count > 1 {
+            return nil
+        }
         let matches = matchingProfiles(
             for: identity,
             includeExperimental: includeExperimental,

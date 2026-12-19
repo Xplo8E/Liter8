@@ -9,15 +9,15 @@
 > or any device USB/SSH transport without explicit operator direction for the
 > exact device, build, work directory, action, and expected data loss.
 
-This is a **runbook, not a run record**. The maintainer reports the `d331pap` /
-`22H390` restore, normal boot and reboot (including `--with-sep`) as hardware-tested
-on `main`, but no device-run record exists under `docs/runs/` yet, and the
-semi-tethered userspace-reboot path (`l8reboot`, `liter8 fw userspace-reboot`,
-`l8rebootui.dylib`, and `pfwatch` reboot-watch) has had no hardware run, so
-nothing here is claimed as observed. [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md) is
-the form a completed run record takes, and
-[`IPHONE11_6_22H390_RUNBOOK.md`](IPHONE11_6_22H390_RUNBOOK.md) is the base
-`22H390` device runbook.
+This is a **userspace-reboot runbook**. The base `d331pap` / `22H390`
+workflow (erase restore, SSHRD provisioning, normal boot, repeat boot,
+`--with-sep` live SEPOS/activation/iCloud, domestic software passcode, and
+RootHide mode) is **device-tested** and `iphone11,6-d331pap-22H390` is promoted
+to `.reviewed` in `DeviceWorkflowRegistry` (requiring `--board d331pap`, no
+`--experimental`). The semi-tethered userspace-reboot path (`l8reboot`,
+`liter8 fw userspace-reboot`, `l8rebootui.dylib`, and `pfwatch` reboot-watch)
+remains hardware-unverified. [`IPHONE11_6_22H390_RUNBOOK.md`](IPHONE11_6_22H390_RUNBOOK.md)
+is the base `22H390` device runbook.
 
 Never record ECIDs, APNonces, serial numbers, APTickets/SHSH blobs, pairing
 records, or device credentials in logs or run reports.
@@ -26,10 +26,11 @@ Target: **iPhone XS Max (`iPhone11,6`, device class `d331pap`, board `0x1A`)**,
 chip `0x8020` (T8020 / A12), **iOS 18.7.12 (`22H390`)**, kernel
 `xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020` (A12 PPL-only, **no
 TXM/SPTM**), iBoot `11881.140.96.700.4` (`11881.140.96`). Profile
-`iphone11,6-d331pap-22H390` is `.experimental` in `DeviceWorkflowRegistry`, so
-`--board d331pap --experimental` is required on every `fw` command. (`iPhone11,4`
-/ `d331ap`, board `0x0A`, shares the IPSW, kernelcache, and rootfs, and uses
-`--board d331ap --experimental` with its own separate `<work>` directory.)
+`iphone11,6-d331pap-22H390` is `.reviewed` in `DeviceWorkflowRegistry`, so
+`--board d331pap` is required on every `fw` command (no `--experimental`
+needed). (`iPhone11,4` / `d331ap`, board `0x0A`, shares the IPSW, kernelcache,
+and rootfs, stays `.experimental`, and uses `--board d331ap --experimental`
+with its own separate `<work>` directory.)
 
 ## Preconditions
 
@@ -49,9 +50,9 @@ TXM/SPTM**), iBoot `11881.140.96.700.4` (`11881.140.96`). Profile
   extraction tree may be shared (one directory name, one marker), the CFW may
   not.
 
-`--board d331pap --experimental` is required on every `fw` step: `22H390` is a
-multi-board IPSW and `iphone11,6-d331pap-22H390` is `.experimental`, which
-refuses any device action without both flags.
+`--board d331pap` is required on every `fw` step because `22H390` is a
+multi-board IPSW (`iphone11,6-d331pap-22H390` is `.reviewed`, so
+`--experimental` is not required for `d331pap`).
 
 ## The 16 steps (and semi-tethered userspace reboot)
 
@@ -64,20 +65,20 @@ input sizes, not measurements on `d331pap`.
 | # | command | needs | irreversible? | wall clock |
 | --- | --- | --- | --- | --- |
 | 1 | `.build/release/liter8 preflight` | — | no | <1 min |
-| 2 | `.build/release/liter8 fw prepare --file <ipsw> --work-dir <work> --board d331pap --experimental` | 17 GB free; no network, no sudo | no (idempotent: verifies, then exits when `.extract-complete` is present) | 15–40 min |
-| 3 | `.build/release/liter8 fw make-cfw --work-dir <work> --board d331pap --experimental [--serial]` | ~10 GB extra; mounts the restore ramdisk via `hdiutil` (no sudo) | no | 10–25 min |
-| 4 | `.build/release/liter8 fw verify-cfw --work-dir <work> --board d331pap --experimental` | — | no | 1–5 min |
-| 5 | `.build/release/liter8 fw restore-cfw --work-dir <work> --board d331pap --experimental [--idevicerestore <path>]` | **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`); pwned DFU; produces `apticket.im4m` | **YES — ERASE. Wipes the phone.** Do not detach the cable: `InterruptibleProcess` kills a stray `idevicerestore` on interrupt, and an aborted restore must not continue unattended | 15–30 min |
-| 6 | `.build/release/liter8 fw capture-ticket --work-dir <work> --board d331pap --experimental` | the restore debug log | no | <1 min |
-| 7 | `.build/release/liter8 fw get-rd --work-dir <work> --board d331pap --experimental [--sshrd-payload <ssh.tar.gz>] [--serial]` | no APTicket and no network: publishes patched, unsigned containers and `fw boot-rd` mints the ticket | no (replaces `<work>/Ramdisk` atomically, keeps `.Ramdisk.previous`) | 5–15 min |
-| 8 | `.build/release/liter8 fw boot-rd --work-dir <work> --board d331pap --experimental [--irecovery <path>]` | `usbliter8ctl` + `irecovery` on PATH; pwned DFU; **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`) for the ticket it mints for the nonce the device presents, and a second ticket when iBEC presents a new nonce; consumes `liter8-boot.json` mode `restore` | no, but **this is the first point a wrong artifact reaches the phone** | 5–15 min |
-| 9 | `.build/release/liter8 fw bootstrap --work-dir <work> --board d331pap --experimental --check` (report only), then the same command **without** `--check` to install | live SSHRD | no, but the mutating form writes the 103 MB Procursus rootless bootstrap into `/var/jb` (`/mnt2/jb` from SSHRD): 6529 entries, 1151 symlinks, 8 setuid binaries, **files only** — `prep_bootstrap.sh` still needs a booted device (step 15) | 5–15 min |
-| 10 | `.build/release/liter8 fw prepare-rootfs --work-dir <work> --board d331pap --experimental` | **~8.3 GB free**; `ipsw` + `aea`; network only if the local AEA key table lacks `22H390`; mounts the image and writes `<work>/rootfs/rootfs.json` | no | 20–45 min |
-| 11 | `.build/release/liter8 fw provision --work-dir <work> --board d331pap --experimental [--rootfs <dir>]` (optionally `--check` afterwards to verify) | live SSHRD **and** the rootfs mounted by step 10; enforces the four measured guards (launchd `e2323c09…`, cache `e1a88838…`, 628 daemons, 58 Setup controllers); installs System `/usr/local/bin/l8reboot` + pinned `/private/var/root/.liter8/l8reboot.sha256` | no (per-daemon verification, `--check`) | 15–30 min |
-| 12 | `.build/release/liter8 fw unmount-rootfs --work-dir <work> --board d331pap --experimental` | — | no | <1 min |
-| 13 | `.build/release/liter8 fw get-boot --work-dir <work> --board d331pap --experimental [--serial]` | APTicket (`--ticket` / `apticket.im4m`, or `--fresh-ticket` to mint at boot time); no network when pre-signed; sends `StaticTrustCache` (`normalBootUsesStaticTrustCache: true`) | no (publishes `Ramdisk` atomically) | 5–15 min |
-| 14 | `.build/release/liter8 fw boot --work-dir <work> --board d331pap --experimental [--irecovery <path>]` (pass `--fresh-ticket` if step 13 used it) | pwned DFU; `liter8-boot.json` mode `normal` | no, but a bad boot plan can cost another DFU cycle | 5–15 min + ~5 min before calling a black screen a failure |
-| 15 | `.build/release/liter8 fw finalize --work-dir <work> --board d331pap --experimental --check` (report only), then the same command **without** `--check` to finish, then `--check` again | booted, normal-boot SSH reachable (refuses SSHRD) | no, but the mutating form runs `prep_bootstrap.sh`, installs `/var/jb/usr/bin/l8reboot`, configures shell/dpkg/`tweaksign`/`.lhook_autoenable`, and runs one-time `uicache -a` (`uicache -a` is guarded to that one run and must never become a per-boot repair) | 5–15 min |
+| 2 | `.build/release/liter8 fw prepare --file <ipsw> --work-dir <work> --board d331pap` | 17 GB free; no network, no sudo | no (idempotent: verifies, then exits when `.extract-complete` is present) | 15–40 min |
+| 3 | `.build/release/liter8 fw make-cfw --work-dir <work> --board d331pap [--serial]` | ~10 GB extra; mounts the restore ramdisk via `hdiutil` (no sudo) | no | 10–25 min |
+| 4 | `.build/release/liter8 fw verify-cfw --work-dir <work> --board d331pap` | — | no | 1–5 min |
+| 5 | `.build/release/liter8 fw restore-cfw --work-dir <work> --board d331pap [--idevicerestore <path>]` | **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`); pwned DFU; produces `apticket.im4m` | **YES — ERASE. Wipes the phone.** Do not detach the cable: `InterruptibleProcess` kills a stray `idevicerestore` on interrupt, and an aborted restore must not continue unattended | 15–30 min |
+| 6 | `.build/release/liter8 fw capture-ticket --work-dir <work> --board d331pap` | the restore debug log | no | <1 min |
+| 7 | `.build/release/liter8 fw get-rd --work-dir <work> --board d331pap [--sshrd-payload <ssh.tar.gz>] [--serial]` | no APTicket and no network: publishes patched, unsigned containers and `fw boot-rd` mints the ticket | no (replaces `<work>/Ramdisk` atomically, keeps `.Ramdisk.previous`) | 5–15 min |
+| 8 | `.build/release/liter8 fw boot-rd --work-dir <work> --board d331pap [--irecovery <path>]` | `usbliter8ctl` + `irecovery` on PATH; pwned DFU; **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`) for the ticket it mints for the nonce the device presents, and a second ticket when iBEC presents a new nonce; consumes `liter8-boot.json` mode `restore` | no, but **this is the first point a wrong artifact reaches the phone** | 5–15 min |
+| 9 | `.build/release/liter8 fw bootstrap --work-dir <work> --board d331pap --check` (report only), then the same command **without** `--check` to install | live SSHRD | no, but the mutating form writes the 103 MB Procursus rootless bootstrap into `/var/jb` (`/mnt2/jb` from SSHRD): 6529 entries, 1151 symlinks, 8 setuid binaries, **files only** — `prep_bootstrap.sh` still needs a booted device (step 15) | 5–15 min |
+| 10 | `.build/release/liter8 fw prepare-rootfs --work-dir <work> --board d331pap` | **~8.3 GB free**; `ipsw` + `aea`; network only if the local AEA key table lacks `22H390`; mounts the image and writes `<work>/rootfs/rootfs.json` | no | 20–45 min |
+| 11 | `.build/release/liter8 fw provision --work-dir <work> --board d331pap [--rootfs <dir>]` (optionally `--check` afterwards to verify) | live SSHRD **and** the rootfs mounted by step 10; enforces the four measured guards (launchd `e2323c09…`, cache `e1a88838…`, 628 daemons, 58 Setup controllers); installs System `/usr/local/bin/l8reboot` + pinned `/private/var/root/.liter8/l8reboot.sha256` | no (per-daemon verification, `--check`) | 15–30 min |
+| 12 | `.build/release/liter8 fw unmount-rootfs --work-dir <work> --board d331pap` | — | no | <1 min |
+| 13 | `.build/release/liter8 fw get-boot --work-dir <work> --board d331pap [--serial]` | APTicket (`--ticket` / `apticket.im4m`, or `--fresh-ticket` to mint at boot time); no network when pre-signed; sends `StaticTrustCache` (`normalBootUsesStaticTrustCache: true`) | no (publishes `Ramdisk` atomically) | 5–15 min |
+| 14 | `.build/release/liter8 fw boot --work-dir <work> --board d331pap [--irecovery <path>]` (pass `--fresh-ticket` if step 13 used it) | pwned DFU; `liter8-boot.json` mode `normal` | no, but a bad boot plan can cost another DFU cycle | 5–15 min + ~5 min before calling a black screen a failure |
+| 15 | `.build/release/liter8 fw finalize --work-dir <work> --board d331pap --check` (report only), then the same command **without** `--check` to finish, then `--check` again | booted, normal-boot SSH reachable (refuses SSHRD) | no, but the mutating form runs `prep_bootstrap.sh`, installs `/var/jb/usr/bin/l8reboot`, configures shell/dpkg/`tweaksign`/`.lhook_autoenable`, and runs one-time `uicache -a` (`uicache -a` is guarded to that one run and must never become a per-boot repair) | 5–15 min |
 
 ### Semi-tethered userspace reboot (right after Step 15)
 
@@ -99,8 +100,8 @@ normally booted `d331pap`:
    state:
 
    ```sh
-   .build/release/liter8 fw userspace-reboot --work-dir <work> --board d331pap --experimental --check
-   .build/release/liter8 fw userspace-reboot --work-dir <work> --board d331pap --experimental
+   .build/release/liter8 fw userspace-reboot --work-dir <work> --board d331pap --check
+   .build/release/liter8 fw userspace-reboot --work-dir <work> --board d331pap
    ```
 
 2. **Device-only route (no Mac attached):**
@@ -144,12 +145,12 @@ normally booted `d331pap`:
      or `lhook` injection.
 
 *(If checking or upgrading an older provisioned device from **SSHRD** first,
-run Step 10 `fw prepare-rootfs`, `.build/release/liter8 fw provision --work-dir <work> --board d331pap --experimental --check`
+run Step 10 `fw prepare-rootfs`, `.build/release/liter8 fw provision --work-dir <work> --board d331pap --check`
 or mutating `fw provision`, Step 12 `fw unmount-rootfs`, then Steps 13–15.)*
 
 | # | command | needs | irreversible? | wall clock |
 | --- | --- | --- | --- | --- |
-| 16 | optional: `.build/release/liter8 fw setup-shell --work-dir <work> --board d331pap --experimental …`, `.build/release/liter8 fw setup-debugger --work-dir <work> --board d331pap --experimental …` | booted, SSH | no | 2–5 min each |
+| 16 | optional: `.build/release/liter8 fw setup-shell --work-dir <work> --board d331pap …`, `.build/release/liter8 fw setup-debugger --work-dir <work> --board d331pap …` | booted, SSH | no | 2–5 min each |
 
 ### Sequence hazard
 
@@ -177,7 +178,7 @@ PID 1 (`/sbin/launchd`) and all userspace processes while keeping patched XNU
 (`xnu-11417.140.69.706.66~1/PATCHED_ARM64_T8020`), A12 PPL patches (T8020 has
 **no TXM/SPTM**), loaded trustcaches (`StaticTrustCache`), and kernel personas
 in RAM (**UNVERIFIED on `d331pap` / `22H390` hardware; see below**). The Mac +
-RP2350 (`fw boot --work-dir <work> --board d331pap --experimental` from pwn DFU)
+RP2350 (`fw boot --work-dir <work> --board d331pap` from pwn DFU)
 is still required for:
 
 - **Full cold reboot** (hardware button restart, Settings shutdown, `reboot(2)`).
@@ -203,7 +204,7 @@ item carries the smallest discriminating on-device test.
    `main`, but it is not written up as a `docs/runs/` record. Until it is, re-run it
    here and record it, so the userspace-reboot steps below rest on a documented
    boot rather than on a report.
-   *Smallest test:* Execute Steps 1–15 with `--work-dir <work> --board d331pap --experimental`
+   *Smallest test:* Execute Steps 1–15 with `--work-dir <work> --board d331pap`
    (adding `--serial` on `make-cfw`/`get-rd`/`get-boot` if UART is connected)
    and record each stage's exit/reachability boundary (`restore-cfw` completion,
    SSHRD SSH login, `fw provision --check` pass, normal-boot Dropbear SSH, and
@@ -328,7 +329,7 @@ item carries the smallest discriminating on-device test.
     existing Data host keys after `22H390` userspace reboot, and whether
     `com.jbboot` / `pfwatch` can still be starting when Dropbear first accepts
     SSH (causing `fw userspace-reboot`'s poll checks to observe a startup race).
-    *Smallest test:* Run `liter8 fw userspace-reboot --work-dir <work> --board d331pap --experimental`
+    *Smallest test:* Run `liter8 fw userspace-reboot --work-dir <work> --board d331pap`
     (or reconnect via `iproxy 2222:22` immediately after `l8reboot`) and inspect
     `/bin/ps aux` for `dropbear` and `pfwatch` plus `/var/mobile/jbboot.log`. If
     immediate SSH lacks `pfwatch` while a check seconds later finds it, the
@@ -371,7 +372,7 @@ item carries the smallest discriminating on-device test.
     (`idevice_id -l` / `ioreg -p IOUSB`); confirm USB re-enumerates and the
     display reaches the home/lock screen (not Setup) within ~2–5 minutes. If it
     stays black and USB-dead past 5 minutes, force pwn DFU and recover with
-    `fw boot --work-dir <work> --board d331pap --experimental`.
+    `fw boot --work-dir <work> --board d331pap`.
 
 15. **Sealed System launchd cache verification (`.orig`, `.sig`, and `e1a88838...` hash guard integrity) remaining undisturbed.**
     It is unverified whether a `22H390` userspace reboot alters or invalidates
@@ -384,18 +385,18 @@ item carries the smallest discriminating on-device test.
     `Sources/Liter8Core/Firmware/IPSWManifest.swift`) and `.sig` are only
     checked by `sshrd_provision.sh`'s mutating `cache` step.
     *Smallest test:* After a userspace reboot, rebuild the SSHRD boot set with
-    `liter8 fw get-rd --work-dir <work> --board d331pap --experimental` (since
+    `liter8 fw get-rd --work-dir <work> --board d331pap` (since
     `Ramdisk/` holds normal-boot artifacts after Step 13), enter pwn DFU and
-    boot SSHRD via `liter8 fw boot-rd --work-dir <work> --board d331pap --experimental`,
-    run `liter8 fw prepare-rootfs --work-dir <work> --board d331pap --experimental`,
-    and run `liter8 fw provision --work-dir <work> --board d331pap --experimental --check`
-    (then `liter8 fw unmount-rootfs --work-dir <work> --board d331pap --experimental`)
+    boot SSHRD via `liter8 fw boot-rd --work-dir <work> --board d331pap`,
+    run `liter8 fw prepare-rootfs --work-dir <work> --board d331pap`,
+    and run `liter8 fw provision --work-dir <work> --board d331pap --check`
+    (then `liter8 fw unmount-rootfs --work-dir <work> --board d331pap`)
     to confirm `launchd cache` reports `631 daemons, all jobs present, watchdogd
     mitigated`. In that same read-only SSHRD session, read back
     `/mnt1/System/Library/xpc/launchd.plist.orig` and
     `/mnt1/System/Library/xpc/launchd.plist.sig` and verify with `shasum -a 256`
     on the host that `.orig` still matches `e1a888384a0f465b033634022eb98de76a735bf268c001a7dc2fd2c7557871ae`
-    and `.sig` is intact. (Re-run `fw get-boot --work-dir <work> --board d331pap --experimental`
+    and `.sig` is intact. (Re-run `fw get-boot --work-dir <work> --board d331pap`
     before the next normal `fw boot`.)
 
 16. **Stock-boot behavior after a full cold reboot with Liter8 provisioning on disk.**
@@ -408,7 +409,7 @@ item carries the smallest discriminating on-device test.
     deliberate full cold reboot without the Mac/RP2350 attached, wait ~5
     minutes, and record whether the phone reaches the stock iOS lock/home
     screen or hangs until recovered from pwn DFU with
-    `fw boot --work-dir <work> --board d331pap --experimental`.
+    `fw boot --work-dir <work> --board d331pap`.
 
 17. **`l8rebootui.dylib` loading in `Preferences` on `22H390` without `CODESIGNING / Invalid page`, `"Userspace Reboot"` row visibility, and `Preferences` Seatbelt writability to `/private/var/mobile`.**
     `l8rebootui.dylib` (`com.liter8.l8rebootui`, zero entitlements) uses pure

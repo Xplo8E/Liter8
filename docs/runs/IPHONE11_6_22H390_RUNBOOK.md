@@ -7,13 +7,17 @@ reaches a phone, erases it, or both. The repository's agent execution boundary
 `idevicerestore` or any USB transport without explicit operator direction for
 the exact device, build, work directory, action and expected data loss.
 
-This is a **runbook, not a run record**. No d331 device run exists yet, so
-nothing here is claimed as observed. `docs/runs/IOS_27_BETA4_IPHONE11.md` is the
-form a completed record takes.
+This is an operator runbook for iOS 18.7.12 (`22H390`). **iPhone XS Max
+(`iPhone11,6` / `d331pap`, board `0x1A`) is device-tested and promoted to
+`.reviewed`** in `DeviceWorkflowRegistry` (erase restore, SSHRD provisioning,
+normal boot, repeat boot, `--with-sep` live SEPOS/activation/APNs/iCloud,
+domestic software passcode, and RootHide mode). `iPhone11,4` (`d331ap`, board
+`0x0A`) remains `.experimental` and untested on physical hardware.
 
-Target: `iPhone11,6` (`d331pap`, board `0x1A`) or `iPhone11,4` (`d331ap`, board
-`0x0A`), chip `0x8020` (T8020 / A12), both `.experimental` in
-`DeviceWorkflowRegistry`.
+Target: `iPhone11,6` (`d331pap`, board `0x1A`, `.reviewed` — pass `--board d331pap`,
+no `--experimental` required) or `iPhone11,4` (`d331ap`, board `0x0A`,
+`.experimental` — pass `--board d331ap --experimental`), chip `0x8020`
+(T8020 / A12).
 
 ## Preconditions
 
@@ -31,8 +35,9 @@ Target: `iPhone11,6` (`d331pap`, board `0x1A`) or `iPhone11,4` (`d331ap`, board
   extraction tree may be shared (one directory name, one marker), the CFW may
   not.
 
-`--experimental` is required on every step: both d331 profiles are
-`experimental`, which by itself refuses a device action without the flag.
+`--board d331pap` is required on every step because `22H390` is a multi-board
+IPSW (`--experimental` is no longer required for reviewed `d331pap`, and is
+still required for experimental `d331ap`).
 
 ## The 16 steps
 
@@ -42,20 +47,20 @@ from the measured input sizes. They are not measurements of this build.
 | # | command | needs | irreversible? | wall clock |
 | --- | --- | --- | --- | --- |
 | 1 | `liter8 preflight` | — | no | <1 min |
-| 2 | `liter8 fw prepare --file <ipsw> --work-dir <work> --board d331pap --experimental` | 17 GB free; no network, no sudo | no (idempotent: verifies, then exits when `.extract-complete` is present) | 15–40 min |
-| 3 | `liter8 fw make-cfw --work-dir <work> --board d331pap --experimental [--serial]` | ~10 GB extra; mounts the restore ramdisk via `hdiutil` (no sudo) | no | 10–25 min |
-| 4 | `liter8 fw verify-cfw --work-dir <work> --board d331pap --experimental` | — | no | 1–5 min |
-| 5 | `liter8 fw restore-cfw --work-dir <work> --board d331pap --experimental [--idevicerestore <path>]` | **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`); pwned DFU; produces `apticket.im4m` | **YES — ERASE. Wipes the phone.** Do not detach the cable: `InterruptibleProcess` kills a stray `idevicerestore` on interrupt, and an aborted restore must not continue unattended | 15–30 min |
-| 6 | `liter8 fw capture-ticket --work-dir <work> --board d331pap --experimental` | the restore debug log | no | <1 min |
-| 7 | `liter8 fw get-rd --work-dir <work> --board d331pap --experimental [--sshrd-payload <ssh.tar.gz>] [--serial]` | no APTicket and no network: it publishes patched, unsigned containers and `fw boot-rd` mints the ticket | no (replaces `<work>/Ramdisk` atomically, keeps `.Ramdisk.previous`) | 5–15 min |
-| 8 | `liter8 fw boot-rd --work-dir <work> --board d331pap --experimental [--irecovery <path>]` | `usbliter8ctl` + `irecovery` on PATH; pwned DFU; **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`) for the ticket it mints for the nonce the device presents, and a second ticket when iBEC presents a new nonce; consumes `liter8-boot.json` mode `restore` | no, but **this is the first point a wrong artifact reaches the phone** | 5–15 min |
-| 9 | `liter8 fw bootstrap --work-dir <work> --board d331pap --experimental --check` (report only), then the same command **without** `--check` to install | live SSHRD | no, but the mutating form writes the 103 MB Procursus rootless bootstrap into `/var/jb` (`/mnt2/jb` from SSHRD): 6529 entries, 1151 symlinks, 8 setuid binaries, **files only** — `prep_bootstrap.sh` still needs a booted device (step 15) | 5–15 min |
-| 10 | `liter8 fw prepare-rootfs --work-dir <work> --board d331pap --experimental` | **~8.3 GB free**; `ipsw` + `aea`; network only if the local AEA key table lacks 22H390; mounts the image and writes `<work>/rootfs/rootfs.json` | no | **20–45 min** |
-| 11 | `liter8 fw provision --work-dir <work> --board d331pap --experimental [--rootfs <dir>] [--with-sep]` | live SSHRD **and** the rootfs mounted by step 10; enforces the four measured guards (launchd `e2323c09…`, cache `e1a88838…`, 628 daemons, 58 Setup controllers) | no (per-daemon verification, `--check`) | 15–30 min |
-| 12 | `liter8 fw unmount-rootfs --work-dir <work> --board d331pap --experimental` | — | no | <1 min |
-| 13 | `liter8 fw get-boot --work-dir <work> --board d331pap --experimental [--serial] [--with-sep] [--tfp0]` | APTicket; no network | no (publishes `Ramdisk` atomically) | 5–15 min |
-| 14 | `liter8 fw boot --work-dir <work> --board d331pap --experimental [--irecovery <path>]` | pwned DFU; `liter8-boot.json` mode `normal` | no, but a bad boot plan can cost another DFU cycle | 5–15 min + ~5 min before calling a black screen a failure |
-| 15 | `liter8 fw finalize --work-dir <work> --board d331pap --experimental --check` (report only), then the same command **without** `--check` to finish | booted, SSH reachable (refuses SSHRD) | no, but the mutating form runs `prep_bootstrap.sh`, the shell and app registration once; `uicache -a` is guarded to that one run and must never become a per-boot repair | 5–15 min |
+| 2 | `liter8 fw prepare --file <ipsw> --work-dir <work> --board d331pap` | 17 GB free; no network, no sudo | no (idempotent: verifies, then exits when `.extract-complete` is present) | 15–40 min |
+| 3 | `liter8 fw make-cfw --work-dir <work> --board d331pap [--serial]` | ~10 GB extra; mounts the restore ramdisk via `hdiutil` (no sudo) | no | 10–25 min |
+| 4 | `liter8 fw verify-cfw --work-dir <work> --board d331pap` | — | no | 1–5 min |
+| 5 | `liter8 fw restore-cfw --work-dir <work> --board d331pap [--idevicerestore <path>]` | **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`); pwned DFU; produces `apticket.im4m` | **YES — ERASE. Wipes the phone.** Do not detach the cable: `InterruptibleProcess` kills a stray `idevicerestore` on interrupt, and an aborted restore must not continue unattended | 15–30 min |
+| 6 | `liter8 fw capture-ticket --work-dir <work> --board d331pap` | the restore debug log | no | <1 min |
+| 7 | `liter8 fw get-rd --work-dir <work> --board d331pap [--sshrd-payload <ssh.tar.gz>] [--serial]` | no APTicket and no network: it publishes patched, unsigned containers and `fw boot-rd` mints the ticket | no (replaces `<work>/Ramdisk` atomically, keeps `.Ramdisk.previous`) | 5–15 min |
+| 8 | `liter8 fw boot-rd --work-dir <work> --board d331pap [--irecovery <path>]` | `usbliter8ctl` + `irecovery` on PATH; pwned DFU; **network** (loopback TSS proxy → `https://gs.apple.com/TSS/controller?action=2`) for the ticket it mints for the nonce the device presents, and a second ticket when iBEC presents a new nonce; consumes `liter8-boot.json` mode `restore` | no, but **this is the first point a wrong artifact reaches the phone** | 5–15 min |
+| 9 | `liter8 fw bootstrap --work-dir <work> --board d331pap --check` (report only), then the same command **without** `--check` to install | live SSHRD | no, but the mutating form writes the 103 MB Procursus rootless bootstrap into `/var/jb` (`/mnt2/jb` from SSHRD): 6529 entries, 1151 symlinks, 8 setuid binaries, **files only** — `prep_bootstrap.sh` still needs a booted device (step 15) | 5–15 min |
+| 10 | `liter8 fw prepare-rootfs --work-dir <work> --board d331pap` | **~8.3 GB free**; `ipsw` + `aea`; network only if the local AEA key table lacks 22H390; mounts the image and writes `<work>/rootfs/rootfs.json` | no | **20–45 min** |
+| 11 | `liter8 fw provision --work-dir <work> --board d331pap [--rootfs <dir>] [--with-sep]` | live SSHRD **and** the rootfs mounted by step 10; enforces the four measured guards (launchd `e2323c09…`, cache `e1a88838…`, 628 daemons, 58 Setup controllers) | no (per-daemon verification, `--check`) | 15–30 min |
+| 12 | `liter8 fw unmount-rootfs --work-dir <work> --board d331pap` | — | no | <1 min |
+| 13 | `liter8 fw get-boot --work-dir <work> --board d331pap [--serial] [--with-sep] [--tfp0]` | APTicket; no network | no (publishes `Ramdisk` atomically) | 5–15 min |
+| 14 | `liter8 fw boot --work-dir <work> --board d331pap [--irecovery <path>]` | pwned DFU; `liter8-boot.json` mode `normal` | no, but a bad boot plan can cost another DFU cycle | 5–15 min + ~5 min before calling a black screen a failure |
+| 15 | `liter8 fw finalize --work-dir <work> --board d331pap --check` (report only), then the same command **without** `--check` to finish | booted, SSH reachable (refuses SSHRD) | no, but the mutating form runs `prep_bootstrap.sh`, the shell and app registration once; `uicache -a` is guarded to that one run and must never become a per-boot repair | 5–15 min |
 | 16 | optional: `liter8 fw setup-shell …`, `liter8 fw setup-debugger …` | booted, SSH | no | 2–5 min each |
 
 ### Sequence hazard
@@ -126,53 +131,21 @@ Resolver verification performed on the host (no device):
 Hardware runtime is **unverified**. No d331 device has booted with the 22H390
 tfp0 patches; see UNVERIFIED item 7.
 
-## UNVERIFIED on hardware
+## Hardware-validated on `d331pap` vs remaining unverified items
 
-Each item below is a design inference or a resolver result that no d331 device
-has exercised. Each carries the smallest test that would discriminate.
+On **iPhone XS Max (`iPhone11,6` / `d331pap`, `22H390`)**, erase restore,
+SSHRD provisioning (including `/sbin/launchd` `--reclaim-metadata` and
+`preservesIM4PCompression: true`), normal boot, repeat boot, `--with-sep` live
+SEPOS / activation / APNs / iCloud, opt-in domestic software passcode, and
+RootHide mode (`--jb-mode roothide`) are **hardware-tested** and
+`iphone11,6-d331pap-22H390` is promoted to `.reviewed`.
 
-1. **The SEP shim on A12.** `kernel-sep` and `kernel-sep-silence` were derived
-   on xnu-11417 and pin 29 / 7 records, but no A12 device has booted with the
-   shim active. Two operations are **measured absent** on this kernel
-   (`AppleSEPManager::_didTimeout`, the PRNG-reseed gate), which is why the
-   counts are lower than n104's.
-   *Smallest test:* boot normally with the shim enabled and read whether the
-   SEP watchdog panics inside the first five minutes; then repeat the boot
-   without the shim and compare. A panic only in the first case means the shim,
-   not the boot chain.
-2. **The valeria `tbz #0` predicate against a live user client.**
-   `_state=0x48` is derived here by two independent decodes, but the predicate
-   has never been evaluated by a real `IOUSBDeviceInterface` client.
-   *Smallest test:* with the phone booted, either over USB (a host-side
-   `libusb` open of the device interface) or over the tether, confirm a user
-   client can open the interface and that the class-command callback fires once;
-   a missing callback with the patch applied points at the predicate.
-3. **`preservesIM4PCompression: false`.** This is an inference from the shared
-   T8030/T8020 iBoot family, not a measurement on d331. n104 boots uncompressed;
-   the j171aap iBoot rejects it.
-   *Smallest test:* if the chain is rejected outright at iBSS/iBEC, rebuild the
-   boot set with the flag flipped (`make-cfw`/`get-boot` honour the profile) and
-   retry once. A boot that only works compressed means this value is wrong for
-   d331 and belongs in the profile.
-4. **The launchd `--reclaim-metadata` variant.** iOS 18.7.12's `/sbin/launchd`
-   leaves 16 bytes of slack, so the load-command append uses the metadata
-   reclaim shape. It is exercised only against a synthetic Mach-O in
-   `Tests/launchd-patch-tests.py`. This is the top device risk of the port: the
-   wrong shape on this binary does not boot.
-   *Smallest test:* run `Tests/launchd-patch-tests.py` with
-   `L18_LAUNCHD` pointed at this build's real `/sbin/launchd` (extracted, not
-   the phone), then provision and confirm SSH comes up on the first boot. A
-   launchd that does not load is the failure to watch for, and recovery is a
-   re-provision from SSHRD.
-5. **The Summit display-init path.** Both boot plans are empty because neither
-   display plan has a target in iBoot 11881.140.96. The panel may stay dark even
-   on a fully successful boot; the n104 runs record the same USB-absent window
-   before a black screen can be called a failure.
-   *Smallest test:* wait ~5 minutes after `boot` before judging, then check
-   reachability over USB/SSH. A dark panel with working SSH is a display
-   handoff issue, not a boot failure; a dark panel without SSH is a boot
-   failure.
-6. **The `boot-jit` plan carries no code-signing relaxation on this build.**
+Remaining unverified / unsupported items (`d331ap` as a whole stays `.experimental`):
+
+1. **The SEP-less `kernel-sep` shim on A12.** `kernel-sep` and `kernel-sep-silence`
+   pin 29 / 7 records (`AppleSEPManager::_didTimeout` and the PRNG-reseed gate are
+   measured absent); live hardware testing on `d331pap` used `--with-sep`.
+2. **The `boot-jit` plan carries no code-signing relaxation on this build.**
    It is `boot-public` (131 records) plus `kernel-mount-suid` (3 records),
    `kernel.exception-port.behavior-enforcement` (1 record) and the two
    PPL-restricted-entitlement records, for 137 records;
@@ -184,30 +157,17 @@ has exercised. Each carries the smallest test that would discriminate.
    resolver that emits records is not evidence that runtime patching works:
    the first tweak that rewrites a signed page is expected to kill its process
    with `CODESIGNING / Invalid page`.
-   *Smallest test:* after `finalize`, hook one instruction with
-   `MSHookFunction` in a trivial process and observe whether it survives. A
-   kill with that message confirms the gap; survival means the 22H390 kernel
-   does not enforce that page on this path, so the coverage claim may say so.
-
-7. **22H390 tfp0 runtime.** The five patches above were discovered from the
-   22H390 kernelcache and compose without overlap, but `task_for_pid(0)`,
-   the kernel_task-scoped slide shim, `TASK_DYLD_INFO` for normal tasks,
-   MobileKeyBag, and repeat boot have never run on a d331 device with them.
-   The iOS 27 runs found that an unscoped `TASK_DYLD_INFO` slide patch broke
-   every task's dyld info and wedged AppleKeyStore; this build keeps the
-   kernel_task-scoped cave, but that scoping is likewise unproven on A12.
+3. **22H390 tfp0 runtime.** The five patches above were discovered from the
+   22H390 kernelcache and compose without overlap, and `supportsTFP0KernelTaskPort`
+   is enabled on both d331 profiles, but `task_for_pid(0)` and the
+   `kernel_task`-scoped slide shim remain runtime-unverified on A12 hardware.
    *Smallest test:* boot normally with `--with-sep --tfp0`, then run a local
    probe that calls `task_for_pid(0)`, queries `TASK_DYLD_INFO` for self,
-   launchd and the kernel task, and checks `MKBGetDeviceLockState`. A working
-   port plus real dyld info for self and launchd plus a responsive Settings
-   app is the evidence needed before this build is called tfp0-capable.
+   launchd and the kernel task, and checks `MKBGetDeviceLockState`.
 
-## After a run
+## After a run on `d331ap`
 
-Record what actually happened in a new `docs/runs/` file in the form of
-`IOS_27_BETA4_IPHONE11.md`: every command with its timing, what the phone did,
-and an **Observed** note wherever the result differs from this runbook. Promote
-`validationState` from `.experimental` to `.reviewed` only after an erase
-restore, SSHRD provisioning, a normal boot, a repeat boot and finalization have
-all passed on the exact board — and update the four guards only if they were
-re-measured on that build's own root filesystem.
+`iphone11,6-d331pap-22H390` is already `.reviewed`. To promote `iphone11,4-d331ap-22H390`
+from `.experimental` to `.reviewed`, verify erase restore, SSHRD provisioning,
+normal boot, repeat boot, and finalization on `d331ap` and record the run under
+`docs/runs/`.

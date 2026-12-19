@@ -57,9 +57,8 @@ Commands have deliberately narrow device states:
   `FirmwareWorkflowRunner`: it validates the prepared `BuildManifest.plist`
   against `DeviceWorkflowRegistry` and accepts `--work-dir` plus
   `--board <device-class>` and `--experimental` when required (for example,
-  `--board d331pap --experimental` on the experimental A12 / iOS 18.7.12
-  `22H390` iPhone XS Max profile, or `--board d331ap --experimental` for
-  iPhone XS). It verifies `/usr/local/bin/l8reboot` against
+  `--board d331pap` on reviewed A12 / iOS 18.7.12 `22H390` iPhone XS Max, or
+  `--board d331ap --experimental` for experimental `iPhone11,4`). It verifies `/usr/local/bin/l8reboot` against
   `/private/var/root/.liter8/l8reboot.sha256`, checks `/var/jb/usr/bin/l8reboot`,
   and checks `l8reboot status` (`JAILBROKEN` via `/PATCHED_ARM64_` in
   `uname.version`). Without `--check`, it triggers `/usr/local/bin/l8reboot`

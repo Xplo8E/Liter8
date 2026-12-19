@@ -469,7 +469,7 @@ elif mode in ("userspace-reboot-d331pap-default", "userspace-reboot-d331pap-chec
         assert handoff["check_only"] is None
     else:
         assert handoff["check_only"] == "1"
-    assert handoff["experimental_workflow"] == "1"
+    assert handoff["experimental_workflow"] is None
     assert Path(handoff["ipsw_src"]).resolve() == expected_src
     assert Path(context["sourceRoot"]).resolve() == expected_src
     assert context["profileID"] == "iphone11,6-d331pap-22H390"
@@ -738,14 +738,15 @@ grep -q 'is experimental; rerun with --experimental' "$TEST_ROOT/userspace-reboo
 test ! -e "$D431_WORK_DIR/stub-handoff.json"
 
 # Prepare a multi-board 22H390 (d331ap + d331pap) synthetic work directory.
+# d331pap (iPhone XS Max) is .reviewed, so --board d331pap succeeds WITHOUT --experimental.
 "$PATCHER" fw prepare --file "$D331_DUAL_IPSW_FILE" --work-dir "$D331_DUAL_WORK_DIR" \
-    --experimental --board d331pap > "$TEST_ROOT/d331-22H390-prepare.log"
+    --board d331pap > "$TEST_ROOT/d331-22H390-prepare.log"
 grep -q 'firmware profile: iphone11,6-d331pap-22H390' "$TEST_ROOT/d331-22H390-prepare.log"
 test -f "$D331_DUAL_WORK_DIR/iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore/.extract-complete"
 
-# 15. Multi-board 22H390 (d331ap + d331pap): fw userspace-reboot without --board
-#     fails closed before launching Python (ambiguity with --experimental;
-#     experimental gate without --experimental).
+# 15. Multi-board 22H390 (d331ap experimental + d331pap reviewed): fw userspace-reboot
+#     without --board fails closed with multi-board ambiguity (with OR without
+#     --experimental) rather than silently picking d331pap.
 rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
 if "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" --experimental \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
@@ -765,40 +766,41 @@ if "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" \
     echo "fw userspace-reboot unexpectedly accepted 22H390 without --board or --experimental" >&2
     exit 1
 fi
-grep -q 'is experimental; rerun with --experimental' "$TEST_ROOT/userspace-reboot-d331-no-board-no-exp.log"
+grep -q 'several boards' "$TEST_ROOT/userspace-reboot-d331-no-board-no-exp.log"
+grep -q 'd331ap, d331pap' "$TEST_ROOT/userspace-reboot-d331-no-board-no-exp.log"
 test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
 test ! -e "$D331_DUAL_WORK_DIR/context.json"
 
-# 16. fw userspace-reboot --board d331pap WITHOUT --experimental is refused before Python,
-#     even if LITER8_EXPERIMENTAL_WORKFLOW=1 is inherited from the caller environment.
+# 16. fw userspace-reboot --board d331ap (still experimental) WITHOUT --experimental is
+#     refused before Python, even if LITER8_EXPERIMENTAL_WORKFLOW=1 is inherited.
 rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
 if LITER8_EXPERIMENTAL_WORKFLOW=1 \
-    "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
+    "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" --board d331ap \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
-    > "$TEST_ROOT/userspace-reboot-d331pap-no-exp.log" 2>&1; then
-    echo "fw userspace-reboot --board d331pap unexpectedly accepted without --experimental" >&2
+    > "$TEST_ROOT/userspace-reboot-d331ap-no-exp.log" 2>&1; then
+    echo "fw userspace-reboot --board d331ap unexpectedly accepted without --experimental" >&2
     exit 1
 fi
-grep -q 'firmware profile iphone11,6-d331pap-22H390 is experimental; rerun with --experimental' \
-    "$TEST_ROOT/userspace-reboot-d331pap-no-exp.log"
+grep -q 'firmware profile iphone11,4-d331ap-22H390 is experimental; rerun with --experimental' \
+    "$TEST_ROOT/userspace-reboot-d331ap-no-exp.log"
 test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
 test ! -e "$D331_DUAL_WORK_DIR/context.json"
 
-# 17. fw userspace-reboot --board d331pap --experimental dispatches to
+# 17. fw userspace-reboot --board d331pap (reviewed, no --experimental required) dispatches to
 #     device_userspace_reboot.py with LITER8_FW_ACTION=userspace-reboot,
 #     LITER8_CHECK_ONLY unset, and context pointing to iphone11,6-d331pap-22H390.
 rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
 LITER8_FRESH_TICKET=1 LITER8_AP_TICKET=/deliberately/stale.im4m \
     "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" \
-    --board d331pap --experimental \
+    --board d331pap \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff_in "$D331_DUAL_WORK_DIR" userspace-reboot-d331pap-default
 
-# 18. fw userspace-reboot --board d331pap --experimental --check dispatches with
+# 18. fw userspace-reboot --board d331pap --check (no --experimental required) dispatches with
 #     LITER8_CHECK_ONLY=1 and context pointing to iphone11,6-d331pap-22H390.
 rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
 "$PATCHER" fw userspace-reboot --work-dir "$D331_DUAL_WORK_DIR" \
-    --board d331pap --experimental --check \
+    --board d331pap --check \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff_in "$D331_DUAL_WORK_DIR" userspace-reboot-d331pap-check
 

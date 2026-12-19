@@ -64,7 +64,7 @@ All other `fw` and non-`fw` subcommands reject `--pkg-manager` at parse time. [`
 ### Operator sequence
 
 > [!CAUTION]
-> `fw restore-cfw` performs an erase restore and wipes all data on the device. For experimental multi-board targets such as iPhone XS Max (`d331pap`, `22H390`), pass `--experimental --board d331pap` to every `fw` invocation.
+> `fw restore-cfw` performs an erase restore and wipes all data on the device. For multi-board targets such as iPhone XS Max (`d331pap`, `22H390`, `.reviewed`), pass `--board d331pap` to every `fw` invocation (add `--experimental` only for experimental boards such as `d331ap`, `d421ap`, or `d431ap`).
 
 1. **Prepare, build, restore, and boot SSHRD** (no `--jb-mode` flag on these steps):
    ```sh
