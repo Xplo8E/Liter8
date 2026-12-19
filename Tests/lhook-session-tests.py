@@ -1496,6 +1496,10 @@ int main(int argc, char **argv) {
         "/usr/libexec/securityd", "/usr/libexec/configd", "/usr/libexec/notifyd",
         "/usr/libexec/logd", "/usr/libexec/opendirectoryd", "/usr/libexec/keybagd",
         "/usr/libexec/watchdogd", "/usr/libexec/usermanagerd",
+        "/System/Library/Frameworks/GSS.framework/Helpers/GSSCred",
+        "/usr/libexec/lskdd", "/usr/libexec/fairplaydeviceidentityd",
+        "/usr/libexec/adid", "/usr/sbin/absd",
+        "/System/Library/Frameworks/AudioToolbox.framework/XPCServices/AudioConverterService.xpc/AudioConverterService",
         "/usr/bin/dropbear", "/usr/sbin/sshd",
         "sudo", TEST_SUID_BIN,
     };

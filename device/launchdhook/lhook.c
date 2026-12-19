@@ -131,14 +131,17 @@ static const unsigned kRetryMicroseconds = 500000;
  * Nothing tunable belongs in this list. If an entry here turns out to be wrong it costs a
  * DFU trip to change, which is exactly the problem lhook.deny exists to solve. */
 /* Hard-denied daemons that must NEVER receive DYLD_INSERT_LIBRARIES regardless of
- * etc/lhook.deny. usermanagerd main() calls os_log_set_client_type(1, 0) which traps
- * with brk #1 if any os_log executes before main() via lhook or libinjector.dylib
- * (measured 22H390), so it must remain unconditionally denied even on selective
- * upgrades where etc/lhook.deny predates this list. */
+ * etc/lhook.deny. usermanagerd (22H390) and GSSCred (n104/24B5110a, d331pap/24B156)
+ * call os_log_set_client_type() and trap with brk if any os_log executes before
+ * main() via lhook or libinjector.dylib, so both must remain unconditionally denied
+ * even when etc/lhook.deny predates this list or only lists custom entries.
+ * lskdd, fairplaydeviceidentityd, adid, absd, and AudioConverterService are FairPlay
+ * / hardened audio-codec services (d331pap/24B156) that must stay uninjected. */
 static const char *kHardDeny[] = {
     "launchd", "amfid", "trustd", "securityd", "configd",
     "notifyd", "logd", "opendirectoryd", "keybagd", "watchdogd",
-    "usermanagerd",
+    "usermanagerd", "GSSCred",
+    "lskdd", "fairplaydeviceidentityd", "adid", "absd", "AudioConverterService",
     "dropbear", "sshd",
     NULL
 };
@@ -170,6 +173,75 @@ static int g_jbroot_is_roothide = 0;
 static char g_cached_jbroot[L8_JBROOT_SCRATCH_MAX];
 static char *g_saved_tokens[GRANT_COUNT] = {0};
 static char g_saved_session[64] = {0};
+
+static pthread_once_t g_issue_file_once = PTHREAD_ONCE_INIT;
+static issue_file_fn g_issue_file_fn = NULL;
+
+static void resolve_issue_file_once(void) {
+    g_issue_file_fn = (issue_file_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
+}
+
+static issue_file_fn get_issue_file_fn(void) {
+    pthread_once(&g_issue_file_once, resolve_issue_file_once);
+    return g_issue_file_fn;
+}
+
+static int same_timespec(struct timespec a, struct timespec b) {
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+static int secondary_dir_stat_ok(const struct stat *st) {
+    if (!S_ISDIR(st->st_mode)) {
+        return 0;
+    }
+#ifndef L8_JBROOT_SKIP_UID_CHECK
+    if (st->st_uid != 0) {
+        return 0;
+    }
+#endif
+    return 1;
+}
+
+struct lhook_secondary_cache {
+    int valid;
+    int dir_exists;
+    int found_secondary;
+    dev_t dir_dev;
+    ino_t dir_ino;
+    struct timespec dir_mtime;
+    struct timespec dir_ctime;
+    dev_t target_dev;
+    ino_t target_ino;
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    char target[L8_JBROOT_SCRATCH_MAX];
+};
+
+static pthread_mutex_t g_secondary_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct lhook_secondary_cache g_sec_cache = {0};
+
+#define LHOOK_DENY_MAX_BYTES 65536u
+
+struct lhook_deny_cache {
+    int valid;
+    char path[L8_JBROOT_SCRATCH_MAX];
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+    struct timespec ctime;
+    char *raw;
+    char **entries;
+    size_t count;
+};
+
+static pthread_mutex_t g_deny_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct lhook_deny_cache g_deny_cache = {0};
+
+static void lhook_deny_cache_clear_locked(void) {
+    free(g_deny_cache.entries);
+    free(g_deny_cache.raw);
+    memset(&g_deny_cache, 0, sizeof(g_deny_cache));
+}
 
 static int is_hex_char(char c) {
     return (c >= '0' && c <= '9') ||
@@ -258,7 +330,7 @@ static int file_exists(const char *path) {
 }
 
 static int hybrid27_trusted_marker_at(const char *path) {
-    if (!path || !path[0] || access(path, F_OK) != 0) {
+    if (!path || !path[0]) {
         return 0;
     }
     struct stat mst;
@@ -434,17 +506,121 @@ static int roothideinit_path_for_root(const char *jbroot, char *out, size_t out_
 #endif
 }
 
+/* Stat-validated cache for l8_jbroot_discover_secondary() so RootHide spawns do
+ * not opendir/readdir all Shared/AppGroup entries on every injected spawn.
+ * Any change to AppGroup's (dev, ino, mtime, ctime) triggers a full rescan so
+ * newly introduced foreign .jbroot-* conflicts still fail closed immediately,
+ * and cached secondary targets are re-verified via lstat() (directory + UID +
+ * dev/ino). Conflict errors (non-ENOENT) are never cached. */
 static int resolve_roothide_rw_target(const char *jbroot, char *out, size_t out_size) {
     if (!jbroot || jbroot[0] == '\0' || !out || out_size == 0) {
         return -1;
     }
-    if (l8_jbroot_discover_secondary(jbroot, out, out_size) == 0) {
-        return 0;
+
+    int cached_hit = 0;
+    int found_secondary = 0;
+    int rc = -1;
+    int saved_errno = 0;
+
+    pthread_mutex_lock(&g_secondary_mutex);
+    struct stat dir_st;
+    int dir_ok = (stat(L8_JBROOT_APPGROUP_DIR, &dir_st) == 0 && S_ISDIR(dir_st.st_mode));
+    int dir_errno = dir_ok ? 0 : errno;
+
+    if (g_sec_cache.valid && strcmp(g_sec_cache.jbroot, jbroot) == 0) {
+        if (dir_ok && g_sec_cache.dir_exists &&
+            g_sec_cache.dir_dev == dir_st.st_dev &&
+            g_sec_cache.dir_ino == dir_st.st_ino &&
+            same_timespec(g_sec_cache.dir_mtime, dir_st.st_mtimespec) &&
+            same_timespec(g_sec_cache.dir_ctime, dir_st.st_ctimespec)) {
+            if (g_sec_cache.found_secondary) {
+                struct stat tgt_st;
+                if (lstat(g_sec_cache.target, &tgt_st) == 0 &&
+                    secondary_dir_stat_ok(&tgt_st) &&
+                    g_sec_cache.target_dev == tgt_st.st_dev &&
+                    g_sec_cache.target_ino == tgt_st.st_ino) {
+                    rc = l8_jbroot_copy_out(out, out_size, g_sec_cache.target,
+                                            strlen(g_sec_cache.target));
+                    saved_errno = (rc == 0) ? 0 : errno;
+                    cached_hit = 1;
+                    found_secondary = 1;
+                }
+            } else {
+                cached_hit = 1;
+                found_secondary = 0;
+            }
+        } else if (!dir_ok && dir_errno == ENOENT && !g_sec_cache.dir_exists) {
+            cached_hit = 1;
+            found_secondary = 0;
+        }
     }
-    if (errno != ENOENT) {
-        /* Fail closed if AppGroup has a foreign/invalid .jbroot-* conflict. */
-        return -1;
+
+    if (!cached_hit) {
+        char scanned[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_discover_secondary(jbroot, scanned, sizeof(scanned)) == 0) {
+            struct stat tgt_st;
+            if (dir_ok && lstat(scanned, &tgt_st) == 0 && secondary_dir_stat_ok(&tgt_st) &&
+                l8_jbroot_copy_out(g_sec_cache.jbroot, sizeof(g_sec_cache.jbroot),
+                                   jbroot, strlen(jbroot)) == 0 &&
+                l8_jbroot_copy_out(g_sec_cache.target, sizeof(g_sec_cache.target),
+                                   scanned, strlen(scanned)) == 0) {
+                g_sec_cache.valid = 1;
+                g_sec_cache.dir_exists = 1;
+                g_sec_cache.found_secondary = 1;
+                g_sec_cache.dir_dev = dir_st.st_dev;
+                g_sec_cache.dir_ino = dir_st.st_ino;
+                g_sec_cache.dir_mtime = dir_st.st_mtimespec;
+                g_sec_cache.dir_ctime = dir_st.st_ctimespec;
+                g_sec_cache.target_dev = tgt_st.st_dev;
+                g_sec_cache.target_ino = tgt_st.st_ino;
+            } else {
+                memset(&g_sec_cache, 0, sizeof(g_sec_cache));
+            }
+            rc = l8_jbroot_copy_out(out, out_size, scanned, strlen(scanned));
+            saved_errno = (rc == 0) ? 0 : errno;
+            found_secondary = 1;
+        } else {
+            saved_errno = errno;
+            if (saved_errno != ENOENT) {
+                /* Fail closed if AppGroup has a foreign/invalid .jbroot-* conflict. */
+                memset(&g_sec_cache, 0, sizeof(g_sec_cache));
+                pthread_mutex_unlock(&g_secondary_mutex);
+                errno = saved_errno;
+                return -1;
+            }
+            if ((dir_ok || dir_errno == ENOENT) &&
+                l8_jbroot_copy_out(g_sec_cache.jbroot, sizeof(g_sec_cache.jbroot),
+                                   jbroot, strlen(jbroot)) == 0) {
+                g_sec_cache.valid = 1;
+                g_sec_cache.dir_exists = dir_ok;
+                g_sec_cache.found_secondary = 0;
+                g_sec_cache.dir_dev = dir_ok ? dir_st.st_dev : 0;
+                g_sec_cache.dir_ino = dir_ok ? dir_st.st_ino : 0;
+                if (dir_ok) {
+                    g_sec_cache.dir_mtime = dir_st.st_mtimespec;
+                    g_sec_cache.dir_ctime = dir_st.st_ctimespec;
+                } else {
+                    g_sec_cache.dir_mtime.tv_sec = 0;
+                    g_sec_cache.dir_mtime.tv_nsec = 0;
+                    g_sec_cache.dir_ctime.tv_sec = 0;
+                    g_sec_cache.dir_ctime.tv_nsec = 0;
+                }
+                g_sec_cache.target_dev = 0;
+                g_sec_cache.target_ino = 0;
+                g_sec_cache.target[0] = '\0';
+            } else {
+                memset(&g_sec_cache, 0, sizeof(g_sec_cache));
+            }
+            found_secondary = 0;
+        }
     }
+    pthread_mutex_unlock(&g_secondary_mutex);
+
+    if (found_secondary) {
+        errno = saved_errno;
+        return rc;
+    }
+
     /* Single-container backward-compatible fallback when <jbroot>/var is a real dir. */
     char var_path[L8_JBROOT_SCRATCH_MAX];
     struct stat st;
@@ -455,20 +631,11 @@ static int resolve_roothide_rw_target(const char *jbroot, char *out, size_t out_
     return -1;
 }
 
-/* Guard #3. With no payload present there is nothing to inject, and injecting kSelf alone
- * would spread the interposer with no effect.
- *
- * Both payloads count, not just the loader. The icon payload is inserted directly and
- * works on its own, so a device with it installed and no ElleKit still has a reason to
- * inject: measured on n104, where provisioning installs systemhook.dylib but nothing
- * installs <jbroot>/usr/lib/TweakLoader.dylib, so gating on the loader alone left
- * iconservicesagent unpatched and every rootless icon blank. */
-static int any_payload_exists(const char *jbroot) {
-    char loader[L8_JBROOT_SCRATCH_MAX];
-    int has_loader = (jbroot && loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
-                      file_exists(loader));
-    return has_loader || file_exists(kIcons) || hybrid27_should_inject(jbroot);
-}
+/* Guard #3 (payload check in spawn_common): with no payload present there is
+ * nothing to inject, and injecting kSelf alone would spread the interposer with
+ * no effect. Both the loader and the icon payload count (measured on n104,
+ * where provisioning installs systemhook.dylib without TweakLoader.dylib), as
+ * does an armed and trusted hybrid27 dylib. */
 
 static int name_in(const char **list, const char *name) {
     for (int i = 0; list[i]; i++)
@@ -476,50 +643,154 @@ static int name_in(const char **list, const char *name) {
     return 0;
 }
 
-/* Read the tunable denylist and test one name against it.
+/* Read and cache the additive custom denylist (etc/lhook.deny), keyed on
+ * (path, dev, ino, size, mtime, ctime) matching lhook_blacklist.h so edits and
+ * atomic renames invalidate immediately without re-reading on every spawn.
  *
- * The file is re-read per spawn rather than cached. That is deliberate: a cache needs
- * invalidation and a lock, launchd is multithreaded, and a locking bug in the spawn path
- * of PID 1 is far more expensive than a few microseconds of file read. It is also only
- * ever reached once injection is enabled, which cannot happen before Data is mounted,
- * so it never runs during early boot.
+ * Format: one process name per line. Blank lines and lines starting with # are
+ * ignored. kHardDeny, kSetuidDeny, and kDefaultDeny are checked unconditionally
+ * before this file, so etc/lhook.deny can only add entries, never bypass them.
  *
- * Format: one process name per line. Blank lines and lines starting with # are ignored,
- * so the file can document itself.
- *
- * Returns 1 deny, 0 allow, -1 if the file is absent and the caller should use the default.
+ * Returns 1 deny, 0 not listed, -1 if absent, non-regular, oversized, or unreadable.
  */
 static int denied_by_file_at(const char *name, const char *deny_path) {
-    FILE *file = fopen(deny_path, "r");
-    if (!file) return -1;
+    if (!name || !deny_path || !deny_path[0]) return -1;
 
-    char line[256];
-    int result = 0;
-    int continuation = 0;
-    while (fgets(line, sizeof line, file)) {
-        /* A line longer than the buffer comes back in fragments, and fgets gives no
-         * indication that it did. Without tracking that, the tail of a long comment
-         * would be treated as a line of its own: a comment ending in a process name
-         * would silently deny that process. Skip fragments that continue a previous
-         * incomplete line. */
-        size_t length = strlen(line);
-        int incomplete = (length > 0 && line[length - 1] != '\n');
-        int is_continuation = continuation;
-        continuation = incomplete;
-        if (is_continuation) continue;
-
-        char *start = line;
-        while (*start == ' ' || *start == '\t') start++;
-        if (*start == '#' || *start == '\n' || *start == '\r' || *start == '\0') continue;
-
-        char *end = start + strlen(start);
-        while (end > start && (end[-1] == '\n' || end[-1] == '\r' ||
-                               end[-1] == ' '  || end[-1] == '\t')) end--;
-        *end = '\0';
-
-        if (strcmp(start, name) == 0) { result = 1; break; }
+    pthread_mutex_lock(&g_deny_cache_mutex);
+    struct stat st;
+    if (lstat(deny_path, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)LHOOK_DENY_MAX_BYTES) {
+        lhook_deny_cache_clear_locked();
+        pthread_mutex_unlock(&g_deny_cache_mutex);
+        return -1;
     }
-    fclose(file);
+
+    int cache_hit = g_deny_cache.valid &&
+                    strcmp(g_deny_cache.path, deny_path) == 0 &&
+                    g_deny_cache.dev == st.st_dev &&
+                    g_deny_cache.ino == st.st_ino &&
+                    g_deny_cache.size == st.st_size &&
+                    same_timespec(g_deny_cache.mtime, st.st_mtimespec) &&
+                    same_timespec(g_deny_cache.ctime, st.st_ctimespec);
+
+    if (!cache_hit) {
+        int fd = open(deny_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            lhook_deny_cache_clear_locked();
+            pthread_mutex_unlock(&g_deny_cache_mutex);
+            return -1;
+        }
+        struct stat fst;
+        if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+            fst.st_size < 0 || (uint64_t)fst.st_size > (uint64_t)LHOOK_DENY_MAX_BYTES) {
+            close(fd);
+            lhook_deny_cache_clear_locked();
+            pthread_mutex_unlock(&g_deny_cache_mutex);
+            return -1;
+        }
+
+        size_t raw_len = (size_t)fst.st_size;
+        char *raw = (char *)malloc(raw_len + 1u);
+        if (!raw) {
+            close(fd);
+            lhook_deny_cache_clear_locked();
+            pthread_mutex_unlock(&g_deny_cache_mutex);
+            return -1;
+        }
+
+        size_t total = 0;
+        while (total < raw_len) {
+            ssize_t n = read(fd, raw + total, raw_len - total);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            total += (size_t)n;
+        }
+        char extra = 0;
+        ssize_t tail = -1;
+        if (total == raw_len) {
+            do {
+                tail = read(fd, &extra, 1u);
+            } while (tail < 0 && errno == EINTR);
+        }
+        close(fd);
+
+        if (total != raw_len || tail != 0 ||
+            (raw_len > 0 && memchr(raw, '\0', raw_len) != NULL)) {
+            free(raw);
+            lhook_deny_cache_clear_locked();
+            pthread_mutex_unlock(&g_deny_cache_mutex);
+            return -1;
+        }
+        raw[raw_len] = '\0';
+
+        char **entries = NULL;
+        size_t count = 0;
+        size_t cap = 0;
+        char *cur = raw;
+        char *end = raw + raw_len;
+        while (cur < end) {
+            char *nl = (char *)memchr(cur, '\n', (size_t)(end - cur));
+            char *line_end = nl ? nl : end;
+            char *next = nl ? (nl + 1) : end;
+
+            char *start = cur;
+            while (start < line_end && (*start == ' ' || *start == '\t')) start++;
+            if (start < line_end && *start != '#' && *start != '\r') {
+                char *stop = line_end;
+                while (stop > start && (stop[-1] == '\r' || stop[-1] == ' ' || stop[-1] == '\t')) {
+                    stop--;
+                }
+                if (stop > start) {
+                    *stop = '\0';
+                    if (count == cap) {
+                        size_t new_cap = (cap == 0) ? 16u : (cap * 2u);
+                        char **grown = (char **)realloc(entries, new_cap * sizeof(char *));
+                        if (!grown) {
+                            free(entries);
+                            free(raw);
+                            lhook_deny_cache_clear_locked();
+                            pthread_mutex_unlock(&g_deny_cache_mutex);
+                            return -1;
+                        }
+                        entries = grown;
+                        cap = new_cap;
+                    }
+                    entries[count++] = start;
+                }
+            }
+            cur = next;
+        }
+
+        lhook_deny_cache_clear_locked();
+        if (l8_jbroot_copy_out(g_deny_cache.path, sizeof(g_deny_cache.path),
+                               deny_path, strlen(deny_path)) != 0) {
+            free(entries);
+            free(raw);
+            pthread_mutex_unlock(&g_deny_cache_mutex);
+            return -1;
+        }
+        g_deny_cache.valid = 1;
+        g_deny_cache.dev = fst.st_dev;
+        g_deny_cache.ino = fst.st_ino;
+        g_deny_cache.size = fst.st_size;
+        g_deny_cache.mtime = fst.st_mtimespec;
+        g_deny_cache.ctime = fst.st_ctimespec;
+        g_deny_cache.raw = raw;
+        g_deny_cache.entries = entries;
+        g_deny_cache.count = count;
+    }
+
+    int result = 0;
+    for (size_t i = 0; i < g_deny_cache.count; i++) {
+        if (strcmp(g_deny_cache.entries[i], name) == 0) {
+            result = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_deny_cache_mutex);
     return result;
 }
 
@@ -555,17 +826,18 @@ static int denied_at(const char *path, const char *jbroot) {
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
 
-    /* Checked first and unconditionally, so no edit to any file can reach these. */
+    /* Checked first and unconditionally, so no edit to any file can reach these.
+     * etc/lhook.deny is strictly additive on top of kDefaultDeny so a custom or
+     * partial etc/lhook.deny can never drop built-in daemon protections. */
     if (name_in(kHardDeny, base)) return 1;
     if (name_in(kSetuidDeny, base)) return 1;
+    if (name_in(kDefaultDeny, base)) return 1;
 
     char deny_path[L8_JBROOT_SCRATCH_MAX];
-    int from_file = -1;
-    if (jbroot && l8_jbroot_join(deny_path, sizeof(deny_path), jbroot, "etc/lhook.deny") == 0) {
-        from_file = denied_by_file_at(base, deny_path);
+    if (jbroot && l8_jbroot_join(deny_path, sizeof(deny_path), jbroot, "etc/lhook.deny") == 0 &&
+        denied_by_file_at(base, deny_path) == 1) {
+        return 1;
     }
-    int base_denied = (from_file >= 0) ? from_file : name_in(kDefaultDeny, base);
-    if (base_denied) return 1;
 
     if (jbroot && lhook_is_blacklisted(path, jbroot)) return 1;
     return 0;
@@ -810,9 +1082,10 @@ static void free_child_env(struct child_env *env) {
     free(env->values);
 }
 
-static int make_child_env_opts(char *const input[], int inject, int add_icons,
-                               int add_proxy_self, int add_hybrid27,
-                               const char *jbroot, struct child_env *out) {
+static int make_child_env_with_facts(char *const input[], int inject, int add_icons,
+                                     int add_proxy_self, int add_hybrid27,
+                                     const char *jbroot, int known_has_icons,
+                                     int known_has_loader, struct child_env *out) {
     if (inject && (!jbroot || jbroot[0] == '\0')) {
         return EINVAL;
     }
@@ -843,7 +1116,10 @@ static int make_child_env_opts(char *const input[], int inject, int add_icons,
          * is actually present: handing dyld a path that does not resolve is the
          * one mistake here that breaks every spawn on the system. */
         strcpy(libraries, kSelf);
-        if (add_icons && file_exists(kIcons)) { strcat(libraries, ":"); strcat(libraries, kIcons); }
+        if (add_icons) {
+            int icons_ok = (known_has_icons >= 0) ? known_has_icons : file_exists(kIcons);
+            if (icons_ok) { strcat(libraries, ":"); strcat(libraries, kIcons); }
+        }
         if (add_hybrid27) { strcat(libraries, ":"); strcat(libraries, kHybrid27); }
     } else if (add_hybrid27) {
         /* Early-boot / session-independent hybrid27 injection (e.g. backboardd,
@@ -898,15 +1174,21 @@ static int make_child_env_opts(char *const input[], int inject, int add_icons,
     /* Only where there is a loader to dlopen. The icon payload needs none of
      * this, and the strip below drops any inherited tokens rather than passing
      * on a grant this spawn would not have minted. */
-    char loader[L8_JBROOT_SCRATCH_MAX];
-    int has_loader = (inject && jbroot &&
-                      loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
-                      file_exists(loader));
+    int has_loader = 0;
+    if (inject && jbroot) {
+        if (known_has_loader >= 0) {
+            has_loader = known_has_loader;
+        } else {
+            char loader[L8_JBROOT_SCRATCH_MAX];
+            has_loader = (loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
+                          file_exists(loader));
+        }
+    }
     if (inject && jbroot && (has_loader || add_hybrid27)) {
         /* A sandboxed descendant may be unable to issue a new extension. The
          * inherited bearer (or the token captured before constructor scrub)
          * remains valid for this boot and this directory. */
-        issue_file_fn issue = (issue_file_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
+        issue_file_fn issue = get_issue_file_fn();
         pthread_mutex_lock(&g_jbroot_mutex);
         const char *saved_tokens[GRANT_COUNT];
         for (size_t g = 0; g < GRANT_COUNT; g++) {
@@ -917,7 +1199,7 @@ static int make_child_env_opts(char *const input[], int inject, int add_icons,
         int is_rh = 0;
         (void)l8_jbroot_is_valid_path(jbroot, &is_rh);
         char rw_target[L8_JBROOT_SCRATCH_MAX];
-        int have_rw_target = is_rh &&
+        int have_rw_target = has_loader && is_rh &&
                              (resolve_roothide_rw_target(jbroot, rw_target, sizeof(rw_target)) == 0);
 
         for (size_t g = 0; g < GRANT_COUNT; g++) {
@@ -963,6 +1245,24 @@ static int make_child_env_opts(char *const input[], int inject, int add_icons,
     return 0;
 }
 
+static int make_child_env_opts(char *const input[], int inject, int add_icons,
+                               int add_proxy_self, int add_hybrid27,
+                               const char *jbroot, struct child_env *out) {
+    return make_child_env_with_facts(input, inject, add_icons, add_proxy_self,
+                                     add_hybrid27, jbroot, -1, -1, out);
+}
+
+static void hybrid27_pid1_console_checked(const char *fmt, const char *arg) {
+    int saved_errno = errno;
+    char buf[160];
+    int n = arg ? snprintf(buf, sizeof(buf), fmt, arg) : snprintf(buf, sizeof(buf), "%s", fmt);
+    if (n > 0) {
+        if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+        write_console(buf, n);
+    }
+    errno = saved_errno;
+}
+
 static void hybrid27_pid1_console(const char *fmt, const char *arg) {
     int saved_errno = errno;
     if (getpid() != 1 ||
@@ -971,12 +1271,7 @@ static void hybrid27_pid1_console(const char *fmt, const char *arg) {
         errno = saved_errno;
         return;
     }
-    char buf[160];
-    int n = arg ? snprintf(buf, sizeof(buf), fmt, arg) : snprintf(buf, sizeof(buf), "%s", fmt);
-    if (n > 0) {
-        if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
-        write_console(buf, n);
-    }
+    hybrid27_pid1_console_checked(fmt, arg);
     errno = saved_errno;
 }
 
@@ -987,14 +1282,9 @@ static __attribute__((unused)) int make_child_env(char *const input[], int injec
                                jbroot, out);
 }
 
-static void hybrid27_pid1_trace_spawn_enter(const char *path, char *const argv[],
-                                            int inject, int add_h27, int denied) {
+static void hybrid27_pid1_trace_spawn_enter_checked(const char *path, char *const argv[],
+                                                    int inject, int add_h27, int denied) {
     static unsigned int g_h27_enter_logs = 0;
-    if (getpid() != 1 ||
-        !hybrid27_trusted_marker_at(kHybrid27Pid1Marker) ||
-        !hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
-        return;
-    }
     if (__atomic_load_n(&g_h27_enter_logs, __ATOMIC_RELAXED) >= 300u ||
         __atomic_fetch_add(&g_h27_enter_logs, 1u, __ATOMIC_RELAXED) >= 300u) {
         return;
@@ -1013,13 +1303,8 @@ static void hybrid27_pid1_trace_spawn_enter(const char *path, char *const argv[]
     errno = saved_errno;
 }
 
-static void hybrid27_pid1_trace_spawn_rc(const char *path, char *const argv[], int rc, pid_t cpid) {
+static void hybrid27_pid1_trace_spawn_rc_checked(const char *path, char *const argv[], int rc, pid_t cpid) {
     static unsigned int g_h27_post_logs = 0;
-    if (getpid() != 1 ||
-        !hybrid27_trusted_marker_at(kHybrid27Pid1Marker) ||
-        !hybrid27_trusted_marker_at(kHybrid27TraceMarker)) {
-        return;
-    }
     if (__atomic_load_n(&g_h27_post_logs, __ATOMIC_RELAXED) >= 300u ||
         __atomic_fetch_add(&g_h27_post_logs, 1u, __ATOMIC_RELAXED) >= 300u) {
         return;
@@ -1058,12 +1343,15 @@ static int spawn_common(int (*real)(pid_t *, const char *,
                         const posix_spawnattr_t *attr,
                         char *const argv[], char *const envp[]) {
     static unsigned int g_h27_spawn_logs = 0;
+    int is_pid1 = (getpid() == 1);
     int hybrid27_pid1_on = hybrid27_trusted_marker_at(kHybrid27Pid1Marker);
-    if (getpid() == 1 && hybrid27_pid1_on &&
-        hybrid27_trusted_marker_at(kHybrid27TraceMarker) &&
+    int hybrid27_trace_on = (is_pid1 && hybrid27_pid1_on)
+                                ? hybrid27_trusted_marker_at(kHybrid27TraceMarker)
+                                : 0;
+    if (hybrid27_trace_on &&
         __atomic_load_n(&g_h27_spawn_logs, __ATOMIC_RELAXED) < 8u &&
         __atomic_fetch_add(&g_h27_spawn_logs, 1u, __ATOMIC_RELAXED) < 8u) {
-        hybrid27_pid1_console("[lhook-h27] spawn %s\n", path ? path : "(null)");
+        hybrid27_pid1_console_checked("[lhook-h27] spawn %s\n", path ? path : "(null)");
     }
     char jbroot[L8_JBROOT_SCRATCH_MAX];
     errno = 0;
@@ -1084,7 +1372,7 @@ static int spawn_common(int (*real)(pid_t *, const char *,
     int hybrid27_pid1_active = !jbroot_conflict && hybrid27_pid1_on;
     if (!session_on && !hybrid27_pid1_active && !env_has_our_keys(envp)) {
         int rc = real(pid, path, actions, attr, argv, envp);
-        if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_rc(path, argv, rc, pid ? *pid : -1);
+        if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_rc_checked(path, argv, rc, pid ? *pid : -1);
         return rc;
     }
 
@@ -1096,17 +1384,62 @@ static int spawn_common(int (*real)(pid_t *, const char *,
         }
     }
     int disable_tweaks = envp_flag_truthy(envp, "DISABLE_TWEAKS=");
-    int inject = session_on && !target_denied && !disable_tweaks && any_payload_exists(jbroot);
+
+    /* Deduplicate payload and hybrid27 marker checks within this spawn. */
+    int known_has_loader = -1;
+    int known_has_icons = -1;
+    int h27_marker_checked = 0, h27_marker_ok = 0;
+    int h27_dylib_checked = 0, h27_dylib_ok = 0;
+
+    int inject = 0;
+    if (session_on && !target_denied && !disable_tweaks) {
+        char loader[L8_JBROOT_SCRATCH_MAX];
+        known_has_loader = (jbroot[0] != '\0' &&
+                            loader_path_for_root(jbroot, loader, sizeof(loader)) == 0 &&
+                            file_exists(loader)) ? 1 : 0;
+        if (known_has_loader) {
+            inject = 1;
+        } else {
+            known_has_icons = file_exists(kIcons) ? 1 : 0;
+            if (known_has_icons) {
+                inject = 1;
+            } else {
+                h27_marker_checked = 1;
+                h27_marker_ok = hybrid27_jbroot_marker_active(jbroot);
+                if (h27_marker_ok) {
+                    h27_dylib_checked = 1;
+                    h27_dylib_ok = hybrid27_dylib_trusted();
+                    inject = h27_dylib_ok;
+                }
+            }
+        }
+    }
+
     int add_icons = inject && path_is_iconservicesagent(path);
     int is_user_container_app = (path && lhook_extract_app_bundle(path, NULL, 0, NULL, 0) == 0);
     int h27_allowed_target = !is_user_container_app &&
                              (!disable_tweaks || hybrid27_is_boot_critical(path));
-    int add_hybrid27 = !jbroot_conflict && !target_denied && h27_allowed_target &&
-                       hybrid27_dylib_trusted() &&
-                       (hybrid27_pid1_active || (session_on && hybrid27_should_inject(jbroot)));
+    int add_hybrid27 = 0;
+    if (!jbroot_conflict && !target_denied && h27_allowed_target) {
+        int h27_gate = hybrid27_pid1_active;
+        if (!h27_gate && session_on) {
+            if (!h27_marker_checked) {
+                h27_marker_checked = 1;
+                h27_marker_ok = hybrid27_jbroot_marker_active(jbroot);
+            }
+            h27_gate = h27_marker_ok;
+        }
+        if (h27_gate) {
+            if (!h27_dylib_checked) {
+                h27_dylib_checked = 1;
+                h27_dylib_ok = hybrid27_dylib_trusted();
+            }
+            add_hybrid27 = h27_dylib_ok;
+        }
+    }
     int add_proxy_self = !inject && add_hybrid27 && path_is_xpcproxy(path);
 
-    if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_enter(path, argv, inject, add_hybrid27, target_denied);
+    if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_enter_checked(path, argv, inject, add_hybrid27, target_denied);
 
     /* Early-boot fast path. During launchd's own startup Data is not mounted,
      * so inject is false and there is nothing of ours to strip or insert
@@ -1114,25 +1447,26 @@ static int spawn_common(int (*real)(pid_t *, const char *,
      * not rebuild the environment: just spawn. */
     if (!inject && !add_hybrid27 && !env_has_our_keys(envp)) {
         int rc = real(pid, path, actions, attr, argv, envp);
-        if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_rc(path, argv, rc, pid ? *pid : -1);
+        if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_rc_checked(path, argv, rc, pid ? *pid : -1);
         return rc;
     }
 
     struct child_env child = {0};
-    if (make_child_env_opts(envp, inject, add_icons, add_proxy_self, add_hybrid27,
-                            have_root ? jbroot : NULL, &child) != 0) {
+    if (make_child_env_with_facts(envp, inject, add_icons, add_proxy_self, add_hybrid27,
+                                  have_root ? jbroot : NULL, known_has_icons,
+                                  known_has_loader, &child) != 0) {
         /* Allocation failed. Spawn with the caller's unmodified environment
          * rather than failing the spawn: a failed spawn in PID 1 is far worse
          * than a missed injection. */
         free_child_env(&child);
         int rc = real(pid, path, actions, attr, argv, envp);
-        if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_rc(path, argv, rc, pid ? *pid : -1);
+        if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_rc_checked(path, argv, rc, pid ? *pid : -1);
         return rc;
     }
     if (inject) trace(jbroot, "[lhook] injecting %s\n", path ? path : "(null)");
     int rc = real(pid, path, actions, attr, argv, child.values);
     free_child_env(&child);
-    if (hybrid27_pid1_on) hybrid27_pid1_trace_spawn_rc(path, argv, rc, pid ? *pid : -1);
+    if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_rc_checked(path, argv, rc, pid ? *pid : -1);
     return rc;
 }
 
@@ -1766,7 +2100,7 @@ int liter8_load_tweaks(void) {
         os_log_error(OS_LOG_DEFAULT, "Liter8: ElleKit load failed pid=%d %{public}s", getpid(), dlerror());
         return -2;
     }
-    os_log_error(OS_LOG_DEFAULT, "Liter8: ElleKit loaded pid=%d executable=%{public}s", getpid(), prog);
+    os_log_debug(OS_LOG_DEFAULT, "Liter8: ElleKit loaded pid=%d executable=%{public}s", getpid(), prog);
     return 1;
 }
 

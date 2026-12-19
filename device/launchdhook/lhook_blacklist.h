@@ -108,6 +108,7 @@ static inline int lhook_is_builtin_exempt_bundle_id(const char *bundle_id) {
         "org.coolstar.SileoStore",
         "com.roothide.manager",
         "com.roothide.patcher",
+        "wiki.qaq.umbra.patcher",
         "xyz.willy.Zebra",
         "com.opa334.TrollStore",
         "com.opa334.TrollStoreLite",

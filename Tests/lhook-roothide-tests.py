@@ -423,12 +423,16 @@ int main(int argc, char **argv) {
               lhook_get_jbroot(jbroot, sizeof(jbroot), &is_rh) == 0 &&
               is_rh == 1 && strcmp(jbroot, TEST_JBROOT_PATH) == 0);
 
-        /* All 12 kHardDeny daemons must stay denied even without lhook.deny */
+        /* All 19 kHardDeny daemons must stay denied even without lhook.deny */
         const char *hard[] = {
             "/sbin/launchd", "/usr/libexec/amfid", "/usr/libexec/trustd",
             "/usr/libexec/securityd", "/usr/libexec/configd", "/usr/sbin/notifyd",
             "/usr/libexec/logd", "/usr/libexec/opendirectoryd", "/usr/libexec/keybagd",
-            "/usr/libexec/watchdogd", "/usr/local/bin/dropbear", "/usr/sbin/sshd",
+            "/usr/libexec/watchdogd", "/usr/libexec/usermanagerd", "/usr/libexec/GSSCred",
+            "/usr/libexec/lskdd", "/usr/libexec/fairplaydeviceidentityd",
+            "/usr/libexec/adid", "/usr/sbin/absd",
+            "/System/Library/Frameworks/AudioToolbox.framework/XPCServices/AudioConverterService.xpc/AudioConverterService",
+            "/usr/local/bin/dropbear", "/usr/sbin/sshd",
         };
         for (size_t i = 0; i < sizeof(hard) / sizeof(hard[0]); i++) {
             check("hard-denied daemon denied", denied_at(hard[i], jbroot) == 1);
@@ -1596,6 +1600,368 @@ int main(void) {
     print("Round 6 isolation scoping (kIcons, hybrid27, whitelist fail-closed, 0600 log) ok")
 
 
+def test_deny_merge_and_hot_path_caches(work: pathlib.Path) -> None:
+    """Verify GSSCred is in kHardDeny, etc/lhook.deny is strictly additive over
+    kDefaultDeny, etc/lhook.deny and secondary AppGroup caches invalidate on
+    change and fail closed, and sandbox_extension_issue_file is resolved once
+    via dlsym."""
+    def make_jbrand(high7: int) -> str:
+        csum = 0
+        for shift in range(8, 64, 8):
+            csum ^= (high7 >> shift) & 0xFF
+        val = (high7 & ~0xFF) | csum
+        return f".jbroot-{val:016X}"
+
+    foreign_name = make_jbrand(0x1122334455667700)
+    base = work / "deny_cache"
+    apps_dir = base / "apps"
+    ag_dir = base / "appgroup"
+    var_jb = base / "var_jb"
+    jbroot = apps_dir / TEST_JBROOT_NAME
+    (jbroot / "etc").mkdir(parents=True)
+    (jbroot / "usr/lib").mkdir(parents=True)
+    (jbroot / "var").mkdir(parents=True)
+    (jbroot / "usr/lib/TweakLoader.dylib").write_bytes(b"")
+    var_jb.parent.mkdir(parents=True, exist_ok=True)
+
+    mock_self = base / "lhook"
+    mock_icons = base / "systemhook.dylib"
+    mock_self.write_bytes(b"")
+    mock_icons.write_bytes(b"")
+    allowed_bin = base / "allowed_tool"
+    allowed_bin.write_bytes(b"")
+    symlink_target = base / "deny_symlink_target"
+    symlink_target.write_text("custom_sym\n")
+
+    deny_path = jbroot / "etc/lhook.deny"
+    sec_dir = ag_dir / TEST_JBROOT_NAME
+    foreign_dir = ag_dir / foreign_name
+
+    # Source check: routine ElleKit loaded message is os_log_debug, real errors stay os_log_error.
+    lhook_src = (LAUNCHDHOOK_DIR / "lhook.c").read_text(encoding="utf-8")
+    assert 'os_log_debug(OS_LOG_DEFAULT, "Liter8: ElleKit loaded' in lhook_src
+    assert 'os_log_error(OS_LOG_DEFAULT, "Liter8: ElleKit loaded' not in lhook_src
+    assert 'os_log_error(OS_LOG_DEFAULT, "Liter8: ElleKit load failed' in lhook_src
+    assert 'os_log_error(OS_LOG_DEFAULT, "Liter8: roothideinit load failed' in lhook_src
+
+    driver = base / "deny_cache_driver.c"
+    driver.write_text(r"""
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+static int g_issue_dlsym_calls = 0;
+static void *counting_dlsym(void *handle, const char *sym) {
+    if (sym && strcmp(sym, "sandbox_extension_issue_file") == 0) {
+        g_issue_dlsym_calls++;
+    }
+    return dlsym(handle, sym);
+}
+
+#define dlsym counting_dlsym
+#define LHOOK_NO_CONSTRUCTOR 1
+#include "lhook.c"
+#undef dlsym
+
+static int failures = 0;
+static void check(const char *what, int cond) {
+    printf("%-68s %s\n", what, cond ? "ok" : "FAIL");
+    if (!cond) failures++;
+}
+
+static void write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "fopen(%s) failed: %s\n", path, strerror(errno));
+        failures++;
+        return;
+    }
+    size_t len = strlen(text);
+    if (len > 0 && fwrite(text, 1, len, f) != len) {
+        failures++;
+    }
+    fclose(f);
+}
+
+static void bump_mtime(const char *path, time_t sec) {
+    struct timeval tv[2] = { { sec, 0 }, { sec, 0 } };
+    if (utimes(path, tv) != 0) {
+        fprintf(stderr, "utimes(%s) failed: %s\n", path, strerror(errno));
+        failures++;
+    }
+}
+
+static void test_deny_and_cache(void) {
+    const char *jb = TEST_JBROOT_PATH;
+    const char *dp = TEST_DENY_PATH;
+    const char *defaults[] = {
+        "/usr/libexec/GSSCred",
+        "/usr/libexec/fairplayd",
+        "/usr/libexec/fairplayd.H2",
+        "/usr/libexec/diskarbitrationd",
+        "/usr/sbin/syslogd",
+        "/usr/libexec/usbmuxd",
+        "/usr/libexec/aslmanager",
+        "/usr/libexec/logd_helper",
+        "/usr/libexec/mobile_obliterator",
+        "/usr/libexec/restored_external",
+        "/usr/libexec/irisind",
+        "/usr/libexec/irisin-install",
+        "/usr/bin/irisin-cli",
+    };
+
+    /* (a) GSSCred and FairPlay/hardened audio daemons must be unconditionally in kHardDeny */
+    const char *r7_hard[] = {
+        "GSSCred", "lskdd", "fairplaydeviceidentityd",
+        "adid", "absd", "AudioConverterService",
+    };
+    const char *r7_hard_paths[] = {
+        "/System/Library/Frameworks/GSS.framework/Helpers/GSSCred",
+        "/usr/libexec/lskdd",
+        "/usr/libexec/fairplaydeviceidentityd",
+        "/usr/libexec/adid",
+        "/usr/sbin/absd",
+        "/System/Library/Frameworks/AudioToolbox.framework/XPCServices/AudioConverterService.xpc/AudioConverterService",
+    };
+    for (size_t i = 0; i < sizeof(r7_hard) / sizeof(r7_hard[0]); i++) {
+        check("R7 daemon is present in kHardDeny", name_in(kHardDeny, r7_hard[i]) == 1);
+    }
+
+    /* Without etc/lhook.deny, GSSCred and all kDefaultDeny daemons stay denied. */
+    unlink(dp);
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        check("default denied without etc/lhook.deny", denied_at(defaults[i], jb) == 1);
+    }
+    check("allowed tool permitted without etc/lhook.deny", denied_at(TEST_ALLOWED_BIN, jb) == 0);
+
+    /* (b) Live-incident reproducer: etc/lhook.deny lists ONLY custom entries. */
+    write_text(dp, "irisind\nirisin-install\nirisin-cli\n");
+    chmod(dp, 0644);
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        check("default stays denied with custom-only etc/lhook.deny",
+              denied_at(defaults[i], jb) == 1);
+    }
+    check("custom-only etc/lhook.deny does not block allowed tool",
+          denied_at(TEST_ALLOWED_BIN, jb) == 0);
+
+    /* (c) Additive merge + cache population + mtime/inode invalidation */
+    write_text(dp, "custom_one\n");
+    chmod(dp, 0644);
+    bump_mtime(dp, 1700000010);
+    check("custom_one denied via etc/lhook.deny", denied_at("/usr/bin/custom_one", jb) == 1);
+    check("g_deny_cache populated (valid=1, count=1)",
+          g_deny_cache.valid == 1 && g_deny_cache.count == 1);
+    char *first_raw = g_deny_cache.raw;
+    ino_t first_ino = g_deny_cache.ino;
+    check("repeated lookup hits g_deny_cache without realloc",
+          denied_at("/usr/bin/custom_one", jb) == 1 && g_deny_cache.raw == first_raw);
+    check("GSSCred still denied with custom_one-only etc/lhook.deny",
+          denied_at("/usr/libexec/GSSCred", jb) == 1);
+    for (size_t i = 0; i < sizeof(r7_hard_paths) / sizeof(r7_hard_paths[0]); i++) {
+        check("R7 kHardDeny daemon stays denied with custom_one-only etc/lhook.deny",
+              denied_at(r7_hard_paths[i], jb) == 1);
+    }
+    check("fairplayd.H2 still denied with custom_one-only etc/lhook.deny",
+          denied_at("/usr/libexec/fairplayd.H2", jb) == 1);
+
+    /* Same-size in-place rewrite with changed mtime must invalidate cache. */
+    write_text(dp, "custom_two\n");
+    bump_mtime(dp, 1700000020);
+    check("mtime change invalidates old custom_one entry",
+          denied_at("/usr/bin/custom_one", jb) == 0);
+    check("mtime change loads new custom_two entry",
+          denied_at("/usr/bin/custom_two", jb) == 1);
+
+    /* Atomic rename replacement must invalidate cache. */
+    char tmp_dp[512];
+    snprintf(tmp_dp, sizeof(tmp_dp), "%s.tmp", dp);
+    write_text(tmp_dp, "custom_six\n");
+    chmod(tmp_dp, 0644);
+    check("rename custom_six deny file", rename(tmp_dp, dp) == 0);
+    check("rename invalidates old custom_two entry",
+          denied_at("/usr/bin/custom_two", jb) == 0);
+    check("rename loads new custom_six entry",
+          denied_at("/usr/bin/custom_six", jb) == 1 && g_deny_cache.ino != first_ino);
+
+    /* Long comment (>300 chars) ending in a process name must NOT deny it. */
+    char long_comment[400];
+    memset(long_comment, 'x', 320);
+    long_comment[0] = '#';
+    long_comment[1] = ' ';
+    memcpy(long_comment + 320, " comment_tail_proc\nreal_custom\n", 32);
+    write_text(dp, long_comment);
+    bump_mtime(dp, 1700000030);
+    check("long comment tail does not deny comment_tail_proc",
+          denied_at("/usr/bin/comment_tail_proc", jb) == 0);
+    check("entry after long comment still denied",
+          denied_at("/usr/bin/real_custom", jb) == 1);
+
+    /* Empty file caches count=0 while keeping defaults/GSSCred denied. */
+    write_text(dp, "");
+    bump_mtime(dp, 1700000040);
+    check("empty etc/lhook.deny clears real_custom and caches count=0",
+          denied_at("/usr/bin/real_custom", jb) == 0 &&
+          g_deny_cache.valid == 1 && g_deny_cache.count == 0);
+    check("empty etc/lhook.deny still denies GSSCred",
+          denied_at("/usr/libexec/GSSCred", jb) == 1);
+
+    /* Deleting etc/lhook.deny clears cache and preserves default denies. */
+    write_text(dp, "temp_drop\n");
+    bump_mtime(dp, 1700000050);
+    check("temp_drop denied before unlink", denied_at("/usr/bin/temp_drop", jb) == 1);
+    unlink(dp);
+    check("unlink clears g_deny_cache and allows temp_drop",
+          denied_at("/usr/bin/temp_drop", jb) == 0 && g_deny_cache.valid == 0);
+    check("unlink preserves GSSCred and diskarbitrationd deny",
+          denied_at("/usr/libexec/GSSCred", jb) == 1 &&
+          denied_at("/usr/libexec/diskarbitrationd", jb) == 1);
+
+    /* Symlink, oversized (>64KB), and NUL-containing deny files return -1 & clear cache. */
+    check("symlink etc/lhook.deny", symlink(TEST_SYMLINK_TARGET, dp) == 0);
+    check("symlink etc/lhook.deny rejected and cache cleared",
+          denied_by_file_at("custom_sym", dp) == -1 && g_deny_cache.valid == 0);
+    check("defaults still denied with symlink etc/lhook.deny",
+          denied_at("/usr/libexec/GSSCred", jb) == 1 &&
+          denied_at("/usr/libexec/usbmuxd", jb) == 1);
+    unlink(dp);
+
+    unsigned char *big = (unsigned char *)malloc(LHOOK_DENY_MAX_BYTES + 16u);
+    memset(big, 'a', LHOOK_DENY_MAX_BYTES + 16u);
+    FILE *bf = fopen(dp, "wb");
+    if (bf) {
+        fwrite(big, 1, LHOOK_DENY_MAX_BYTES + 16u, bf);
+        fclose(bf);
+    }
+    free(big);
+    check("oversized etc/lhook.deny rejected and cache cleared",
+          denied_by_file_at("anything", dp) == -1 && g_deny_cache.valid == 0);
+    unlink(dp);
+
+    int nf = open(dp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (nf >= 0) {
+        const char nulbuf[] = "ok_name\0bad";
+        (void)write(nf, nulbuf, sizeof(nulbuf));
+        close(nf);
+    }
+    check("NUL-containing etc/lhook.deny rejected and cache cleared",
+          denied_by_file_at("ok_name", dp) == -1 && g_deny_cache.valid == 0);
+    unlink(dp);
+}
+
+static void test_secondary_and_dlsym_cache(void) {
+    const char *jb = TEST_JBROOT_PATH;
+    char rw[L8_JBROOT_SCRATCH_MAX];
+    char expect_var[L8_JBROOT_SCRATCH_MAX];
+    l8_jbroot_join(expect_var, sizeof(expect_var), jb, "var");
+
+    /* AppGroup directory initially missing -> ENOENT cached (dir_exists=0), falls back to <jbroot>/var. */
+    check("missing AppGroup falls back to <jbroot>/var",
+          resolve_roothide_rw_target(jb, rw, sizeof(rw)) == 0 &&
+          strcmp(rw, expect_var) == 0 &&
+          g_sec_cache.valid == 1 && g_sec_cache.dir_exists == 0 &&
+          g_sec_cache.found_secondary == 0);
+
+    /* Creating AppGroup without secondary .jbroot-* invalidates negative cache. */
+    check("mkdir AppGroup", mkdir(TEST_AG_DIR, 0755) == 0);
+    check("empty AppGroup still falls back and caches dir_exists=1",
+          resolve_roothide_rw_target(jb, rw, sizeof(rw)) == 0 &&
+          strcmp(rw, expect_var) == 0 &&
+          g_sec_cache.valid == 1 && g_sec_cache.dir_exists == 1 &&
+          g_sec_cache.found_secondary == 0);
+
+    /* Adding matching secondary container invalidates cache and returns secondary path. */
+    check("mkdir matching secondary", mkdir(TEST_SEC_DIR, 0755) == 0);
+    bump_mtime(TEST_AG_DIR, 1700000100);
+    check("matching secondary discovered and cached",
+          resolve_roothide_rw_target(jb, rw, sizeof(rw)) == 0 &&
+          strcmp(rw, TEST_SEC_DIR) == 0 &&
+          g_sec_cache.valid == 1 && g_sec_cache.found_secondary == 1);
+    ino_t cached_ino = g_sec_cache.target_ino;
+    check("repeated secondary lookup keeps cache",
+          resolve_roothide_rw_target(jb, rw, sizeof(rw)) == 0 &&
+          strcmp(rw, TEST_SEC_DIR) == 0 && g_sec_cache.target_ino == cached_ino);
+
+    /* Adding foreign valid .jbroot-* invalidates cache and fails closed (EEXIST). */
+    check("mkdir foreign secondary", mkdir(TEST_FOREIGN_DIR, 0755) == 0);
+    bump_mtime(TEST_AG_DIR, 1700000110);
+    errno = 0;
+    check("foreign .jbroot-* fails closed with EEXIST and clears cache",
+          resolve_roothide_rw_target(jb, rw, sizeof(rw)) == -1 &&
+          errno == EEXIST && g_sec_cache.valid == 0);
+
+    /* Removing foreign .jbroot-* recovers cleanly. */
+    check("rmdir foreign secondary", rmdir(TEST_FOREIGN_DIR) == 0);
+    bump_mtime(TEST_AG_DIR, 1700000120);
+    check("secondary lookup recovers after foreign removal",
+          resolve_roothide_rw_target(jb, rw, sizeof(rw)) == 0 &&
+          strcmp(rw, TEST_SEC_DIR) == 0 && g_sec_cache.valid == 1);
+
+    /* Replacing matching secondary with a symlink fails closed. */
+    check("rmdir matching secondary", rmdir(TEST_SEC_DIR) == 0);
+    check("symlink matching secondary", symlink(expect_var, TEST_SEC_DIR) == 0);
+    bump_mtime(TEST_AG_DIR, 1700000130);
+    check("symlinked secondary fails closed and clears cache",
+          resolve_roothide_rw_target(jb, rw, sizeof(rw)) == -1 &&
+          g_sec_cache.valid == 0);
+    unlink(TEST_SEC_DIR);
+    check("recreate matching secondary", mkdir(TEST_SEC_DIR, 0755) == 0);
+    bump_mtime(TEST_AG_DIR, 1700000140);
+
+    /* dlsym("sandbox_extension_issue_file") resolved exactly once across multiple spawns. */
+    char *clean_env[] = { "PATH=/usr/bin", NULL };
+    struct child_env c1 = {0}, c2 = {0}, c3 = {0};
+    check("make_child_env #1 succeeds", make_child_env(clean_env, 1, jb, &c1) == 0);
+    check("make_child_env #2 succeeds", make_child_env(clean_env, 1, jb, &c2) == 0);
+    check("make_child_env #3 succeeds", make_child_env(clean_env, 1, jb, &c3) == 0);
+    check("dlsym(sandbox_extension_issue_file) called exactly once",
+          g_issue_dlsym_calls == 1);
+    free_child_env(&c1);
+    free_child_env(&c2);
+    free_child_env(&c3);
+}
+
+int main(void) {
+    test_deny_and_cache();
+    test_secondary_and_dlsym_cache();
+    if (failures > 0) {
+        fprintf(stderr, "\n%d FAILURES\n", failures);
+        return 1;
+    }
+    return 0;
+}
+""")
+    driver_bin = base / "deny_cache_driver"
+    flags = [
+        "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        "-fsanitize=address,undefined",
+        "-I", str(LAUNCHDHOOK_DIR), "-I", str(COMMON_DIR),
+        "-DL8_JBROOT_SKIP_UID_CHECK",
+        f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+        f"-DL8_JBROOT_APPGROUP_DIR={c_str(str(ag_dir))}",
+        f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+        f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+        f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+        f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+        f"-DTEST_JBROOT_PATH={c_str(str(jbroot))}",
+        f"-DTEST_DENY_PATH={c_str(str(deny_path))}",
+        f"-DTEST_ALLOWED_BIN={c_str(str(allowed_bin))}",
+        f"-DTEST_SYMLINK_TARGET={c_str(str(symlink_target))}",
+        f"-DTEST_AG_DIR={c_str(str(ag_dir))}",
+        f"-DTEST_SEC_DIR={c_str(str(sec_dir))}",
+        f"-DTEST_FOREIGN_DIR={c_str(str(foreign_dir))}",
+    ]
+    run_checked(["xcrun", "clang", *flags, str(driver), "-o", str(driver_bin)])
+    res = run_checked([str(driver_bin)])
+    print(res.stdout, end="")
+    print("GSSCred kHardDeny + additive lhook.deny + hot-path caches            ok")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="l8-lhook-roothide-") as work_str:
         work = pathlib.Path(work_str).resolve()
@@ -1604,6 +1970,7 @@ def main() -> None:
         test_lhook_c_host(work)
         test_phase2_rhcfg_grants_safemode_roothideinit(work)
         test_round6_isolation_scoping(work)
+        test_deny_merge_and_hot_path_caches(work)
         test_sbext_and_systemhook_icon(work)
         test_ios_sdk_build(work)
     print("PASS: all lhook RootHide tests and iPhoneOS SDK checks passed")
