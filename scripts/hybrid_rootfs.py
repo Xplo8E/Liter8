@@ -74,6 +74,7 @@ VIDEO_PLUGIN_BUNDLES = (
     (VIDEO_ENCODER_BUNDLE_NAME, "video_encoder_bundle"),
     (VIDEO_MCTF_BUNDLE_NAME, "video_plugin_bundle"),
 )
+VIRTUALAUDIO_RELPATH = "Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio"
 LAUNCH_DAEMONS_RELPATH = "System/Library/LaunchDaemons"
 JETSAM_PREFIX = "com.apple.jetsamproperties."
 JETSAM_SUFFIX = ".plist"
@@ -1832,6 +1833,7 @@ def build_donor_overlay_manifest(
     | None = None,
     include_wireless: bool | None = None,
     include_video_plugins: bool | None = None,
+    include_virtualaudio_fix: bool | None = None,
     board_assets_board: str | None = None,
     check_only: bool = False,
 ) -> dict[str, Any]:
@@ -2292,6 +2294,122 @@ def _import_hybrid_macho_fix() -> Any:
     return hybrid_macho_fix
 
 
+def _import_hybrid_virtualaudio_fix() -> Any:
+    try:
+        import hybrid_virtualaudio_fix
+    except ImportError as exc:
+        raise HybridRootfsError(
+            f"hybrid_virtualaudio_fix module is unavailable: {exc}"
+        ) from exc
+    return hybrid_virtualaudio_fix
+
+
+def _resolve_userland_virtualaudio(
+    userland_root: Path,
+    resolved_userland: Path,
+    *,
+    required: bool,
+) -> Path | None:
+    return _resolve_contained_regular_file(
+        userland_root,
+        resolved_userland,
+        VIRTUALAUDIO_RELPATH,
+        label="userland rootfs",
+        required=required,
+    )
+
+
+def _stage_patched_virtualaudio(
+    userland_root: Path,
+    resolved_userland: Path,
+    temp_donor_dir: Path | None,
+    overlay: dict[str, Any],
+    *,
+    required: bool,
+    check_only: bool,
+) -> dict[str, Any] | None:
+    src = _resolve_userland_virtualaudio(userland_root, resolved_userland, required=required)
+    if src is None:
+        return None
+
+    vaf = _import_hybrid_virtualaudio_fix()
+    try:
+        if check_only:
+            report = vaf.patch_virtualaudio(
+                src,
+                src,
+                check_only=True,
+                resign=False,
+                allow_not_applicable=not required,
+            )
+            return {
+                "tool": "hybrid_virtualaudio_fix",
+                "relativePath": VIRTUALAUDIO_RELPATH,
+                **dict(report),
+            }
+
+        assert temp_donor_dir is not None
+        for item in overlay["donorFiles"]:
+            if item.get("relativePath") == VIRTUALAUDIO_RELPATH:
+                if item.get("entryType", "file") == "symlink":
+                    raise HybridRootfsError(
+                        f"cannot overwrite symlink donor entry with patched VirtualAudio: {VIRTUALAUDIO_RELPATH}"
+                    )
+                break
+
+        dest = _ensure_safe_staged_target(temp_donor_dir, VIRTUALAUDIO_RELPATH)
+        report = vaf.patch_virtualaudio(
+            src,
+            dest,
+            check_only=False,
+            resign=True,
+            allow_not_applicable=not required,
+        )
+    except vaf.VirtualAudioFixError as exc:
+        raise HybridRootfsError(f"VirtualAudio semantic patch failed ({VIRTUALAUDIO_RELPATH}): {exc}") from exc
+
+    status = report.get("status")
+    if status == "not_applicable":
+        return {
+            "tool": "hybrid_virtualaudio_fix",
+            "relativePath": VIRTUALAUDIO_RELPATH,
+            **dict(report),
+        }
+
+    os.chmod(dest, 0o755)
+    sha = _sha256_file_checked(dest)
+    size = dest.lstat().st_size
+
+    existing = next(
+        (item for item in overlay["donorFiles"] if item.get("relativePath") == VIRTUALAUDIO_RELPATH),
+        None,
+    )
+    if existing is None:
+        overlay["donorFiles"].append(
+            {
+                "relativePath": VIRTUALAUDIO_RELPATH,
+                "category": "virtualaudio_fix",
+                "entryType": "file",
+                "source": "userlandPatched",
+                "sha256": sha,
+                "size": size,
+            }
+        )
+        overlay["donorFiles"].sort(key=lambda item: item["relativePath"])
+    else:
+        existing["sha256"] = sha
+        existing["size"] = size
+        existing["source"] = "userlandPatched"
+
+    return {
+        "tool": "hybrid_virtualaudio_fix",
+        "relativePath": VIRTUALAUDIO_RELPATH,
+        **dict(report),
+        "fileSize": size,
+        "sha256": sha,
+    }
+
+
 def _resolve_boot_dsc_dir(boot_cryptex_os: Path | str) -> tuple[Path, Path]:
     boot_cryptex_root = Path(boot_cryptex_os)
     resolved_cryptex = _require_directory_root(boot_cryptex_root, "boot Cryptex OS root")
@@ -2600,6 +2718,7 @@ def prepare_hybrid_bundle(
     apply_macho_fixes: bool = True,
     include_wireless: bool | None = None,
     include_video_plugins: bool | None = None,
+    include_virtualaudio_fix: bool | None = None,
     board_assets_board: str | None = None,
     check_only: bool = False,
 ) -> dict[str, Any]:
@@ -2642,6 +2761,7 @@ def prepare_hybrid_bundle(
     overlay.pop("checkOnly", None)
 
     resolved_boot = _require_directory_root(boot_rootfs, "boot rootfs")
+    resolved_userland = _require_directory_root(userland_rootfs, "userland rootfs")
     donor_stage_dir = staging_dir / "donor-overlay"
     if donor_stage_dir.is_symlink():
         raise HybridRootfsError(f"donor overlay staging dir must not be a symlink: {donor_stage_dir}")
@@ -2650,6 +2770,7 @@ def prepare_hybrid_bundle(
 
     staged_donor_count = 0
     macho_fix_report: dict[str, Any] | None = None
+    virtualaudio_fix_report: dict[str, Any] | None = None
     if not check_only:
         staging_dir.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex
@@ -2659,6 +2780,19 @@ def prepare_hybrid_bundle(
             for entry in overlay["donorFiles"]:
                 _stage_donor_entry(entry, resolved_boot, temp_donor_dir)
                 staged_donor_count += 1
+
+            if include_virtualaudio_fix is not False:
+                va_report = _stage_patched_virtualaudio(
+                    Path(userland_rootfs),
+                    resolved_userland,
+                    temp_donor_dir,
+                    overlay,
+                    required=(include_virtualaudio_fix is True),
+                    check_only=False,
+                )
+                if va_report is not None:
+                    virtualaudio_fix_report = va_report
+                    overlay["virtualAudioFix"] = va_report
 
             if apply_macho_fixes:
                 if macho_fixer is not None:
@@ -2692,24 +2826,37 @@ def prepare_hybrid_bundle(
             if temp_donor_dir.exists():
                 shutil.rmtree(temp_donor_dir, ignore_errors=True)
         _write_json_atomically(overlay_manifest_path, overlay)
-    elif apply_macho_fixes:
-        if macho_fixer is not None:
-            raw_report = macho_fixer(resolved_boot, overlay["donorFiles"], True)
-            if raw_report is not None:
-                if not isinstance(raw_report, Mapping):
-                    raise HybridRootfsError("donor macho fixer must return a mapping or None")
-                macho_fix_report = dict(raw_report)
-                overlay["machoFix"] = macho_fix_report
-        else:
-            default_report = _check_default_macho_fixes(
-                resolved_boot,
+    else:
+        if include_virtualaudio_fix is not False:
+            va_report = _stage_patched_virtualaudio(
+                Path(userland_rootfs),
+                resolved_userland,
+                None,
                 overlay,
-                resolved_boot_cryptex=resolved_boot_cryptex,
-                boot_dsc_dir=boot_dsc_dir,
+                required=(include_virtualaudio_fix is True),
+                check_only=True,
             )
-            if default_report is not None:
-                macho_fix_report = default_report
-                overlay["machoFix"] = macho_fix_report
+            if va_report is not None:
+                virtualaudio_fix_report = va_report
+                overlay["virtualAudioFix"] = va_report
+        if apply_macho_fixes:
+            if macho_fixer is not None:
+                raw_report = macho_fixer(resolved_boot, overlay["donorFiles"], True)
+                if raw_report is not None:
+                    if not isinstance(raw_report, Mapping):
+                        raise HybridRootfsError("donor macho fixer must return a mapping or None")
+                    macho_fix_report = dict(raw_report)
+                    overlay["machoFix"] = macho_fix_report
+            else:
+                default_report = _check_default_macho_fixes(
+                    resolved_boot,
+                    overlay,
+                    resolved_boot_cryptex=resolved_boot_cryptex,
+                    boot_dsc_dir=boot_dsc_dir,
+                )
+                if default_report is not None:
+                    macho_fix_report = default_report
+                    overlay["machoFix"] = macho_fix_report
 
     bundle: dict[str, Any] = {
         "schema": BUNDLE_SCHEMA,
@@ -2731,6 +2878,8 @@ def prepare_hybrid_bundle(
     }
     if macho_fix_report is not None:
         bundle["machoFix"] = macho_fix_report
+    if virtualaudio_fix_report is not None:
+        bundle["virtualAudioFix"] = virtualaudio_fix_report
     bundle_path = staging_dir / BUNDLE_MANIFEST_NAME
     if not check_only:
         _write_json_atomically(bundle_path, bundle)
@@ -2889,6 +3038,32 @@ def verify_staged_bundle(bundle_dir: Path | str) -> dict[str, Any]:
             if missing_req:
                 raise HybridRootfsError(
                     f"videoPlugins is missing required staged files in donorFiles: {missing_req}"
+                )
+
+    va_fix_meta = overlay.get("virtualAudioFix")
+    if va_fix_meta is not None:
+        if not isinstance(va_fix_meta, Mapping):
+            raise HybridRootfsError(
+                f"hybrid-overlay-manifest.json virtualAudioFix must be an object: {overlay_path}"
+            )
+        if va_fix_meta.get("status") in ("patched", "already_patched"):
+            va_entry = next(
+                (
+                    entry
+                    for entry in (_normalize_donor_entry(item) for item in raw_files)
+                    if entry["relativePath"] == VIRTUALAUDIO_RELPATH
+                ),
+                None,
+            )
+            if va_entry is None:
+                raise HybridRootfsError(
+                    f"virtualAudioFix declares patched VirtualAudio but {VIRTUALAUDIO_RELPATH} is missing from donorFiles"
+                )
+            expected_va_sha = va_fix_meta.get("sha256")
+            if isinstance(expected_va_sha, str) and va_entry["sha256"] != expected_va_sha:
+                raise HybridRootfsError(
+                    f"virtualAudioFix SHA-256 mismatch for {VIRTUALAUDIO_RELPATH}: "
+                    f"{va_entry['sha256']} != {expected_va_sha}"
                 )
 
     preboot_dir = _resolve_contained_optional_dir(
@@ -3159,6 +3334,22 @@ def main(argv: list[str] | None = None) -> int:
         const=False,
         help="Skip automatic donor Mach-O reconstruction/auditing",
     )
+    bundle_va = bundle_cmd.add_mutually_exclusive_group()
+    bundle_va.add_argument(
+        "--virtualaudio-fix",
+        dest="include_virtualaudio_fix",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Require semantic A12 VirtualAudio patching from userland rootfs into donor overlay",
+    )
+    bundle_va.add_argument(
+        "--no-virtualaudio-fix",
+        dest="include_virtualaudio_fix",
+        action="store_const",
+        const=False,
+        help="Skip semantic A12 VirtualAudio patching",
+    )
     bundle_cmd.add_argument(
         "--board-assets",
         dest="board_assets_board",
@@ -3225,6 +3416,7 @@ def main(argv: list[str] | None = None) -> int:
             apply_macho_fixes=args.apply_macho_fixes,
             include_wireless=args.include_wireless,
             include_video_plugins=args.include_video_plugins,
+            include_virtualaudio_fix=args.include_virtualaudio_fix,
             board_assets_board=args.board_assets_board,
             check_only=args.check,
         )

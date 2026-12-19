@@ -1368,5 +1368,111 @@ class DeviceHybridProvisionPkgManagerTests(unittest.TestCase):
             self.assertFalse(env_dump.exists())
 
 
+class VirtualAudioBundleIntegrationTests(unittest.TestCase):
+    def _build_fixture(self, root: Path, *, include_va: bool = True):
+        boot = root / "boot"
+        userland = root / "userland"
+        cryptex_os = root / "cryptex-os"
+        staging = root / "bundle"
+        write_file(boot / "System/Library/Extensions/AGXMetalA12.bundle/Info.plist", b"agx-plist")
+        write_file(boot / "System/Library/LaunchDaemons/com.apple.jetsamproperties.D331p.plist", b"jetsam")
+        write_file(userland / "System/Library/LaunchDaemons/com.apple.jetsamproperties.D431.plist", b"jetsam-u")
+        launchd_bytes = b"MOCK-LAUNCHD"
+        write_file(userland / "sbin/launchd", launchd_bytes)
+        cache_plist = plistlib.dumps({"LaunchDaemons": {"a": {}, "b": {}}})
+        write_file(userland / "System/Library/xpc/launchd.plist", cache_plist)
+        write_file(
+            userland / "System/Library/CoreServices/SystemVersion.plist",
+            plistlib.dumps({"ProductVersion": "27.2.1", "ProductBuildVersion": "24B156"}),
+        )
+        write_file(
+            cryptex_os / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+            b"MOCK-DSC-HEADER",
+        )
+        if include_va:
+            write_file(userland / hybrid_rootfs.VIRTUALAUDIO_RELPATH, b"STOCK-24B156-VIRTUALAUDIO")
+        guards = {
+            "launchdSHA256": sha256_bytes(launchd_bytes),
+            "launchdCacheSHA256": sha256_bytes(cache_plist),
+            "launchdCacheDaemonCount": 2,
+            "productVersion": "27.2.1",
+            "build": "24B156",
+        }
+        return boot, userland, cryptex_os, staging, guards
+
+    def test_prepare_bundle_auto_patches_virtualaudio_and_verify_detects_tamper(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boot, userland, cryptex_os, staging, guards = self._build_fixture(root, include_va=True)
+            patched_payload = b"PATCHED-A12-VIRTUALAUDIO"
+
+            class _FakeVAF:
+                class VirtualAudioFixError(RuntimeError):
+                    pass
+
+                @staticmethod
+                def patch_virtualaudio(src, dst, *, check_only=False, resign=True, allow_not_applicable=False):
+                    if check_only:
+                        return {"status": "needs_patch", "checkOnly": True, "sha256": sha256_bytes(src.read_bytes())}
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(patched_payload)
+                    return {"status": "patched", "checkOnly": False, "resigned": resign, "sha256": sha256_bytes(patched_payload)}
+
+            with patch.object(hybrid_rootfs, "_import_hybrid_virtualaudio_fix", return_value=_FakeVAF):
+                # 1. --check dry-run inspects without materializing
+                chk = hybrid_rootfs.prepare_hybrid_bundle(
+                    boot, userland, cryptex_os, staging, guards,
+                    apply_macho_fixes=False, check_only=True,
+                )
+                self.assertEqual(chk["virtualAudioFix"]["status"], "needs_patch")
+                self.assertFalse((staging / "donor-overlay").exists())
+
+                # 2. Materialize auto-patches VirtualAudio into donor-overlay
+                res = hybrid_rootfs.prepare_hybrid_bundle(
+                    boot, userland, cryptex_os, staging, guards,
+                    apply_macho_fixes=False, check_only=False,
+                )
+                self.assertEqual(res["virtualAudioFix"]["status"], "patched")
+                staged_va = staging / "donor-overlay" / hybrid_rootfs.VIRTUALAUDIO_RELPATH
+                self.assertEqual(staged_va.read_bytes(), patched_payload)
+
+                # 3. verify_staged_bundle succeeds
+                ver = hybrid_rootfs.verify_staged_bundle(staging)
+                self.assertTrue(ver["verified"])
+
+                # 4. Tampering with staged VirtualAudio fails verification
+                staged_va.write_bytes(b"TAMPERED-VA")
+                with self.assertRaisesRegex(HybridRootfsError, "verification failed"):
+                    hybrid_rootfs.verify_staged_bundle(staging)
+
+    def test_prepare_bundle_virtualaudio_skip_and_required_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boot, userland, cryptex_os, staging, guards = self._build_fixture(root, include_va=False)
+
+            # Auto mode with absent VirtualAudio skips cleanly
+            res = hybrid_rootfs.prepare_hybrid_bundle(
+                boot, userland, cryptex_os, staging, guards,
+                apply_macho_fixes=False,
+            )
+            self.assertNotIn("virtualAudioFix", res)
+
+            # Explicit --virtualaudio-fix fails closed when VirtualAudio is absent
+            with self.assertRaisesRegex(HybridRootfsError, "is missing.*VirtualAudio"):
+                hybrid_rootfs.prepare_hybrid_bundle(
+                    boot, userland, cryptex_os, root / "bundle2", guards,
+                    apply_macho_fixes=False, include_virtualaudio_fix=True,
+                )
+
+            # Explicit --no-virtualaudio-fix skips even when VirtualAudio is present
+            write_file(userland / hybrid_rootfs.VIRTUALAUDIO_RELPATH, b"STOCK-VA")
+            res_skip = hybrid_rootfs.prepare_hybrid_bundle(
+                boot, userland, cryptex_os, root / "bundle3", guards,
+                apply_macho_fixes=False, include_virtualaudio_fix=False,
+            )
+            self.assertNotIn("virtualAudioFix", res_skip)
+            self.assertFalse((root / "bundle3/donor-overlay" / hybrid_rootfs.VIRTUALAUDIO_RELPATH).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
