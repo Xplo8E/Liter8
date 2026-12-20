@@ -55,6 +55,11 @@ static NSString *const kL8RebootAlertMessage =
 
 static pthread_mutex_t gL8SwizzleLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool gL8HooksInstalled = ATOMIC_VAR_INIT(false);
+/* One outstanding objc_addLoadImageFunc registration at most: a registration
+ * replays every already-loaded matching image, so re-registering on each
+ * deferred install would multiply the pending blocks. Cleared by the callback
+ * before it dispatches, so the next incomplete install re-arms once. */
+static atomic_bool gL8ImageCallbackArmed = ATOMIC_VAR_INIT(false);
 static Class gGeneralClass = Nil;
 static dispatch_queue_t gL8InstallQueue = NULL;
 
@@ -639,11 +644,14 @@ static void l8_image_loaded(const struct mach_header *header);
 #endif
 
 static void l8_rearm_if_incomplete(void) {
+    if (atomic_load(&gL8HooksInstalled)) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&gL8ImageCallbackArmed, &expected, true)) return;
 #ifdef LITER8_REBOOTUI_TEST
     /* The host build has no dyld to call back; the counter is the evidence. */
-    if (!atomic_load(&gL8HooksInstalled)) objc_addLoadImageFunc(NULL);
+    objc_addLoadImageFunc(NULL);
 #else
-    if (!atomic_load(&gL8HooksInstalled)) objc_addLoadImageFunc(l8_image_loaded);
+    objc_addLoadImageFunc(l8_image_loaded);
 #endif
 }
 
@@ -658,6 +666,7 @@ static void l8_deferred_install(void *context) {
 
 #ifndef LITER8_REBOOTUI_TEST
 static void l8_image_loaded(const struct mach_header *header) {
+    atomic_store(&gL8ImageCallbackArmed, false);
     if (atomic_load(&gL8HooksInstalled)) return;
     if (!l8_is_watched_image(header)) return;
     if (gL8InstallQueue != NULL) {

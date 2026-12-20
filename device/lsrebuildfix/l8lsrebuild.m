@@ -201,6 +201,11 @@ static pthread_mutex_t gSwizzleLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool gHooked = ATOMIC_VAR_INIT(false);
 static atomic_bool gAttempted = ATOMIC_VAR_INIT(false);
 static atomic_bool gInRebuild = ATOMIC_VAR_INIT(false);
+/* One outstanding objc_addLoadImageFunc registration at most: a registration
+ * replays every already-loaded matching image, so re-registering on each
+ * deferred install would multiply the pending blocks. Cleared by the callback
+ * before it dispatches, so the next incomplete install re-arms once. */
+static atomic_bool gImageCallbackArmed = ATOMIC_VAR_INIT(false);
 static RebuildIMP gOriginalRebuild = NULL;
 
 static BOOL is_target_process(void) {
@@ -575,11 +580,14 @@ static void image_loaded(const struct mach_header *header);
 #endif
 
 static void rearm_if_unhooked(void) {
+    if (atomic_load(&gHooked)) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&gImageCallbackArmed, &expected, true)) return;
 #ifdef LITER8_LSREBUILD_TEST
     /* The host build has no dyld to call back; the counter is the evidence. */
-    if (!atomic_load(&gHooked)) objc_addLoadImageFunc(NULL);
+    objc_addLoadImageFunc(NULL);
 #else
-    if (!atomic_load(&gHooked)) objc_addLoadImageFunc(image_loaded);
+    objc_addLoadImageFunc(image_loaded);
 #endif
 }
 
@@ -620,6 +628,7 @@ static bool is_library_image(const struct mach_header *header) {
 }
 
 static void image_loaded(const struct mach_header *header) {
+    atomic_store(&gImageCallbackArmed, false);
     if (atomic_load(&gHooked) || !is_library_image(header)) return;
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                      NULL, deferred_install);

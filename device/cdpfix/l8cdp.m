@@ -80,6 +80,11 @@ static atomic_bool g_hooked_cdp;
 static atomic_bool g_hooked_aa;
 /* Set only when both targets are hooked, so a partial install stays visible. */
 static atomic_bool g_all_hooked;
+/* One outstanding objc_addLoadImageFunc registration at most: a registration
+ * replays every already-loaded matching image, so re-registering on each
+ * deferred install would multiply the pending blocks. Cleared by the callback
+ * before it dispatches, so the next incomplete install re-arms once. */
+static atomic_bool g_image_callback_armed;
 static dispatch_queue_t g_install_queue = NULL;
 
 static BOOL (*g_orig_cdp_ignore_lock)(id, SEL) = NULL;
@@ -294,6 +299,7 @@ static void deferred_install(void *ctx);
  * runtime lock is held during map_images_nolock. */
 static void on_image_loaded(const struct mach_header *header)
 {
+    atomic_store(&g_image_callback_armed, false);
     if (!is_target_image(header)) {
         return;
     }
@@ -316,9 +322,14 @@ static void on_image_loaded(const struct mach_header *header)
  */
 static void l8cdp_rearm_if_incomplete(void)
 {
-    if (!atomic_load(&g_all_hooked)) {
-        objc_addLoadImageFunc(on_image_loaded);
+    if (atomic_load(&g_all_hooked)) {
+        return;
     }
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_image_callback_armed, &expected, true)) {
+        return;
+    }
+    objc_addLoadImageFunc(on_image_loaded);
 }
 
 static void deferred_install(void *ctx)

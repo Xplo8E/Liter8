@@ -292,6 +292,11 @@ static BOOL l8_resolve(id self, SEL sel, NSError **error) {
  * method does not must not latch the one-shot install, or the later image is
  * never retried. */
 static atomic_bool gInstalled;
+/* One outstanding objc_addLoadImageFunc registration at most: a registration
+ * replays every already-loaded matching image, so re-registering on each
+ * deferred install would multiply the pending blocks. Cleared by the callback
+ * before it dispatches, so the next incomplete install re-arms once. */
+static atomic_bool gImageCallbackArmed;
 
 static void install_if_ready(void) {
     if (atomic_load(&gInstalled)) return;
@@ -350,11 +355,17 @@ static void deferred_install(void *context) {
         /* Re-arm while anything is still missing: the class can arrive in an
          * image loaded after the one that woke this callback. Arming is done
          * here, not in image_loaded, which runs under libobjc's runtime lock. */
-        if (!atomic_load(&gInstalled)) objc_addLoadImageFunc(image_loaded);
+        if (!atomic_load(&gInstalled)) {
+            bool expected = false;
+            if (atomic_compare_exchange_strong(&gImageCallbackArmed, &expected, true)) {
+                objc_addLoadImageFunc(image_loaded);
+            }
+        }
     }
 }
 
 static void image_loaded(const struct mach_header *header) {
+    atomic_store(&gImageCallbackArmed, false);
     if (atomic_load(&gInstalled) || !is_library_image(header)) return;
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL,
                      deferred_install);

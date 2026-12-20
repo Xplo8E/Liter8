@@ -2056,15 +2056,29 @@ static BOOL is_watched_image(const struct mach_header *header) {
 
 #ifndef LITER8_LOCALAUTH_TEST
 static dispatch_queue_t gL8InstallQueue = NULL;
+/* One outstanding objc_addLoadImageFunc registration at most: a registration
+ * replays every already-loaded matching image, so re-registering on each
+ * deferred install would multiply the pending blocks. Cleared by the callback
+ * before it dispatches, so the next incomplete install re-arms once. */
+static atomic_bool gL8ImageCallbackArmed = ATOMIC_VAR_INIT(false);
+
+static void image_loaded(const struct mach_header *header);
 
 static void deferred_install(void *context) {
     (void)context;
     @autoreleasepool {
         install_if_ready();
+        if (!atomic_load(&gLAFInstalled)) {
+            bool expected = false;
+            if (atomic_compare_exchange_strong(&gL8ImageCallbackArmed, &expected, true)) {
+                objc_addLoadImageFunc(image_loaded);
+            }
+        }
     }
 }
 
 static void image_loaded(const struct mach_header *header) {
+    atomic_store(&gL8ImageCallbackArmed, false);
     if (!is_watched_image(header)) return;
     if (gL8InstallQueue != NULL) {
         dispatch_async_f(gL8InstallQueue, NULL, deferred_install);
