@@ -53,6 +53,7 @@ static NSString *const kL8LADomain = @"com.apple.LocalAuthentication";
 static const NSInteger kL8PasscodeNotSet = -5;
 static const NSInteger kL8ACMNoCredential = -3;
 static const NSInteger kL8PolicyDeviceOwnerAuth = 2;
+static const NSInteger kL8PolicyDeviceOwnerAuthWithBiometrics = 1;
 static const NSInteger kL8PolicyStockholm = 1004;
 static const NSInteger kL8OptionNotInteractive = 1000;
 static const NSInteger kL8OptionPasscodeScreenStyle = 1033;
@@ -60,6 +61,7 @@ static const NSInteger kL8OptionCheckOnly = 1096;
 static const NSInteger kL8EventPasscode = 2;
 static const NSInteger kL8ErrorNotInteractive = -1004;
 static const NSInteger kL8ErrorInternal = -1000;
+static const NSInteger kL8ErrorBiometryNotEnrolled = -7;
 
 typedef void (^PolicyReply)(id result, NSError *error);
 typedef void (^AccessReply)(BOOL success, NSError *error);
@@ -389,9 +391,39 @@ static id l8_get_object_ivar(id obj, const char *ivarName) {
     return object_getIvar(obj, iv);
 }
 
+/* Interactive = a UI delegate is present and the caller did not ask for
+ * interactionNotAllowed. canEvaluatePolicy: sends 1000=1; evaluatePolicy:
+ * with interactionNotAllowed=YES sends 1000=1 too (via request.options). */
+static BOOL l8_daemon_request_is_interactive(id options, id uiDelegate,
+                                             NSDictionary *reqOpts) {
+    return uiDelegate != nil &&
+           !l8_dict_bool_option(options, kL8OptionNotInteractive) &&
+           !l8_dict_bool_option(reqOpts, kL8OptionNotInteractive);
+}
+
+/* Policy 1 (biometrics) has no domestic Face ID enrollment: keybag slot 0 is
+ * unloaded, so ACM fails with -3. Fail closed as not-enrolled (-7) so clients
+ * offer the passcode instead of reporting an ACM error (-1000). Applies to the
+ * canEvaluatePolicy: probe and to non-interactive callers; an interactive
+ * request keeps the stock path (which still fails closed at -1000 / -3). */
+static BOOL l8_daemon_biometry_unavailable_reply(long policy, id options,
+                                                 id uiDelegate, id request) {
+    if (policy != kL8PolicyDeviceOwnerAuthWithBiometrics) return NO;
+    return !l8_daemon_request_is_interactive(options, uiDelegate,
+                                             l8_request_options(request));
+}
+
 static void l8_daemon_evaluatePolicy(id self, SEL sel, long policy, id options,
                                      id uiDelegate, id request, id reply) {
     IMP orig = L8_LOAD_IMP(gOriginalDaemonEvaluatePolicy);
+    if (l8_coreauthd_domestic_passcode_active() && reply != nil &&
+        l8_daemon_biometry_unavailable_reply(policy, options, uiDelegate,
+                                             request)) {
+        ((void (^)(id, id))reply)(
+            nil, l8_make_lac_error(kL8ErrorBiometryNotEnrolled,
+                                   @"Biometry is not enrolled."));
+        return;
+    }
     if (!l8_coreauthd_domestic_passcode_active() || reply == nil ||
         policy != kL8PolicyDeviceOwnerAuth) {
         if (orig != NULL) {
@@ -411,7 +443,11 @@ static void l8_daemon_evaluatePolicy(id self, SEL sel, long policy, id options,
     BOOL checkOnly = l8_dict_bool_option(options, kL8OptionCheckOnly) ||
                      l8_dict_bool_option(reqOpts, kL8OptionCheckOnly);
 
-    if (checkOnly && (notInteractive || uiDelegate == nil)) {
+    /* Check-only alone does not mean preflight: evaluatePolicy: carries the
+     * caller's options too (observed live: 1096=1 with 2="reason", no 1000),
+     * and answering that with @{} is silent authentication. Only
+     * canEvaluatePolicy: (1000=1 plus 1096=1) is a preflight. */
+    if (checkOnly && notInteractive) {
         /* Preflight (canEvaluatePolicy:2) succeeds with an empty result dict
          * without touching hardware ACM (which fails with -1000 / ACM -3 when
          * keybag slot 0 is unloaded). */
@@ -3775,22 +3811,31 @@ static void test_coreauthd_localauth_and_acm(void) {
     /* policy == 1 (biometrics) stays stock fail-closed */
     [plugin evaluatePolicy:1 options:@{@1000: @YES} uiDelegate:nil request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
-    check("active: policy 1 (WithBiometrics) forwards to stock fail-closed",
-          plugin.stockEvalCalls == 1 && plugin.lastStockPolicy == 1 && evalRes == nil && evalErr != nil);
+    check("active: policy 1 (WithBiometrics) fails closed with -7, no stock call",
+          plugin.stockEvalCalls == 0 && evalRes == nil && evalErr != nil &&
+          evalErr.code == -7);
+
+    /* Interactive policy 1 keeps stock behavior (fails closed, not @{}) */
+    [plugin evaluatePolicy:1 options:@{@2: @"reason"} uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 1 interactive forwards to stock and never succeeds",
+          plugin.stockEvalCalls == 1 && evalRes == nil && evalErr != nil);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    plugin.stockEvalCalls = 0;
 
     /* policy == 1004 (Stockholm / Apple Pay) stays stock */
     [plugin evaluatePolicy:1004 options:@{@1000: @YES} uiDelegate:nil request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: policy 1004 (Stockholm) forwards to stock",
-          plugin.stockEvalCalls == 2 && plugin.lastStockPolicy == 1004 && evalRes == nil);
+          plugin.stockEvalCalls == 1 && plugin.lastStockPolicy == 1004 && evalRes == nil);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
 
     /* policy == 2 preflight (@1000 = YES, @1096 = YES) succeeds with @{}, nil */
     [plugin evaluatePolicy:2 options:@{@1000: @YES, @1096: @YES} uiDelegate:nil request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: policy 2 preflight (@1000=YES,@1096=YES) succeeds with @{}",
-          plugin.stockEvalCalls == 2 && evalErr == nil &&
+          plugin.stockEvalCalls == 1 && evalErr == nil &&
           [evalRes isKindOfClass:[NSDictionary class]]);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
 
@@ -3798,13 +3843,13 @@ static void test_coreauthd_localauth_and_acm(void) {
     [plugin evaluatePolicy:2 options:@{@1000: @YES} uiDelegate:nil request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: policy 2 @1000=YES without @1096 (nil uiDelegate) returns -1004",
-          plugin.stockEvalCalls == 2 && evalRes == nil && evalErr != nil && evalErr.code == -1004);
+          plugin.stockEvalCalls == 1 && evalRes == nil && evalErr != nil && evalErr.code == -1004);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
 
     [plugin evaluatePolicy:2 options:@{@1000: @YES} uiDelegate:@"mockUIDelegate" request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: policy 2 @1000=YES without @1096 (with uiDelegate) returns -1004",
-          plugin.stockEvalCalls == 2 && authMgr.authCalls == 0 &&
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 0 &&
           evalRes == nil && evalErr != nil && evalErr.code == -1004);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
 
@@ -3813,7 +3858,7 @@ static void test_coreauthd_localauth_and_acm(void) {
     [plugin evaluatePolicy:2 options:@{} uiDelegate:@"mockUIDelegate" request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: policy 2 request.options @1000=YES returns -1004",
-          plugin.stockEvalCalls == 2 && authMgr.authCalls == 0 &&
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 0 &&
           evalRes == nil && evalErr != nil && evalErr.code == -1004);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
     evalReq.options = nil;
@@ -3822,14 +3867,53 @@ static void test_coreauthd_localauth_and_acm(void) {
     [plugin evaluatePolicy:2 options:@{@1000: @NO} uiDelegate:nil request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: policy 2 interactive with nil uiDelegate returns -1004",
-          plugin.stockEvalCalls == 2 && evalRes == nil && evalErr != nil && evalErr.code == -1004);
+          plugin.stockEvalCalls == 1 && evalRes == nil && evalErr != nil && evalErr.code == -1004);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
 
     /* Negative: @1096=YES with uiDelegate present and @1000 absent still prompts */
     [plugin evaluatePolicy:2 options:@{@1096: @YES} uiDelegate:@"mockUIDelegate" request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: policy 2 @1096=YES with uiDelegate and @1000 absent still invokes UI",
-          plugin.stockEvalCalls == 2 && authMgr.authCalls == 1 && evalErr == nil);
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 && evalErr == nil);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    authMgr.authCalls = 0;
+
+    /* Regression: evaluatePolicy: carries 1096=1 too (live rid:53 had
+     * 1096=1 and 2="reason", no 1000). It must never reply @{} silently. */
+    evalReq.options = @{@2: @"interactive reason"};
+    [plugin evaluatePolicy:2 options:@{@1096: @YES, @2: @"interactive reason"}
+                 uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 @1096=YES interactive (no @1000) never replies @{}",
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 &&
+          mechMgr.lastEvent == 2 && evalRes != nil && evalErr == nil);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    evalReq.options = nil;
+    authMgr.authCalls = 0;
+
+    /* Same request with no uiDelegate: a real LAError, not silent success */
+    [plugin evaluatePolicy:2 options:@{@1096: @YES, @2: @"interactive reason"}
+                 uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 @1096=YES interactive with nil uiDelegate returns -1004",
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 0 &&
+          evalRes == nil && evalErr != nil && evalErr.code == -1004);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    /* 1096-only (no 1000) is not the canEvaluatePolicy: preflight shape and no
+     * UI delegate is available: a real error, never silent success. */
+    [plugin evaluatePolicy:2 options:@{@1096: @YES} uiDelegate:nil request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 @1096=YES only (nil uiDelegate) returns -1004, not @{}",
+          plugin.stockEvalCalls == 1 && evalRes == nil && evalErr != nil &&
+          evalErr.code == -1004);
+    [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+
+    /* Regression: reasons-less interactive passcode request (no options at all) */
+    [plugin evaluatePolicy:2 options:nil uiDelegate:@"mockUIDelegate" request:evalReq
+                     reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
+    check("active: policy 2 interactive without options requires UI",
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 && evalErr == nil);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
     authMgr.authCalls = 0;
 
@@ -3840,7 +3924,7 @@ static void test_coreauthd_localauth_and_acm(void) {
     ACMContextRecord *usedRec = mechMgr.lastInitParams[@"AcmContextRecord"];
     NSDictionary *uiOpts = mechMgr.lastUiInternalInfo[@"Options"];
     check("active: policy 2 interactive builds MechanismPasscode+UI and authenticates",
-          plugin.stockEvalCalls == 2 && authMgr.authCalls == 1 &&
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 &&
           mechMgr.lastEvent == 2 && mechMgr.lastUiPolicy == 2 &&
           [usedRec isKindOfClass:[ACMContextRecord class]] &&
           usedRec.acmHandle == &fakeHandle && usedRec.externalizer == plugin &&
@@ -3857,7 +3941,7 @@ static void test_coreauthd_localauth_and_acm(void) {
     [plugin evaluatePolicy:2 options:nil uiDelegate:@"mockUIDelegate" request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: loadMechanism failure replies with error",
-          plugin.stockEvalCalls == 2 && authMgr.authCalls == 1 &&
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 &&
           evalRes == nil && evalErr != nil && evalErr.code == -10);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
     mechMgr.failLoad = NO;
@@ -3867,7 +3951,7 @@ static void test_coreauthd_localauth_and_acm(void) {
     [plugin evaluatePolicy:2 options:nil uiDelegate:@"mockUIDelegate" request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: _buildUiForMechanism failure replies with error",
-          plugin.stockEvalCalls == 2 && authMgr.authCalls == 1 &&
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 &&
           evalRes == nil && evalErr != nil && evalErr.code == -11);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
     mechMgr.failBuildUi = NO;
@@ -3877,7 +3961,7 @@ static void test_coreauthd_localauth_and_acm(void) {
     [plugin evaluatePolicy:2 options:nil uiDelegate:@"mockUIDelegate" request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
     check("active: NULL acmContext falls back to stock",
-          plugin.stockEvalCalls == 3 && evalRes == nil && evalErr != nil);
+          plugin.stockEvalCalls == 2 && evalRes == nil && evalErr != nil);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
     plugin->_acmHandle = &fakeHandle;
 
