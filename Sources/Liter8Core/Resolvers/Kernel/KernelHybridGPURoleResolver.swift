@@ -62,8 +62,8 @@ import Foundation
 /// surrounding case layout that identifies *this* site rather than a lookalike:
 /// - both branches target inside the same executable range,
 /// - the `b.ne`/`b.hi` target holds `mov wN, #EINVAL`,
-/// - the `b.eq` target holds `mov w1, #1` and the trailing `b` lands right
-///   after it (the allow path skips the deny `mov`).
+/// - the `b.eq` target holds `mov w1, #1` and the trailing `b` lands on the
+///   instruction after it (the allow path skips the deny `mov`).
 /// Exactly one match is required; zero or several fail closed. Both edits must
 /// be in the same state (both shipped or both applied), so a half-patched image
 /// is rejected instead of silently producing a mixed plan.
