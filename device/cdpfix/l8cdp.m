@@ -62,10 +62,24 @@ extern void objc_addLoadImageFunc(void (*func)(const struct mach_header *header)
 #ifdef LITER8_CDP_TEST
 static const char *l8cdp_test_progname = NULL;
 #define getprogname() l8cdp_test_progname
+/* Lets the host test make one class appear only in a later image, which is the
+ * situation the deferred install has to survive. */
+static const char *l8cdp_test_absent_class = NULL;
+static Class l8cdp_test_lookup(const char *name)
+{
+    if (l8cdp_test_absent_class != NULL &&
+        strcmp(name, l8cdp_test_absent_class) == 0) {
+        return Nil;
+    }
+    return objc_lookUpClass(name);
+}
+#define objc_lookUpClass(name) l8cdp_test_lookup(name)
 #endif
 
 static atomic_bool g_hooked_cdp;
 static atomic_bool g_hooked_aa;
+/* Set only when both targets are hooked, so a partial install stays visible. */
+static atomic_bool g_all_hooked;
 static dispatch_queue_t g_install_queue = NULL;
 
 static BOOL (*g_orig_cdp_ignore_lock)(id, SEL) = NULL;
@@ -248,9 +262,12 @@ static void l8cdp_install_if_ready(void)
             }
         }
     }
+
+    if (atomic_load(&g_hooked_cdp) && atomic_load(&g_hooked_aa)) {
+        atomic_store(&g_all_hooked, true);
+    }
 }
 
-#ifndef LITER8_CDP_TEST
 static bool is_target_image(const struct mach_header *header)
 {
     if (header == NULL || header->magic != MH_MAGIC_64) {
@@ -271,13 +288,7 @@ static bool is_target_image(const struct mach_header *header)
     return false;
 }
 
-static void deferred_install(void *ctx)
-{
-    (void)ctx;
-    @autoreleasepool {
-        l8cdp_install_if_ready();
-    }
-}
+static void deferred_install(void *ctx);
 
 /* Pure C, compiled with -fno-objc-arc: never calls into libobjc while the
  * runtime lock is held during map_images_nolock. */
@@ -286,7 +297,7 @@ static void on_image_loaded(const struct mach_header *header)
     if (!is_target_image(header)) {
         return;
     }
-    if (atomic_load(&g_hooked_cdp) && atomic_load(&g_hooked_aa)) {
+    if (atomic_load(&g_all_hooked)) {
         return;
     }
     if (g_install_queue != NULL) {
@@ -294,6 +305,32 @@ static void on_image_loaded(const struct mach_header *header)
     }
 }
 
+/**
+ * Re-arms the image callback while any hook target is still missing.
+ *
+ * Without this a first attempt that hooked one class and missed the other went
+ * quiet: the missing class arriving in a later image re-entered a callback that
+ * had already spent its one chance. Arming happens here and not in
+ * on_image_loaded, which runs under libobjc's runtime lock. A redundant
+ * registration costs one atomic load per image, so it needs no deduplication.
+ */
+static void l8cdp_rearm_if_incomplete(void)
+{
+    if (!atomic_load(&g_all_hooked)) {
+        objc_addLoadImageFunc(on_image_loaded);
+    }
+}
+
+static void deferred_install(void *ctx)
+{
+    (void)ctx;
+    @autoreleasepool {
+        l8cdp_install_if_ready();
+        l8cdp_rearm_if_incomplete();
+    }
+}
+
+#ifndef LITER8_CDP_TEST
 __attribute__((constructor))
 static void l8cdp_init(void)
 {
@@ -303,9 +340,7 @@ static void l8cdp_init(void)
     @autoreleasepool {
         g_install_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         l8cdp_install_if_ready();
-        if (!atomic_load(&g_hooked_cdp) || !atomic_load(&g_hooked_aa)) {
-            objc_addLoadImageFunc(on_image_loaded);
-        }
+        l8cdp_rearm_if_incomplete();
         os_log(OS_LOG_DEFAULT,
                "l8cdp: init in %{public}s pid=%d cdp=%d aa=%d marker=%d",
                getprogname() ? getprogname() : "?", getpid(),

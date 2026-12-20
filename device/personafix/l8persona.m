@@ -80,6 +80,24 @@
 #ifndef L8_PRIMARY_SYMBOL
 #define L8_PRIMARY_SYMBOL "CONTAINER_PERSONA_PRIMARY"
 #endif
+#ifdef LITER8_PERSONA_TEST
+/* Overrides what L8_IDENTITY_CLASS resolves to, and counts re-arms: the real
+ * objc_addLoadImageFunc needs a loaded image to be observable. */
+static const char *gTestIdentityClass = NULL;
+static Class l8persona_lookup(const char *name) {
+    if (gTestIdentityClass != NULL && strcmp(name, L8_IDENTITY_CLASS) == 0) {
+        return objc_lookUpClass(gTestIdentityClass);
+    }
+    return objc_lookUpClass(name);
+}
+#define objc_lookUpClass(name) l8persona_lookup(name)
+static int gTestArmCount;
+static void test_add_load_image_func(void (*func)(const struct mach_header *header)) {
+    (void)func;
+    gTestArmCount++;
+}
+#define objc_addLoadImageFunc test_add_load_image_func
+#endif
 /* The value MobileInstallation puts in an identity that named no persona of its
  * own. Its name is a string in InstalledContentLibrary but not an exported
  * symbol, so it cannot be looked up the way CONTAINER_PERSONA_PRIMARY is; this
@@ -270,14 +288,15 @@ static BOOL l8_resolve(id self, SEL sel, NSError **error) {
     return YES;
 }
 
+/* Set only after the swizzle is in place. A class that exists while its
+ * method does not must not latch the one-shot install, or the later image is
+ * never retried. */
 static atomic_bool gInstalled;
 
 static void install_if_ready(void) {
     if (atomic_load(&gInstalled)) return;
     Class cls = objc_lookUpClass(L8_IDENTITY_CLASS);
     if (cls == Nil) return;
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&gInstalled, &expected, true)) return;
 
     Method method = class_getInstanceMethod(cls, sel_registerName("resolvePersonaWithError:"));
     if (method == NULL || method_getNumberOfArguments(method) != 3) {
@@ -300,6 +319,7 @@ static void install_if_ready(void) {
     }
     gOriginalResolve = (ResolveIMP)method_getImplementation(method);
     method_setImplementation(method, (IMP)l8_resolve);
+    atomic_store(&gInstalled, true);
     os_log_error(OS_LOG_DEFAULT, "l8persona: installed in pid %d", getpid());
 }
 
@@ -320,9 +340,18 @@ static BOOL is_library_image(const struct mach_header *header) {
     return NO;
 }
 
+static void deferred_install(void *context);
+static void image_loaded(const struct mach_header *header);
+
 static void deferred_install(void *context) {
     (void)context;
-    @autoreleasepool { install_if_ready(); }
+    @autoreleasepool {
+        install_if_ready();
+        /* Re-arm while anything is still missing: the class can arrive in an
+         * image loaded after the one that woke this callback. Arming is done
+         * here, not in image_loaded, which runs under libobjc's runtime lock. */
+        if (!atomic_load(&gInstalled)) objc_addLoadImageFunc(image_loaded);
+    }
 }
 
 static void image_loaded(const struct mach_header *header) {
@@ -371,7 +400,6 @@ static BOOL gSawNullErrorPointer;
 
 int main(void) {
     @autoreleasepool {
-        (void)image_loaded;
         install_if_ready();
         if (gOriginalResolve == NULL) return 1;
         NSString *marker = [NSString stringWithUTF8String:l8persona_marker_path()];
@@ -444,6 +472,31 @@ int main(void) {
         if (string_property(unnamed, "personaUniqueString") != nil) return 10;
 
         [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+        /* A class that exists while its method does not must not latch the
+         * install: the swizzle only counts once it is in place. */
+        {
+            const char *saved = gTestIdentityClass;
+            Class late = objc_allocateClassPair([NSObject class], "L8LateIdentity", 0);
+            objc_registerClassPair(late);
+            gTestIdentityClass = "L8LateIdentity";
+            gOriginalResolve = NULL;
+            atomic_store(&gInstalled, false);
+            gTestArmCount = 0;
+            install_if_ready();
+            if (atomic_load(&gInstalled) || gOriginalResolve != NULL) return 20;
+            // The method appears in a later image; the deferred install must
+            // still be armed to notice it.
+            deferred_install(NULL);
+            if (gTestArmCount != 1) return 21;
+            class_addMethod(late, sel_registerName("resolvePersonaWithError:"),
+                            (IMP)l8_resolve, "B@:^@");
+            deferred_install(NULL);
+            if (!atomic_load(&gInstalled) || gOriginalResolve == NULL) return 22;
+            gTestArmCount = 0;
+            deferred_install(NULL);
+            if (gTestArmCount != 0) return 23;
+            gTestIdentityClass = saved;
+        }
         puts("PASS: stock result kept with marker off, with a personal persona, "
              "or when the client named a persona of its own; both measured "
              "shapes fall back to CONTAINER_PERSONA_PRIMARY");

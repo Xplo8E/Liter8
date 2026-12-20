@@ -1120,6 +1120,24 @@ static void test_deferred_framework_loading(void) {
           ((id (*)(id, SEL))objc_msgSend)((id)urlLazy, sel_registerName("fp_personaSharedDirectory")) != nil &&
           ((id (*)(id, SEL))objc_msgSend)((id)urlLazy, sel_registerName("fp_homeDirectory")) != nil);
 
+    /* Phase C: a class that is not there yet must leave the image callback
+     * armed, and the callback must stop once every hook is resolved. Phase B
+     * left everything resolved, so start from a clean slate. */
+    l8files_reset_for_test();
+    l8files_set_test_classes("L8NoSuchAttrsClass", "L8TestPersona",
+                             "L8TestUserManager", "L8TestURL");
+    check("missing class leaves the set unresolved", !l8files_install_if_ready());
+    l8files_test_arm_count = 0;
+    l8files_rearm_if_incomplete();
+    check("unresolved set re-arms the image callback", l8files_test_arm_count == 1);
+
+    l8files_set_test_classes("L8TestPersonaAttributes", "L8TestPersona",
+                             "L8TestUserManager", "L8TestURL");
+    check("later image resolves the set", l8files_install_if_ready());
+    l8files_test_arm_count = 0;
+    l8files_rearm_if_incomplete();
+    check("resolved set stops re-arming", l8files_test_arm_count == 0);
+
     clear_marker_path();
     l8files_reset_for_test();
 }

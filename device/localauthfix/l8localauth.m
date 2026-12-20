@@ -156,6 +156,10 @@ static IMP gOriginalDevicePINSimplePIN;
 
 static atomic_bool gLAFInstalled = ATOMIC_VAR_INIT(false);
 
+#ifndef L8_LA_CONTEXT_CLASS
+#define L8_LA_CONTEXT_CLASS "LAContext"
+#endif
+
 /* --- LAContext SEP-less ACM -3 -> -5 translation (only when unset) --- */
 
 static BOOL is_sep_less_acm_failure(NSError *error) {
@@ -853,6 +857,9 @@ static int l8_verify_passcode_arg(id passcodeArg, uint32_t *outRemaining) {
 
 #ifdef LITER8_LOCALAUTH_TEST
 static BOOL gL8TestForceLACPasscode = NO;
+static const char *gL8TestLAContextClass = L8_LA_CONTEXT_CLASS;
+#undef L8_LA_CONTEXT_CLASS
+#define L8_LA_CONTEXT_CLASS gL8TestLAContextClass
 #endif
 
 static id l8_laps_passcode_type_from_store(void) {
@@ -1975,12 +1982,13 @@ static void install_if_ready(void) {
     l8_passcodematch_install_if_ready();
     l8_springboard_install_if_ready();
 
-    /* LAContext hooks */
+    /* LAContext hooks. The flag is set after the swaps, never reserved before
+     * them: latching it here meant a missing LAContext selector disabled these
+     * hooks for the whole process, since nothing ran the install twice. */
     if (!atomic_load(&gLAFInstalled)) {
-        Class cls = objc_lookUpClass("LAContext");
+        Class cls = objc_lookUpClass(L8_LA_CONTEXT_CLASS);
         if (cls != Nil) {
-            bool expected = false;
-            if (atomic_compare_exchange_strong(&gLAFInstalled, &expected, true)) {
+            {
                 (void)l8_swap_exact(
                     class_getInstanceMethod(cls, sel_registerName("evaluatePolicy:options:reply:")),
                     "LAContext evaluatePolicy:options:reply:", 5, "v@:q@@?",
@@ -2005,6 +2013,11 @@ static void install_if_ready(void) {
                     class_getInstanceMethod(cls, sel_registerName("evaluateAccessControl:operation:options:error:")),
                     "LAContext evaluateAccessControl:operation:options:error:", 6,
                     "@@:^{__SecAccessControl=}q@^@", (IMP)l8_accessSync, &gOriginalAccessSync);
+                if (gOriginalEvaluate != NULL && gOriginalEvaluateSync != NULL &&
+                    gOriginalCanEvaluate != NULL && gOriginalAccess != NULL &&
+                    gOriginalAccessOptions != NULL && gOriginalAccessSync != NULL) {
+                    atomic_store(&gLAFInstalled, true);
+                }
             }
         }
     }
@@ -2558,6 +2571,30 @@ static void create_regular_file(const char *path, mode_t mode, const void *bytes
 @end
 
 static IMP gL8SwapTestForwardOriginal;
+/* Stock stand-ins for the LAContext test class: the tweak's own IMPs would make
+ * l8_swap_any treat the method as already swapped and record no original. */
+static void l8_test_stock_reply(id self, SEL _cmd, NSInteger policy, id options, id reply) {
+    (void)self; (void)_cmd; (void)policy; (void)options; (void)reply;
+}
+static id l8_test_stock_sync(id self, SEL _cmd, NSInteger policy, id options, NSError **error) {
+    (void)self; (void)_cmd; (void)policy; (void)options; (void)error;
+    return nil;
+}
+static BOOL l8_test_stock_can(id self, SEL _cmd, NSInteger policy, NSError **error) {
+    (void)self; (void)_cmd; (void)policy; (void)error;
+    return NO;
+}
+static void l8_test_stock_access(id self, SEL _cmd, id control, NSInteger op, id reason, id reply) {
+    (void)self; (void)_cmd; (void)control; (void)op; (void)reason; (void)reply;
+}
+static void l8_test_stock_access_opts(id self, SEL _cmd, id control, NSInteger op, id options, id reply) {
+    (void)self; (void)_cmd; (void)control; (void)op; (void)options; (void)reply;
+}
+static id l8_test_stock_access_sync(id self, SEL _cmd, id control, NSInteger op, id options, NSError **error) {
+    (void)self; (void)_cmd; (void)control; (void)op; (void)options; (void)error;
+    return nil;
+}
+
 static BOOL l8_swap_test_forward(id self, SEL _cmd) { (void)self; (void)_cmd; return YES; }
 static BOOL l8_swap_test_hook(id self, SEL _cmd) {
     return ((BOOL (*)(id, SEL))gL8SwapTestForwardOriginal)(self, _cmd);
@@ -4186,6 +4223,45 @@ static void test_gate_and_dyld(void) {
     check("LAContext hooks installed",
           gOriginalEvaluate != NULL && gOriginalCanEvaluate != NULL &&
           gOriginalAccess != NULL);
+
+    /* A LAContext that exists while a selector does not must not latch the
+     * install: the deferred install has to stay able to finish it. */
+    {
+        /* The loop above left a non-target progname and no marker behind. */
+        l8_set_test_progname("Preferences");
+        create_regular_file(markerPath, 0600, NULL, 0);
+        Class sparse = objc_allocateClassPair([NSObject class], "L8SparseLAContext", 0);
+        class_addMethod(sparse, sel_registerName("evaluatePolicy:options:reply:"),
+                        (IMP)l8_test_stock_reply, "v@:q@@?");
+        objc_registerClassPair(sparse);
+        gL8TestLAContextClass = "L8SparseLAContext";
+        atomic_store(&gLAFInstalled, false);
+        gOriginalEvaluate = NULL;
+        gOriginalEvaluateSync = NULL;
+        gOriginalCanEvaluate = NULL;
+        gOriginalAccess = NULL;
+        gOriginalAccessOptions = NULL;
+        gOriginalAccessSync = NULL;
+        install_if_ready();
+        check("sparse LAContext does not latch the install",
+              !atomic_load(&gLAFInstalled) && gOriginalEvaluate != NULL &&
+                  gOriginalCanEvaluate == NULL);
+        class_addMethod(sparse, sel_registerName("evaluatePolicy:options:error:"),
+                        (IMP)l8_test_stock_sync, "@@:q@^@");
+        class_addMethod(sparse, sel_registerName("canEvaluatePolicy:error:"),
+                        (IMP)l8_test_stock_can, "B@:q^@");
+        class_addMethod(sparse, sel_registerName("evaluateAccessControl:operation:localizedReason:reply:"),
+                        (IMP)l8_test_stock_access, "v@:^{__SecAccessControl=}q@@?");
+        class_addMethod(sparse, sel_registerName("evaluateAccessControl:operation:options:reply:"),
+                        (IMP)l8_test_stock_access_opts, "v@:^{__SecAccessControl=}q@@?");
+        class_addMethod(sparse, sel_registerName("evaluateAccessControl:operation:options:error:"),
+                        (IMP)l8_test_stock_access_sync, "@@:^{__SecAccessControl=}q@^@");
+        install_if_ready();
+        check("a later install completes the LAContext hooks",
+              atomic_load(&gLAFInstalled) && gOriginalCanEvaluate != NULL &&
+                  gOriginalAccess != NULL && gOriginalAccessSync != NULL);
+        gL8TestLAContextClass = "LAContext";
+    }
 }
 
 int main(void) {

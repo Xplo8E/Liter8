@@ -88,6 +88,17 @@ extern void objc_addLoadImageFunc(void (*func)(const struct mach_header *header)
 #define L8_UICACHE_PATH L8_UICACHE_DEFAULT_PATH
 #endif
 static const char *g_test_progname = "trollstorehelper";
+static const char *g_test_workspace_class = L8_LSWORKSPACE_CLASS;
+#undef L8_LSWORKSPACE_CLASS
+#define L8_LSWORKSPACE_CLASS g_test_workspace_class
+/* Re-arm counter: the real function needs a loaded image to be observable. */
+static int g_test_arm_count;
+__attribute__((unused))
+static void test_add_load_image_func(void (*func)(const struct mach_header *header)) {
+    (void)func;
+    g_test_arm_count++;
+}
+#define objc_addLoadImageFunc test_add_load_image_func
 static char g_test_marker_path[PATH_MAX];
 static char g_test_sys_apps_dir[PATH_MAX];
 static char g_test_jb_apps_dir[PATH_MAX];
@@ -556,6 +567,26 @@ static BOOL install_if_ready(void) {
     return YES;
 }
 
+/* Re-arms only while nothing is hooked. gAttempted latches on the first try,
+ * so arming on it would never fire again after a partial failure, and arming
+ * from inside image_loaded would call into libobjc under its runtime lock. */
+static void rearm_if_unhooked(void) {
+#ifdef LITER8_LSREBUILD_TEST
+    /* The host build has no dyld to call back; the counter is the evidence. */
+    if (!atomic_load(&gHooked)) objc_addLoadImageFunc(NULL);
+#else
+    if (!atomic_load(&gHooked)) objc_addLoadImageFunc(image_loaded);
+#endif
+}
+
+static void deferred_install(void *context) {
+    (void)context;
+    @autoreleasepool {
+        (void)install_if_ready();
+        rearm_if_unhooked();
+    }
+}
+
 #ifndef LITER8_LSREBUILD_TEST
 /* Pure header parsing: the objc image-load callback holds the runtime lock,
  * so it must not call into objc (see l8persona / l8cdp). */
@@ -584,15 +615,8 @@ static bool is_library_image(const struct mach_header *header) {
     return false;
 }
 
-static void deferred_install(void *context) {
-    (void)context;
-    @autoreleasepool {
-        (void)install_if_ready();
-    }
-}
-
 static void image_loaded(const struct mach_header *header) {
-    if (atomic_load(&gAttempted) || !is_library_image(header)) return;
+    if (atomic_load(&gHooked) || !is_library_image(header)) return;
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                      NULL, deferred_install);
 }
@@ -601,9 +625,8 @@ __attribute__((constructor))
 static void l8lsrebuild_init(void) {
     if (!is_target_process()) return;
     @autoreleasepool {
-        if (!install_if_ready()) {
-            objc_addLoadImageFunc(image_loaded);
-        }
+        (void)install_if_ready();
+        rearm_if_unhooked();
     }
 }
 #else
@@ -1002,6 +1025,34 @@ int main(void) {
         log_lines = read_test_log_lines();
         check("marker deleted: immediate revert to stock pass-through",
               res == YES && g_orig_calls == 1 && log_lines.count == 1);
+
+        /* A first image that loads the class without the rebuild selector must
+         * leave the callback armed for a later image, not latch it off.
+         * L8LateWorkspace has no rebuild method at first. */
+        {
+            Class late = objc_allocateClassPair([NSObject class], "L8LateWorkspace", 0);
+            objc_registerClassPair(late);
+            const char *saved = g_test_workspace_class;
+            g_test_workspace_class = "L8LateWorkspace";
+            gHooked = false;
+            gAttempted = false;
+            gOriginalRebuild = NULL;
+            g_test_arm_count = 0;
+            check("late class without selector is not hooked",
+                  !install_if_ready() && !atomic_load(&gHooked));
+            deferred_install(NULL);
+            check("failed install re-arms the image callback", g_test_arm_count == 1);
+            class_addMethod(late,
+                            sel_registerName("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:"),
+                            (IMP)dummy_bool_imp, "B@:BBB");
+            gAttempted = false;
+            g_test_arm_count = 0;
+            deferred_install(NULL);
+            check("later image hooks and stops re-arming",
+                  atomic_load(&gHooked) && gOriginalRebuild != NULL &&
+                  g_test_arm_count == 0);
+            g_test_workspace_class = saved;
+        }
 
         [ws release];
         if (created_own_sandbox && own_sandbox[0] != '\0') {

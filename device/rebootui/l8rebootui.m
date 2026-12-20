@@ -38,6 +38,10 @@
 extern void objc_addLoadImageFunc(void (*func)(const struct mach_header *header));
 #endif
 
+#ifndef L8_GENERAL_CLASS
+#define L8_GENERAL_CLASS "PSGGeneralController"
+#endif
+
 #define L8_LOAD_IMP(var) \
     ((IMP)__atomic_load_n((void *const *)&(var), __ATOMIC_ACQUIRE))
 #define L8_LOAD_CLASS(var) \
@@ -60,6 +64,17 @@ static IMP gOrigPerformButtonAction = NULL;
 
 #ifdef LITER8_REBOOTUI_TEST
 static const char *gL8TestProgname = NULL;
+static const char *gL8TestGeneralClassName = L8_GENERAL_CLASS;
+#undef L8_GENERAL_CLASS
+#define L8_GENERAL_CLASS gL8TestGeneralClassName
+/* Counts re-arms: the real function needs a loaded image to be observable. */
+static int gL8TestArmCount;
+__attribute__((unused))
+static void l8_test_add_load_image_func(void (*func)(const struct mach_header *header)) {
+    (void)func;
+    gL8TestArmCount++;
+}
+#define objc_addLoadImageFunc l8_test_add_load_image_func
 
 static void l8_set_test_progname(const char *name) {
     gL8TestProgname = name;
@@ -533,12 +548,14 @@ static void l8_rebootui_install_if_ready(void) {
     if (!l8_is_preferences_process()) {
         return;
     }
-    Class generalCls = objc_lookUpClass("PSGGeneralController");
-    if (generalCls == Nil) {
+    /* gL8HooksInstalled is published only after the swaps, not reserved before
+     * them: latching it here meant one image without the selectors disabled the
+     * tweak for the whole process, since the deferred install never ran twice. */
+    if (atomic_load(&gL8HooksInstalled)) {
         return;
     }
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&gL8HooksInstalled, &expected, true)) {
+    Class generalCls = objc_lookUpClass(L8_GENERAL_CLASS);
+    if (generalCls == Nil) {
         return;
     }
 
@@ -570,6 +587,10 @@ static void l8_rebootui_install_if_ready(void) {
     os_log(OS_LOG_DEFAULT,
            "l8rebootui: hooked PSGGeneralController spec=%d select=%d btn=%d action=%d",
            okSpec ? 1 : 0, okSelect ? 1 : 0, okBtn ? 1 : 0, okAction ? 1 : 0);
+
+    if (okSpec && (okSelect || okBtn) && okAction) {
+        atomic_store(&gL8HooksInstalled, true);
+    }
 }
 
 /* Pure Mach-O inspection: runs inside objc_addLoadImageFunc with libobjc's
@@ -611,14 +632,27 @@ static BOOL l8_is_watched_image(const struct mach_header *header) {
     return NO;
 }
 
-#ifndef LITER8_REBOOTUI_TEST
+/* Re-arms only while the hook set is incomplete. Arming happens on the install
+ * queue, not in l8_image_loaded, which runs under libobjc's runtime lock. */
+static void l8_rearm_if_incomplete(void) {
+#ifdef LITER8_REBOOTUI_TEST
+    /* The host build has no dyld to call back; the counter is the evidence. */
+    if (!atomic_load(&gL8HooksInstalled)) objc_addLoadImageFunc(NULL);
+#else
+    if (!atomic_load(&gL8HooksInstalled)) objc_addLoadImageFunc(l8_image_loaded);
+#endif
+}
+
+__attribute__((unused))
 static void l8_deferred_install(void *context) {
     (void)context;
     @autoreleasepool {
         l8_rebootui_install_if_ready();
+        l8_rearm_if_incomplete();
     }
 }
 
+#ifndef LITER8_REBOOTUI_TEST
 static void l8_image_loaded(const struct mach_header *header) {
     if (atomic_load(&gL8HooksInstalled)) return;
     if (!l8_is_watched_image(header)) return;
@@ -667,6 +701,19 @@ static void check(const char *label, bool cond) {
 
 static void drain_install_queue(void *ctx) {
     (void)ctx;
+}
+
+/* Stand-ins for the pre-hook implementations of the swizzled selectors. */
+static void l8_test_stock_select(id self, SEL _cmd, id tableView, id indexPath) {
+    (void)self; (void)_cmd; (void)tableView; (void)indexPath;
+}
+static id l8_test_stock_specifiers(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return nil;
+}
+static BOOL l8_test_stock_button(id self, SEL _cmd, id specifier) {
+    (void)self; (void)_cmd; (void)specifier;
+    return NO;
 }
 
 /* --- Mock UIKit / Preferences classes --- */
@@ -1286,7 +1333,40 @@ int main(void) {
         rmdir(tmpDir);
         unsetenv("L8_REBOOTUI_REQUEST_PATH");
 
-        if (gTestFailures != 0) {
+        /* 11. A class that exists while a selector does not must not latch the
+         * install off: the deferred install has to stay armed for a later
+         * image. Last, because it deliberately replaces the installed hooks. */
+        {
+            Class sparse = objc_allocateClassPair([NSObject class],
+                                                  "L8SparseGeneralController", 0);
+            /* Stock IMPs, not the tweak's own: l8_swap_any treats an
+             * already-swapped method as done and records no original. */
+            class_addMethod(sparse, sel_registerName("tableView:didSelectRowAtIndexPath:"),
+                            (IMP)l8_test_stock_select, "v@:@@");
+            objc_registerClassPair(sparse);
+            gL8TestGeneralClassName = "L8SparseGeneralController";
+            atomic_store(&gL8HooksInstalled, false);
+            gOrigSpecifiers = NULL;
+            gOrigDidSelectRow = NULL;
+            gOrigPerformButtonAction = NULL;
+            gL8TestArmCount = 0;
+            l8_rebootui_install_if_ready();
+            check("sparse controller installs partial hooks without latching",
+                  !atomic_load(&gL8HooksInstalled) && gOrigDidSelectRow != NULL &&
+                      gOrigSpecifiers == NULL);
+            l8_deferred_install(NULL);
+            check("partial install re-arms the image callback", gL8TestArmCount == 1);
+            class_addMethod(sparse, sel_registerName("specifiers"), (IMP)l8_test_stock_specifiers, "@@:");
+            class_addMethod(sparse, sel_registerName("performButtonActionForSpecifier:"),
+                            (IMP)l8_test_stock_button, "B@:@");
+            gL8TestArmCount = 0;
+            l8_deferred_install(NULL);
+            check("later image completes the set and stops re-arming",
+                  atomic_load(&gL8HooksInstalled) && gOrigSpecifiers != NULL &&
+                      gOrigPerformButtonAction != NULL && gL8TestArmCount == 0);
+        }
+
+    if (gTestFailures != 0) {
             printf("FAIL: %d l8rebootui host test(s) failed\n", gTestFailures);
             return 1;
         }

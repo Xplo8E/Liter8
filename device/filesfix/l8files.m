@@ -192,6 +192,7 @@ typedef struct {
 } L8FilesTestSwapRecord;
 
 static L8FilesTestSwapRecord gTestSwaps[L8_FILES_TEST_SWAP_CAP];
+static int l8files_test_arm_count = 0;
 static size_t gTestSwapCount = 0;
 
 static const char *l8files_attrs_class_name(void) { return gTestAttrsClass; }
@@ -1449,6 +1450,19 @@ static id l8files_invoke_genuine_attrs_zero(Class attrsCls, Method m, char intCh
     }
 }
 
+/* Arming lives on the install queue, not in l8files_image_loaded, which runs
+ * under libobjc's runtime lock: a class that only appeared in a later image
+ * would otherwise never be retried. */
+__attribute__((unused))
+static void l8files_rearm_if_incomplete(void) {
+#ifdef LITER8_FILES_TEST
+    /* The host build has no dyld to call back; the counter is the evidence. */
+    if (!atomic_load(&gAllResolved)) l8files_test_arm_count++;
+#else
+    if (!atomic_load(&gAllResolved)) objc_addLoadImageFunc(l8files_image_loaded);
+#endif
+}
+
 static BOOL l8files_install_if_ready(void) {
     if (!l8files_is_allowed_process()) {
         return NO;
@@ -1890,10 +1904,13 @@ static bool l8files_is_target_image(const struct mach_header *header) {
     return false;
 }
 
+static void l8files_image_loaded(const struct mach_header *header);
+
 static void l8files_deferred_install(void *context) {
     (void)context;
     @autoreleasepool {
         (void)l8files_install_if_ready();
+        l8files_rearm_if_incomplete();
     }
 }
 
@@ -1914,9 +1931,8 @@ static void l8files_init(void) {
     }
     @autoreleasepool {
         gInstallQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        if (!l8files_install_if_ready()) {
-            objc_addLoadImageFunc(l8files_image_loaded);
-        }
+        (void)l8files_install_if_ready();
+        l8files_rearm_if_incomplete();
     }
 }
 #endif
