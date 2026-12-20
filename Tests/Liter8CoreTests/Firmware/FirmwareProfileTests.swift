@@ -117,6 +117,10 @@ final class FirmwareProfileTests: XCTestCase {
             "24A435", "24A437", "24A446",
             "24B119", "24B156", "24B5084k", "24B5089g", "24B5099f", "24B5110a",
             "24C5037i",
+            // HomePod mini audioOS 27.3 research probe: the tfp0 variant is
+            // present so the Phase A scan can classify it, but no device has
+            // run it and no DeviceWorkflowProfile grants it.
+            "24K312",
         ])
 
         let enabledProfiles = DeviceWorkflowRegistry.profiles

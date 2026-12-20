@@ -322,6 +322,69 @@ public enum KernelResolverProfileRegistry {
                 KernelTFP0Resolver.variantKey: tfp0Variant,
             ]
         ),
+        KernelResolverProfile(
+            // HomePod mini (AudioAccessory5,1 / b520) on audioOS 27.3
+            // (24K312, signed with 27.2.1/24K157). The first non-iPhone
+            // profile in this registry, added for the Phase A research scan:
+            // every kernel plan runs against this exact kernelcache and the
+            // per-resolver outcome is the classification evidence. No device
+            // has run any of it; nothing here is a support claim.
+            //
+            // The XNU string is a sibling of the 27.3 beta 1 iPhone string
+            // (`xnu-13432.60.57~17`, T8030): the same 13432.60.x branch at a
+            // later patch level (`13432.60.70.0.3~58`, T8006, built
+            // Nov 12 2026). The nearest signature families are therefore the
+            // 27.3 beta 1 ones. A family that resolves on this image is
+            // unchanged for b520; one whose patterns miss is signature drift
+            // needing its own recovered family, exactly as the 27.2 seeds
+            // each needed one.
+            //
+            // No DeviceWorkflowProfile names b520, so no device workflow can
+            // reach this entry: variant selection here gates research
+            // resolution only.
+            id: "audioos273-24K312-b520",
+            productVersion: "27.3",
+            builds: ["24K312"],
+            boards: ["b520"],
+            component: "kernelcache.release.b520",
+            embeddedFingerprint: "xnu-13432.60.70.0.3~58/RELEASE_ARM64_T8006",
+            resolverVariants: [
+                // Nearest generation: the 27.3 beta 1 ACM family, recorded
+                // on an iPhone 11 kernelcache from the same XNU branch two
+                // patch levels earlier.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios273b1-24C5037i-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
+                // T8020-generation PPL trust-cache enforcement: the same
+                // silicon generation as T8006, so the family most likely to
+                // apply here.
+                // No entry, deliberately. The t8020-family pattern misses on
+                // this image ("no candidate: PPL loaded trust-cache helper"),
+                // and no iPhone profile in this registry opts into PPL TC
+                // either: the device-validated 24B119/24C5037i builds resolve
+                // restore = 20 records without it, exactly what b520 produces
+                // (identity x2 + panic x4 + amfi x14). T8006 trust is supplied
+                // externally (tcmini/EIFT chain), so the composite plans
+                // compose without it here the same way they do on iPhone 11.
+                // Re-add only on device evidence that T8006 PPL enforces a
+                // loaded trust cache.
+                //"kernel-ppl-trust-cache": ResolverVariantProfile(
+                //    signature: "t8020-loaded-trust-cache-v1",
+                //    payload: "loaded-trust-cache-true-v1"
+                //),
+                // Opt-in key for the JIT trio (ppl-allow-invalid,
+                // vm-fault-cs-bypass, vm-map-protect). Presence is the gate
+                // KernelCodeSigningResolver checks; no variant value is
+                // inspected, so the trio resolves semantically or reports
+                // drift like any other plan.
+                KernelCodeSigningResolver.variantKey: ResolverVariantProfile(
+                    signature: KernelCodeSigningResolver.variantKey,
+                    payload: "jit-trio-semantic"
+                ),
+            ]
+        ),
     ]
 
     /// Detect a profile using evidence embedded in the artifact itself.
