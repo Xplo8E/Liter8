@@ -570,6 +570,10 @@ static BOOL install_if_ready(void) {
 /* Re-arms only while nothing is hooked. gAttempted latches on the first try,
  * so arming on it would never fire again after a partial failure, and arming
  * from inside image_loaded would call into libobjc under its runtime lock. */
+#ifndef LITER8_LSREBUILD_TEST
+static void image_loaded(const struct mach_header *header);
+#endif
+
 static void rearm_if_unhooked(void) {
 #ifdef LITER8_LSREBUILD_TEST
     /* The host build has no dyld to call back; the counter is the evidence. */

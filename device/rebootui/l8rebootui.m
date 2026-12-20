@@ -634,6 +634,10 @@ static BOOL l8_is_watched_image(const struct mach_header *header) {
 
 /* Re-arms only while the hook set is incomplete. Arming happens on the install
  * queue, not in l8_image_loaded, which runs under libobjc's runtime lock. */
+#ifndef LITER8_REBOOTUI_TEST
+static void l8_image_loaded(const struct mach_header *header);
+#endif
+
 static void l8_rearm_if_incomplete(void) {
 #ifdef LITER8_REBOOTUI_TEST
     /* The host build has no dyld to call back; the counter is the evidence. */
