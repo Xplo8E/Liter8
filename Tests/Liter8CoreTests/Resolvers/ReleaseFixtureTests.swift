@@ -604,9 +604,9 @@ final class Release22H390FixtureTests: XCTestCase {
         XCTAssertTrue(machMsgRecords.isEmpty)
 
         let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
-        // 2221 at the last full-plan change, plus this resolver's 2 GPU-role
-        // records (compare + branch). Not re-verified here: this tier needs
-        // private fixture binaries.
+        // Previous assertion plus this resolver's 2 GPU-role records
+        // (compare + branch). Not re-verified here: this tier needs private
+        // fixture binaries, so refresh the number when they are available.
         XCTAssertEqual(records.count, 2213)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
