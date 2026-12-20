@@ -7,7 +7,17 @@
 # post-invoke before tweaksign so stock dyld resolves @loader_path/.jbroot/*
 # without kernel R/W dyldhook.
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd -L) || {
+# Callers may hand us a bare PATH (l8boot spawns this with the boot job's
+# environment), so do not depend on any external tool to find ourselves: $0 is
+# enough, and pwd is a shell builtin.
+case "$0" in
+    */*) SELF_DIR=${0%/*} ;;
+    *)   SELF_DIR=. ;;
+esac
+
+PATH="${PATH:+$PATH:}/usr/bin:/bin:/usr/sbin:/sbin"
+
+SCRIPT_DIR=$(cd "$SELF_DIR" 2>/dev/null && pwd -L) || {
     echo "roothide-fixlinks: cannot resolve script directory" >&2
     exit 1
 }
@@ -64,7 +74,16 @@ if ! is_jbroot_name "$JBROOT_NAME"; then
     exit 1
 fi
 
-PATH="${PATH:+${PATH}:}/usr/bin:/bin:/usr/sbin:/sbin:$JBROOT/usr/bin:$JBROOT/bin:$JBROOT/usr/sbin:$JBROOT/sbin"
+# jbroot last so a bootstrap tool is only used when the system lacks it: the
+# jbroot copies are iOS binaries and are not runnable from every caller.
+PATH="$PATH:$JBROOT/usr/bin:$JBROOT/bin:$JBROOT/usr/sbin:$JBROOT/sbin"
+
+for tool in readlink find ln od rm tr; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "roothide-fixlinks: required tool '$tool' not found in $PATH" >&2
+        exit 1
+    }
+done
 
 # Normalize path $2 starting from root-relative dir $1. Fails (rc=1) on '..' escape.
 norm_under_root() {

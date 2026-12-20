@@ -885,6 +885,86 @@ class RoothideFixlinksTests(unittest.TestCase):
         self.assertNotIn("DynamicPatches", trace.stderr)
         self.assertNotIn("roothidepatch.dylib", trace.stderr)
 
+    def test_hooks_find_their_own_tools_with_a_minimal_path(self):
+        """The boot job and dpkg can hand the hooks a PATH with no jbroot bin
+        dirs. Both must still resolve dirname from the system dirs they add
+        themselves, and tweaksign must fall back to <jbroot>/usr/bin for ldid
+        instead of reporting that nothing was re-signed."""
+        stub_bin = self.tmp / "jb-stub-bin"
+        stub_bin.mkdir()
+        stub_ldid = stub_bin / "ldid"
+        stub_ldid.write_text(STUB_LDID, encoding="utf-8")
+        stub_ldid.chmod(0o755)
+        ldid_log = self.tmp / "minimal-ldid.log"
+
+        # ldid lives only in the jbroot, exactly as on device.
+        jb_ldid = self.jbroot / "usr/bin/ldid"
+        jb_ldid.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(stub_ldid, jb_ldid)
+        jb_ldid.chmod(0o755)
+
+        tweak = self.jbroot / "usr/lib/TweakInject/needs.dylib"
+        write_synthetic_macho(tweak)
+        set_stub_macho_metadata(tweak, flags="flags=0x0(none)", ident="com.example.needs")
+
+        ts = self.jbroot / "usr/libexec/liter8/tweaksign"
+        ts.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(TWEAKSIGN_SH, ts)
+        ts.chmod(0o755)
+
+        # Bare PATH: no jbroot dirs, no dirname (as on iOS, where it ships only
+        # in the bootstrap), and only the tools the hooks are allowed to need.
+        minimal = self.tmp / "minimal-bin"
+        minimal.mkdir()
+        for tool in ("readlink", "find", "ln", "od", "rm", "tr", "sed", "grep",
+                     "ls", "cp", "mv", "chmod", "cat", "sh", "uname", "basename"):
+            src_tool = shutil.which(tool, path="/usr/bin:/bin")
+            if src_tool:
+                os.symlink(src_tool, minimal / tool)
+        self.assertFalse(shutil.which("dirname", path=str(minimal)))
+        bare_env = {"PATH": str(minimal), "STUB_LDID_LOG": str(ldid_log)}
+
+        lst = subprocess.run([str(ts), "--list"], env=bare_env, capture_output=True, text=True)
+        self.assertEqual(lst.returncode, 0, lst.stderr)
+        self.assertIn("needs.dylib", lst.stdout)
+        self.assertNotIn("dirname: command not found", lst.stderr)
+
+        sign = subprocess.run([str(ts)], env=bare_env, capture_output=True, text=True)
+        self.assertEqual(sign.returncode, 0, sign.stderr)
+        self.assertNotIn("ldid not found", sign.stderr)
+        self.assertEqual(get_stub_macho_metadata(tweak)[0], "flags=0x2(adhoc)")
+
+        # roothide-fixlinks resolves its own install root from $0 under the same PATH.
+        self._populate_sample_tree(self.jbroot)
+        hook = self.jbroot / "usr/libexec/liter8/roothide-fixlinks"
+        shutil.copy2(FIXLINKS_SH, hook)
+        hook.chmod(0o755)
+        fx = subprocess.run([str(hook)], env=bare_env, capture_output=True, text=True)
+        self.assertEqual(fx.returncode, 0, f"{fx.stdout}\n{fx.stderr}")
+        self.assertNotIn("command not found", fx.stderr)
+        self.assertNotIn("must be invoked from", fx.stderr)
+
+    def test_tweaksign_missing_ldid_is_loud_and_keeps_exit_contract(self):
+        """A skipped signing run must not read like success: explicit warning,
+        exit 0 for the dpkg hook, exit 2 for --list."""
+        ts = self.jbroot / "usr/libexec/liter8/tweaksign"
+        ts.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(TWEAKSIGN_SH, ts)
+        ts.chmod(0o755)
+        write_synthetic_macho(self.jbroot / "usr/lib/TweakInject/x.dylib")
+        empty_bin = self.tmp / "empty-bin"
+        empty_bin.mkdir()
+        env_no_ldid = {"PATH": f"{empty_bin}:/usr/bin:/bin"}
+
+        norm = subprocess.run([str(ts)], env=env_no_ldid, capture_output=True, text=True)
+        self.assertEqual(norm.returncode, 0, norm.stderr)
+        self.assertIn("WARNING", norm.stderr)
+        self.assertIn("NOTHING was checked or re-signed", norm.stderr)
+
+        lst = subprocess.run([str(ts), "--list"], env=env_no_ldid, capture_output=True, text=True)
+        self.assertEqual(lst.returncode, 2, lst.stderr)
+        self.assertIn("WARNING", lst.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

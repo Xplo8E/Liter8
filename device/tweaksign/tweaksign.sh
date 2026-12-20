@@ -24,6 +24,15 @@
 # break apt and Sileo installs over a signing problem. --list exits 2 when ldid
 # is missing, so finalize can say why.
 
+# The boot job and dpkg can hand us a bare PATH, so do not depend on an
+# external tool to find ourselves: $0 is enough, pwd is a shell builtin.
+case "$0" in
+    */*) SELF_DIR=${0%/*} ;;
+    *)   SELF_DIR=. ;;
+esac
+
+PATH="${PATH:+$PATH:}/usr/bin:/bin:/usr/sbin:/sbin"
+
 is_jbroot_name() {
     name=$1
     case "$name" in
@@ -60,7 +69,7 @@ ROOTHIDE_MODE=0
 
 case "${0##*/}" in
     tweaksign|tweaksign.sh)
-        SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd -L) || {
+        SCRIPT_DIR=$(cd "$SELF_DIR" 2>/dev/null && pwd -L) || {
             echo "liter8 tweaksign: cannot resolve script directory for '$0'" >&2
             exit 1
         }
@@ -87,15 +96,23 @@ case "${0##*/}" in
         ;;
 esac
 
-PATH="${PATH:+${PATH}:}/usr/bin:/bin:$JBROOT/usr/bin:$JBROOT/bin"
+# jbroot last so a bootstrap tool is only used when the system lacks it: the
+# jbroot copies are iOS binaries and are not runnable from every caller.
+PATH="$PATH:$JBROOT/usr/bin:$JBROOT/bin"
 DIR="$JBROOT/usr/lib/TweakInject"
 LIST_ONLY=0
 [ "${1:-}" = --list ] && LIST_ONLY=1
 
 # ldid ships with the Procursus bootstrap. Without it ldid -h prints nothing and
-# every dylib would look unsigned, so stop instead of guessing.
+# every dylib would look unsigned, so stop instead of guessing. The message must
+# not read like success: nothing was checked and nothing was re-signed, and the
+# tweaks that needed it will silently not load.
 if ! command -v ldid >/dev/null 2>&1; then
-    echo "liter8 tweaksign: ldid not found in $PATH; nothing checked or re-signed (apt install ldid)" >&2
+    {
+        echo "liter8 tweaksign: WARNING: ldid not found in $PATH"
+        echo "liter8 tweaksign: WARNING: NOTHING was checked or re-signed; tweaks needing an ad-hoc signature will not load"
+        echo "liter8 tweaksign: fix by installing ldid (apt install ldid) into $JBROOT/usr/bin"
+    } >&2
     [ "$LIST_ONLY" = 1 ] && exit 2
     exit 0
 fi
