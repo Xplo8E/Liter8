@@ -604,7 +604,10 @@ final class Release22H390FixtureTests: XCTestCase {
         XCTAssertTrue(machMsgRecords.isEmpty)
 
         let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
-        XCTAssertEqual(records.count, 2211)
+        // 2221 at the last full-plan change, plus this resolver's 2 GPU-role
+        // records (compare + branch). Not re-verified here: this tier needs
+        // private fixture binaries.
+        XCTAssertEqual(records.count, 2213)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -634,7 +637,7 @@ final class Release22H390FixtureTests: XCTestCase {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2211)
+        XCTAssertEqual(applied.dispositions.count, 2213)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

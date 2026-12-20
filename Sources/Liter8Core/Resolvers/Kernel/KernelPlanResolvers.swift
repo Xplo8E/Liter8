@@ -203,6 +203,7 @@ public struct KernelBootHybridSEPResolver: Sendable {
             + KernelHybridWorkloopFlagResolver().resolve(in: image)
             + KernelHybridDevMotionResolver().resolve(in: image)
             + KernelHybridVMFlagsResolver().resolve(in: image)
+            + KernelHybridGPURoleResolver().resolve(in: image)
             + KernelHybridSandboxBuiltinProfileResolver().resolve(in: image)
 
         var seenOffsets = Set(combined.map(\.offset))

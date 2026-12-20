@@ -32,7 +32,7 @@ COMPONENTS AND PLANS:
               hybrid-priv-grant, hybrid-iosurface, hybrid-iosurface-shared,
               hybrid-iosurface-transaction, hybrid-battery-pack,
               hybrid-haptics, hybrid-workloop-flag, hybrid-devmotion,
-              hybrid-vm-flags, hybrid-sandbox-builtin-profile,
+              hybrid-vm-flags, hybrid-gpu-role, hybrid-sandbox-builtin-profile,
               ppl-allow-invalid, vm-fault-cs-bypass,
               vm-map-protect, valeria, exception-port, mount-suid,
               exec-setuid, tfp0, boot, boot-public, boot-jit, boot-tfp0,

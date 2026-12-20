@@ -73,6 +73,7 @@ let resolverGroups: [String: [String: String]] = [
         "hybrid-workloop-flag": KernelHybridWorkloopFlagResolver.name,
         "hybrid-devmotion": KernelHybridDevMotionResolver.name,
         "hybrid-vm-flags": KernelHybridVMFlagsResolver.name,
+        "hybrid-gpu-role": KernelHybridGPURoleResolver.name,
         "hybrid-sandbox-builtin-profile": KernelHybridSandboxBuiltinProfileResolver.name,
         "ppl-allow-invalid": KernelPPLAllowInvalidResolver.name,
         "vm-fault-cs-bypass": KernelVMFaultCSBypassResolver.name,
@@ -398,6 +399,9 @@ func resolveRecords(
     case KernelHybridVMFlagsResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridVMFlagsResolver().resolve(in: image)
+    case KernelHybridGPURoleResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridGPURoleResolver().resolve(in: image)
     case KernelHybridSandboxBuiltinProfileResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridSandboxBuiltinProfileResolver().resolve(in: image)
