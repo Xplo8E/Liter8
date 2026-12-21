@@ -105,8 +105,10 @@ class FinalizeR10Tests(unittest.TestCase):
         uicache_db_path.write_text("[]", encoding="utf-8")
         chown_map_path.write_text("{}", encoding="utf-8")
 
+        (device_dir / "common").mkdir(parents=True, exist_ok=True)
         for fname in (
             "finalize.sh",
+            "common/jbroot.sh",
             "askpass-sshpass",
             "ellekit.pin",
             "ellekit-roothide.pin",
