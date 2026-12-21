@@ -3025,7 +3025,6 @@ case "$W_RETIRED" in
         ;;
     no)
         verify_userland_patch wifid /mnt1/usr/sbin/wifid
-        note "AirPort credential marker" "$(required_marker /mnt1/usr/lib/.liter8-wifi-credentials)"
         ;;
     *)
         die "could not query the keychain/wifi state: expected yes or no, got '${W_RETIRED:-nothing}'"
