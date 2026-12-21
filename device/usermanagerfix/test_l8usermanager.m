@@ -516,6 +516,49 @@ static void test_fail_closed_on_malformed_usersession_and_persona(void) {
     }
 }
 
+static void test_usersession_kb_file_guard(void) {
+    @autoreleasepool {
+        reset_global_state();
+        test_sandbox_t sb = make_sandbox();
+        NSString *fgUUID = @"55555555-5555-5555-5555-555555555555";
+        write_valid_usersession(sb.usersession_path, fgUUID, 501U, 501U, @"/var/mobile");
+
+        /* Positive: 0600 and the live device's 0644 root:wheel must both be accepted. */
+        assert(l8um_ensure_personal_persona_and_kernel(true));
+        assert(atomic_load(&gPersonalPersonaID) == 1000U);
+        assert(chmod(sb.usersession_path, 0644) == 0);
+        assert(l8um_ensure_personal_persona_and_kernel(true));
+
+        /* Negative: group/world writable, symlink, directory, wrong owner. */
+        mode_t rejected[] = {0666, 0664, 0620, 0602};
+        for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+            assert(chmod(sb.usersession_path, rejected[i]) == 0);
+            assert(!l8um_ensure_personal_persona_and_kernel(true));
+        }
+        assert(chmod(sb.usersession_path, 0644) == 0);
+
+        char symlinkPath[PATH_MAX];
+        snprintf(symlinkPath, sizeof(symlinkPath), "%s/usersession.symlink", sb.root);
+        assert(symlink(sb.usersession_path, symlinkPath) == 0);
+        gL8umTestOps.usersession_path_override = symlinkPath;
+        assert(!l8um_ensure_personal_persona_and_kernel(true));
+
+        char dirPath[PATH_MAX];
+        snprintf(dirPath, sizeof(dirPath), "%s/usersession.dir", sb.root);
+        assert(mkdir(dirPath, 0700) == 0);
+        gL8umTestOps.usersession_path_override = dirPath;
+        assert(!l8um_ensure_personal_persona_and_kernel(true));
+
+        gL8umTestOps.usersession_path_override = sb.usersession_path;
+        gL8umTestOps.marker_expected_uid = geteuid() + 1;
+        assert(!l8um_ensure_personal_persona_and_kernel(true));
+        gL8umTestOps.marker_expected_uid = geteuid();
+        assert(l8um_ensure_personal_persona_and_kernel(true));
+
+        remove_tree_recursive(sb.root);
+    }
+}
+
 static void test_three_layer_gates_and_interpose(void) {
     @autoreleasepool {
         reset_global_state();
@@ -618,6 +661,7 @@ int main(void) {
     RUN_TEST(test_persona_kb_created_from_scratch_when_missing);
     RUN_TEST(test_persona_kb_collision_avoidance);
     RUN_TEST(test_fail_closed_on_malformed_usersession_and_persona);
+    RUN_TEST(test_usersession_kb_file_guard);
     RUN_TEST(test_three_layer_gates_and_interpose);
     printf("ALL %d l8usermanager host tests PASSED\n", gTestsRun);
     return 0;
