@@ -81,8 +81,7 @@
 #define L8_PRIMARY_SYMBOL "CONTAINER_PERSONA_PRIMARY"
 #endif
 #ifdef LITER8_PERSONA_TEST
-/* Overrides what L8_IDENTITY_CLASS resolves to, and counts re-arms: the real
- * objc_addLoadImageFunc needs a loaded image to be observable. */
+/* Overrides what L8_IDENTITY_CLASS resolves to. */
 static const char *gTestIdentityClass = NULL;
 static Class l8persona_lookup(const char *name) {
     if (gTestIdentityClass != NULL && strcmp(name, L8_IDENTITY_CLASS) == 0) {
@@ -91,12 +90,6 @@ static Class l8persona_lookup(const char *name) {
     return objc_lookUpClass(name);
 }
 #define objc_lookUpClass(name) l8persona_lookup(name)
-static int gTestArmCount;
-static void test_add_load_image_func(void (*func)(const struct mach_header *header)) {
-    (void)func;
-    gTestArmCount++;
-}
-#define objc_addLoadImageFunc test_add_load_image_func
 #endif
 /* The value MobileInstallation puts in an identity that named no persona of its
  * own. Its name is a string in InstalledContentLibrary but not an exported
@@ -292,11 +285,6 @@ static BOOL l8_resolve(id self, SEL sel, NSError **error) {
  * method does not must not latch the one-shot install, or the later image is
  * never retried. */
 static atomic_bool gInstalled;
-/* One outstanding objc_addLoadImageFunc registration at most: a registration
- * replays every already-loaded matching image, so re-registering on each
- * deferred install would multiply the pending blocks. Cleared by the callback
- * before it dispatches, so the next incomplete install re-arms once. */
-static atomic_bool gImageCallbackArmed;
 
 static void install_if_ready(void) {
     if (atomic_load(&gInstalled)) return;
@@ -352,20 +340,10 @@ static void deferred_install(void *context) {
     (void)context;
     @autoreleasepool {
         install_if_ready();
-        /* Re-arm while anything is still missing: the class can arrive in an
-         * image loaded after the one that woke this callback. Arming is done
-         * here, not in image_loaded, which runs under libobjc's runtime lock. */
-        if (!atomic_load(&gInstalled)) {
-            bool expected = false;
-            if (atomic_compare_exchange_strong(&gImageCallbackArmed, &expected, true)) {
-                objc_addLoadImageFunc(image_loaded);
-            }
-        }
     }
 }
 
 static void image_loaded(const struct mach_header *header) {
-    atomic_store(&gImageCallbackArmed, false);
     if (atomic_load(&gInstalled) || !is_library_image(header)) return;
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL,
                      deferred_install);
@@ -492,20 +470,17 @@ int main(void) {
             gTestIdentityClass = "L8LateIdentity";
             gOriginalResolve = NULL;
             atomic_store(&gInstalled, false);
-            gTestArmCount = 0;
             install_if_ready();
             if (atomic_load(&gInstalled) || gOriginalResolve != NULL) return 20;
-            // The method appears in a later image; the deferred install must
-            // still be armed to notice it.
+            // A failed retry must stay unhooked without latching the install.
             deferred_install(NULL);
-            if (gTestArmCount != 1) return 21;
+            if (atomic_load(&gInstalled) || gOriginalResolve != NULL) return 21;
             class_addMethod(late, sel_registerName("resolvePersonaWithError:"),
                             (IMP)l8_resolve, "B@:^@");
             deferred_install(NULL);
             if (!atomic_load(&gInstalled) || gOriginalResolve == NULL) return 22;
-            gTestArmCount = 0;
             deferred_install(NULL);
-            if (gTestArmCount != 0) return 23;
+            if (!atomic_load(&gInstalled) || gOriginalResolve == NULL) return 23;
             gTestIdentityClass = saved;
         }
         puts("PASS: stock result kept with marker off, with a personal persona, "

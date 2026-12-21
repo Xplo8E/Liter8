@@ -115,11 +115,6 @@ static atomic_bool gLoggedSynth = ATOMIC_VAR_INIT(false);
 static atomic_bool gLoggedFpDir = ATOMIC_VAR_INIT(false);
 static atomic_bool gLoggedDropLaunchPersona = ATOMIC_VAR_INIT(false);
 static atomic_bool gAllResolved = ATOMIC_VAR_INIT(false);
-/* One outstanding objc_addLoadImageFunc registration at most: a registration
- * replays every already-loaded matching image, so re-registering on each
- * deferred install would multiply the pending blocks. Cleared by the callback
- * before it dispatches, so the next incomplete install re-arms once. */
-static atomic_bool gImageCallbackArmed = ATOMIC_VAR_INIT(false);
 
 static bool gAttemptedAttrs = false;
 static bool gAttemptedManager = false;
@@ -197,7 +192,6 @@ typedef struct {
 } L8FilesTestSwapRecord;
 
 static L8FilesTestSwapRecord gTestSwaps[L8_FILES_TEST_SWAP_CAP];
-static int l8files_test_arm_count = 0;
 static size_t gTestSwapCount = 0;
 
 static const char *l8files_attrs_class_name(void) { return gTestAttrsClass; }
@@ -1455,29 +1449,6 @@ static id l8files_invoke_genuine_attrs_zero(Class attrsCls, Method m, char intCh
     }
 }
 
-/* Arming lives on the install queue, not in l8files_image_loaded, which runs
- * under libobjc's runtime lock: a class that only appeared in a later image
- * would otherwise never be retried. */
-#ifndef LITER8_FILES_TEST
-static void l8files_image_loaded(const struct mach_header *header);
-#endif
-__attribute__((unused))
-static void l8files_rearm_if_incomplete(void) {
-    if (atomic_load(&gAllResolved)) {
-        return;
-    }
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&gImageCallbackArmed, &expected, true)) {
-        return;
-    }
-#ifdef LITER8_FILES_TEST
-    /* The host build has no dyld to call back; the counter is the evidence. */
-    l8files_test_arm_count++;
-#else
-    objc_addLoadImageFunc(l8files_image_loaded);
-#endif
-}
-
 static BOOL l8files_install_if_ready(void) {
     if (!l8files_is_allowed_process()) {
         return NO;
@@ -1509,7 +1480,6 @@ static BOOL l8files_install_if_ready(void) {
                              "missing or encoding mismatch (%{public}s); performing zero swizzling",
                              enc != NULL ? enc : "(null)");
             }
-            gAttemptedAttrs = true;
             pthread_mutex_unlock(&gInstallLock);
             return NO;
         }
@@ -1919,18 +1889,14 @@ static bool l8files_is_target_image(const struct mach_header *header) {
     return false;
 }
 
-static void l8files_image_loaded(const struct mach_header *header);
-
 static void l8files_deferred_install(void *context) {
     (void)context;
     @autoreleasepool {
         (void)l8files_install_if_ready();
-        l8files_rearm_if_incomplete();
     }
 }
 
 static void l8files_image_loaded(const struct mach_header *header) {
-    atomic_store(&gImageCallbackArmed, false);
     if (atomic_load(&gAllResolved) || !l8files_is_target_image(header)) {
         return;
     }
@@ -1947,8 +1913,9 @@ static void l8files_init(void) {
     }
     @autoreleasepool {
         gInstallQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        (void)l8files_install_if_ready();
-        l8files_rearm_if_incomplete();
+        if (!l8files_install_if_ready()) {
+            objc_addLoadImageFunc(l8files_image_loaded);
+        }
     }
 }
 #endif

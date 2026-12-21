@@ -55,11 +55,6 @@ static NSString *const kL8RebootAlertMessage =
 
 static pthread_mutex_t gL8SwizzleLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool gL8HooksInstalled = ATOMIC_VAR_INIT(false);
-/* One outstanding objc_addLoadImageFunc registration at most: a registration
- * replays every already-loaded matching image, so re-registering on each
- * deferred install would multiply the pending blocks. Cleared by the callback
- * before it dispatches, so the next incomplete install re-arms once. */
-static atomic_bool gL8ImageCallbackArmed = ATOMIC_VAR_INIT(false);
 static Class gGeneralClass = Nil;
 static dispatch_queue_t gL8InstallQueue = NULL;
 
@@ -72,14 +67,6 @@ static const char *gL8TestProgname = NULL;
 static const char *gL8TestGeneralClassName = L8_GENERAL_CLASS;
 #undef L8_GENERAL_CLASS
 #define L8_GENERAL_CLASS gL8TestGeneralClassName
-/* Counts re-arms: the real function needs a loaded image to be observable. */
-static int gL8TestArmCount;
-__attribute__((unused))
-static void l8_test_add_load_image_func(void (*func)(const struct mach_header *header)) {
-    (void)func;
-    gL8TestArmCount++;
-}
-#define objc_addLoadImageFunc l8_test_add_load_image_func
 
 static void l8_set_test_progname(const char *name) {
     gL8TestProgname = name;
@@ -637,36 +624,16 @@ static BOOL l8_is_watched_image(const struct mach_header *header) {
     return NO;
 }
 
-/* Re-arms only while the hook set is incomplete. Arming happens on the install
- * queue, not in l8_image_loaded, which runs under libobjc's runtime lock. */
-#ifndef LITER8_REBOOTUI_TEST
-static void l8_image_loaded(const struct mach_header *header);
-#endif
-
-static void l8_rearm_if_incomplete(void) {
-    if (atomic_load(&gL8HooksInstalled)) return;
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&gL8ImageCallbackArmed, &expected, true)) return;
-#ifdef LITER8_REBOOTUI_TEST
-    /* The host build has no dyld to call back; the counter is the evidence. */
-    objc_addLoadImageFunc(NULL);
-#else
-    objc_addLoadImageFunc(l8_image_loaded);
-#endif
-}
-
 __attribute__((unused))
 static void l8_deferred_install(void *context) {
     (void)context;
     @autoreleasepool {
         l8_rebootui_install_if_ready();
-        l8_rearm_if_incomplete();
     }
 }
 
 #ifndef LITER8_REBOOTUI_TEST
 static void l8_image_loaded(const struct mach_header *header) {
-    atomic_store(&gL8ImageCallbackArmed, false);
     if (atomic_load(&gL8HooksInstalled)) return;
     if (!l8_is_watched_image(header)) return;
     if (gL8InstallQueue != NULL) {
@@ -1347,8 +1314,8 @@ int main(void) {
         unsetenv("L8_REBOOTUI_REQUEST_PATH");
 
         /* 11. A class that exists while a selector does not must not latch the
-         * install off: the deferred install has to stay armed for a later
-         * image. Last, because it deliberately replaces the installed hooks. */
+         * install off: the deferred install for a later image must complete it.
+         * Last, because it deliberately replaces the installed hooks. */
         {
             Class sparse = objc_allocateClassPair([NSObject class],
                                                   "L8SparseGeneralController", 0);
@@ -1362,21 +1329,20 @@ int main(void) {
             gOrigSpecifiers = NULL;
             gOrigDidSelectRow = NULL;
             gOrigPerformButtonAction = NULL;
-            gL8TestArmCount = 0;
             l8_rebootui_install_if_ready();
             check("sparse controller installs partial hooks without latching",
                   !atomic_load(&gL8HooksInstalled) && gOrigDidSelectRow != NULL &&
                       gOrigSpecifiers == NULL);
             l8_deferred_install(NULL);
-            check("partial install re-arms the image callback", gL8TestArmCount == 1);
+            check("partial install stays unhooked without latching",
+                  !atomic_load(&gL8HooksInstalled));
             class_addMethod(sparse, sel_registerName("specifiers"), (IMP)l8_test_stock_specifiers, "@@:");
             class_addMethod(sparse, sel_registerName("performButtonActionForSpecifier:"),
                             (IMP)l8_test_stock_button, "B@:@");
-            gL8TestArmCount = 0;
             l8_deferred_install(NULL);
-            check("later image completes the set and stops re-arming",
+            check("later image completes the set",
                   atomic_load(&gL8HooksInstalled) && gOrigSpecifiers != NULL &&
-                      gOrigPerformButtonAction != NULL && gL8TestArmCount == 0);
+                      gOrigPerformButtonAction != NULL);
         }
 
     if (gTestFailures != 0) {

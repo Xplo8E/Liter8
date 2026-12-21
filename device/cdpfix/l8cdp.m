@@ -39,6 +39,7 @@
 #import <objc/runtime.h>
 #include <dispatch/dispatch.h>
 #include <os/log.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -80,11 +81,7 @@ static atomic_bool g_hooked_cdp;
 static atomic_bool g_hooked_aa;
 /* Set only when both targets are hooked, so a partial install stays visible. */
 static atomic_bool g_all_hooked;
-/* One outstanding objc_addLoadImageFunc registration at most: a registration
- * replays every already-loaded matching image, so re-registering on each
- * deferred install would multiply the pending blocks. Cleared by the callback
- * before it dispatches, so the next incomplete install re-arms once. */
-static atomic_bool g_image_callback_armed;
+static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
 static dispatch_queue_t g_install_queue = NULL;
 
 static BOOL (*g_orig_cdp_ignore_lock)(id, SEL) = NULL;
@@ -208,33 +205,36 @@ static BOOL l8_aa_ignoreLockAssertErrors(id self, SEL _cmd)
 
 static void l8cdp_install_if_ready(void)
 {
+    pthread_mutex_lock(&g_install_lock);
+
     if (!atomic_load(&g_hooked_cdp)) {
         Class cls = objc_lookUpClass("CDPContext");
         if (cls != Nil) {
-            bool expected = false;
-            if (atomic_compare_exchange_strong(&g_hooked_cdp, &expected, true)) {
-                int mask = 0;
-                Method m1 = class_getInstanceMethod(
-                    cls, sel_registerName("_ignoreLockAssertErrors"));
-                if (l8cdp_is_bool_getter(m1)) {
-                    IMP orig = method_getImplementation(m1);
-                    if (orig != (IMP)l8_cdp_ignoreLockAssertErrors) {
-                        g_orig_cdp_ignore_lock = (BOOL (*)(id, SEL))orig;
-                        method_setImplementation(
-                            m1, (IMP)l8_cdp_ignoreLockAssertErrors);
-                        mask |= 1;
-                    }
-                }
-                Method m2 = class_getInstanceMethod(
-                    cls, sel_registerName("encodeWithCoder:"));
-                if (l8cdp_is_encode_with_coder(m2)) {
-                    IMP orig = method_getImplementation(m2);
-                    if (orig != (IMP)l8_cdp_encodeWithCoder) {
-                        g_orig_cdp_encode = (void (*)(id, SEL, id))orig;
-                        method_setImplementation(m2, (IMP)l8_cdp_encodeWithCoder);
-                        mask |= 2;
-                    }
-                }
+            int mask = 0;
+            Method m1 = class_getInstanceMethod(
+                cls, sel_registerName("_ignoreLockAssertErrors"));
+            if (m1 != NULL &&
+                method_getImplementation(m1) == (IMP)l8_cdp_ignoreLockAssertErrors) {
+                mask |= 1;
+            } else if (l8cdp_is_bool_getter(m1)) {
+                IMP orig = method_getImplementation(m1);
+                g_orig_cdp_ignore_lock = (BOOL (*)(id, SEL))orig;
+                method_setImplementation(m1, (IMP)l8_cdp_ignoreLockAssertErrors);
+                mask |= 1;
+            }
+            Method m2 = class_getInstanceMethod(
+                cls, sel_registerName("encodeWithCoder:"));
+            if (m2 != NULL &&
+                method_getImplementation(m2) == (IMP)l8_cdp_encodeWithCoder) {
+                mask |= 2;
+            } else if (l8cdp_is_encode_with_coder(m2)) {
+                IMP orig = method_getImplementation(m2);
+                g_orig_cdp_encode = (void (*)(id, SEL, id))orig;
+                method_setImplementation(m2, (IMP)l8_cdp_encodeWithCoder);
+                mask |= 2;
+            }
+            if (mask == 3) {
+                atomic_store(&g_hooked_cdp, true);
                 os_log(OS_LOG_DEFAULT,
                        "l8cdp: hooked CDPContext (mask=0x%x) in %{public}s pid=%d marker=%d",
                        mask, getprogname() ? getprogname() : "?", getpid(),
@@ -246,20 +246,20 @@ static void l8cdp_install_if_ready(void)
     if (!atomic_load(&g_hooked_aa)) {
         Class cls = objc_lookUpClass("AASignInFlowController");
         if (cls != Nil) {
-            bool expected = false;
-            if (atomic_compare_exchange_strong(&g_hooked_aa, &expected, true)) {
-                int mask = 0;
-                Method m = class_getInstanceMethod(
-                    cls, sel_registerName("ignoreLockAssertErrors"));
-                if (l8cdp_is_bool_getter(m)) {
-                    IMP orig = method_getImplementation(m);
-                    if (orig != (IMP)l8_aa_ignoreLockAssertErrors) {
-                        g_orig_aa_ignore_lock = (BOOL (*)(id, SEL))orig;
-                        method_setImplementation(
-                            m, (IMP)l8_aa_ignoreLockAssertErrors);
-                        mask |= 1;
-                    }
-                }
+            Method m = class_getInstanceMethod(
+                cls, sel_registerName("ignoreLockAssertErrors"));
+            int mask = 0;
+            if (m != NULL &&
+                method_getImplementation(m) == (IMP)l8_aa_ignoreLockAssertErrors) {
+                mask |= 1;
+            } else if (l8cdp_is_bool_getter(m)) {
+                IMP orig = method_getImplementation(m);
+                g_orig_aa_ignore_lock = (BOOL (*)(id, SEL))orig;
+                method_setImplementation(m, (IMP)l8_aa_ignoreLockAssertErrors);
+                mask |= 1;
+            }
+            if (mask == 1) {
+                atomic_store(&g_hooked_aa, true);
                 os_log(OS_LOG_DEFAULT,
                        "l8cdp: hooked AASignInFlowController (mask=0x%x) in %{public}s pid=%d marker=%d",
                        mask, getprogname() ? getprogname() : "?", getpid(),
@@ -271,6 +271,8 @@ static void l8cdp_install_if_ready(void)
     if (atomic_load(&g_hooked_cdp) && atomic_load(&g_hooked_aa)) {
         atomic_store(&g_all_hooked, true);
     }
+
+    pthread_mutex_unlock(&g_install_lock);
 }
 
 static bool is_target_image(const struct mach_header *header)
@@ -297,9 +299,9 @@ static void deferred_install(void *ctx);
 
 /* Pure C, compiled with -fno-objc-arc: never calls into libobjc while the
  * runtime lock is held during map_images_nolock. */
+__attribute__((unused))
 static void on_image_loaded(const struct mach_header *header)
 {
-    atomic_store(&g_image_callback_armed, false);
     if (!is_target_image(header)) {
         return;
     }
@@ -311,33 +313,11 @@ static void on_image_loaded(const struct mach_header *header)
     }
 }
 
-/**
- * Re-arms the image callback while any hook target is still missing.
- *
- * Without this a first attempt that hooked one class and missed the other went
- * quiet: the missing class arriving in a later image re-entered a callback that
- * had already spent its one chance. Arming happens here and not in
- * on_image_loaded, which runs under libobjc's runtime lock. A redundant
- * registration costs one atomic load per image, so it needs no deduplication.
- */
-static void l8cdp_rearm_if_incomplete(void)
-{
-    if (atomic_load(&g_all_hooked)) {
-        return;
-    }
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&g_image_callback_armed, &expected, true)) {
-        return;
-    }
-    objc_addLoadImageFunc(on_image_loaded);
-}
-
 static void deferred_install(void *ctx)
 {
     (void)ctx;
     @autoreleasepool {
         l8cdp_install_if_ready();
-        l8cdp_rearm_if_incomplete();
     }
 }
 
@@ -351,7 +331,9 @@ static void l8cdp_init(void)
     @autoreleasepool {
         g_install_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         l8cdp_install_if_ready();
-        l8cdp_rearm_if_incomplete();
+        if (!atomic_load(&g_all_hooked)) {
+            objc_addLoadImageFunc(on_image_loaded);
+        }
         os_log(OS_LOG_DEFAULT,
                "l8cdp: init in %{public}s pid=%d cdp=%d aa=%d marker=%d",
                getprogname() ? getprogname() : "?", getpid(),

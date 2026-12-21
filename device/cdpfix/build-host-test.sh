@@ -25,20 +25,7 @@ cat > "$TEST_SRC" <<'EOF'
 #include <unistd.h>
 
 
-/* Stands in for objc_addLoadImageFunc so the test can count re-arms. Must be
- * defined before l8cdp.m is included, or the tweak compiles against the real
- * symbol and the counter never runs. */
-struct mach_header;
-static int g_rearm_count = 0;
-static void test_add_load_image_func(void (*func)(const struct mach_header *header))
-{
-    (void)func;
-    g_rearm_count++;
-}
-#define objc_addLoadImageFunc test_add_load_image_func
-
 #include "l8cdp.m"
-#undef objc_addLoadImageFunc
 
 static int g_failures = 0;
 
@@ -133,26 +120,21 @@ int main(void)
         /* Double-install must be idempotent and never recurse. */
         l8cdp_install_if_ready();
 
-        /* A deferred install that hooked only one target must re-arm: the
-         * second class can arrive in an image loaded after the one that woke
-         * the callback, and nothing else would retry it. AASignInFlowController
-         * is made to look absent here, as it is when its framework has not
-         * been dlopen'd yet. */
+        /* A deferred install that finds only one target must not latch the
+         * missing one off. AASignInFlowController is made to look absent
+         * here, as it is when its framework has not been dlopen'd yet. */
         atomic_store(&g_all_hooked, false);
         atomic_store(&g_hooked_aa, false);
         l8cdp_test_absent_class = "AASignInFlowController";
-        g_rearm_count = 0;
         deferred_install(NULL);
-        check("partial install re-arms the image callback",
-              g_rearm_count == 1 && !atomic_load(&g_hooked_aa) &&
-              !atomic_load(&g_all_hooked));
+        check("partial install leaves the missing target unhooked without latching",
+              !atomic_load(&g_hooked_aa) && !atomic_load(&g_all_hooked));
 
         /* The class finally appears in a later image. */
         l8cdp_test_absent_class = NULL;
         deferred_install(NULL);
-        check("later image installs the missing hook and stops re-arming",
-              atomic_load(&g_hooked_aa) && atomic_load(&g_all_hooked) &&
-              g_rearm_count == 1);
+        check("later image installs the missing hook",
+              atomic_load(&g_hooked_aa) && atomic_load(&g_all_hooked));
 
         CDPContext *ctx = [[CDPContext alloc] init];
         AASignInFlowController *flow = [[AASignInFlowController alloc] init];
