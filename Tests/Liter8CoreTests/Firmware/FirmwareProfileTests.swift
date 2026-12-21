@@ -116,7 +116,7 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(resolverBuilds, [
             "24A435", "24A437", "24A446",
             "24B119", "24B156", "24B5084k", "24B5089g", "24B5099f", "24B5110a",
-            "24C5037i", "24C69", "24D5036h",
+            "24C101", "24C5037i", "24C69", "24D5036h",
         ])
 
         let enabledProfiles = DeviceWorkflowRegistry.profiles
@@ -580,7 +580,7 @@ final class FirmwareProfileTests: XCTestCase {
             KernelResolverProfileRegistry.profiles.first { $0.id == "ios273-24C69-n104ap" }
         )
         XCTAssertEqual(profile.boards.sorted(), ["d421ap", "d431ap", "n104ap"])
-        XCTAssertEqual(profile.builds, ["24C69"])
+        XCTAssertEqual(profile.builds.sorted(), ["24C101", "24C69"])
         XCTAssertEqual(
             profile.embeddedFingerprint,
             "xnu-13432.62.1~10/RELEASE_ARM64_T8030"
@@ -629,6 +629,57 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(
             Set(pro.map(\.launchdCacheSHA256)),
             ["a3d903ebba43975cb71d4a37e058d655d61d0895ce7cc99664970cb853598f74"]
+        )
+    }
+
+    /// The 27.3.1 (24C101) entries: the 24C69 point release, joining its
+    /// kernel profile and ACM family the way 24B156 joins 24B119's. The
+    /// shipped kernelcache is byte-identical to 24C69's apart from UUID and
+    /// build strings, so no new kernel entry; the device entries carry
+    /// oracles measured from each board family's own volume, launchd shared
+    /// with 24C69 and service caches new, all experimental, no device run.
+    func testTwoSevenThreePointOneJoinsThe24C69Profile() throws {
+        let kernel = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.covers(build: "24C101") }
+        )
+        XCTAssertEqual(kernel.id, "ios273-24C69-n104ap")
+        XCTAssertEqual(kernel.builds.sorted(), ["24C101", "24C69"])
+        let variants = try XCTUnwrap(
+            kernel.variants(for: KernelCredentialManagerResolver.name)
+        )
+        XCTAssertEqual(variants.signature, "ios273-24C69-acm-v1")
+        let claiming = KernelResolverProfileRegistry.profiles.filter { $0.covers(build: "24C101") }
+        XCTAssertEqual(claiming.map(\.id), [kernel.id])
+
+        let n104 = try XCTUnwrap(
+            DeviceWorkflowRegistry.profiles.first { $0.id == "iphone12,1-n104ap-24C101" }
+        )
+        XCTAssertEqual(n104.validationState, .experimental)
+        XCTAssertEqual(n104.launchdSHA256,
+                       "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a")
+        XCTAssertEqual(n104.launchdCacheSHA256,
+                       "c61441f98d264f596bdfce3cf569d9d6670f178dace4a05886b94954d71164a1")
+        XCTAssertEqual(n104.launchdCacheDaemonCount, 738)
+        XCTAssertEqual(n104.setupControllerMethodCount, 64)
+        XCTAssertFalse(n104.bootPlan.supportsTFP0KernelTaskPort)
+
+        let pro = DeviceWorkflowRegistry.profiles.filter {
+            $0.build == "24C101" && $0.deviceClass.hasPrefix("d4")
+        }
+        XCTAssertEqual(pro.map(\.id).sorted(), [
+            "iphone12,3-d421ap-24C101",
+            "iphone12,5-d431ap-24C101",
+        ])
+        for entry in pro {
+            XCTAssertEqual(entry.validationState, .experimental)
+            XCTAssertEqual(entry.launchdSHA256, n104.launchdSHA256)
+            XCTAssertNotEqual(entry.launchdCacheSHA256, n104.launchdCacheSHA256)
+            XCTAssertEqual(entry.bootPlan.normalIBSSAdditionalPlans, [])
+            XCTAssertFalse(entry.bootPlan.supportsTFP0KernelTaskPort)
+        }
+        XCTAssertEqual(
+            Set(pro.map(\.launchdCacheSHA256)),
+            ["f17cb95a7c453672299f5a87c42e7903d5929289edd13c410951ae50dee02d42"]
         )
     }
 
