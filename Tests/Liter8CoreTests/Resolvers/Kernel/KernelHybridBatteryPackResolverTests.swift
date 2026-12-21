@@ -15,6 +15,10 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let records = try resolver.resolve(in: image)
         XCTAssertEqual(records.count, 131)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
+        XCTAssertFalse(records.contains { $0.summary.contains("PackID") || $0.summary.contains("BankID") })
+        XCTAssertFalse(records.contains {
+            $0.summary.contains("AppleSmartBatteryBank") && $0.summary.contains("BatteryData")
+        })
 
         let expectedCave = builder.longCaveOffset + KernelHybridBatteryPackResolver.headSlackWords * 4
         XCTAssertEqual(records[0].offset, expectedCave)
@@ -131,14 +135,6 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         var dupSymLoad = SyntheticBatteryKernel()
         dupSymLoad.duplicateLoadedVirtualTempGlobal = true
         XCTAssertThrowsError(try resolver.resolve(in: dupSymLoad.buildImage()))
-
-        var noPlane = SyntheticBatteryKernel()
-        noPlane.includeIOServicePlane = false
-        XCTAssertThrowsError(try resolver.resolve(in: noPlane.buildImage()))
-
-        var noMetaCast = SyntheticBatteryKernel()
-        noMetaCast.includeMetaCast = false
-        XCTAssertThrowsError(try resolver.resolve(in: noMetaCast.buildImage()))
     }
 
     func testShimSlotStaysStrictlyBelowSkywalkSysctls() {
@@ -200,7 +196,6 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let records = try resolver.resolve(in: image)
         XCTAssertEqual(records.count, 131)
         XCTAssertEqual(Set(records.map(\.offset)).count, 131)
-
         // Guarded apply + idempotent re-resolve/re-apply.
         let first = try GuardedPatchApplier.apply(records, to: image)
         XCTAssertTrue(first.dispositions.values.allSatisfy { $0 == .applied })
@@ -252,8 +247,6 @@ private struct SyntheticBatteryKernel {
     var includeVirtualTemperature = true
     var corruptSetPropertyPrologue = false
     var duplicateLoadedVirtualTempGlobal = false
-    var includeIOServicePlane = true
-    var includeMetaCast = true
     var kallocViewSize: UInt32 = 0xE8
     var caveWords = 3354
     /// Offset (in words) inside this resolver's reserved cave slot for a planted foreign
@@ -270,9 +263,6 @@ private struct SyntheticBatteryKernel {
     private let osObjectNewOff: UInt64 = 0x1200
     private let setPropertySymOff: UInt64 = 0x1300
     private let internSymOff: UInt64 = 0x1400
-    private let makePlaneOff: UInt64 = 0x1440
-    private let ioSvcInitOff: UInt64 = 0x1580
-    private let metaCastCStrOff: UInt64 = 0x1600
 
     private let kextCStrOff: UInt64 = 0xA000
     private let kextCStrSize: UInt64 = 0x200
@@ -371,13 +361,6 @@ private struct SyntheticBatteryKernel {
         writeU64(ks + 104, va(kernelExecOff)); writeU64(ks + 112, kernelExecSize)
         writeU32(ks + 120, UInt32(kernelExecOff))
 
-        let kIoSvcStrOff = kernelCStrOff + 0x00
-        let kParentLinksOff = kernelCStrOff + 0x20
-        let kChildLinksOff = kernelCStrOff + 0x40
-        writeCStr(kIoSvcStrOff, "IOService")
-        writeCStr(kParentLinksOff, "ParentLinks")
-        writeCStr(kChildLinksOff, "ChildLinks")
-
         // Fill kernel __text outside the zero run with NOPs so the exact cave starts at longCaveOffset.
         for o in stride(from: kernelExecOff, to: kernelExecOff + kernelExecSize, by: 4) {
             if o < longCaveOffset || o >= longCaveOffset + UInt64(caveWords * 4) {
@@ -401,33 +384,6 @@ private struct SyntheticBatteryKernel {
         writeU32(setPropertySymOff + 20, 0xB400_0061) // cbz x1, ...
         writeU32(setPropertySymOff + 24, 0xAA02_03F3) // mov x19, x2
         writeU32(setPropertySymOff + 28, 0xB400_0022) // cbz x2, ...
-
-        // makePlane("IOService") -> gIOServicePlane global
-        let ioServicePlaneGlobal = dataOff + 0x940
-        writeU32(makePlaneOff + 0, 0xD503_237F)
-        writeU32(makePlaneOff + 4, ARM64.encodeADRP(register: 1, instructionOffset: va(makePlaneOff + 4), target: va(kParentLinksOff))!)
-        writeU32(makePlaneOff + 8, ARM64.encodeAddImmediate(destination: 1, source: 1, immediate: UInt32(va(kParentLinksOff) & 0xFFF))!)
-        writeU32(makePlaneOff + 12, ARM64.encodeADRP(register: 1, instructionOffset: va(makePlaneOff + 12), target: va(kChildLinksOff))!)
-        writeU32(makePlaneOff + 16, ARM64.encodeAddImmediate(destination: 1, source: 1, immediate: UInt32(va(kChildLinksOff) & 0xFFF))!)
-        writeU32(makePlaneOff + 20, 0xD65F_0FFF)
-        if includeIOServicePlane {
-            writeU32(ioSvcInitOff + 0, ARM64.encodeADRP(register: 0, instructionOffset: va(ioSvcInitOff + 0), target: va(kIoSvcStrOff))!)
-            writeU32(ioSvcInitOff + 4, ARM64.encodeAddImmediate(destination: 0, source: 0, immediate: UInt32(va(kIoSvcStrOff) & 0xFFF))!)
-            writeU32(ioSvcInitOff + 8, ARM64.encodeDirectBranch(link: true, instructionOffset: va(ioSvcInitOff + 8), target: va(makePlaneOff))!)
-            writeU32(ioSvcInitOff + 12, ARM64.encodeADRP(register: 8, instructionOffset: va(ioSvcInitOff + 12), target: va(ioServicePlaneGlobal))!)
-            let gStrImm = UInt32((va(ioServicePlaneGlobal) & 0xFFF) / 8)
-            writeU32(ioSvcInitOff + 16, 0xF900_0100 | (gStrImm << 10))
-        }
-
-        // OSMetaClassBase::metaCast(const char*) signature in kernel __text
-        if includeMetaCast {
-            writeU32(metaCastCStrOff + 0, 0xD503_237F)
-            writeU32(metaCastCStrOff + 24, 0xAA00_03F4) // mov x20, x0
-            writeU32(metaCastCStrOff + 28, 0xAA01_03E0) // mov x0, x1
-            writeU32(metaCastCStrOff + 32, ARM64.encodeDirectBranch(link: true, instructionOffset: va(metaCastCStrOff + 32), target: va(internSymOff))!)
-            writeU32(metaCastCStrOff + 100, 0xF2EB_06F1) // movk x17, #0x5837, lsl #48
-            writeU32(metaCastCStrOff + 180, 0xF2FF_FF91) // movk x17, #0xfffc, lsl #48
-        }
 
         guard includeBatteryKext else {
             return BinaryImage(data: buf)
@@ -608,13 +564,6 @@ private struct SyntheticBatteryKernel {
         writeU32(bdCallOff + 4, 0xAA14_03E0) // mov x0, x20
         writeU32(bdCallOff + 8, 0xAA13_03E2) // mov x2, x19
         writeU32(bdCallOff + 12, ARM64.encodeDirectBranch(link: true, instructionOffset: va(bdCallOff + 12), target: va(setPropertySymOff))!)
-
-        // Single callsite in battery kext targeting OSMetaClassBase::metaCast(const char*).
-        let mcCallOff = kextTextOff + 0x7A0
-        writeU32(mcCallOff + 0, ARM64.encodeADRP(register: 1, instructionOffset: va(mcCallOff + 0), target: va(asbStrOff))!)
-        writeU32(mcCallOff + 4, ARM64.encodeAddImmediate(destination: 1, source: 1, immediate: UInt32(va(asbStrOff) & 0xFFF))!)
-        writeU32(mcCallOff + 8, 0xAA02_03E0)
-        writeU32(mcCallOff + 12, ARM64.encodeDirectBranch(link: true, instructionOffset: va(mcCallOff + 12), target: va(metaCastCStrOff))!)
 
         return BinaryImage(data: buf)
     }

@@ -98,7 +98,6 @@ public struct KernelHybridBatteryPackResolver: Sendable {
     private static let asbStartDisplacedOffset: UInt64 = 9 // verified by buildShim guard
     private static let abaStartEntryWord: UInt64 = 66
     private static let batteryDataEntryWord: UInt64 = 74
-    private static let batteryDataTailBranchOffsetFromEnd: UInt64 = 1
     static let batteryDataShimWordCount: UInt64 = 33
     /// Exact number of words `buildShim` emits. `buildShim` asserts it, and it stays below
     /// `maxShimWords` so the cave can never reach `KernelHybridSkywalkSysctlsResolver` at `2560`.
@@ -200,7 +199,7 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             from: site.batteryDataSetCallOffset,
             to: cave + shimWords.batteryDataEntryWord * 4,
             layout: layout,
-            label: "AppleSmartBattery BatteryData VirtualTemperature + AppleSmartBatteryBank"
+            label: "AppleSmartBattery BatteryData VirtualTemperature"
         )
 
         let existingOrigZero = Data(count: 4)
@@ -217,9 +216,10 @@ public struct KernelHybridBatteryPackResolver: Sendable {
                 offset: wordOff,
                 originalBytes: existingOrigZero,
                 replacementBytes: replacement,
-                summary: "Install hybrid multi-pack/multi-bank battery IORegistry compatibility shim word \(index)/\(shimWords.words.count).",
+                summary: "Install hybrid battery IORegistry compatibility shim word \(index)/\(shimWords.words.count).",
                 evidence: [
-                    "AppleSmartBatteryManagerEmbedded -> AppleSmartBatteryPack (ID=0, BankCount=1) + AppleSmartBatteryBank (PackID=0, BankID=0, BatteryData) + PackIndex=0",
+                    "AppleSmartBatteryManagerEmbedded -> AppleSmartBatteryPack (ID=0, BankCount=1) + AppleBatteryAuth (PackIndex=0)",
+                    "Mirror top-level VirtualTemperature into AppleSmartBattery BatteryData",
                     "Cave inside com.apple.kernel.__TEXT_EXEC,__text (headSlack=\(Self.headSlackWords), max=\(Self.maxShimWords), tailReserve=\(Self.tailReserveWords))",
                 ]
             ))
@@ -273,11 +273,11 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             offset: site.abaStartHookOffset,
             original: Self.ldrX16FromX19,
             replacement: abaStartPatch,
-            summary: "Publish PackIndex=0, PackID=0, BankID=0, and initial BatteryData on AppleBatteryAuth before registerService(0).",
+            summary: "Publish PackIndex=0 on AppleBatteryAuth before registerService(0).",
             evidence: [
                 "AppleBatteryAuth::start entry: \(site.abaStartVA.hex)",
                 "Hook immediately before registerService(0) (+0x2a0, PAC 0x7d59)",
-                "Copies BatteryData from retained parent via getParentIterator(+0x168) + copyProperty(+0x138)",
+                "Calls IORegistryEntry::setProperty(key, val, 32) at vtable +0xe0 (PAC 0x13f6)",
             ]
         ))
 
@@ -287,13 +287,12 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             offset: site.batteryDataSetCallOffset,
             original: site.origBatteryDataSetCallWord,
             replacement: batteryDataPatch,
-            summary: "Mirror top-level VirtualTemperature into BatteryData and mirror BatteryData onto AppleSmartBatteryBank children.",
+            summary: "Mirror AppleSmartBattery's top-level VirtualTemperature into its BatteryData dictionary before publishing it.",
             evidence: [
                 "Original BL target (IORegistryEntry::setProperty): \(site.setPropertySymVA.hex)",
                 "BatteryData OSSymbol global: \(site.batteryDataSymVA.hex)",
                 "VirtualTemperature OSSymbol global: \(site.virtualTempSymVA.hex)",
-                "gIOServicePlane global: \(site.ioServicePlaneGlobalVA.hex)",
-                "OSMetaClassBase::metaCast(const char*): \(site.metaCastCStrVA.hex)",
+                "Calls getProperty on AppleSmartBattery, then OSDictionary::setObject on the new BatteryData dictionary",
             ]
         ))
 
@@ -322,8 +321,6 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         let setPropertySymVA: UInt64
         let batteryDataSymVA: UInt64
         let virtualTempSymVA: UInt64
-        let ioServicePlaneGlobalVA: UInt64
-        let metaCastCStrVA: UInt64
         let existingCave: UInt64?
     }
 
@@ -334,9 +331,6 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         let asbStartEntryWord: UInt64
         let abaStartEntryWord: UInt64
         let batteryDataEntryWord: UInt64
-        let insertMetaCtorBranchWord: UInt64
-        let asbStartDisplacedWord: UInt64
-        let batteryDataTailBranchWord: UInt64
     }
 
     private struct FilesetRanges {
@@ -446,17 +440,6 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             cstringVA: virtualTempStrVA,
             label: Self.virtualTemperatureProperty,
             in: kextRanges.textExec,
-            image: image,
-            layout: layout
-        )
-        let ioServicePlaneGlobalVA = try locateIOServicePlaneGlobal(
-            in: kernelRanges,
-            image: image,
-            layout: layout
-        )
-        let metaCastCStrVA = try locateMetaCastCStr(
-            in: kextRanges.textExec,
-            kernelTextRanges: kernelRanges.textExec,
             image: image,
             layout: layout
         )
@@ -604,8 +587,6 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             setPropertySymVA: setPropertySymVA,
             batteryDataSymVA: batteryDataSymVA,
             virtualTempSymVA: virtualTempSymVA,
-            ioServicePlaneGlobalVA: ioServicePlaneGlobalVA,
-            metaCastCStrVA: metaCastCStrVA,
             existingCave: existingCave
         )
     }
@@ -1008,140 +989,6 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         return caveOff
     }
 
-    // MARK: - Additional semantic anchors for AppleSmartBatteryBank
-
-    /// Resolves `gIOServicePlane` from `makePlane("IOService")` in `com.apple.kernel`.
-    /// Distinguishes `makePlane` from `OSSymbol::withCStringNoCopy("IOService")` by verifying
-    /// the callee references both `"ParentLinks"` and `"ChildLinks"`.
-    private func locateIOServicePlaneGlobal(
-        in kernelRanges: FilesetRanges,
-        image: BinaryImage,
-        layout: MachOLayout
-    ) throws -> UInt64 {
-        let ioServiceVA = try layout.virtualAddress(
-            forFileOffset: uniqueCStringOffset("IOService", in: kernelRanges.cstring, image: image)
-        )
-        let parentLinksVA = try layout.virtualAddress(
-            forFileOffset: uniqueCStringOffset("ParentLinks", in: kernelRanges.cstring, image: image)
-        )
-        let childLinksVA = try layout.virtualAddress(
-            forFileOffset: uniqueCStringOffset("ChildLinks", in: kernelRanges.cstring, image: image)
-        )
-        guard let ioSvcVA = ioServiceVA, let parentVA = parentLinksVA, let childVA = childLinksVA else {
-            throw PatchfinderError.noCandidate("missing VA for IOService/ParentLinks/ChildLinks cstrings")
-        }
-
-        let refs = try ARM64.adrpAddReferences(
-            in: image,
-            to: ioSvcVA,
-            maximumInstructionGap: 1,
-            scanRanges: kernelRanges.textExec,
-            addressForFileOffset: { layout.virtualAddress(forFileOffset: $0) ?? $0 }
-        )
-        var globals: Set<UInt64> = []
-        for ref in refs {
-            guard ref.addOffset == ref.adrpOffset + 4,
-                  ref.addOffset + 16 <= UInt64(image.count)
-            else { continue }
-            let addW = try image.readUInt32(at: ref.addOffset)
-            let blW = try image.readUInt32(at: ref.addOffset + 4)
-            let sAdrp = try image.readUInt32(at: ref.addOffset + 8)
-            let sStr = try image.readUInt32(at: ref.addOffset + 12)
-            guard (addW & 0x1F) == 0,
-                  (sAdrp & 0x9F00_0000) == 0x9000_0000,
-                  (sStr & 0xFFC0_001F) == 0xF900_0000,
-                  (sAdrp & 0x1F) == ((sStr >> 5) & 0x1F),
-                  let blVA = layout.virtualAddress(forFileOffset: ref.addOffset + 4),
-                  let calleeVA = ARM64.branchLinkTarget(instruction: blW, at: blVA),
-                  let calleeOff = layout.fileOffset(forVirtualAddress: calleeVA),
-                  kernelRanges.textExec.contains(where: { $0.lowerBound <= calleeOff && calleeOff + 0x100 <= $0.upperBound }),
-                  let sAdrpVA = layout.virtualAddress(forFileOffset: ref.addOffset + 8)
-            else { continue }
-
-            let bodyRange = calleeOff..<min(calleeOff + 0x200, UInt64(image.count))
-            let parentRefs = try ARM64.adrpAddReferences(
-                in: image,
-                to: parentVA,
-                maximumInstructionGap: 1,
-                scanRanges: [bodyRange],
-                addressForFileOffset: { layout.virtualAddress(forFileOffset: $0) ?? $0 }
-            )
-            let childRefs = try ARM64.adrpAddReferences(
-                in: image,
-                to: childVA,
-                maximumInstructionGap: 1,
-                scanRanges: [bodyRange],
-                addressForFileOffset: { layout.virtualAddress(forFileOffset: $0) ?? $0 }
-            )
-            guard !parentRefs.isEmpty, !childRefs.isEmpty else { continue }
-            let globalVA = ARM64.adrpTarget(instruction: sAdrp, at: sAdrpVA)
-                &+ UInt64((sStr >> 10) & 0xFFF) * 8
-            globals.insert(globalVA)
-        }
-        guard globals.count == 1, let resolved = globals.first else {
-            throw PatchfinderError.noCandidate("expected unique gIOServicePlane global, found \(globals.count)")
-        }
-        return resolved
-    }
-
-    /// Semantically resolves `OSMetaClassBase::metaCast(const char *to)` from the battery kext's
-    /// unique call site targeting a `com.apple.kernel` function that interns `to`, locks
-    /// `sAllClassesLock`, queries `sAllClassesDict` (vtable `+0x128`, PAC `0x5837`), and checks
-    /// `getMetaClass()` (vtable `+0x38`, PAC `0xfffc`).
-    private func locateMetaCastCStr(
-        in kextTextRanges: [Range<UInt64>],
-        kernelTextRanges: [Range<UInt64>],
-        image: BinaryImage,
-        layout: MachOLayout
-    ) throws -> UInt64 {
-        var found: Set<UInt64> = []
-        for range in kextTextRanges {
-            guard range.upperBound >= range.lowerBound + 16 else { continue }
-            var off = (range.lowerBound + 3) & ~UInt64(3)
-            let last = range.upperBound - 16
-            while off <= last {
-                let w0 = try image.readUInt32(at: off)
-                let w1 = try image.readUInt32(at: off + 4)
-                let w3 = try image.readUInt32(at: off + 12)
-                if (w0 & 0x9F00_001F) == 0x9000_0001, // adrp x1, cstr
-                   (w1 & 0xFFC0_03FF) == 0x9100_0021, // add  x1, x1, #off
-                   let blVA = layout.virtualAddress(forFileOffset: off + 12),
-                   let targetVA = ARM64.branchLinkTarget(instruction: w3, at: blVA),
-                   let targetOff = layout.fileOffset(forVirtualAddress: targetVA),
-                   kernelTextRanges.contains(where: { $0.lowerBound <= targetOff && targetOff + 0xE0 <= $0.upperBound }),
-                   try verifyMetaCastCStrBody(at: targetOff, in: image) {
-                    found.insert(targetVA)
-                }
-                off += 4
-            }
-        }
-        guard found.count == 1, let resolved = found.first else {
-            throw PatchfinderError.noCandidate("expected unique OSMetaClassBase::metaCast(const char*), found \(found.count)")
-        }
-        return resolved
-    }
-
-    private func verifyMetaCastCStrBody(at offset: UInt64, in image: BinaryImage) throws -> Bool {
-        guard offset + 0xE0 <= UInt64(image.count) else { return false }
-        let w0 = try image.readUInt32(at: offset)
-        let w6 = try image.readUInt32(at: offset + 24)
-        let w7 = try image.readUInt32(at: offset + 28)
-        let w8 = try image.readUInt32(at: offset + 32)
-        guard w0 == Self.pacibsp,
-              w6 == 0xAA00_03F4, // mov x20, x0
-              w7 == 0xAA01_03E0, // mov x0, x1
-              (w8 & 0xFC00_0000) == 0x9400_0000 // bl OSSymbol::withCString
-        else { return false }
-        var sawDictLookupPAC = false
-        var sawGetMetaClassPAC = false
-        for step in 12..<56 {
-            let w = try image.readUInt32(at: offset + UInt64(step * 4))
-            if w == 0xF2EB_06F1 { sawDictLookupPAC = true }   // movk x17, #0x5837, lsl #48
-            if w == 0xF2FF_FF91 { sawGetMetaClassPAC = true } // movk x17, #0xfffc, lsl #48
-        }
-        return sawDictLookupPAC && sawGetMetaClassPAC
-    }
-
     // MARK: - Shim builder
 
     private func buildShim(
@@ -1156,8 +1003,7 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             throw PatchfinderError.noCandidate("missing VA for battery-pack shim cave or resume sites")
         }
         guard (site.virtualTempSymVA & 7) == 0,
-              (site.batteryDataSymVA & 7) == 0,
-              (site.ioServicePlaneGlobalVA & 7) == 0
+              (site.batteryDataSymVA & 7) == 0
         else {
             throw PatchfinderError.noCandidate("unaligned global pointer for BatteryPack shim")
         }
@@ -1224,8 +1070,7 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         s.label("meta_fallback")
         s.emit(0xA940_07E0) // ldp x0, x1, [sp, #0x00]
         s.emit(0xA941_0FE2) // ldp x2, x3, [sp, #0x10]
-        let insertMetaCtorBranch = UInt64(s.wordCount) - insertMetaEntry
-        precondition(insertMetaCtorBranch == Self.insertMetaCtorBranchOffset)
+        precondition(UInt64(s.wordCount) - insertMetaEntry == Self.insertMetaCtorBranchOffset)
         s.blExternal(toVA: site.osMetaClassCtorVA)
         s.emit(0xA944_7BFD) // ldp x29, x30, [sp, #0x40]
         s.emit(0xA943_53F3) // ldp x19, x20, [sp, #0x30]
@@ -1270,8 +1115,7 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         s.emit(0xD280_0022) // mov x2, #1
         s.bl(label: "setU32Prop")
         s.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #0x10
-        let asbStartDisplacedOff = UInt64(s.wordCount) - asbStartEntry
-        precondition(asbStartDisplacedOff == Self.asbStartDisplacedOffset)
+        precondition(UInt64(s.wordCount) - asbStartEntry == Self.asbStartDisplacedOffset)
         s.emit(site.origAsbStartHookWord)
         s.bExternal(toVA: asbResumeVA)
 
@@ -1308,7 +1152,6 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         s.movReg64(rd: 0, rm: 20)
         s.movReg64(rd: 2, rm: 19)
         s.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #0x10
-        let batteryDataTailBranch = UInt64(s.wordCount) - batteryDataEntry
         s.bExternal(toVA: site.setPropertySymVA)
 
         // Inline NUL-terminated ASCII keys
@@ -1335,10 +1178,7 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             abaMetaEntryWord: abaMetaEntry,
             asbStartEntryWord: asbStartEntry,
             abaStartEntryWord: abaStartEntry,
-            batteryDataEntryWord: batteryDataEntry,
-            insertMetaCtorBranchWord: insertMetaCtorBranch,
-            asbStartDisplacedWord: asbStartDisplacedOff,
-            batteryDataTailBranchWord: batteryDataTailBranch
+            batteryDataEntryWord: batteryDataEntry
         )
     }
 
