@@ -4157,6 +4157,171 @@ static void test_coreauthd_ratchet_parser_guard(void) {
     unlink(markerPath);
 }
 
+/* --- initWithData:error: software seal (l8_acm.m) --- */
+
+static SEL gLastPwSel;
+static id gLastPwArg;
+static int gPwCalls;
+
+static id l8_test_pw_init(id self, SEL _cmd, id password) {
+    gPwCalls++;
+    gLastPwSel = _cmd;
+    gLastPwArg = password;
+    return self;
+}
+
+static id l8_test_stock_init(id self, SEL _cmd, id data, id *error) {
+    (void)_cmd; (void)data;
+    if (error != NULL) *error = [NSError errorWithDomain:@"l8test.stock" code:7 userInfo:nil];
+    return self;
+}
+
+/* Stock stand-in that consumes self like the SEP-less Swift initializer. */
+static id l8_test_consuming_init(id self, SEL _cmd, id data, id *error) {
+    (void)_cmd; (void)data;
+    [self release];
+    if (error != NULL) *error = [NSError errorWithDomain:@"l8test.stock" code:9 userInfo:nil];
+    return nil;
+}
+
+/* initWithPassword: stand-in that consumes self and fails, matching the
+ * Swift initializer's failure contract. */
+static id l8_test_pw_fail(id self, SEL _cmd, id password) {
+    (void)_cmd; (void)password;
+    [self release];
+    return nil;
+}
+
+static void test_extractable_init(void) {
+    const char *markerPath = l8_marker_path();
+    unlink(markerPath);
+    l8_set_test_progname("LocalAuthenticationUIService");
+
+    NSData *good = [@"1234" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *badUtf8 = [NSData dataWithBytes:"\xff\xfe" length:2];
+    NSData *empty = [NSData data];
+    NSMutableData *big = [NSMutableData dataWithLength:4097];
+
+    /* Inactive (marker absent): stock initializer handles the call. */
+    NSError *err = nil;
+    id obj = [[NSObject alloc] init];
+    id r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"), good,
+                                       &err, (IMP)l8_test_pw_init, (IMP)l8_test_stock_init);
+    check("inactive initWithData:error: defers to stock",
+          r == obj && err != nil && err.code == 7 && gPwCalls == 0);
+    [obj release];
+
+    /* Inactive without a stock IMP: nil, no crash, and self is not consumed. */
+    obj = [[NSObject alloc] init];
+    err = nil;
+    r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"), good,
+                                    &err, (IMP)l8_test_pw_init, NULL);
+    check("inactive initWithData:error: without stock IMP returns nil", r == nil);
+    [obj release];
+
+    create_regular_file(markerPath, 0600, NULL, 0);
+
+    /* Active, valid data: builds through initWithPassword: and seals.
+     * A stale error from the caller is cleared on success. */
+    gPwCalls = 0;
+    gLastPwSel = NULL;
+    gLastPwArg = nil;
+    obj = [[NSObject alloc] init];
+    err = [NSError errorWithDomain:@"stale" code:1 userInfo:nil];
+    r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"), good,
+                                    &err, (IMP)l8_test_pw_init, (IMP)l8_test_stock_init);
+    check("active initWithData:error: returns self and clears error",
+          r == obj && err == nil);
+    check("active initWithData:error: calls initWithPassword: on self",
+          gPwCalls == 1 && gLastPwSel == sel_registerName("initWithPassword:") &&
+          [gLastPwArg isEqual:@"1234"]);
+    check("active initWithData:error: seals for data:",
+          [l8_acm_test_unseal(r) isEqualToData:good]);
+    [obj release];
+
+    /* Active with a NULL error pointer must not crash. */
+    obj = [[NSObject alloc] init];
+    r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"), good,
+                                    NULL, (IMP)l8_test_pw_init, (IMP)l8_test_stock_init);
+    check("active initWithData:error: tolerates a NULL error pointer", r == obj);
+    [obj release];
+
+    /* Active, pwOrig not captured yet: stock (which has not run on self) is
+     * used instead of a silent nil. */
+    err = nil;
+    obj = [[NSObject alloc] init];
+    r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"), good,
+                                    &err, NULL, (IMP)l8_test_stock_init);
+    check("active initWithData:error: without pwOrig falls back to stock",
+          r == obj && err != nil && err.code == 7);
+    [obj release];
+
+    /* Active, stock consumes self: that path is never taken while active, so
+     * the caller's object stays alive and the error is ours. */
+    err = nil;
+    obj = [[NSObject alloc] init];
+    r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"), good,
+                                    &err, (IMP)l8_test_pw_init, (IMP)l8_test_consuming_init);
+    check("active initWithData:error: never runs the consuming stock init",
+          r == obj && err == nil);
+    [obj release];
+
+    /* Active, malformed inputs: explicit error or stock fallback, no
+     * initWithPassword: call. Undecodable UTF-8 is caught after the stock
+     * initializer would have consumed self, so it must not defer to stock. */
+    gPwCalls = 0;
+    struct { const char *name; id data; BOOL stock; } badCases[] = {
+        {"non-NSData", @"not data", YES},
+        {"nil data", nil, YES},
+        {"empty NSData", empty, YES},
+        {"undecodable UTF-8", badUtf8, NO},
+    };
+    for (size_t i = 0; i < sizeof(badCases) / sizeof(badCases[0]); i++) {
+        err = nil;
+        obj = [[NSObject alloc] init];
+        r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"),
+                                        badCases[i].data, &err,
+                                        (IMP)l8_test_pw_init, (IMP)l8_test_stock_init);
+        char label[160];
+        snprintf(label, sizeof(label), "active initWithData:error: %s",
+                 badCases[i].stock ? "falls back to stock" : "fails with an explicit error");
+        check(label, badCases[i].stock
+                        ? (r == obj && err != nil && err.code == 7)
+                        : (r == nil && err != nil && err.code == -1000));
+        [obj release];
+    }
+
+    /* pwOrig fails (consumes and releases self): nil with our error. */
+    err = nil;
+    obj = [[NSObject alloc] init];
+    r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"), good,
+                                    &err, (IMP)l8_test_pw_fail,
+                                    (IMP)l8_test_stock_init);
+    check("active initWithData:error: pwOrig failure returns nil with an error",
+          r == nil && err != nil && err.code == -1000);
+
+    check("active initWithData:error: malformed input never reaches initWithPassword:",
+          gPwCalls == 0);
+
+    /* 4096 bytes is the largest sealed plaintext. */
+    err = nil;
+    obj = [[NSObject alloc] init];
+    r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"),
+                                    [big subdataWithRange:NSMakeRange(0, 4096)], &err,
+                                    (IMP)l8_test_pw_init, (IMP)l8_test_stock_init);
+    check("active initWithData:error: 4096-byte data seals", r == obj && err == nil);
+    [obj release];
+
+    /* The stock data: getter for an unsealed object crashes on this hybrid; the
+     * hook's unseal of a non-sealed object must answer nil instead. */
+    obj = [[NSObject alloc] init];
+    check("unseal of an object without a blob is nil", l8_acm_test_unseal(obj) == nil);
+    [obj release];
+
+    unlink(markerPath);
+    l8_set_test_progname(NULL);
+}
+
 static void test_gate_and_dyld(void) {
     const char *markerPath = l8_marker_path();
     l8_passcode_store_clear();
@@ -4285,6 +4450,7 @@ int main(void) {
         test_springboard_flow();
         test_coreauthd_localauth_and_acm();
         test_coreauthd_ratchet_parser_guard();
+        test_extractable_init();
         test_gate_and_dyld();
 
         if (gTestFailures != 0) {

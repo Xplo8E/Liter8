@@ -620,24 +620,67 @@ static NSData *l8_extractable_unseal(id self) {
     return res;
 }
 
-static id l8_extractable_initWithDataError(id self, SEL sel, id data, id *error) {
-    if (l8_extractable_active() && data != nil && [data isKindOfClass:[NSData class]]) {
-        /* Do not call the stock initWithData:error: first: on failure it consumes
-         * self (Swift throws/nil), so a second initializer on self would use a
-         * dead object. Build through the working initWithPassword: instead. */
-        NSString *str = [[[NSString alloc] initWithData:(NSData *)data
-                                                encoding:NSUTF8StringEncoding] autorelease];
-        IMP pwOrig = L8_LOAD_IMP(gOriginalExtractableInitPassword);
-        if (str == nil || pwOrig == NULL) return nil;
-        id result = ((id (*)(id, SEL, id))pwOrig)(
-            self, sel_registerName("initWithPassword:"), str);
-        if (result != nil) {
-            if (l8_extractable_seal_data(result, data) && error != NULL) *error = nil;
-        }
-        return result;
+/* Both initWithData:error: hooks. The stock initializer cannot be called after
+ * another one: on this SEP-less hybrid it consumes self (returns nil, releases
+ * self) and a second initializer on self would use a dead object. So when the
+ * hook applies it builds through the already captured initWithPassword:
+ * original and seals the plaintext locally; otherwise it defers to stock,
+ * which is safe only because nothing has touched self yet.
+ *
+ * Verified against the 24B156 credential services: both initializers return
+ * self (not a tagged or replacement object), and initWithPassword: only
+ * stores the password ivar, so it is valid on a freshly allocated self. */
+static id l8_init_with_data_error(id self, SEL sel, id data, id *error,
+                                  IMP pwOrig, IMP stockOrig) {
+    if (error != NULL) *error = nil;
+    if (!l8_extractable_active() || pwOrig == NULL || self == nil || data == nil ||
+        ![data isKindOfClass:[NSData class]] || [(NSData *)data length] == 0 ||
+        [(NSData *)data length] > 4096) {
+        return stockOrig != NULL
+                   ? ((id (*)(id, SEL, id, id *))stockOrig)(self, sel, data, error)
+                   : nil;
     }
-    IMP orig = L8_LOAD_IMP(gOriginalExtractableInitData);
-    return orig != NULL ? ((id (*)(id, SEL, id, id *))orig)(self, sel, data, error) : nil;
+    NSString *str = [[[NSString alloc] initWithData:(NSData *)data
+                                            encoding:NSUTF8StringEncoding] autorelease];
+    if (str == nil) {
+        if (error != NULL) *error = l8_make_lac_error(-1000, @"l8acm: invalid password data");
+        return nil;
+    }
+    id result = ((id (*)(id, SEL, id))pwOrig)(
+        self, sel_registerName("initWithPassword:"), str);
+    if (result == nil) {
+        /* pwOrig consumed and released self. */
+        if (error != NULL) *error = l8_make_lac_error(-1000, @"l8acm: password init failed");
+        return nil;
+    }
+    if (!l8_extractable_seal_data(result, data)) {
+        /* Never report a successful init that data: cannot unseal: the caller
+         * would then hit the crashing stock data: path. */
+        if (result != self) [self release];
+        [result release];
+        if (error != NULL) *error = l8_make_lac_error(-1000, @"l8acm: seal failed");
+        return nil;
+    }
+    return result;
+}
+
+#ifdef LITER8_LOCALAUTH_TEST
+/* Host-test entry points: exercise the shared helper with stand-in IMPs, and
+ * read back a sealed plaintext, without the Swift credential classes. */
+id l8_acm_test_init_data_error(id self, SEL sel, id data, id *error,
+                               IMP pwOrig, IMP stockOrig) {
+    return l8_init_with_data_error(self, sel, data, error, pwOrig, stockOrig);
+}
+
+NSData *l8_acm_test_unseal(id object) {
+    return l8_extractable_unseal(object);
+}
+#endif
+
+static id l8_extractable_initWithDataError(id self, SEL sel, id data, id *error) {
+    return l8_init_with_data_error(self, sel, data, error,
+                                   L8_LOAD_IMP(gOriginalExtractableInitPassword),
+                                   L8_LOAD_IMP(gOriginalExtractableInitData));
 }
 
 static id l8_extractable_initWithPassword(id self, SEL sel, id password) {
@@ -672,23 +715,9 @@ static id l8_extractable_data(id self, SEL sel) {
 }
 
 static id l8_unmanaged_initWithDataError(id self, SEL sel, id data, id *error) {
-    if (l8_extractable_active() && data != nil && [data isKindOfClass:[NSData class]]) {
-        /* The stock unmanaged initializer returns nil on this SEP-less hybrid;
-         * calling it first would consume self. Build through the working
-         * initWithPassword: implementation and seal the plaintext locally. */
-        NSString *str = [[[NSString alloc] initWithData:(NSData *)data
-                                                encoding:NSUTF8StringEncoding] autorelease];
-        IMP pwOrig = L8_LOAD_IMP(gOriginalUnmanagedInitPassword);
-        if (str == nil || pwOrig == NULL) return nil;
-        id result = ((id (*)(id, SEL, id))pwOrig)(
-            self, sel_registerName("initWithPassword:"), str);
-        if (result != nil) {
-            if (l8_extractable_seal_data(result, data) && error != NULL) *error = nil;
-        }
-        return result;
-    }
-    IMP orig = L8_LOAD_IMP(gOriginalUnmanagedInitData);
-    return orig != NULL ? ((id (*)(id, SEL, id, id *))orig)(self, sel, data, error) : nil;
+    return l8_init_with_data_error(self, sel, data, error,
+                                   L8_LOAD_IMP(gOriginalUnmanagedInitPassword),
+                                   L8_LOAD_IMP(gOriginalUnmanagedInitData));
 }
 
 static id l8_unmanaged_initWithPassword(id self, SEL sel, id password) {

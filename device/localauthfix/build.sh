@@ -20,7 +20,7 @@ if grep -q 'com\.apple\.Foundation' l8localauth.plist; then
     echo "[!] l8localauth.plist must not target com.apple.Foundation" >&2
     exit 1
 fi
-for proc in SpringBoard Preferences coreauthd; do
+for proc in SpringBoard Preferences coreauthd LocalAuthenticationUIService; do
     if ! grep -q "<string>$proc</string>" l8localauth.plist; then
         echo "[!] l8localauth.plist missing target executable: $proc" >&2
         exit 1

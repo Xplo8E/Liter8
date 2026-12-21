@@ -3275,8 +3275,22 @@ if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^ena
         ok "restarted fileproviderd and CloudDocs/Safari download helpers under lhook"
     fi
     if trusted_marker_on_device "$LOCALAUTH_MARKER"; then
+        # finalize only consumes the marker; it never arms one. Arming happens
+        # in sshrd_hybrid_transplant.sh, and only when the dylib is installed
+        # and com.liter8.passcode.db is absent: an existing DB means the user
+        # may have deliberately disarmed the passcode stack, so re-arming here
+        # would silently override that. A user resetting the passcode removes
+        # the marker and the DB together and re-provisions; recovery from a
+        # stale DB is manual (rm <jbroot>/.liter8-localauth* plus the DB).
+        # Both markers are read as root-owned, non-symlink regular files.
         sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 coreauthd 2>/dev/null || true" < /dev/null
         ok "restarted coreauthd under lhook (l8localauth armed)"
+        # The passcode UI host builds LACSUnmanagedExtractablePassword before
+        # replying to coreauthd, so a copy launched before the dylib was
+        # installed keeps its old code. killall is a no-op when it is not
+        # running (it is launched on demand), so this is safe either way.
+        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 LocalAuthenticationUIService 2>/dev/null || true" < /dev/null
+        ok "restarted LocalAuthenticationUIService under lhook (l8localauth armed)"
     fi
 else
     skip "injection is disabled for this boot; installd, installcoordinationd, appstored, and fileproviderd were not restarted"

@@ -35,6 +35,13 @@ extern pthread_mutex_t gL8SwizzleLock;
 void l8_acm_install_if_ready(void);
 BOOL l8_acm_installed(void);
 
+#ifdef LITER8_LOCALAUTH_TEST
+/* Host-test seams for the initWithData:error: seal in l8_acm.m. */
+id l8_acm_test_init_data_error(id self, SEL sel, id data, id *error,
+                               IMP pwOrig, IMP stockOrig);
+NSData *l8_acm_test_unseal(id object);
+#endif
+
 void l8_acmpool_install_if_ready(void);
 BOOL l8_acmpool_installed(void);
 
