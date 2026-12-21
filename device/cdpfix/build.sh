@@ -7,20 +7,10 @@ set -eu
 
 BASE="$(cd "$(dirname "$0")" && pwd)"
 TOOLS="$BASE/../../tools"
-LDID="$TOOLS/ldid_macosx_arm64"
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" \
-    || { echo "[!] ldid not found; install ldid-procursus" >&2; exit 1; }
-
-SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
-[ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
-
-JB_MODE="${LITER8_JB_MODE-rootless}"
-case "$JB_MODE" in
-    rootless) INSTALL_NAME="/var/jb/usr/lib/TweakInject/l8cdp.dylib" ;;
-    roothide) INSTALL_NAME="@rpath/l8cdp.dylib" ;;
-    *) echo "[!] invalid LITER8_JB_MODE: $JB_MODE (expected rootless or roothide)" >&2; exit 1 ;;
-esac
+. "$BASE/../build-common.sh"
+l8_resolve_ldid "$TOOLS"
+l8_resolve_ios_sdk
+l8_tweak_install_name l8cdp.dylib
 
 OUT="$BASE/l8cdp.dylib"
 trap 'rm -f "$BASE/l8cdp_arm64.dylib" "$BASE/l8cdp_arm64e.dylib"' EXIT
@@ -44,9 +34,7 @@ rm -f "$BASE/l8cdp_arm64.dylib" "$BASE/l8cdp_arm64e.dylib"
 
 "$LDID" -S -Icom.liter8.l8cdp -Cadhoc "$OUT"
 
-archs=$(lipo -archs "$OUT")
-case " $archs " in *" arm64 "*)  ;; *) echo "[!] missing arm64 slice"  >&2; exit 1 ;; esac
-case " $archs " in *" arm64e "*) ;; *) echo "[!] missing arm64e slice" >&2; exit 1 ;; esac
+l8_verify_fat_slices "$OUT"
 
 install_name=$(otool -arch arm64 -D "$OUT" | tail -n 1)
 [ "$install_name" = "$INSTALL_NAME" ] \

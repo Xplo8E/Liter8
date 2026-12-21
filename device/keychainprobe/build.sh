@@ -13,10 +13,9 @@
 set -eu
 BASE="$(cd "$(dirname "$0")" && pwd)"
 TOOLS="$BASE/../../tools"
-LDID="$TOOLS/ldid_macosx_arm64"
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
-SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
-[ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
+. "$BASE/../build-common.sh"
+l8_resolve_ldid "$TOOLS"
+l8_resolve_ios_sdk
 # Deterministic-build note: the hardware-validated binary (E04 full-pass
 # matrix, byte-identical check against the deployed dylib) was produced with
 # Xcode 27.0 (27A266a), iPhoneOS27.0 SDK. Same toolchain + source = same
@@ -40,9 +39,7 @@ lipo -create "$BASE/l8keychain_arm64.dylib" "$BASE/l8keychain_arm64e.dylib" \
 rm -f "$BASE/l8keychain_arm64.dylib" "$BASE/l8keychain_arm64e.dylib"
 "$LDID" -S -Icom.liter8.l8keychain -Cadhoc "$OUT"
 
-archs=$(lipo -archs "$OUT")
-case " $archs " in *" arm64 "*)  ;; *) echo "[!] missing arm64 slice"  >&2; exit 1 ;; esac
-case " $archs " in *" arm64e "*) ;; *) echo "[!] missing arm64e slice" >&2; exit 1 ;; esac
+l8_verify_fat_slices "$OUT"
 # The interpose section is the whole mechanism: two entries, wrap + unwrap,
 # each entry a replacement/replacee pointer pair (0x20 bytes total).
 n=$(otool -arch arm64 -l "$OUT" | grep -A3 'sectname __interpose' | awk '/size/{print $2}' | head -1)

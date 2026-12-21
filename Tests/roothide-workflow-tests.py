@@ -1204,6 +1204,7 @@ class L8RoothideHelperAndEntitlementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="l8-helpers-sdk-") as tmp:
             stage = Path(tmp).resolve()
             shutil.copytree(REPO_ROOT / "device/common", stage / "device/common")
+            shutil.copy2(REPO_ROOT / "device/build-common.sh", stage / "device/build-common.sh")
             shutil.copytree(REPO_ROOT / "device/launchdhook", stage / "device/launchdhook")
             shutil.copytree(REPO_ROOT / "device/boothelper", stage / "device/boothelper")
             shutil.copytree(REPO_ROOT / "device/reboot", stage / "device/reboot")

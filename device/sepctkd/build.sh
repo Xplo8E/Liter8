@@ -6,20 +6,10 @@ set -eu
 
 BASE="$(cd "$(dirname "$0")" && pwd)"
 TOOLS="$BASE/../../tools"
-LDID="$TOOLS/ldid_macosx_arm64"
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" \
-    || { echo "[!] ldid not found; install ldid-procursus" >&2; exit 1; }
-
-SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
-[ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
-
-JB_MODE="${LITER8_JB_MODE-rootless}"
-case "$JB_MODE" in
-    rootless) INSTALL_NAME="/var/jb/usr/lib/TweakInject/l8ctkd.dylib" ;;
-    roothide) INSTALL_NAME="@rpath/l8ctkd.dylib" ;;
-    *) echo "[!] invalid LITER8_JB_MODE: $JB_MODE (expected rootless or roothide)" >&2; exit 1 ;;
-esac
+. "$BASE/../build-common.sh"
+l8_resolve_ldid "$TOOLS"
+l8_resolve_ios_sdk
+l8_tweak_install_name l8ctkd.dylib
 
 OUT="$BASE/l8ctkd.dylib"
 HELPER="$BASE/l8sepbag"
@@ -52,9 +42,7 @@ rm -f "$BASE/l8sepbag_arm64" "$BASE/l8sepbag_arm64e"
 "$LDID" -S"$BASE/l8sepbag.entitlements" -Icom.liter8.l8sepbag -Cadhoc "$HELPER"
 
 for bin in "$OUT" "$HELPER"; do
-    archs=$(lipo -archs "$bin")
-    case " $archs " in *" arm64 "*)  ;; *) echo "[!] $bin missing arm64"  >&2; exit 1 ;; esac
-    case " $archs " in *" arm64e "*) ;; *) echo "[!] $bin missing arm64e" >&2; exit 1 ;; esac
+    l8_verify_fat_slices "$bin"
     if [ "$bin" = "$OUT" ]; then
         [ -z "$("$LDID" -e "$bin")" ] \
             || { echo "[!] $bin unexpectedly carries entitlements" >&2; exit 1; }
