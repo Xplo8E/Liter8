@@ -151,25 +151,7 @@ scp_put() {
     return "$rc"
 }
 
-is_jbroot_name() {
-    local name="$1" hex b7 b6 b5 b4 b3 b2 b1 b0 rest xor
-    case "$name" in
-        .jbroot-[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
-        *) return 1 ;;
-    esac
-    hex=${name#.jbroot-}
-    [[ "$hex" == "0000000000000000" ]] && return 1
-    b7=${hex%??????????????}; rest=${hex#??}
-    b6=${rest%????????????}; rest=${rest#??}
-    b5=${rest%??????????}; rest=${rest#??}
-    b4=${rest%????????}; rest=${rest#??}
-    b3=${rest%??????}; rest=${rest#??}
-    b2=${rest%????}; rest=${rest#??}
-    b1=${rest%??}
-    b0=${rest#??}
-    xor=$(( (16#$b7 ^ 16#$b6 ^ 16#$b5 ^ 16#$b4 ^ 16#$b3 ^ 16#$b2 ^ 16#$b1) & 16#FF ))
-    (( xor == 16#$b0 ))
-}
+source "${SCRIPT_DIR}/common/jbroot.sh"
 
 discover_mnt2_roothide_jbroot() {
     local allow_missing="${1:-0}"

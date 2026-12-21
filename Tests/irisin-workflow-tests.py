@@ -871,8 +871,11 @@ class FinalizeIrisinTests(unittest.TestCase):
             "ellekit.pin",
             "ellekit-roothide.pin",
             "irisin.pin",
+            "common/jbroot.sh",
         ):
-            shutil.copy2(DEVICE_SRC / fname, device_dir / fname)
+            dst = device_dir / fname
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(DEVICE_SRC / fname, dst)
         (device_dir / "finalize.sh").chmod(0o755)
         (device_dir / "askpass-sshpass").chmod(0o755)
         (device_dir / "tweaksign").mkdir(parents=True)

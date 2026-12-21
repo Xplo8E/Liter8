@@ -615,9 +615,11 @@ class WorkspaceHarness:
             "patch_watchdogd_job.py",
             "ellekit.pin",
             "ellekit-roothide.pin",
+            "common/jbroot.sh",
         ):
             src = DEVICE_SRC / name
             dst = self.device_dir / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             if os.access(src, os.X_OK):
                 dst.chmod(0o755)
@@ -2302,6 +2304,8 @@ class RootHideFinalizeGuardTests(unittest.TestCase):
         (self.device_dir / "askpass-sshpass").chmod(0o755)
         shutil.copy2(DEVICE_SRC / "ellekit.pin", self.device_dir / "ellekit.pin")
         shutil.copy2(DEVICE_SRC / "ellekit-roothide.pin", self.device_dir / "ellekit-roothide.pin")
+        (self.device_dir / "common").mkdir(parents=True)
+        shutil.copy2(DEVICE_SRC / "common/jbroot.sh", self.device_dir / "common/jbroot.sh")
         (self.device_dir / "tweaksign").mkdir(parents=True)
         for f in ("tweaksign.sh", "roothide-fixlinks.sh", "liter8-tweaksign.cfg"):
             shutil.copy2(DEVICE_SRC / "tweaksign" / f, self.device_dir / "tweaksign" / f)

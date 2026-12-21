@@ -5126,6 +5126,8 @@ class BugfixProvisionAndFinalizeTests(unittest.TestCase):
         shutil.copy2(DEVICE / "finalize.sh", work_dev / "finalize.sh")
         (work_dev / "finalize.sh").chmod(0o755)
         shutil.copy2(DEVICE / "ellekit.pin", work_dev / "ellekit.pin")
+        (work_dev / "common").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(DEVICE / "common/jbroot.sh", work_dev / "common/jbroot.sh")
         shutil.copytree(DEVICE / "tweaksign", work_dev / "tweaksign")
         (work_dev / "reboot").mkdir(parents=True, exist_ok=True)
         shutil.copy2(DEVICE / "reboot/l8reboot-wrapper.sh", work_dev / "reboot/l8reboot-wrapper.sh")

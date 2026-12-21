@@ -178,25 +178,7 @@ bootstrap_irisind_if_present() {
     " < /dev/null 2>/dev/null || return 1
 }
 
-is_jbroot_name() {
-    local name="$1" hex b7 b6 b5 b4 b3 b2 b1 b0 rest xor
-    case "$name" in
-        .jbroot-[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
-        *) return 1 ;;
-    esac
-    hex=${name#.jbroot-}
-    [[ "$hex" == "0000000000000000" ]] && return 1
-    b7=${hex%??????????????}; rest=${hex#??}
-    b6=${rest%????????????}; rest=${rest#??}
-    b5=${rest%??????????}; rest=${rest#??}
-    b4=${rest%????????}; rest=${rest#??}
-    b3=${rest%??????}; rest=${rest#??}
-    b2=${rest%????}; rest=${rest#??}
-    b1=${rest%??}
-    b0=${rest#??}
-    xor=$(( (16#$b7 ^ 16#$b6 ^ 16#$b5 ^ 16#$b4 ^ 16#$b3 ^ 16#$b2 ^ 16#$b1) & 16#FF ))
-    (( xor == 16#$b0 ))
-}
+source "${0:A:h}/common/jbroot.sh"
 
 sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
 
@@ -300,63 +282,6 @@ echo "PROBE_DONE"' < /dev/null | tr -d '\r') || die "failed to probe RootHide jb
     REGISTRATION_MARKER="$JBROOT/.liter8-system-apps-registered"
     SILEO_REG_MARKER="$JBROOT/.liter8-sileo-registered"
     IRISIN_REG_MARKER="$JBROOT/.liter8-irisin-registered"
-}
-
-build_roothide_app_tar() {
-    python3 - "$@" <<'PY'
-import os, stat, sys, tarfile
-
-out_tar, payload_dir, bundle, gid_s, gname, setuid_rel = sys.argv[1:7]
-gid = int(gid_s)
-src_root = os.path.join(payload_dir, bundle)
-
-def add_tree(tf, host_path, arcname):
-    st = os.lstat(host_path)
-    info = tarfile.TarInfo(name=arcname)
-    info.uid = 0
-    info.gid = gid
-    info.uname = "root"
-    info.gname = gname
-    info.mtime = int(st.st_mtime)
-    if stat.S_ISLNK(st.st_mode):
-        info.type = tarfile.SYMTYPE
-        info.linkname = os.readlink(host_path)
-        info.mode = 0o777
-        tf.addfile(info)
-    elif stat.S_ISDIR(st.st_mode):
-        info.type = tarfile.DIRTYPE
-        info.mode = 0o755
-        tf.addfile(info)
-        for name in sorted(os.listdir(host_path)):
-            if name.startswith("._"):
-                continue
-            if arcname == bundle and name == ".jbroot":
-                continue
-            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
-    elif stat.S_ISREG(st.st_mode):
-        info.type = tarfile.REGTYPE
-        info.size = st.st_size
-        if setuid_rel and arcname == f"{bundle}/{setuid_rel}":
-            info.mode = 0o4755
-        elif st.st_mode & 0o111:
-            info.mode = 0o755
-        else:
-            info.mode = 0o644
-        with open(host_path, "rb") as f:
-            tf.addfile(info, f)
-
-with tarfile.open(out_tar, "w:", format=tarfile.GNU_FORMAT) as tf:
-    add_tree(tf, src_root, bundle)
-    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
-    jb_link.type = tarfile.SYMTYPE
-    jb_link.linkname = "../../.jbroot"
-    jb_link.mode = 0o777
-    jb_link.uid = 0
-    jb_link.gid = gid
-    jb_link.uname = "root"
-    jb_link.gname = gname
-    tf.addfile(jb_link)
-PY
 }
 
 sync_staged_tweaks() {

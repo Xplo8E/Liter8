@@ -1375,8 +1375,10 @@ class ProvisionHelperEntitlementTests(unittest.TestCase):
             "patch_watchdogd_job.py",
             "ellekit.pin",
             "ellekit-roothide.pin",
+            "common/jbroot.sh",
         ):
             dst = device_dir / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(repo_dev / name, dst)
             if os.access(repo_dev / name, os.X_OK):
                 dst.chmod(0o755)

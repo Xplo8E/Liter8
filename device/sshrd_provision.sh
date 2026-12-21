@@ -143,25 +143,7 @@ esac
 JBROOT=""
 JBROOT_NAME=""
 
-is_jbroot_name() {
-    _jbn=$1
-    case "$_jbn" in
-        .jbroot-[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
-        *) return 1 ;;
-    esac
-    _hex=${_jbn#.jbroot-}
-    [ "$_hex" = "0000000000000000" ] && return 1
-    _b7=${_hex%??????????????}; _rest=${_hex#??}
-    _b6=${_rest%????????????}; _rest=${_rest#??}
-    _b5=${_rest%??????????}; _rest=${_rest#??}
-    _b4=${_rest%????????}; _rest=${_rest#??}
-    _b3=${_rest%??????}; _rest=${_rest#??}
-    _b2=${_rest%????}; _rest=${_rest#??}
-    _b1=${_rest%??}
-    _b0=${_rest#??}
-    _xor=$(( (0x$_b7 ^ 0x$_b6 ^ 0x$_b5 ^ 0x$_b4 ^ 0x$_b3 ^ 0x$_b2 ^ 0x$_b1) & 0xFF ))
-    [ "$_xor" -eq "$((0x$_b0))" ]
-}
+. "$BASE/common/jbroot.sh"
 
 discover_roothide_jbroot() {
     _probe=$(sh_dev '
@@ -2450,59 +2432,8 @@ for pair in "Sileo.app:sileo"; do
     mkdir -p payload/.work
     if [ "$JB_MODE" = roothide ]; then
         rm -f "$TARB"
-        python3 - "$TARB" "$PAYLOAD_DIR" "$bundle" <<'PY' || die "failed to package RootHide $bundle"
-import os, stat, sys, tarfile
-
-out_tar, payload_dir, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
-src_root = os.path.join(payload_dir, bundle)
-
-def add_tree(tf, host_path, arcname):
-    st = os.lstat(host_path)
-    info = tarfile.TarInfo(name=arcname)
-    info.uid = 0
-    info.gid = 80
-    info.uname = "root"
-    info.gname = "admin"
-    info.mtime = int(st.st_mtime)
-    if stat.S_ISLNK(st.st_mode):
-        info.type = tarfile.SYMTYPE
-        info.linkname = os.readlink(host_path)
-        info.mode = 0o777
-        tf.addfile(info)
-    elif stat.S_ISDIR(st.st_mode):
-        info.type = tarfile.DIRTYPE
-        info.mode = 0o755
-        tf.addfile(info)
-        for name in sorted(os.listdir(host_path)):
-            if name.startswith("._"):
-                continue
-            if arcname == bundle and name == ".jbroot":
-                continue
-            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
-    elif stat.S_ISREG(st.st_mode):
-        info.type = tarfile.REGTYPE
-        info.size = st.st_size
-        if arcname == f"{bundle}/giveMeRoot":
-            info.mode = 0o4755
-        elif st.st_mode & 0o111:
-            info.mode = 0o755
-        else:
-            info.mode = 0o644
-        with open(host_path, "rb") as f:
-            tf.addfile(info, f)
-
-with tarfile.open(out_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
-    add_tree(tf, src_root, bundle)
-    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
-    jb_link.type = tarfile.SYMTYPE
-    jb_link.linkname = "../../.jbroot"
-    jb_link.mode = 0o777
-    jb_link.uid = 0
-    jb_link.gid = 80
-    jb_link.uname = "root"
-    jb_link.gname = "admin"
-    tf.addfile(jb_link)
-PY
+        build_roothide_app_tar "$TARB" "$PAYLOAD_DIR" "$bundle" 80 admin giveMeRoot "w:gz" \
+            || die "failed to package RootHide $bundle"
         must_dev "JBROOT='$JBROOT'; "'
 if [ -e /mnt1/Applications/Sileo.app ] || [ -L /mnt1/Applications/Sileo.app ]; then
     echo "/mnt1/Applications/Sileo.app exists in roothide mode"; exit 1

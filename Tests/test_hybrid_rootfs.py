@@ -903,6 +903,7 @@ class FinalizeDpkgAndIrisinTests(unittest.TestCase):
             "askpass-sshpass",
             "irisin.pin",
             "ellekit-roothide.pin",
+            "common/jbroot.sh",
             "setup_shell.sh",
             "tweaksign/tweaksign.sh",
             "tweaksign/roothide-fixlinks.sh",
