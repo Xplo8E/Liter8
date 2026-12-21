@@ -2,7 +2,7 @@ SWIFT ?= swift
 PREFIX ?= /usr/local
 DESTDIR ?=
 
-.PHONY: all build release setup test test-host-files test-fixtures test-full test-e2e integration check install clean
+.PHONY: all build release setup test test-host-files test-standalone-python test-fixtures test-full test-e2e integration check install clean
 
 # Debug is the normal development build and keeps repeated CLI runs fast.
 all: build
@@ -29,6 +29,18 @@ test-host-files:
 	python3 Tests/host-file-safety-tests.py
 	python3 Tests/rootfs-cleanup-tests.py
 
+# Fast standalone Python suites needing no PyUSB, private fixtures, or prebuilt dylibs.
+test-standalone-python:
+	python3 Tests/hybrid-provision-tests.py
+	python3 Tests/hybrid-rootfs-tests.py
+	python3 Tests/l8hybrid27-tests.py
+	python3 Tests/logdev-tests.py
+	python3 Tests/test_hybrid_board_assets.py
+	python3 Tests/test_hybrid_macho_fix.py
+	python3 Tests/test_hybrid_virtualaudio_fix.py
+	python3 Tests/test_hybrid_wireless_overlay.py
+	python3 Tests/userspace-reboot-tests.py
+
 test-fixtures:
 	# Resolve each beta-4 and 24A435 component once per process. The tests still
 	# verify exact offsets, preimages, replacements and complete output hashes.
@@ -49,7 +61,7 @@ test-e2e:
 	$(SWIFT) test -c release --filter KernelEndToEndTests
 
 # Exercise the real CLI handoff without requiring a multi-gigabyte IPSW.
-integration: build test-host-files
+integration: build test-host-files test-standalone-python
 	bash Tests/fw-workflow-integration.sh
 	python3 Tests/ipsw-robustness-integration.py
 	python3 Tests/firmware-container-integration.py
