@@ -190,14 +190,14 @@ registered `dtdeviceinfod` and `dtappserviced`, and allowed
 `devicectl device info processes` to complete without an SSH bootstrap or host
 service restart. The normal Xcode/debugserver/LLDB lifecycle remains untested.
 
-`device/acmucfix/` (`l8acmuc`) is research-only and is not shipped or deployed:
-no build step stages it and it is absent from `TWEAK_SET`. The domestic
-passcode design rejected it as an approach
+`device/acmucfix/` (`l8acmuc`) was research-only and has been removed: no build
+step staged it and it was absent from `TWEAK_SET`. The domestic passcode design
+rejected it as an approach
 ([`docs/superpowers/specs/2026-12-17-domestic-passcode-design.md`](../docs/superpowers/specs/2026-12-17-domestic-passcode-design.md))
-because the shipped build is an incomplete ACM wire stub with handle-aliasing
-bugs, and its global `com.apple.Foundation` injection filter would reach `akd`,
-`accountsd` and `ctkd`. The shipped `l8localauth.dylib` covers the ObjC
-`LocalAuthentication` facade instead, scoped to four processes.
+because the stub was an incomplete ACM wire protocol with handle-aliasing bugs,
+and its global `com.apple.Foundation` injection filter would reach `akd`,
+`accountsd` and `ctkd`. The shipped `l8localauth.dylib` supersedes it by
+covering the ObjC `LocalAuthentication` facade scoped to four processes.
 
 ### RootHide `/var` path views
 
