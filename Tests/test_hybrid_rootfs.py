@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1703,7 +1703,6 @@ class HybridBoardAssetsBundleVerificationTests(unittest.TestCase):
             self.stage,
             self.guards,
             apply_macho_fixes=False,
-            board_assets_board="D331p",
             check_only=False,
         )
         verified = verify_staged_bundle(self.stage)
@@ -1712,12 +1711,25 @@ class HybridBoardAssetsBundleVerificationTests(unittest.TestCase):
         overlay_path = self.stage / OVERLAY_MANIFEST_NAME
         overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
         self.assertIn("boardAssets", overlay)
+        self.assertEqual(overlay["boardAssets"]["board"], "D331p")
+        self.assertEqual(overlay["boardAssets"]["selection"], "auto")
+        self.assertTrue(overlay["boardAssets"]["included"])
+        bundle_doc = json.loads((self.stage / BUNDLE_MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(bundle_doc["boardAssets"], overlay["boardAssets"])
         ir_paths = [
             item["relativePath"]
             for item in overlay["donorFiles"]
             if item["category"] == "board-assets-audio"
         ]
         self.assertIn("System/Library/Audio/Tunings/IRs/D331p/sample.bin", ir_paths)
+        self.assertIn(
+            "System/Library/PrivateFrameworks/SceneIntelligence.framework/h11/sample.bin",
+            {item["relativePath"] for item in overlay["donorFiles"]},
+        )
+        self.assertIn(
+            "System/Library/ImagingNetworks/hairnet-v1.H11.espresso.net/sample.bin",
+            {item["relativePath"] for item in overlay["donorFiles"]},
+        )
 
         # Negative: tampered boardAssets count fails closed.
         bad_overlay = json.loads(json.dumps(overlay))
@@ -1739,6 +1751,123 @@ class HybridBoardAssetsBundleVerificationTests(unittest.TestCase):
         overlay_path.write_text(json.dumps(bad_overlay3), encoding="utf-8")
         with self.assertRaisesRegex(HybridRootfsError, "unexpected categories"):
             verify_staged_bundle(self.stage)
+
+    def test_donor_overlay_cli_auto_selects_board_assets(self) -> None:
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = hybrid_rootfs.main([
+                "donor-overlay",
+                "--boot-rootfs", str(self.boot),
+                "--userland-rootfs", str(self.userland),
+                "--check",
+            ])
+        self.assertEqual(rc, 0)
+        manifest = json.loads(stdout.getvalue())
+        self.assertEqual(manifest["boardAssets"]["board"], "D331p")
+        self.assertEqual(manifest["boardAssets"]["selection"], "auto")
+        self.assertTrue(manifest["boardAssets"]["included"])
+
+    def test_prepare_bundle_cli_auto_selects_board_assets(self) -> None:
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = hybrid_rootfs.main([
+                "prepare-bundle",
+                "--boot-rootfs", str(self.boot),
+                "--userland-rootfs", str(self.userland),
+                "--cryptex-os", str(self.cryptex_os),
+                "--staging-dir", str(self.root / "cli-stage"),
+                "--launchd-sha", self.guards["launchdSHA256"],
+                "--launchd-cache-sha", self.guards["launchdCacheSHA256"],
+                "--launchd-cache-daemons", "3",
+                "--product-version", "27.2.1",
+                "--build", "24B156",
+                "--no-macho-fix",
+                "--no-virtualaudio-fix",
+                "--check",
+            ])
+        self.assertEqual(rc, 0)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["boardAssets"]["board"], "D331p")
+        self.assertEqual(result["boardAssets"]["selection"], "auto")
+
+    def test_explicit_board_assets_override_auto_detection(self) -> None:
+        import hybrid_board_assets as hba
+
+        for _, rel in hba.asset_roots_for_board(hba.SUPPORTED_BOARDS["D331"]):
+            if rel.endswith((".plist", ".afpp")):
+                _write_file(self.boot / rel, f"explicit:{rel}".encode())
+            else:
+                _write_file(self.boot / rel / "explicit.bin", f"explicit:{rel}".encode())
+
+        ambiguous = build_donor_overlay_manifest(self.boot, self.userland, check_only=True)
+        self.assertEqual(ambiguous["boardAssets"]["selection"], "skipped")
+        self.assertIn("ambiguous", ambiguous["boardAssets"]["reason"])
+
+        overlay = build_donor_overlay_manifest(
+            self.boot,
+            self.userland,
+            board_assets_board="D331",
+            check_only=True,
+        )
+        self.assertEqual(overlay["boardAssets"]["board"], "D331")
+        self.assertEqual(overlay["boardAssets"]["selection"], "explicit")
+        self.assertTrue(overlay["boardAssets"]["included"])
+        paths = {entry["relativePath"] for entry in overlay["donorFiles"]}
+        self.assertIn("System/Library/Audio/Tunings/IRs/D331/explicit.bin", paths)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = hybrid_rootfs.main([
+                "donor-overlay",
+                "--boot-rootfs", str(self.boot),
+                "--userland-rootfs", str(self.userland),
+                "--board-assets", "D331",
+                "--check",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())["boardAssets"]["selection"], "explicit")
+
+    def test_missing_board_assets_are_recorded_and_warned(self) -> None:
+        # A valid board-less boot rootfs produces a visible skip rather than a silent omission.
+        no_board_boot = self.root / "no-board-boot"
+        no_board_boot.mkdir()
+        _write_file(no_board_boot / "System/Library/Extensions/AGXMetalA12.bundle/Info.plist", b"plist")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            rc = hybrid_rootfs.main([
+                "donor-overlay",
+                "--boot-rootfs", str(no_board_boot),
+                "--userland-rootfs", str(self.userland),
+                "--check",
+            ])
+        self.assertEqual(rc, 0)
+        manifest = json.loads(stdout.getvalue())
+        self.assertEqual(manifest["boardAssets"]["selection"], "skipped")
+        self.assertFalse(manifest["boardAssets"]["included"])
+        self.assertIn("pass --board-assets", manifest["boardAssets"]["reason"])
+        self.assertIn("board assets skipped", stderr.getvalue())
+
+        bundle = prepare_hybrid_bundle(
+            no_board_boot,
+            self.userland,
+            self.cryptex_os,
+            self.root / "skipped-stage",
+            self.guards,
+            apply_macho_fixes=False,
+            include_virtualaudio_fix=False,
+        )
+        bundle_doc = json.loads((self.root / "skipped-stage" / BUNDLE_MANIFEST_NAME).read_text())
+        self.assertEqual(bundle["boardAssets"]["selection"], "skipped")
+        self.assertFalse(bundle_doc["boardAssets"]["included"])
+
+    def test_unknown_explicit_board_fails_closed(self) -> None:
+        with self.assertRaisesRegex(HybridRootfsError, "Unsupported board"):
+            build_donor_overlay_manifest(
+                self.boot,
+                self.userland,
+                board_assets_board="unknown-board",
+                check_only=True,
+            )
 
 
 class HybridVideoPluginsOverlayTests(unittest.TestCase):

@@ -1781,8 +1781,40 @@ def _collect_wireless_section(
     return section, donor_files
 
 
+def _derive_board_assets_board(boot_root: Path, resolved_boot: Path) -> tuple[str | None, str | None]:
+    """Infer one board only from board-exclusive asset roots known to the registry."""
+    try:
+        import hybrid_board_assets
+    except ImportError as exc:
+        raise HybridRootfsError(
+            f"board assets overlay requested but hybrid_board_assets is unavailable: {exc}"
+        ) from exc
+
+    board_roots = {
+        name: {rel for _, rel in hybrid_board_assets.asset_roots_for_board(profile)}
+        for name, profile in hybrid_board_assets.SUPPORTED_BOARDS.items()
+    }
+    root_owners: dict[str, set[str]] = {}
+    for name, roots in board_roots.items():
+        for rel in roots:
+            root_owners.setdefault(rel, set()).add(name)
+    matches = {
+        owner
+        for rel, owners in root_owners.items()
+        if len(owners) == 1 and os.path.lexists(boot_root / rel)
+        for owner in owners
+    }
+
+    if len(matches) == 1:
+        return next(iter(matches)), None
+    if matches:
+        return None, f"ambiguous board-specific asset roots in {resolved_boot}: {', '.join(sorted(matches))}"
+    return None, f"no unique board-specific asset roots found in {resolved_boot}; pass --board-assets <board>"
+
+
 def _collect_board_assets_section(
     board: str,
+    selection: str,
 ) -> Callable[[Path, Path, Path, Path], tuple[dict[str, Any], list[dict[str, Any]]]]:
     def _collector(
         boot_root: Path,
@@ -1815,6 +1847,7 @@ def _collect_board_assets_section(
                 }
             )
         section = {k: v for k, v in plan.items() if k != "files"}
+        section.update({"included": True, "selection": selection})
         return section, donor_files
 
     return _collector
@@ -2055,10 +2088,34 @@ def build_donor_overlay_manifest(
             effective_collectors["videoPlugins"] = _make_video_plugins_collector(
                 require_encoder_bundle=(include_video_plugins is True)
             )
-    if "boardAssets" not in effective_collectors and board_assets_board:
-        effective_collectors["boardAssets"] = _collect_board_assets_section(board_assets_board)
+    skipped_board_assets: dict[str, Any] | None = None
+    if "boardAssets" not in effective_collectors:
+        if board_assets_board is not None:
+            effective_collectors["boardAssets"] = _collect_board_assets_section(
+                board_assets_board, "explicit"
+            )
+        else:
+            resolved_board, reason = _derive_board_assets_board(boot_root, resolved_boot)
+            if resolved_board is not None:
+                effective_collectors["boardAssets"] = _collect_board_assets_section(
+                    resolved_board, "auto"
+                )
+            else:
+                skipped_board_assets = {
+                    "schemaVersion": 1,
+                    "included": False,
+                    "selection": "skipped",
+                    "board": None,
+                    "reason": reason,
+                    "categories": [],
+                    "missingCount": 0,
+                    "alreadyPresentCount": 0,
+                    "totalMissingBytes": 0,
+                }
 
     extra_sections: dict[str, dict[str, Any]] = {}
+    if skipped_board_assets is not None:
+        extra_sections["boardAssets"] = skipped_board_assets
     if effective_collectors:
         reserved = {
             "schema",
@@ -2136,7 +2193,7 @@ def _root_owned_tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo:
     tarinfo.gid = 0
     tarinfo.uname = "root"
     tarinfo.gname = "wheel"
-    tarinfo.pax_headers.clear()
+    tarinfo.pax_headers = {}
     return tarinfo
 
 
@@ -3051,6 +3108,7 @@ def prepare_hybrid_bundle(
         "donorFileCount": overlay["donorFileCount"],
         "donorTotalBytes": overlay["donorTotalBytes"],
         "stagedDonorFiles": len(overlay["donorFiles"]) if not check_only else 0,
+        "boardAssets": overlay["boardAssets"],
         "cryptexSummary": {
             "totalFiles": cryptex.get("totalFileCount", 0),
             "totalBytes": cryptex.get("totalBytes", 0),
@@ -3179,14 +3237,24 @@ def verify_staged_bundle(bundle_dir: Path | str) -> dict[str, Any]:
             raise HybridRootfsError(
                 f"boardAssets totalMissingBytes={expected_board_bytes!r} != {actual_board_bytes}"
             )
-        allowed_cats = board_assets_meta.get("categories")
-        if isinstance(allowed_cats, list):
+        if "included" in board_assets_meta and not isinstance(board_assets_meta.get("included"), bool):
+            raise HybridRootfsError(f"hybrid-overlay-manifest.json boardAssets included must be boolean: {overlay_path}")
+        if board_assets_meta.get("selection") not in (None, "auto", "explicit", "skipped"):
+            raise HybridRootfsError(f"hybrid-overlay-manifest.json boardAssets selection is invalid: {overlay_path}")
+        if board_assets_meta.get("selection") == "skipped" and board_entries:
+            raise HybridRootfsError(f"hybrid-overlay-manifest.json skipped boardAssets declares staged files: {overlay_path}")
+        if isinstance(allowed_cats := board_assets_meta.get("categories"), list):
             allowed_set = {f"board-assets-{cat}" for cat in allowed_cats if isinstance(cat, str)}
             unexpected = sorted({entry["category"] for entry in board_entries if entry["category"] not in allowed_set})
             if unexpected:
                 raise HybridRootfsError(
                     f"boardAssets contains unexpected categories in donorFiles: {unexpected}"
                 )
+
+    if "boardAssets" in bundle and bundle.get("boardAssets") != overlay.get("boardAssets"):
+        raise HybridRootfsError(
+            f"hybrid-bundle.json boardAssets does not match hybrid-overlay-manifest.json: {bundle_path}"
+        )
 
     video_plugins_meta = overlay.get("videoPlugins")
     if video_plugins_meta is not None:
@@ -3449,7 +3517,7 @@ def main(argv: list[str] | None = None) -> int:
         "--board-assets",
         dest="board_assets_board",
         default=None,
-        help="Optional donor board tag (e.g. D331p) for missing audio/camera/platform board assets",
+        help="Donor board tag (e.g. D331p); auto-detected from unique registry asset roots when omitted",
     )
     overlay_cmd.add_argument("--check", action="store_true", help="Dry-run without writing manifest")
 
@@ -3549,7 +3617,7 @@ def main(argv: list[str] | None = None) -> int:
         "--board-assets",
         dest="board_assets_board",
         default=None,
-        help="Optional donor board tag (e.g. D331p) for missing audio/camera/platform board assets",
+        help="Donor board tag (e.g. D331p); auto-detected from unique registry asset roots when omitted",
     )
     bundle_cmd.add_argument("--check", action="store_true", help="Dry-run without writing files")
 
@@ -3634,6 +3702,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raise HybridRootfsError(f"unsupported command: {args.command}")
 
+    board_assets = result.get("boardAssets") if isinstance(result, Mapping) else None
+    if isinstance(board_assets, Mapping) and board_assets.get("selection") == "skipped":
+        print(f"warning: board assets skipped: {board_assets.get('reason')}", file=sys.stderr)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
