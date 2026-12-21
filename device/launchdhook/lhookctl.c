@@ -5,6 +5,7 @@
 #include "../common/l8_jbroot.h"
 #include "lhook_session.h"
 #include "lhook_blacklist.h"
+#include "lhook_jetsam.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,7 +18,10 @@
 static int usage(void) {
     fputs("usage: lhookctl enable|disable|status\n"
           "       lhookctl blacklist <list|add|remove|check> [entry]\n"
-          "       lhookctl blacklist mode [blacklist|whitelist|off]\n", stderr);
+          "       lhookctl blacklist mode [blacklist|whitelist|off]\n"
+          "       lhookctl jetsam status\n"
+          "       lhookctl jetsam set <1..5>\n"
+          "       lhookctl jetsam reset\n", stderr);
     return 2;
 }
 
@@ -643,16 +647,99 @@ static int cmd_blacklist(int argc, char **argv) {
     return usage();
 }
 
+/* Prints the jetsam multiplier line; returns 0 for a valid or default value,
+ * -1 when the config is invalid or unreadable (caller still falls back to 1). */
+static int print_jetsam_status_line(const char *jbroot) {
+    char cfg_path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot, LHOOK_JETSAM_REL) != 0) {
+        printf("jetsam: multiplier=%d (invalid: %s)\n", LHOOK_JETSAM_DEFAULT, strerror(errno));
+        return -1;
+    }
+
+    int val = LHOOK_JETSAM_DEFAULT;
+    int from_file = 0;
+    const char *reason = NULL;
+    if (lhook_jetsam_read_at(cfg_path, &val, &from_file, &reason) != 0) {
+        printf("jetsam: multiplier=%d (invalid: %s)\n", val, reason ? reason : "error");
+        return -1;
+    }
+    if (from_file) {
+        printf("jetsam: multiplier=%d (file:%s)\n", val, cfg_path);
+    } else {
+        printf("jetsam: multiplier=%d (default)\n", val);
+    }
+    return 0;
+}
+
+static int cmd_jetsam(int argc, char **argv) {
+    if (argc < 3) return usage();
+    const char *sub = argv[2];
+    int is_status = strcmp(sub, "status") == 0;
+    int is_set = strcmp(sub, "set") == 0;
+    int is_reset = strcmp(sub, "reset") == 0;
+    if (!is_status && !is_set && !is_reset) return usage();
+    if (!is_set && argc != 3) return usage();
+    if (is_set) {
+        if (argc != 4) return usage();
+        const char *v = argv[3];
+        if (strlen(v) != 1 || v[0] < '1' || v[0] > '5') {
+            fprintf(stderr, "lhookctl: jetsam multiplier must be 1..5\n");
+            return 2;
+        }
+    }
+
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (resolve_jbroot_or_fail(jbroot, sizeof(jbroot), NULL) != 0) {
+        return 1;
+    }
+
+    if (is_status) {
+        return print_jetsam_status_line(jbroot) == 0 ? 0 : 1;
+    }
+
+    if (is_set) {
+        char etc_dir[L8_JBROOT_SCRATCH_MAX];
+        char cfg_path[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_join(etc_dir, sizeof(etc_dir), jbroot, "etc") != 0 ||
+            l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot, LHOOK_JETSAM_REL) != 0) {
+            fprintf(stderr, "lhookctl: invalid jetsam path\n");
+            return 1;
+        }
+        int val = argv[3][0] - '0';
+        if (lhook_jetsam_write_at(etc_dir, cfg_path, val) != 0) {
+            perror("jetsam set");
+            return 1;
+        }
+        printf("jetsam multiplier: %d\n", val);
+        return 0;
+    }
+
+    char cfg_path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot, LHOOK_JETSAM_REL) != 0) {
+        fprintf(stderr, "lhookctl: invalid jetsam path\n");
+        return 1;
+    }
+    if (lhook_jetsam_reset_at(cfg_path) != 0) {
+        perror("jetsam reset");
+        return 1;
+    }
+    printf("jetsam multiplier: 1 (reset)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return usage();
 
     if (strcmp(argv[1], "blacklist") == 0) {
         return cmd_blacklist(argc, argv);
     }
+    if (strcmp(argv[1], "jetsam") == 0) {
+        return cmd_jetsam(argc, argv);
+    }
     if (argc != 2) return usage();
 
     char enable_path[L8_JBROOT_SCRATCH_MAX];
-    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    char jbroot[L8_JBROOT_SCRATCH_MAX] = {0};
     int is_roothide = 0;
     int have_root_info = 0;
 
@@ -699,6 +786,9 @@ int main(int argc, char **argv) {
                            sum.plist_present ? "present" : "absent",
                            sum.plist_blacklisted_count, sum.plist_allowed_count);
                 }
+            }
+            if (jbroot[0] != '\0') {
+                (void)print_jetsam_status_line(jbroot);
             }
         } else {
             puts(on ? "enabled for this boot" : "disabled for this boot");

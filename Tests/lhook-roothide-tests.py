@@ -6,7 +6,8 @@ Exercises:
   CFBundleIdentifier parsing, corruption/oversize guards, roothide.blacklist
   matching, permissions/UID/mtime-cache guards)
 - device/launchdhook/lhook_session.h (lhook_session_enabled_at / write_at)
-- device/launchdhook/lhookctl.c (enable/disable/status + blacklist CLI)
+- device/launchdhook/lhookctl.c (enable/disable/status + blacklist + jetsam CLI)
+- device/launchdhook/lhook_jetsam.h (multiplier read/write/reset guards)
 - device/launchdhook/lhook.c (kHardDeny, dynamic jbroot, blacklist filtering,
   env stripping, transient __LHOOK_ROOT & DYLD_INSERT_LIBRARIES self-cleanup)
 - device/launchdhook/build.sh into a temporary output directory (iPhoneOS SDK
@@ -908,6 +909,142 @@ def test_lhookctl_roothide(work: pathlib.Path) -> None:
     run_checked([str(ctl_bin), "disable"])
     assert not (var_jb / ".lhook_enabled").exists()
     print("lhookctl roothide + rootless status/enable/disable/blacklist   ok")
+
+
+def test_lhookctl_jetsam(work: pathlib.Path) -> None:
+    apps_dir = work / "jetsam_apps"
+    var_jb = work / "jetsam_var/jb"
+    jbroot = apps_dir / TEST_JBROOT_NAME
+    jbroot.mkdir(parents=True)
+    var_jb.parent.mkdir(parents=True)
+
+    ctl_bin = work / "lhookctl_jetsam"
+    flags = [
+        "-std=c99", "-Wall", "-Wextra", "-Werror",
+        "-I", str(LAUNCHDHOOK_DIR),
+        "-I", str(COMMON_DIR),
+        "-DL8_JBROOT_SKIP_UID_CHECK",
+        f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+        f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+        f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+    ]
+    run_checked(["xcrun", "clang", *flags, str(LAUNCHDHOOK_DIR / "lhookctl.c"), "-o", str(ctl_bin)])
+
+    def run_rc(args: list[str], expected: int) -> subprocess.CompletedProcess:
+        r = subprocess.run([str(ctl_bin), *args], capture_output=True, text=True)
+        assert r.returncode == expected, (
+            f"lhookctl {' '.join(args)} -> {r.returncode}, want {expected}\n"
+            f"--- stdout ---\n{r.stdout}\n--- stderr ---\n{r.stderr}"
+        )
+        return r
+
+    def exercise_root() -> None:
+        cfg = jbroot / "etc/lhook.jetsam"
+
+        # Absent file -> default 1, exit 0; plain status shows the same line
+        r = run_rc(["jetsam", "status"], 0)
+        assert "multiplier=1 (default)" in r.stdout, r.stdout
+        st = run_rc(["status"], 0).stdout
+        assert "jetsam: multiplier=1 (default)" in st, st
+
+        # set 3 creates etc/, writes exactly "3\n" 0644 and is reported as a file value
+        r = run_rc(["jetsam", "set", "3"], 0)
+        assert "jetsam multiplier: 3" in r.stdout, r.stdout
+        assert cfg.read_bytes() == b"3\n", cfg.read_bytes()
+        assert (cfg.stat().st_mode & 0o777) == 0o644, oct(cfg.stat().st_mode)
+        assert not cfg.is_symlink()
+        r = run_rc(["jetsam", "status"], 0)
+        assert "multiplier=3 (file:" in r.stdout and str(cfg) in r.stdout, r.stdout
+        assert "jetsam: multiplier=3 (file:" in run_rc(["status"], 0).stdout
+
+        # set 1 overwrites idempotently
+        run_rc(["jetsam", "set", "1"], 0)
+        assert cfg.read_bytes() == b"1\n", cfg.read_bytes()
+        assert "multiplier=1 (file:" in run_rc(["jetsam", "status"], 0).stdout
+
+        # Strict argument validation: nothing is written on rejection
+        for bad in (["0"], ["6"], ["2x"], ["abc"], [""], ["3", "extra"]):
+            run_rc(["jetsam", "set", *bad], 2)
+            assert cfg.read_bytes() == b"1\n", f"rejected set {bad} modified the file"
+        run_rc(["jetsam"], 2)
+        run_rc(["jetsam", "bogus"], 2)
+        run_rc(["jetsam", "status", "extra"], 2)
+        run_rc(["jetsam", "reset", "extra"], 2)
+
+        # reset removes the file and is idempotent on ENOENT
+        run_rc(["jetsam", "reset"], 0)
+        assert not cfg.exists()
+        run_rc(["jetsam", "reset"], 0)
+        assert not cfg.exists()
+
+        # Corrupt contents -> invalid, safe fallback to 1, nonzero for `jetsam status`
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        for payload in (b"9\n", b"0\n", b"abc\n"):
+            cfg.write_bytes(payload)
+            r = run_rc(["jetsam", "status"], 1)
+            assert "multiplier=1 (invalid:" in r.stdout, r.stdout
+            # `lhookctl status` reports the same but still exits 0
+            assert "multiplier=1 (invalid:" in run_rc(["status"], 0).stdout
+        cfg.unlink()
+
+        # Oversize config is rejected, not parsed
+        cfg.write_bytes(b"3" * (1024 * 1024))
+        assert "multiplier=1 (invalid:" in run_rc(["jetsam", "status"], 1).stdout
+        cfg.unlink()
+
+        # Symlinked config is never followed
+        target = work / "jetsam_target"
+        target.write_bytes(b"3\n")
+        cfg.symlink_to(target)
+        assert "multiplier=1 (invalid:" in run_rc(["jetsam", "status"], 1).stdout
+        cfg.unlink()
+        assert target.read_bytes() == b"3\n"
+
+        # Symlinked etc/ -> set fails cleanly and never writes through the link
+        shutil.rmtree(jbroot / "etc")
+        real_etc = work / "jetsam_real_etc"
+        real_etc.mkdir()
+        (jbroot / "etc").symlink_to(real_etc, target_is_directory=True)
+        run_rc(["jetsam", "set", "3"], 1)
+        assert not (real_etc / "lhook.jetsam").exists()
+        (jbroot / "etc").unlink()
+
+    # RootHide layout
+    exercise_root()
+
+    # Mixed-mode conflict (/var/jb + .jbroot-*) must fail closed for every subcommand
+    var_jb.mkdir()
+    for args in (["jetsam", "status"], ["jetsam", "set", "3"], ["jetsam", "reset"]):
+        run_rc(args, 1)
+    var_jb.rmdir()
+
+    # Rootless layout on the same binary
+    shutil.rmtree(jbroot)
+    var_jb.mkdir()
+    cfg_rl = var_jb / "etc/lhook.jetsam"
+    assert "multiplier=1 (default)" in run_rc(["jetsam", "status"], 0).stdout
+    assert "jetsam: multiplier=1 (default)" in run_rc(["status"], 0).stdout
+    run_rc(["jetsam", "set", "5"], 0)
+    assert cfg_rl.read_bytes() == b"5\n", cfg_rl.read_bytes()
+    assert (cfg_rl.stat().st_mode & 0o777) == 0o644
+    assert "multiplier=5 (file:" in run_rc(["jetsam", "status"], 0).stdout
+    run_rc(["jetsam", "reset"], 0)
+    assert not cfg_rl.exists()
+    run_rc(["jetsam", "reset"], 0)
+
+    # Static LHOOK_ENABLE_PATH build skips jbroot discovery and suppresses jetsam line in status.
+    static_bin = work / "lhookctl_jetsam_static"
+    static_enable = work / "static_enable"
+    run_checked([
+        "xcrun", "clang", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        "-I", str(LAUNCHDHOOK_DIR), "-I", str(COMMON_DIR),
+        f"-DLHOOK_ENABLE_PATH={c_str(str(static_enable))}",
+        str(LAUNCHDHOOK_DIR / "lhookctl.c"), "-o", str(static_bin),
+    ])
+    rs = subprocess.run([str(static_bin), "status"], capture_output=True, text=True)
+    assert rs.returncode == 0, rs.stderr
+    assert "jetsam:" not in rs.stdout, rs.stdout
+    print("lhookctl jetsam status/set/reset guards (roothide+rootless)     ok")
 
 
 def test_lhook_c_host(work: pathlib.Path) -> None:
@@ -1967,6 +2104,7 @@ def main() -> None:
         work = pathlib.Path(work_str).resolve()
         test_blacklist_and_session(work)
         test_lhookctl_roothide(work)
+        test_lhookctl_jetsam(work)
         test_lhook_c_host(work)
         test_phase2_rhcfg_grants_safemode_roothideinit(work)
         test_round6_isolation_scoping(work)
