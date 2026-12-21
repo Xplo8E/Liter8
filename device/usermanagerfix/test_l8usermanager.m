@@ -559,6 +559,35 @@ static void test_usersession_kb_file_guard(void) {
     }
 }
 
+static void test_read_regular_file_rejects_fifo_without_blocking(void) {
+    @autoreleasepool {
+        reset_global_state();
+        test_sandbox_t sb = make_sandbox();
+        char fifoPath[PATH_MAX];
+        snprintf(fifoPath, sizeof(fifoPath), "%s/usersession.fifo", sb.root);
+        assert(mkfifo(fifoPath, 0600) == 0);
+
+        /* alarm() guard: a blocking open() terminates the test instead of hanging. */
+        alarm(5);
+        int err = 0;
+        NSData *data = l8um_read_regular_file(fifoPath, &err);
+        alarm(0);
+        assert(data == nil);
+        assert(err == EFTYPE);
+
+        /* Full setup path with a FIFO usersession.kb must fail closed without writing persona.kb. */
+        gL8umTestOps.usersession_path_override = fifoPath;
+        alarm(5);
+        bool ok = l8um_ensure_personal_persona_and_kernel(true);
+        alarm(0);
+        assert(!ok);
+        struct stat st;
+        assert(lstat(sb.persona_path, &st) != 0 && errno == ENOENT);
+
+        remove_tree_recursive(sb.root);
+    }
+}
+
 static void test_three_layer_gates_and_interpose(void) {
     @autoreleasepool {
         reset_global_state();
@@ -662,6 +691,7 @@ int main(void) {
     RUN_TEST(test_persona_kb_collision_avoidance);
     RUN_TEST(test_fail_closed_on_malformed_usersession_and_persona);
     RUN_TEST(test_usersession_kb_file_guard);
+    RUN_TEST(test_read_regular_file_rejects_fifo_without_blocking);
     RUN_TEST(test_three_layer_gates_and_interpose);
     printf("ALL %d l8usermanager host tests PASSED\n", gTestsRun);
     return 0;

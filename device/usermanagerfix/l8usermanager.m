@@ -338,7 +338,8 @@ static int l8um_kpersona_alloc(struct l8um_kpersona_info_v2 *info, uid_t *id) {
  * Read a trusted regular non-symlink file into NSData (bounded to 16 MiB).
  * The keybags live in 0700 root:wheel but are themselves 0644 root:wheel on
  * device, so require root ownership (the marker owner in host tests) and
- * reject anything group/world-writable; O_NOFOLLOW rejects symlinks.
+ * reject anything group/world-writable; O_NOFOLLOW rejects symlinks and
+ * O_NONBLOCK prevents FIFOs from blocking before fstat/S_ISREG rejects them.
  */
 static NSData *l8um_read_regular_file(const char *path, int *outErr) {
     if (outErr != NULL) {
@@ -348,7 +349,7 @@ static NSData *l8um_read_regular_file(const char *path, int *outErr) {
         if (outErr != NULL) *outErr = EINVAL;
         return nil;
     }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         if (outErr != NULL) *outErr = errno;
         return nil;
@@ -364,6 +365,13 @@ static NSData *l8um_read_regular_file(const char *path, int *outErr) {
         st.st_size > (off_t)(16 * 1024 * 1024)) {
         close(fd);
         if (outErr != NULL) *outErr = EFTYPE;
+        return nil;
+    }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+        int err = errno;
+        close(fd);
+        if (outErr != NULL) *outErr = err;
         return nil;
     }
     if (st.st_uid != l8um_expected_marker_uid() ||
