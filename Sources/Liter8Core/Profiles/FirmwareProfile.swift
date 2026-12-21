@@ -253,11 +253,14 @@ public enum KernelResolverProfileRegistry {
             builds: ["24B119", "24B156"],
             // The 11 Pro and Pro Max ship a different kernelcache from the
             // iPhone 11 (`kernelcache.release.iphone12`, 67862528 bytes against
-            // iphone12b's 67796992) but it embeds the same XNU string. The
-            // d79ap 24B156 kernel does too and completed artifact resolution
-            // and device boot, so `detect` selects this profile for all four
-            // boards. They cannot be split into separate entries: two profiles
-            // sharing one fingerprint make `detect` return nil for both.
+            // iphone12b's 67796992) but it embeds the same XNU string, and so
+            // does the SE 2nd generation's own `kernelcache.release.iphone12c`
+            // (67158016 bytes on 24B156). Full surveys were run against both
+            // Pro and d79 caches: every applicable plan resolves with the
+            // record counts this build produces on n104, so `detect` selects
+            // this profile for all four boards. They cannot be split into
+            // separate entries: two profiles sharing one fingerprint make
+            // `detect` return nil for both.
             //
             // Measured on the iPhone12,3/iPhone12,5 24B119 IPSW rather than
             // assumed from the shared build ID. Every kernel plan resolves on
