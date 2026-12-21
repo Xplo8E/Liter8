@@ -171,9 +171,11 @@ final class KernelHybridSkywalkSysctlsResolverTests: XCTestCase {
         XCTAssertEqual(bootSep.count, 274)
 
         // Verify full boot-hybrid-sep composes cleanly with zero overlap.
+        // 2223 before KernelHybridBatteryPackResolver dropped its Round 7 child-iterator
+        // mirror (244 -> 126 shim words, -118 records).
         let hybrid = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(hybrid.count, 2223)
-        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2223)
+        XCTAssertEqual(hybrid.count, 2105)
+        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2105)
     }
 
     func testFailsClosedOnReal24B156Kernelcache() throws {

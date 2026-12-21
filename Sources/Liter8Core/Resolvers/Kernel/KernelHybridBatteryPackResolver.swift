@@ -21,25 +21,31 @@ import Foundation
 ///   1-second auth spinner (`setIsAuthSpinner:YES`).
 ///
 /// ## Fix (hybrid-only; non-hybrid `boot-sep` stays unchanged)
-/// All five hooks share one `244`-word (`976`-byte) cave inside the `[2304..2560)` slot
+/// All five hooks share one exact `126`-word (`504`-byte) cave inside the `[2304..2560)` slot
 /// (`maxShimWords = 256`) of the longest zero run of `com.apple.kernel.__TEXT_EXEC,__text`
-/// (`headSlackWords = 2304`, `tailReserveWords = 794`), disjoint from
+/// (`headSlackWords = 2304`, `tailReserveWords = 896`), disjoint from
 /// `KernelHybridSysctlResolver` (`64`), `KernelHybridIOMFBResolver` (`256`),
 /// `KernelHybridHIDEventResolver` (`512`), `KernelHybridIOGPUResolver` (`1024`),
 /// `KernelHybridPrivGrantResolver` (`1536`), `KernelHybridWorkloopFlagResolver` (`1792`),
 /// `KernelHybridIOSurfaceResolver` (`2048`), `KernelHybridSkywalkSysctlsResolver` (`2560`),
 /// and tail-allocated `KernelExecSetuidResolver`:
 ///
-/// 4. **Mirror top-level `"VirtualTemperature"` into `"BatteryData"` and onto `AppleSmartBatteryBank`:**
+/// 4. **Mirror top-level `"VirtualTemperature"` into `"BatteryData"`:**
 ///    Hooks `AppleSmartBattery`'s unique `IORegistryEntry::setProperty(this, kBatteryDataSym, newDict)`
 ///    call. `24B156` `dasd` (`batteryTemperatureReader`) matches `AppleSmartBatteryPack` and reads
 ///    `BatteryData[@"VirtualTemperature"]`, whereas `22H390` publishes `"VirtualTemperature"` only
 ///    at the top level of `AppleSmartBattery`. The shim fetches `this->getProperty(kVirtualTempSym)`
 ///    (vtable `+0x108`, PAC `0x82eb`), writes it into the freshly constructed, unpublished `newDict`
-///    via `OSDictionary::setObject` (vtable `+0xf0`, PAC `0x8d9e`), mirrors `newDict` to any
-///    retained child conforming to `"AppleSmartBatteryBank"` via `getChildIterator(gIOServicePlane)`
-///    (vtable `+0x180`, PAC `0x1e60`) + `OSMetaClassBase::metaCast(const char*)`, and tail-branches
-///    to `IORegistryEntry::setProperty(OSSymbol const*, OSObject*)`.
+///    via `OSDictionary::setObject` (vtable `+0xf0`, PAC `0x8d9e`), and tail-branches to
+///    `IORegistryEntry::setProperty(OSSymbol const*, OSObject*)`.
+///
+///    Deliberately **not** done here: mirroring `newDict` onto `AppleSmartBatteryBank` children.
+///    This hook runs inside the `BatteryData` setter, under `AppleSmartBattery`'s `[x20, #0x210]`
+///    `IOLock`, while the property table it is writing is the one being updated. A child-iterator
+///    walk (`getChildIterator`/`getNextObject`/`metaCast`/`setProperty(child)`) added there in
+///    Round 7 froze boot at `SMC started#####`
+///    (`docs/research/ROUND9_R7_BATTERYPACK_FREEZE.md`). The child mirror needs a retained,
+///    registered lifecycle context (post-`registerService`) proven on hardware before it returns.
 ///
 /// 1. **Insert `"AppleSmartBatteryPack"` above `AppleSmartBattery` and `"AppleSmartBatteryBank"` above `AppleBatteryAuth`:**
 ///    Hooks both `OSMetaClass::OSMetaClass` calls through a shared `insertMetaHelper` that
@@ -53,13 +59,13 @@ import Foundation
 ///    Hooks `AppleSmartBattery::start` immediately after `super::start` returns
 ///    non-zero, invokes `IORegistryEntry::setProperty` (vtable `+0xe0`, PAC `0x13f6`),
 ///    executes the displaced `STRH WZR, [X19, #imm]`, and resumes.
-/// 3. **Publish `"PackIndex" = 0`, `"PackID" = 0`, `"BankID" = 0`, and initial `"BatteryData"` on `AppleBatteryAuth`:**
+/// 3. **Publish `"PackIndex" = 0` on `AppleBatteryAuth`:**
 ///    Hooks `AppleBatteryAuth::start` immediately before `registerService(0)` (vtable
-///    `+0x2a0`, PAC `0x7d59`), publishes the three bank/pack identifiers, copies any
-///    existing `"BatteryData"` safely from its retained parent via
-///    `getParentIterator(gIOServicePlane)` (vtable `+0x168`, PAC `0x8a26`) +
-///    `copyProperty(OSSymbol*)` (vtable `+0x138`, PAC `0xb3b6`), executes the displaced
-///    `LDR X16, [X19]`, and resumes.
+///    `+0x2a0`, PAC `0x7d59`), invokes `IORegistryEntry::setProperty` (vtable `+0xe0`,
+///    PAC `0x13f6`) with `"PackIndex"`, executes the displaced `LDR X16, [X19]`, and resumes.
+///    `"PackID"`/`"BankID"` and an initial `"BatteryData"` copy were added here in Round 7;
+///    they are removed with the same reasoning as hook 4 (self-`setProperty` before
+///    `registerService`, plus an unverified parent-iterator lifetime).
 ///
 /// Authenticity and FDR trust (`isTrustedForUI`, `FdrValidationStatus`,
 /// `TrustedBatteryEnabled`) are deliberately **not** modified.
@@ -78,8 +84,9 @@ public struct KernelHybridBatteryPackResolver: Sendable {
     /// Fixed slot `[2304..2560)` inside `com.apple.kernel.__TEXT_EXEC,__text`'s
     /// longest zero run (`maxShimWords = 256`, strictly before `SkywalkSysctls` at `2560`).
     static let headSlackWords: UInt64 = 2304
+    /// Hard ceiling for the emitted shim; `shimWordCount` is the exact emitted count.
     static let maxShimWords: UInt64 = 256
-    static let tailReserveWords: UInt64 = 794
+    static let tailReserveWords: UInt64 = 896
 
     private static let asbMetaEntryWord: UInt64 = 0
     private static let abaMetaEntryWord: UInt64 = 2
@@ -90,11 +97,12 @@ public struct KernelHybridBatteryPackResolver: Sendable {
     private static let asbStartEntryWord: UInt64 = 55
     private static let asbStartDisplacedOffset: UInt64 = 9 // verified by buildShim guard
     private static let abaStartEntryWord: UInt64 = 66
-    private static let batteryDataEntryWord: UInt64 = 143
+    private static let batteryDataEntryWord: UInt64 = 74
     private static let batteryDataTailBranchOffsetFromEnd: UInt64 = 1
-    // Note: actual emitted word count is computed dynamically and bounded by maxShimWords (256).
-    static let batteryDataShimWordCount: UInt64 = 64
-    static let shimWordCount: UInt64 = 256 // upper bound / slot budget for callers checking capacity
+    static let batteryDataShimWordCount: UInt64 = 33
+    /// Exact number of words `buildShim` emits. `buildShim` asserts it, and it stays below
+    /// `maxShimWords` so the cave can never reach `KernelHybridSkywalkSysctlsResolver` at `2560`.
+    static let shimWordCount: UInt64 = 126
 
     private static let pacibsp: UInt32 = 0xD503_237F
     private static let btiC: UInt32 = 0xD503_245F
@@ -102,23 +110,13 @@ public struct KernelHybridBatteryPackResolver: Sendable {
     private static let brkC472: UInt32 = 0xD438_8E40
     private static let osMetaClassSize: UInt32 = 0x28
 
-    /// C++ vtable slots observed in `22H390` `IORegistryEntry` / `IOService` / `OSDictionary` / `OSIterator`.
-    private static let releaseVtabOffset: UInt32 = 0x28
-    private static let releasePACDisc: UInt16 = 0x3A87
-    private static let getNextObjectVtabOffset: UInt32 = 0x88
-    private static let getNextObjectPACDisc: UInt16 = 0x1AC8
+    /// C++ vtable slots observed in `22H390` `IORegistryEntry` / `IOService` / `OSDictionary`.
     private static let setPropertyU64VtabOffset: UInt32 = 0xE0
     private static let setPropertyU64PACDisc: UInt16 = 0x13F6
     private static let dictSetObjectVtabOffset: UInt32 = 0xF0
     private static let dictSetObjectPACDisc: UInt16 = 0x8D9E
     private static let getPropertySymVtabOffset: UInt32 = 0x108
     private static let getPropertySymPACDisc: UInt16 = 0x82EB
-    private static let copyPropertySymVtabOffset: UInt32 = 0x138
-    private static let copyPropertySymPACDisc: UInt16 = 0xB3B6
-    private static let getParentIteratorVtabOffset: UInt32 = 0x168
-    private static let getParentIteratorPACDisc: UInt16 = 0x8A26
-    private static let getChildIteratorVtabOffset: UInt32 = 0x180
-    private static let getChildIteratorPACDisc: UInt16 = 0x1E60
     private static let registerServiceVtabOffset: UInt32 = 0x2A0
     private static let registerServicePACDisc: UInt16 = 0x7D59
     private static let superStartVtabOffset: UInt32 = 0x2C0
@@ -1277,97 +1275,39 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         s.emit(site.origAsbStartHookWord)
         s.bExternal(toVA: asbResumeVA)
 
-        // [66..113] abaStartShim: publish PackIndex=0, PackID=0, BankID=0, and initial BatteryData copy (48w)
+        // [66..73] abaStartShim: publish PackIndex=0 on AppleBatteryAuth (8w)
         let abaStartEntry = UInt64(s.wordCount)
         precondition(abaStartEntry == Self.abaStartEntryWord)
-        s.emit(0xA9BE_57F4) // stp x20, x21, [sp, #-0x20]!
-        s.emit(0xA901_7BFD) // stp x29, x30, [sp, #0x10]
-        s.emit(0x9100_43FD) // add x29, sp, #0x10
+        s.emit(0xA9BF_7BFD) // stp x29, x30, [sp, #-0x10]!
+        s.emit(0x9100_03FD) // mov x29, sp
         s.adr(rd: 1, label: "str_packidx")
         s.emit(0xD280_0002) // mov x2, #0
         s.bl(label: "setU32Prop")
-        s.adr(rd: 1, label: "str_packid")
-        s.emit(0xD280_0002) // mov x2, #0
-        s.bl(label: "setU32Prop")
-        s.adr(rd: 1, label: "str_bankid")
-        s.emit(0xD280_0002) // mov x2, #0
-        s.bl(label: "setU32Prop")
-        s.adrpLdr(rd: 1, targetVA: site.ioServicePlaneGlobalVA)
-        s.cbz64(rt: 1, label: "aba_done")
-        emitVCall(objReg: 19, slotOff: Self.getParentIteratorVtabOffset, pacDisc: Self.getParentIteratorPACDisc) {
-            s.movReg64(rd: 0, rm: 19)
-        }
-        s.cbz64(rt: 0, label: "aba_done")
-        s.movReg64(rd: 20, rm: 0) // x20 = parentIter (+1)
-        emitVCall(objReg: 20, slotOff: Self.getNextObjectVtabOffset, pacDisc: Self.getNextObjectPACDisc)
-        s.cbz64(rt: 0, label: "aba_rel_iter")
-        s.movReg64(rd: 21, rm: 0) // x21 = parent (retained by x20)
-        s.adrpLdr(rd: 1, targetVA: site.batteryDataSymVA)
-        s.cbz64(rt: 1, label: "aba_rel_iter")
-        emitVCall(objReg: 21, slotOff: Self.copyPropertySymVtabOffset, pacDisc: Self.copyPropertySymPACDisc) {
-            s.movReg64(rd: 0, rm: 21)
-        }
-        s.cbz64(rt: 0, label: "aba_rel_iter")
-        s.movReg64(rd: 21, rm: 0) // x21 = retained BatteryData copy
-        s.adrpLdr(rd: 1, targetVA: site.batteryDataSymVA)
-        s.movReg64(rd: 0, rm: 19)
-        s.movReg64(rd: 2, rm: 21)
-        s.blExternal(toVA: site.setPropertySymVA)
-        emitVCall(objReg: 21, slotOff: Self.releaseVtabOffset, pacDisc: Self.releasePACDisc)
-        s.label("aba_rel_iter")
-        emitVCall(objReg: 20, slotOff: Self.releaseVtabOffset, pacDisc: Self.releasePACDisc)
-        s.label("aba_done")
-        s.emit(0xA941_7BFD) // ldp x29, x30, [sp, #0x10]
-        s.emit(0xA8C2_57F4) // ldp x20, x21, [sp], #0x20
+        s.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #0x10
         s.emit(Self.ldrX16FromX19)
         s.bExternal(toVA: abaResumeVA)
 
-        // [143..] batteryDataShim: mirror VirtualTemperature into newDict, then mirror newDict to AppleSmartBatteryBank children
+        // [74..106] batteryDataShim: mirror VirtualTemperature into newDict, then publish BatteryData (33w)
         let batteryDataEntry = UInt64(s.wordCount)
         precondition(batteryDataEntry == Self.batteryDataEntryWord)
-        s.emit(0xA9BE_57F6) // stp x22, x21, [sp, #-0x20]!
-        s.emit(0xA901_7BFD) // stp x29, x30, [sp, #0x10]
-        s.emit(0x9100_43FD) // add x29, sp, #0x10
+        s.emit(0xA9BF_7BFD) // stp x29, x30, [sp, #-0x10]!
+        s.emit(0x9100_03FD) // mov x29, sp
         s.adrpLdr(rd: 1, targetVA: site.virtualTempSymVA)
-        s.cbz64(rt: 1, label: "bd_mirror_bank")
+        s.cbz64(rt: 1, label: "bd_tail")
         emitVCall(objReg: 20, slotOff: Self.getPropertySymVtabOffset, pacDisc: Self.getPropertySymPACDisc) {
             s.movReg64(rd: 0, rm: 20)
         }
-        s.cbz64(rt: 0, label: "bd_mirror_bank")
+        s.cbz64(rt: 0, label: "bd_tail")
         s.movReg64(rd: 2, rm: 0)
         s.adrpLdr(rd: 1, targetVA: site.virtualTempSymVA)
         emitVCall(objReg: 19, slotOff: Self.dictSetObjectVtabOffset, pacDisc: Self.dictSetObjectPACDisc) {
             s.movReg64(rd: 0, rm: 19)
         }
-        s.label("bd_mirror_bank")
-        s.adrpLdr(rd: 1, targetVA: site.ioServicePlaneGlobalVA)
-        s.cbz64(rt: 1, label: "bd_tail")
-        emitVCall(objReg: 20, slotOff: Self.getChildIteratorVtabOffset, pacDisc: Self.getChildIteratorPACDisc) {
-            s.movReg64(rd: 0, rm: 20)
-        }
-        s.cbz64(rt: 0, label: "bd_tail")
-        s.movReg64(rd: 21, rm: 0) // x21 = childIter (+1)
-        s.label("bd_child_loop")
-        emitVCall(objReg: 21, slotOff: Self.getNextObjectVtabOffset, pacDisc: Self.getNextObjectPACDisc)
-        s.cbz64(rt: 0, label: "bd_rel_iter")
-        s.movReg64(rd: 22, rm: 0) // x22 = child (retained by x21)
-        s.adr(rd: 1, label: "str_bank")
-        s.blExternal(toVA: site.metaCastCStrVA)
-        s.cbz64(rt: 0, label: "bd_child_loop")
-        s.adrpLdr(rd: 1, targetVA: site.batteryDataSymVA)
-        s.cbz64(rt: 1, label: "bd_child_loop")
-        s.movReg64(rd: 0, rm: 22)
-        s.movReg64(rd: 2, rm: 19)
-        s.blExternal(toVA: site.setPropertySymVA)
-        s.b(label: "bd_child_loop")
-        s.label("bd_rel_iter")
-        emitVCall(objReg: 21, slotOff: Self.releaseVtabOffset, pacDisc: Self.releasePACDisc)
         s.label("bd_tail")
         s.adrpLdr(rd: 1, targetVA: site.batteryDataSymVA)
         s.movReg64(rd: 0, rm: 20)
         s.movReg64(rd: 2, rm: 19)
-        s.emit(0xA941_7BFD) // ldp x29, x30, [sp, #0x10]
-        s.emit(0xA8C2_57F6) // ldp x22, x21, [sp], #0x20
+        s.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #0x10
         let batteryDataTailBranch = UInt64(s.wordCount) - batteryDataEntry
         s.bExternal(toVA: site.setPropertySymVA)
 
@@ -1382,12 +1322,13 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         for w in packCStringWords("PackIndex", expectedWords: 3) { s.emit(w) }
         s.label("str_bankcount")
         for w in packCStringWords("BankCount", expectedWords: 3) { s.emit(w) }
-        s.label("str_packid")
-        for w in packCStringWords("PackID", expectedWords: 2) { s.emit(w) }
-        s.label("str_bankid")
-        for w in packCStringWords("BankID", expectedWords: 2) { s.emit(w) }
 
         let finalized = try s.finalize()
+        guard UInt64(finalized.count) == Self.shimWordCount else {
+            throw PatchfinderError.invalidFixture(
+                "hybrid battery-pack shim emitted \(finalized.count) words, expected \(Self.shimWordCount)"
+            )
+        }
         return BuiltShim(
             words: finalized,
             asbMetaEntryWord: asbMetaEntry,
@@ -1699,18 +1640,46 @@ public struct KernelHybridBatteryPackResolver: Sendable {
 
         for candidate in candidates {
             let cave = candidate.offset + Self.headSlackWords * 4
-            if let built = try? buildShim(site: site, cave: cave, layout: layout),
-               UInt64(built.words.count) <= Self.maxShimWords,
-               (try? encodeBranch(link: true, from: site.asbMetaCallOffset, to: cave + built.asbMetaEntryWord * 4, layout: layout, label: "asb-meta")) != nil,
-               (try? encodeBranch(link: true, from: site.abaMetaCallOffset, to: cave + built.abaMetaEntryWord * 4, layout: layout, label: "aba-meta")) != nil,
-               (try? encodeBranch(link: false, from: site.asbStartHookOffset, to: cave + built.asbStartEntryWord * 4, layout: layout, label: "asb")) != nil,
-               (try? encodeBranch(link: false, from: site.abaStartHookOffset, to: cave + built.abaStartEntryWord * 4, layout: layout, label: "aba")) != nil,
-               (try? encodeBranch(link: true, from: site.batteryDataSetCallOffset, to: cave + built.batteryDataEntryWord * 4, layout: layout, label: "batterydata")) != nil {
+            let reserved = cave..<(cave + Self.shimWordCount * 4)
+            guard let built = try? buildShim(site: site, cave: cave, layout: layout),
+                  UInt64(built.words.count) <= Self.maxShimWords,
+                  (try? encodeBranch(link: true, from: site.asbMetaCallOffset, to: cave + built.asbMetaEntryWord * 4, layout: layout, label: "asb-meta")) != nil,
+                  (try? encodeBranch(link: true, from: site.abaMetaCallOffset, to: cave + built.abaMetaEntryWord * 4, layout: layout, label: "aba-meta")) != nil,
+                  (try? encodeBranch(link: false, from: site.asbStartHookOffset, to: cave + built.asbStartEntryWord * 4, layout: layout, label: "asb")) != nil,
+                  (try? encodeBranch(link: false, from: site.abaStartHookOffset, to: cave + built.abaStartEntryWord * 4, layout: layout, label: "aba")) != nil,
+                  (try? encodeBranch(link: true, from: site.batteryDataSetCallOffset, to: cave + built.batteryDataEntryWord * 4, layout: layout, label: "batterydata")) != nil
+            else { continue }
+            // Fails closed if any other resolver (e.g. KernelHybridSkywalkSysctlsResolver at 2560)
+            // already branches into this range, instead of silently overlapping its code.
+            if try isUnclaimedCave(reserved, in: image, layout: layout) {
                 return cave
             }
         }
 
         throw PatchfinderError.noCandidate("reachable padding cave for hybrid battery-pack compatibility shim")
+    }
+
+    /// True when no existing branch target in the executable ranges lands inside `reserved`.
+    private func isUnclaimedCave(
+        _ reserved: Range<UInt64>,
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) throws -> Bool {
+        for range in layout.executableFileRanges {
+            var offset = (range.lowerBound + 3) & ~UInt64(3)
+            while offset + 4 <= range.upperBound {
+                let word = try image.readUInt32(at: offset)
+                if let va = layout.virtualAddress(forFileOffset: offset),
+                   let targetVA = ARM64.directBranchTarget(instruction: word, at: va)
+                    ?? ARM64.branchLinkTarget(instruction: word, at: va),
+                   let targetOff = layout.fileOffset(forVirtualAddress: targetVA),
+                   reserved.contains(targetOff) {
+                    return false
+                }
+                offset += 4
+            }
+        }
+        return true
     }
 
     // MARK: - Mach-O fileset helpers
