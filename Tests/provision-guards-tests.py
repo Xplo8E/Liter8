@@ -2157,6 +2157,88 @@ class RootHideProvisionGuardTests(unittest.TestCase):
         self.assertFalse((datavol / "jb").exists())
         self.assertFalse((sysvol / "Applications/Sileo.app").exists())
 
+    def test_roothide_tweaks_sets_aside_roothide_markers_only(self):
+        jbroot = self._populate_valid_roothide_device(include_tweaks=True)
+        for name in (".liter8-roothide-hooks", ".liter8-cfprefsd-hook"):
+            marker = jbroot / name
+            marker.write_bytes(b"")
+            marker.chmod(0o644)
+        unrelated = jbroot / ".unrelated-marker"
+        unrelated.write_text("preserve", encoding="utf-8")
+        keychain_marker = self.h.vol("disk1s1") / "usr/lib/.liter8-keychain"
+        keychain_before = keychain_marker.read_bytes()
+        self.h.set_mounts({})
+
+        res = self.h.run_script(
+            "sshrd_provision.sh", ["tweaks"], extra_env={"LITER8_JB_MODE": "roothide"}
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name in (".liter8-roothide-hooks", ".liter8-cfprefsd-hook"):
+            self.assertFalse((jbroot / name).exists())
+            self.assertTrue((jbroot / f"{name}.pre-provision").is_file())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "preserve")
+        self.assertEqual(keychain_marker.read_bytes(), keychain_before)
+        self.assertTrue(keychain_marker.is_file())
+
+    def test_roothide_tweaks_cleans_stale_usermanager_and_is_noop_when_absent(self):
+        jbroot = self._populate_valid_roothide_device(include_tweaks=True)
+        tweak_dir = jbroot / "usr/lib/TweakInject"
+        dylib = tweak_dir / "l8usermanager.dylib"
+        plist = tweak_dir / "l8usermanager.plist"
+        dylib.write_bytes(b"stale injected dylib")
+        keep_target = jbroot / "keep-target"
+        keep_target.write_bytes(b"do not unlink target")
+        plist.symlink_to(keep_target)
+        system_dylib = self.h.vol("disk1s1") / "usr/lib/l8usermanager.dylib"
+        system_before = system_dylib.read_bytes()
+        self.h.set_mounts({})
+        env = {"LITER8_JB_MODE": "roothide"}
+
+        removed = self.h.run_script("sshrd_provision.sh", ["tweaks"], extra_env=env)
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertFalse(dylib.exists())
+        self.assertFalse(plist.exists())
+        self.assertEqual(keep_target.read_bytes(), b"do not unlink target")
+        self.assertEqual(system_dylib.read_bytes(), system_before)
+        self.assertIn("removed stale TweakInject/l8usermanager payloads", removed.stdout)
+
+        absent = self.h.run_script("sshrd_provision.sh", ["tweaks"], extra_env=env)
+        self.assertEqual(absent.returncode, 0, absent.stdout + absent.stderr)
+        self.assertFalse(dylib.exists())
+        self.assertFalse(plist.exists())
+        self.assertNotIn("removed stale TweakInject/l8usermanager payloads", absent.stdout)
+        self.assertEqual(system_dylib.read_bytes(), system_before)
+
+    def test_rootless_tweaks_cleans_stale_usermanager_and_is_noop_when_absent(self):
+        self.h.populate_valid_device_for_provision()
+        jbroot = self.h.vol("disk1s2") / "jb"
+        tweak_dir = jbroot / "usr/lib/TweakInject"
+        tweak_dir.mkdir(parents=True, exist_ok=True)
+        dylib = tweak_dir / "l8usermanager.dylib"
+        plist = tweak_dir / "l8usermanager.plist"
+        dylib.write_bytes(b"stale injected dylib")
+        keep_target = jbroot / "keep-target"
+        keep_target.write_bytes(b"do not unlink target")
+        plist.symlink_to(keep_target)
+        system_dylib = self.h.vol("disk1s1") / "usr/lib/l8usermanager.dylib"
+        system_before = system_dylib.read_bytes()
+        self.h.set_mounts({})
+
+        removed = self.h.run_script("sshrd_provision.sh", ["tweaks"])
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertFalse(dylib.exists())
+        self.assertFalse(plist.exists())
+        self.assertEqual(keep_target.read_bytes(), b"do not unlink target")
+        self.assertEqual(system_dylib.read_bytes(), system_before)
+        self.assertIn("removed stale TweakInject/l8usermanager payloads", removed.stdout)
+
+        absent = self.h.run_script("sshrd_provision.sh", ["tweaks"])
+        self.assertEqual(absent.returncode, 0, absent.stdout + absent.stderr)
+        self.assertFalse(dylib.exists())
+        self.assertFalse(plist.exists())
+        self.assertNotIn("removed stale TweakInject/l8usermanager payloads", absent.stdout)
+        self.assertEqual(system_dylib.read_bytes(), system_before)
+
     def test_roothide_check_fails_closed_on_wrong_symlinks_or_missing_jbroot_links(self):
         jbroot = self._populate_valid_roothide_device()
         self.h.set_mounts({})

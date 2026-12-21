@@ -1473,6 +1473,28 @@ if wants truststore && [ "$CHECK_ONLY" = 0 ]; then
     create_system_shim_marker l8trustd /mnt1/usr/lib/.liter8-trustd
 fi
 
+# l8usermanager is delivered only as a System weak-load into usermanagerd
+# (/usr/lib/l8usermanager.dylib). A manually staged TweakInject copy would
+# inject a second instance into the same process; remove it when present.
+retire_stale_usermanager_tweak() {
+    R_JBROOT=$1
+    r_state=$(sh_dev "b='$R_JBROOT'; p=\"\$b/usr/lib/TweakInject\"; if [ -L \"\$b\" ] || [ -L \"\$b/usr\" ] || [ -L \"\$b/usr/lib\" ] || [ -L \"\$p\" ]; then echo UNSAFE; elif [ -e \"\$p\" ] && [ ! -d \"\$p\" ]; then echo UNSAFE; elif [ -e \"\$p/l8usermanager.dylib\" ] || [ -L \"\$p/l8usermanager.dylib\" ] || [ -e \"\$p/l8usermanager.plist\" ] || [ -L \"\$p/l8usermanager.plist\" ]; then echo STALE; else echo CLEAN; fi" | tr -d ' \r')
+    case "$r_state" in
+        CLEAN) ;;
+        STALE)
+            must_dev "b='$R_JBROOT'; p=\"\$b/usr/lib/TweakInject\"; if [ -L \"\$b\" ] || [ -L \"\$b/usr\" ] || [ -L \"\$b/usr/lib\" ] || [ -L \"\$p\" ] || [ ! -d \"\$p\" ]; then exit 1; fi; rm -f \"\$p/l8usermanager.dylib\" \"\$p/l8usermanager.plist\" && echo DONE_OK" \
+                "could not remove stale TweakInject/l8usermanager payloads"
+            ok "removed stale TweakInject/l8usermanager payloads (System weak-load remains the only delivery mode)"
+            ;;
+        UNSAFE)
+            die "unsafe TweakInject destination at $R_JBROOT/usr/lib/TweakInject; refusing to follow it"
+            ;;
+        *)
+            die "could not check for stale TweakInject/l8usermanager payloads"
+            ;;
+    esac
+}
+
 # ------------------------------------------------------ usermanager personal persona
 # Personal persona support: usermanagerd checks
 # os_variant_uses_ephemeral_storage("com.apple.mobile.keybagd") and skips type 0
@@ -1935,9 +1957,13 @@ echo CHECKED_OK') || { echo "could not read the tweak destinations"; return; }
     printf '%s\n' "$td_out" | tr -d '\r' | grep -v CHECKED_OK || true
 }
 
+# Tweaks arm first-boot markers at the top of the active jbroot ($JBROOT in
+# roothide mode, /mnt2/jb for rootless). The /mnt1/usr/lib/.liter8-* markers
+# belong to System shims and are owned by their own steps; the Wi-Fi marker is
+# retired by retire_wifi_library at the keychain step, not here.
 set_aside_tweak_markers() {
     must_dev "TWEAK_JBROOT='$TWEAK_JBROOT'; "'
-for m in .liter8-localauth .liter8-persona .liter8-files .liter8-lsrebuild .liter8-icloud .liter8-sep-ctkd .liter8-real-activate .liter8-hybrid27; do
+for m in .liter8-localauth .liter8-persona .liter8-files .liter8-lsrebuild .liter8-icloud .liter8-sep-ctkd .liter8-real-activate .liter8-hybrid27 .liter8-roothide-hooks .liter8-cfprefsd-hook; do
     if [ -e "$TWEAK_JBROOT/$m" ] || [ -L "$TWEAK_JBROOT/$m" ]; then
         mv -f "$TWEAK_JBROOT/$m" "$TWEAK_JBROOT/$m.pre-provision"
     fi
@@ -1956,6 +1982,7 @@ if wants tweaks && [ "$CHECK_ONLY" = 0 ] && [ "$TWEAK_PAYLOAD" = none ]; then
     skip "$PAYLOAD_DIR/tweaks absent; run ./fetch_payloads.sh tweaks with network"
     skip "installed loader: $(tweak_stage)"
     set_aside_tweak_markers
+    retire_stale_usermanager_tweak "$TWEAK_JBROOT"
     skip "any armed tweak marker has been set aside; injection needs lhookctl enable"
 elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
     say "tweak loader and TweakInject payloads"
@@ -2012,6 +2039,7 @@ echo DONE_OK
     [ "$TWEAK_AT" = finalized ] \
         && skip "ellekit's deb is installed; the files it owns are left to dpkg"
     set_aside_tweak_markers
+    retire_stale_usermanager_tweak "$TWEAK_JBROOT"
     for entry in $TWEAK_SET; do
         tweak_fields "$entry"
         src=$tweak_src
