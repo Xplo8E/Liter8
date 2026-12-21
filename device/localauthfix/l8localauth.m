@@ -278,8 +278,8 @@ static BOOL l8_userHelperPasscodeSet(id self, SEL sel, unsigned int userId, id *
 }
 
 static BOOL l8_coreauthd_domestic_passcode_active(void) {
-    return l8_is_coreauthd_process() && l8_marker_enabled() &&
-           l8_passcode_store_is_set();
+    return (l8_is_coreauthd_process() || l8_is_localauthui_process()) &&
+           l8_marker_enabled() && l8_passcode_store_is_set();
 }
 
 static long l8_helperPasscodeType(id self, SEL sel) {
@@ -459,7 +459,10 @@ static void l8_daemon_evaluatePolicy(id self, SEL sel, long policy, id options,
         return;
     }
 
-    if (notInteractive || uiDelegate == nil) {
+    /* Interactive evaluatePolicy: carries no per-call uiDelegate unless the
+     * client registered one; coreauthd still builds its built-in mechanism UI
+     * for nil. Only an explicit interactionNotAllowed request is non-interactive. */
+    if (notInteractive) {
         ((void (^)(id, id))reply)(
             nil, l8_make_lac_error(kL8ErrorNotInteractive, @"User interaction required."));
         return;
@@ -528,8 +531,10 @@ static void l8_daemon_evaluatePolicy(id self, SEL sel, long policy, id options,
         @"AcmContextRecord": record,
         @"UserId": [NSNumber numberWithUnsignedInt:uid],
     };
+    /* MechanismUI forwards internalInfo over XPC to LocalAuthenticationUIService,
+     * so it must contain only XPC/NSCoding-safe values. The ACMContextRecord is
+     * carried only in loadMechanism's initParams. */
     NSDictionary *internalInfo = @{
-        @"AcmContextRecord": record,
         @"UserId": [NSNumber numberWithUnsignedInt:uid],
         @"Options": l8_merged_options(options, reqOpts),
     };
@@ -720,11 +725,13 @@ static BOOL l8_extract_passcode(id arg, char *buf, size_t cap, size_t *outLen,
                 extracted = l8_copy_data_bytes((NSData *)d, buf, cap, outLen);
             }
         }
-        /* Last-resort ivar scan for LACSExtractablePassword wrapped inside
-         * Apple's LAPSPasscode without invoking failing C-level ACM paths. */
+        /* Last-resort ivar scan for LACSExtractablePassword /
+         * LACSUnmanagedExtractablePassword wrapped inside Apple's LAPSPasscode
+         * without invoking failing C-level ACM paths. */
         if (!extracted) {
             Class cls = object_getClass(arg);
             Class extCls = objc_lookUpClass("LACSExtractablePassword");
+            Class unmanagedCls = objc_lookUpClass("LACSUnmanagedExtractablePassword");
             while (cls != Nil && cls != [NSObject class]) {
                 unsigned int count = 0;
                 Ivar *ivars = class_copyIvarList(cls, &count);
@@ -732,7 +739,9 @@ static BOOL l8_extract_passcode(id arg, char *buf, size_t cap, size_t *outLen,
                     const char *enc = ivar_getTypeEncoding(ivars[i]);
                     if (enc != NULL && enc[0] == '@') {
                         id val = object_getIvar(arg, ivars[i]);
-                        if (val != nil && extCls != Nil && [val isKindOfClass:extCls]) {
+                        if (val != nil && ((extCls != Nil && [val isKindOfClass:extCls]) ||
+                                           (unmanagedCls != Nil &&
+                                            [val isKindOfClass:unmanagedCls]))) {
                             NSError *err = nil;
                             id d = ((id (*)(id, SEL, id *))objc_msgSend)(
                                 val, sel_registerName("data:"), &err);
@@ -1594,7 +1603,7 @@ static void install_if_ready(void) {
                 kPasscodeSetEnc, 4, (IMP)l8_helperPasscodeSet,
                 &gOriginalHelperPasscodeSet);
         });
-        if (l8_is_coreauthd_process()) {
+        if (l8_is_coreauthd_process() || l8_is_localauthui_process()) {
             static dispatch_once_t coreauthOnce;
             dispatch_once(&coreauthOnce, ^{
                 static const char *const kScreenStyleEnc[] = {"q@:q@B", "q@:q@c"};
@@ -2056,29 +2065,15 @@ static BOOL is_watched_image(const struct mach_header *header) {
 
 #ifndef LITER8_LOCALAUTH_TEST
 static dispatch_queue_t gL8InstallQueue = NULL;
-/* One outstanding objc_addLoadImageFunc registration at most: a registration
- * replays every already-loaded matching image, so re-registering on each
- * deferred install would multiply the pending blocks. Cleared by the callback
- * before it dispatches, so the next incomplete install re-arms once. */
-static atomic_bool gL8ImageCallbackArmed = ATOMIC_VAR_INIT(false);
-
-static void image_loaded(const struct mach_header *header);
 
 static void deferred_install(void *context) {
     (void)context;
     @autoreleasepool {
         install_if_ready();
-        if (!atomic_load(&gLAFInstalled)) {
-            bool expected = false;
-            if (atomic_compare_exchange_strong(&gL8ImageCallbackArmed, &expected, true)) {
-                objc_addLoadImageFunc(image_loaded);
-            }
-        }
     }
 }
 
 static void image_loaded(const struct mach_header *header) {
-    atomic_store(&gL8ImageCallbackArmed, false);
     if (!is_watched_image(header)) return;
     if (gL8InstallQueue != NULL) {
         dispatch_async_f(gL8InstallQueue, NULL, deferred_install);
@@ -3914,12 +3909,13 @@ static void test_coreauthd_localauth_and_acm(void) {
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
     evalReq.options = nil;
 
-    /* policy == 2 interactive without uiDelegate returns -1004 NotInteractive */
+    /* policy == 2 interactive without uiDelegate still builds the built-in UI */
     [plugin evaluatePolicy:2 options:@{@1000: @NO} uiDelegate:nil request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
-    check("active: policy 2 interactive with nil uiDelegate returns -1004",
-          plugin.stockEvalCalls == 1 && evalRes == nil && evalErr != nil && evalErr.code == -1004);
+    check("active: policy 2 interactive with nil uiDelegate builds UI",
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 && evalErr == nil);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    authMgr.authCalls = 0;
 
     /* Negative: @1096=YES with uiDelegate present and @1000 absent still prompts */
     [plugin evaluatePolicy:2 options:@{@1096: @YES} uiDelegate:@"mockUIDelegate" request:evalReq
@@ -3942,23 +3938,23 @@ static void test_coreauthd_localauth_and_acm(void) {
     evalReq.options = nil;
     authMgr.authCalls = 0;
 
-    /* Same request with no uiDelegate: a real LAError, not silent success */
+    /* Same request with no uiDelegate builds the built-in UI, never @{} */
+    authMgr.authCalls = 0;
     [plugin evaluatePolicy:2 options:@{@1096: @YES, @2: @"interactive reason"}
                  uiDelegate:nil request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
-    check("active: policy 2 @1096=YES interactive with nil uiDelegate returns -1004",
-          plugin.stockEvalCalls == 1 && authMgr.authCalls == 0 &&
-          evalRes == nil && evalErr != nil && evalErr.code == -1004);
+    check("active: policy 2 @1096=YES interactive with nil uiDelegate builds UI",
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 && evalErr == nil);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    authMgr.authCalls = 0;
 
-    /* 1096-only (no 1000) is not the canEvaluatePolicy: preflight shape and no
-     * UI delegate is available: a real error, never silent success. */
+    /* 1096-only without 1000 is interactive, not the canEvaluatePolicy: preflight shape. */
     [plugin evaluatePolicy:2 options:@{@1096: @YES} uiDelegate:nil request:evalReq
                      reply:^(id r, NSError *e) { evalRes = [r retain]; evalErr = [e retain]; }];
-    check("active: policy 2 @1096=YES only (nil uiDelegate) returns -1004, not @{}",
-          plugin.stockEvalCalls == 1 && evalRes == nil && evalErr != nil &&
-          evalErr.code == -1004);
+    check("active: policy 2 @1096=YES only (nil uiDelegate) builds UI, not @{}",
+          plugin.stockEvalCalls == 1 && authMgr.authCalls == 1 && evalErr == nil);
     [evalRes release]; [evalErr release]; evalRes = nil; evalErr = nil;
+    authMgr.authCalls = 0;
 
     /* Regression: reasons-less interactive passcode request (no options at all) */
     [plugin evaluatePolicy:2 options:nil uiDelegate:@"mockUIDelegate" request:evalReq

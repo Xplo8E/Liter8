@@ -68,9 +68,17 @@ static inline BOOL l8_is_coreauthd_process(void) {
     return p != NULL && strcmp(p, "coreauthd") == 0;
 }
 
+/* Remote passcode/passphrase UI host launched by coreauthd/MechanismUI. It
+ * builds LACSUnmanagedExtractablePassword from the typed passcode before the
+ * XPC reply to coreauthd, so the software credential hooks must cover it too. */
+static inline BOOL l8_is_localauthui_process(void) {
+    const char *p = l8_progname();
+    return p != NULL && strcmp(p, "LocalAuthenticationUIService") == 0;
+}
+
 static inline BOOL l8_is_allowed_process(void) {
     return l8_is_springboard_process() || l8_is_preferences_process() ||
-           l8_is_coreauthd_process();
+           l8_is_coreauthd_process() || l8_is_localauthui_process();
 }
 
 #define LITER8_LOCALAUTH_DEFAULT_MARKER "/private/var/jb/.liter8-localauth"

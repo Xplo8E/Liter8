@@ -4,10 +4,11 @@
 <dict>
 	<!--
 	  ElleKit/Substrate filter. Scoped strictly to SpringBoard, Preferences,
-	  and coreauthd so Sileo, akd, accountsd, ctkd, mobileactivationd,
-	  Setup, and third-party apps are never injected. Stays 100% dormant
-	  unless /private/var/jb/.liter8-localauth exists as a root-owned
-	  regular file not writable by group or others.
+	  coreauthd, and the system LocalAuthenticationUIService passcode host so
+	  Sileo, akd, accountsd, ctkd, mobileactivationd, Setup, and third-party
+	  apps are never injected. Stays 100% dormant unless
+	  /private/var/jb/.liter8-localauth exists as a root-owned regular file
+	  not writable by group or others.
 	-->
 	<key>Filter</key>
 	<dict>
@@ -16,6 +17,7 @@
 			<string>SpringBoard</string>
 			<string>Preferences</string>
 			<string>coreauthd</string>
+			<string>LocalAuthenticationUIService</string>
 		</array>
 	</dict>
 </dict>

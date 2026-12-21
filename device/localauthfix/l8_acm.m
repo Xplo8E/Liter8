@@ -32,8 +32,12 @@ static IMP gOriginalDecode;
 static IMP gOriginalSeedWithReply;
 
 static IMP gOriginalExtractableInitData;
+static IMP gOriginalExtractableInitPassword;
 static IMP gOriginalExtractableDataErr;
 static IMP gOriginalExtractableData;
+static IMP gOriginalUnmanagedInitData;
+static IMP gOriginalUnmanagedInitPassword;
+static IMP gOriginalUnmanagedDataErr;
 
 static char kL8ExtractableBlobKey;
 
@@ -45,6 +49,7 @@ static uint8_t gEphemeralKey[L8_ACM_MASTER_LEN];
 static atomic_bool gAcmHelperDone = ATOMIC_VAR_INIT(false);
 static atomic_bool gAcmClientDone = ATOMIC_VAR_INIT(false);
 static atomic_bool gAcmExtractableDone = ATOMIC_VAR_INIT(false);
+static atomic_bool gAcmUnmanagedDone = ATOMIC_VAR_INIT(false);
 
 BOOL l8_acm_installed(void) {
     return atomic_load(&gAcmHelperDone) && atomic_load(&gAcmClientDone) &&
@@ -571,31 +576,32 @@ static id l8_acm_decode(id self, SEL sel, id blobObj, id seed, id ctx, id *error
     return result;
 }
 
-/* Ephemeral L8CM seal/unseal for LACSExtractablePassword in Preferences so
- * -[LAPSPasscode data] / -[LACSExtractablePassword data:] never hits SEP ACM -3
- * while keeping zero plaintext associated objects. */
-static id l8_extractable_initWithDataError(id self, SEL sel, id data, id *error) {
-    id result = ((id (*)(id, SEL, id, id *))L8_LOAD_IMP(gOriginalExtractableInitData))(
-        self, sel, data, error);
-    if (result != nil && l8_is_preferences_process() && l8_marker_enabled() &&
-        data != nil && [data isKindOfClass:[NSData class]]) {
-        l8_ensure_ephemeral_key();
-        const void *bytes = [(NSData *)data bytes];
-        size_t len = (size_t)[(NSData *)data length];
-        if (bytes != NULL && len > 0 && len <= 4096) {
-            uint8_t *blob = NULL;
-            size_t blobLen = 0;
-            if (l8_acm_core_encode(gEphemeralKey, "lacs", 4, NULL, 0, bytes, len,
-                                    &blob, &blobLen) == 0) {
-                NSData *blobData = [[[NSData alloc] initWithBytes:blob length:blobLen] autorelease];
-                memset_s(blob, blobLen, 0, blobLen);
-                free(blob);
-                objc_setAssociatedObject(result, &kL8ExtractableBlobKey, blobData,
-                                         OBJC_ASSOCIATION_COPY_NONATOMIC);
-            }
-        }
-    }
-    return result;
+/* Ephemeral L8CM seal/unseal for LACSExtractablePassword and
+ * LACSUnmanagedExtractablePassword so both Preferences and the remote
+ * LocalAuthenticationUIService passcode host never hit SEP ACM -3, while
+ * keeping zero plaintext associated objects. */
+static BOOL l8_extractable_active(void) {
+    return l8_marker_enabled() &&
+           (l8_is_preferences_process() || l8_is_coreauthd_process() ||
+            l8_is_localauthui_process());
+}
+
+static BOOL l8_extractable_seal_data(id object, id data) {
+    if (object == nil || data == nil || ![data isKindOfClass:[NSData class]]) return NO;
+    const void *bytes = [(NSData *)data bytes];
+    size_t len = (size_t)[(NSData *)data length];
+    if (bytes == NULL || len == 0 || len > 4096) return NO;
+    l8_ensure_ephemeral_key();
+    uint8_t *blob = NULL;
+    size_t blobLen = 0;
+    if (l8_acm_core_encode(gEphemeralKey, "lacs", 4, NULL, 0, bytes, len,
+                            &blob, &blobLen) != 0) return NO;
+    NSData *blobData = [[[NSData alloc] initWithBytes:blob length:blobLen] autorelease];
+    memset_s(blob, blobLen, 0, blobLen);
+    free(blob);
+    objc_setAssociatedObject(object, &kL8ExtractableBlobKey, blobData,
+                             OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return YES;
 }
 
 static NSData *l8_extractable_unseal(id self) {
@@ -614,29 +620,104 @@ static NSData *l8_extractable_unseal(id self) {
     return res;
 }
 
+static id l8_extractable_initWithDataError(id self, SEL sel, id data, id *error) {
+    if (l8_extractable_active() && data != nil && [data isKindOfClass:[NSData class]]) {
+        /* Do not call the stock initWithData:error: first: on failure it consumes
+         * self (Swift throws/nil), so a second initializer on self would use a
+         * dead object. Build through the working initWithPassword: instead. */
+        NSString *str = [[[NSString alloc] initWithData:(NSData *)data
+                                                encoding:NSUTF8StringEncoding] autorelease];
+        IMP pwOrig = L8_LOAD_IMP(gOriginalExtractableInitPassword);
+        if (str == nil || pwOrig == NULL) return nil;
+        id result = ((id (*)(id, SEL, id))pwOrig)(
+            self, sel_registerName("initWithPassword:"), str);
+        if (result != nil) {
+            if (l8_extractable_seal_data(result, data) && error != NULL) *error = nil;
+        }
+        return result;
+    }
+    IMP orig = L8_LOAD_IMP(gOriginalExtractableInitData);
+    return orig != NULL ? ((id (*)(id, SEL, id, id *))orig)(self, sel, data, error) : nil;
+}
+
+static id l8_extractable_initWithPassword(id self, SEL sel, id password) {
+    IMP orig = L8_LOAD_IMP(gOriginalExtractableInitPassword);
+    id result = orig != NULL ? ((id (*)(id, SEL, id))orig)(self, sel, password) : nil;
+    if (result != nil && l8_extractable_active() && [password isKindOfClass:[NSString class]]) {
+        NSData *data = [(NSString *)password dataUsingEncoding:NSUTF8StringEncoding];
+        (void)l8_extractable_seal_data(result, data);
+    }
+    return result;
+}
+
 static id l8_extractable_dataErr(id self, SEL sel, id *error) {
-    if (l8_is_preferences_process() && l8_marker_enabled()) {
+    if (l8_extractable_active()) {
         NSData *unsealed = l8_extractable_unseal(self);
         if (unsealed != nil) {
             if (error != NULL) *error = nil;
             return unsealed;
         }
     }
-    return ((id (*)(id, SEL, id *))L8_LOAD_IMP(gOriginalExtractableDataErr))(self, sel, error);
+    IMP orig = L8_LOAD_IMP(gOriginalExtractableDataErr);
+    return orig != NULL ? ((id (*)(id, SEL, id *))orig)(self, sel, error) : nil;
 }
 
 static id l8_extractable_data(id self, SEL sel) {
-    if (l8_is_preferences_process() && l8_marker_enabled()) {
+    if (l8_extractable_active()) {
         NSData *unsealed = l8_extractable_unseal(self);
         if (unsealed != nil) return unsealed;
     }
-    return ((id (*)(id, SEL))L8_LOAD_IMP(gOriginalExtractableData))(self, sel);
+    IMP orig = L8_LOAD_IMP(gOriginalExtractableData);
+    return orig != NULL ? ((id (*)(id, SEL))orig)(self, sel) : nil;
+}
+
+static id l8_unmanaged_initWithDataError(id self, SEL sel, id data, id *error) {
+    if (l8_extractable_active() && data != nil && [data isKindOfClass:[NSData class]]) {
+        /* The stock unmanaged initializer returns nil on this SEP-less hybrid;
+         * calling it first would consume self. Build through the working
+         * initWithPassword: implementation and seal the plaintext locally. */
+        NSString *str = [[[NSString alloc] initWithData:(NSData *)data
+                                                encoding:NSUTF8StringEncoding] autorelease];
+        IMP pwOrig = L8_LOAD_IMP(gOriginalUnmanagedInitPassword);
+        if (str == nil || pwOrig == NULL) return nil;
+        id result = ((id (*)(id, SEL, id))pwOrig)(
+            self, sel_registerName("initWithPassword:"), str);
+        if (result != nil) {
+            if (l8_extractable_seal_data(result, data) && error != NULL) *error = nil;
+        }
+        return result;
+    }
+    IMP orig = L8_LOAD_IMP(gOriginalUnmanagedInitData);
+    return orig != NULL ? ((id (*)(id, SEL, id, id *))orig)(self, sel, data, error) : nil;
+}
+
+static id l8_unmanaged_initWithPassword(id self, SEL sel, id password) {
+    IMP orig = L8_LOAD_IMP(gOriginalUnmanagedInitPassword);
+    id result = orig != NULL ? ((id (*)(id, SEL, id))orig)(self, sel, password) : nil;
+    if (result != nil && l8_extractable_active() && [password isKindOfClass:[NSString class]]) {
+        NSData *data = [(NSString *)password dataUsingEncoding:NSUTF8StringEncoding];
+        (void)l8_extractable_seal_data(result, data);
+    }
+    return result;
+}
+
+static id l8_unmanaged_dataErr(id self, SEL sel, id *error) {
+    if (l8_extractable_active()) {
+        NSData *unsealed = l8_extractable_unseal(self);
+        if (unsealed != nil) {
+            if (error != NULL) *error = nil;
+            return unsealed;
+        }
+    }
+    IMP orig = L8_LOAD_IMP(gOriginalUnmanagedDataErr);
+    return orig != NULL ? ((id (*)(id, SEL, id *))orig)(self, sel, error) : nil;
 }
 
 static const char *const kAcmEncodings[] = {"@@:@@@^@"};
 
 void l8_acm_install_if_ready(void) {
-    if (!l8_is_preferences_process() && !l8_is_coreauthd_process()) return;
+    if (!l8_is_preferences_process() && !l8_is_coreauthd_process() &&
+        !l8_is_localauthui_process()) return;
 
     if (!atomic_load(&gAcmHelperDone)) {
         Class cls = objc_lookUpClass("LACACMHelper");
@@ -680,10 +761,15 @@ void l8_acm_install_if_ready(void) {
                 static const char *const initErrEnc[] = {"@@:@^@"};
                 static const char *const dataErrEnc[] = {"@@:^@"};
                 static const char *const dataEnc[] = {"@@:"};
+                static const char *const initPwEnc[] = {"@@:@"};
                 (void)l8_swap_any(
                     class_getInstanceMethod(ext, sel_registerName("initWithData:error:")),
                     "LACSExtractablePassword initWithData:error:", 4, initErrEnc, 1,
                     (IMP)l8_extractable_initWithDataError, &gOriginalExtractableInitData);
+                (void)l8_swap_any(
+                    class_getInstanceMethod(ext, sel_registerName("initWithPassword:")),
+                    "LACSExtractablePassword initWithPassword:", 3, initPwEnc, 1,
+                    (IMP)l8_extractable_initWithPassword, &gOriginalExtractableInitPassword);
                 (void)l8_swap_any(
                     class_getInstanceMethod(ext, sel_registerName("data:")),
                     "LACSExtractablePassword data:", 3, dataErrEnc, 1,
@@ -693,6 +779,33 @@ void l8_acm_install_if_ready(void) {
                     "LACSExtractablePassword data", 2, dataEnc, 1,
                     (IMP)l8_extractable_data, &gOriginalExtractableData);
                 atomic_store(&gAcmExtractableDone, true);
+            });
+        }
+    }
+
+    /* LocalAuthenticationUIService builds LACSUnmanagedExtractablePassword from
+     * the typed passcode before sending the verification request to coreauthd. */
+    if (!atomic_load(&gAcmUnmanagedDone)) {
+        Class unmanaged = objc_lookUpClass("LACSUnmanagedExtractablePassword");
+        if (unmanaged != Nil) {
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                static const char *const initErrEnc[] = {"@@:@^@"};
+                static const char *const initPwEnc[] = {"@@:@"};
+                static const char *const dataErrEnc[] = {"@@:^@"};
+                (void)l8_swap_any(
+                    class_getInstanceMethod(unmanaged, sel_registerName("initWithData:error:")),
+                    "LACSUnmanagedExtractablePassword initWithData:error:", 4, initErrEnc, 1,
+                    (IMP)l8_unmanaged_initWithDataError, &gOriginalUnmanagedInitData);
+                (void)l8_swap_any(
+                    class_getInstanceMethod(unmanaged, sel_registerName("initWithPassword:")),
+                    "LACSUnmanagedExtractablePassword initWithPassword:", 3, initPwEnc, 1,
+                    (IMP)l8_unmanaged_initWithPassword, &gOriginalUnmanagedInitPassword);
+                (void)l8_swap_any(
+                    class_getInstanceMethod(unmanaged, sel_registerName("data:")),
+                    "LACSUnmanagedExtractablePassword data:", 3, dataErrEnc, 1,
+                    (IMP)l8_unmanaged_dataErr, &gOriginalUnmanagedDataErr);
+                atomic_store(&gAcmUnmanagedDone, true);
             });
         }
     }
