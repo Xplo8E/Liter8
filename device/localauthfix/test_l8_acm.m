@@ -15,6 +15,8 @@
 
 #include "l8_acm_core.h"
 
+#import <objc/runtime.h>
+
 #ifdef L8_ACM_TEST_DYLIB
 
 pthread_mutex_t gL8SwizzleLock = PTHREAD_MUTEX_INITIALIZER;
@@ -73,6 +75,180 @@ static int read_file_bytes(const char *path, uint8_t *out, size_t len) {
     return n == (ssize_t)len ? 0 : -1;
 }
 
+/* --- initWithData:error: / l8_init_with_data_error host tests --- */
+
+/* Counts -release so over-releases are observable without relying on
+ * retainCount of an already-freed object. */
+@interface L8AcmTestObject : NSObject {
+@public
+    int releaseCount;
+}
+@end
+
+@implementation L8AcmTestObject
+- (oneway void)release {
+    releaseCount++;
+    [super release];
+}
+@end
+
+/* Anchor so @selector(initWithPassword:) is a declared selector here. */
+@interface L8AcmSelectorAnchor : NSObject
+- (id)initWithPassword:(id)password;
+@end
+
+typedef id (*L8TestInitDataErrorFn)(id, SEL, id, id *, IMP, IMP);
+typedef NSData *(*L8TestUnsealFn)(id);
+
+static SEL gPwReceivedSel;
+static int gPwCalls;
+static int gStockCalls;
+static NSMutableData *gPwShrinkData;
+
+static id l8_test_pw_ok(id self, SEL _cmd, id password) {
+    (void)password;
+    gPwCalls++;
+    gPwReceivedSel = _cmd;
+    return self;
+}
+
+static id l8_test_pw_shrink_data(id self, SEL _cmd, id password) {
+    (void)password;
+    gPwCalls++;
+    gPwReceivedSel = _cmd;
+    if (gPwShrinkData != nil) {
+        [gPwShrinkData setLength:0];
+    }
+    return self;
+}
+
+static id l8_test_pw_consume_fail(id self, SEL _cmd, id password) {
+    (void)password;
+    gPwCalls++;
+    gPwReceivedSel = _cmd;
+    [self release];
+    return nil;
+}
+
+static id l8_test_stock_ok(id self, SEL _cmd, id data, id *error) {
+    (void)_cmd;
+    (void)data;
+    gStockCalls++;
+    if (error != NULL) {
+        *error = [NSError errorWithDomain:@"l8test.stock" code:7 userInfo:nil];
+    }
+    return self;
+}
+
+static void test_init_data_error(void *h, void (*set_prog_fn)(const char *),
+                                 const char *sandbox) {
+    L8TestInitDataErrorFn initFn =
+        (L8TestInitDataErrorFn)dlsym(h, "l8_acm_test_init_data_error");
+    L8TestUnsealFn unsealFn = (L8TestUnsealFn)dlsym(h, "l8_acm_test_unseal");
+    check("dlsym init/seal test seams", initFn != NULL && unsealFn != NULL);
+    if (initFn == NULL || unsealFn == NULL) return;
+
+    char markerPath[1024];
+    snprintf(markerPath, sizeof(markerPath), "%s/localauth-init-marker", sandbox);
+    unlink(markerPath);
+    setenv("L8_LOCALAUTH_MARKER_PATH", markerPath, 1);
+    set_prog_fn("LocalAuthenticationUIService");
+    write_file_bytes(markerPath, 0600, NULL, 0);
+
+    NSData *good = [@"1234" dataUsingEncoding:NSUTF8StringEncoding];
+    NSError *err = nil;
+    id r;
+    L8AcmTestObject *obj;
+    SEL initDataSel = sel_registerName("initWithData:error:");
+
+    /* Active valid data: dispatches through initWithPassword: with the exact
+     * selector (not the caller's initWithData:error: selector). */
+    gPwCalls = 0;
+    gStockCalls = 0;
+    gPwReceivedSel = NULL;
+    obj = [[L8AcmTestObject alloc] init];
+    err = nil;
+    r = initFn(obj, initDataSel, good, &err, (IMP)l8_test_pw_ok,
+               (IMP)l8_test_stock_ok);
+    check("initWithData:error: calls initWithPassword: with exact SEL",
+          gPwCalls == 1 && gPwReceivedSel != NULL &&
+              sel_isEqual(gPwReceivedSel, @selector(initWithPassword:)));
+    check("initWithData:error: success returns self, clears error, seals data",
+          r == obj && err == nil && gStockCalls == 0 &&
+              [unsealFn(r) isEqualToData:good]);
+    check("initWithData:error: success does not over-release self",
+          obj->releaseCount == 0 && [obj retainCount] == 1);
+    [obj release];
+
+    /* Seal failure (plaintext shrinks to 0 during initWithPassword:): result
+     * is released once, self is not released again, and no half-initialized
+     * object is returned. */
+    NSMutableData *mutableData =
+        [NSMutableData dataWithBytes:"1234" length:4];
+    gPwCalls = 0;
+    gStockCalls = 0;
+    gPwReceivedSel = NULL;
+    gPwShrinkData = mutableData;
+    obj = [[L8AcmTestObject alloc] init];
+    [obj retain];
+    [obj retain];
+    err = nil;
+    r = initFn(obj, initDataSel, mutableData, &err, (IMP)l8_test_pw_shrink_data,
+               (IMP)l8_test_stock_ok);
+    gPwShrinkData = nil;
+    check("initWithData:error: seal failure returns nil with error -1000",
+          r == nil && err != nil && err.code == -1000 && gStockCalls == 0);
+    check("initWithData:error: seal failure releases result exactly once",
+          gPwCalls == 1 &&
+              sel_isEqual(gPwReceivedSel, @selector(initWithPassword:)) &&
+              obj->releaseCount == 1 && [obj retainCount] == 2);
+    [obj release];
+    [obj release];
+
+    /* pwOrig not captured yet: stock initializer handles the call, never a
+     * NULL IMP dereference. */
+    gPwCalls = 0;
+    gStockCalls = 0;
+    err = nil;
+    obj = [[L8AcmTestObject alloc] init];
+    r = initFn(obj, initDataSel, good, &err, NULL, (IMP)l8_test_stock_ok);
+    check("initWithData:error: pwOrig NULL falls back to stock safely",
+          r == obj && err != nil && err.code == 7 && gPwCalls == 0 &&
+              gStockCalls == 1 && obj->releaseCount == 0 &&
+              [obj retainCount] == 1);
+    [obj release];
+
+    /* pwOrig and stock both absent: returns nil and releases self once. */
+    gPwCalls = 0;
+    err = nil;
+    obj = [[L8AcmTestObject alloc] init];
+    [obj retain];
+    r = initFn(obj, initDataSel, good, &err, NULL, NULL);
+    check("initWithData:error: pwOrig NULL without stock returns nil, releases self",
+          r == nil && gPwCalls == 0 && obj->releaseCount == 1 &&
+              [obj retainCount] == 1);
+    [obj release];
+
+    /* pwOrig consumes and releases self on failure: helper must not release
+     * self a second time. */
+    gPwCalls = 0;
+    err = nil;
+    obj = [[L8AcmTestObject alloc] init];
+    [obj retain];
+    [obj retain];
+    r = initFn(obj, initDataSel, good, &err, (IMP)l8_test_pw_consume_fail,
+               (IMP)l8_test_stock_ok);
+    check("initWithData:error: pwOrig failure releases self exactly once",
+          r == nil && err != nil && err.code == -1000 && gPwCalls == 1 &&
+              obj->releaseCount == 1 && [obj retainCount] == 2);
+    [obj release];
+    [obj release];
+
+    unlink(markerPath);
+    unsetenv("L8_LOCALAUTH_MARKER_PATH");
+    set_prog_fn(NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc != 5) {
         fprintf(stderr, "usage: %s <mode:rootless|roothide> <dylib> <expected-jbroot> <sandbox>\n",
@@ -106,6 +282,8 @@ int main(int argc, char **argv) {
           master_path_fn != NULL && reset_fn != NULL &&
               load_fn != NULL && set_prog_fn != NULL);
     if (gFailures != 0) return 1;
+
+    test_init_data_error(h, set_prog_fn, sandbox);
 
     char expectedMaster[1024];
     snprintf(expectedMaster, sizeof(expectedMaster),

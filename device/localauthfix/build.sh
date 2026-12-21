@@ -20,12 +20,25 @@ if grep -q 'com\.apple\.Foundation' l8localauth.plist; then
     echo "[!] l8localauth.plist must not target com.apple.Foundation" >&2
     exit 1
 fi
-for proc in SpringBoard Preferences coreauthd LocalAuthenticationUIService; do
-    if ! grep -q "<string>$proc</string>" l8localauth.plist; then
-        echo "[!] l8localauth.plist missing target executable: $proc" >&2
-        exit 1
-    fi
-done
+python3 - <<'PY'
+import plistlib, sys
+
+with open("l8localauth.plist", "rb") as fh:
+    data = plistlib.load(fh)
+expected = {
+    "Filter": {
+        "Executables": [
+            "SpringBoard",
+            "Preferences",
+            "coreauthd",
+            "LocalAuthenticationUIService",
+        ]
+    }
+}
+if data != expected:
+    sys.stderr.write(f"[!] l8localauth.plist must equal {expected!r}, got {data!r}\n")
+    sys.exit(1)
+PY
 
 SRCS="l8localauth.m l8_acm.m l8_acmpool.m l8_acmdaemon.m l8_passcodematch.m l8_springboard.m l8_acm_core.c l8_passcode_store.c"
 
