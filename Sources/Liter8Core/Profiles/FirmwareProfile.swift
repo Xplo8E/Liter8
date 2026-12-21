@@ -356,6 +356,25 @@ public enum KernelResolverProfileRegistry {
                     signature: "ios273b1-24C5037i-acm-v1",
                     payload: "acm-return-success-v1"
                 ),
+                // The SEP failure gates were restructured at this XNU patch
+                // level: timeout 15000 -> 1,000,000 via a movz+movk pair,
+                // waits gained out-param/selector arguments, calls moved
+                // behind braa GOT thunks, and the notifyOSActiveGated wait
+                // gate merged into the first gate's conditional timeout
+                // (three wait call sites kernel-wide, not four). The
+                // recorded words match nowhere here - and the recorded
+                // prngReseed shape still matches once, at 0x18fc56c in a
+                // different kext, so the recorded family would silently
+                // mispatch. This family carries the re-recorded b520
+                // windows; each starts at its own patch point so the
+                // resolver's "NOP word 0 = do not enter the failure path"
+                // rule keeps its meaning. Evidence:
+                // phase-a/scan/phase-b-part1-evidence.md and the part-2
+                // record in RESULTS.md.
+                "kernel-sep-silence": ResolverVariantProfile(
+                    signature: "audioos273-b520-sep-gates-v1",
+                    payload: "sep-failure-silence-v1"
+                ),
                 KernelTFP0Resolver.variantKey: tfp0Variant,
                 // T8020-generation PPL trust-cache enforcement: the same
                 // silicon generation as T8006, so the family most likely to

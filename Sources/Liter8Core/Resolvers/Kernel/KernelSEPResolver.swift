@@ -90,10 +90,31 @@ public struct KernelSEPSilenceResolver: Sendable {
         let panicCheck = try KernelAKSResolver.sepPanicCheck.uniqueMatch(in: image, layout: layout)
         let didTimeout = try KernelAKSResolver.didTimeout.uniqueMatch(in: image, layout: layout)
         let powerNotification = try powerChangeNotification(in: image, layout: layout)
-        let setPowerA = try KernelAKSResolver.setPowerA.uniqueMatch(in: image, layout: layout)
-        let notifyActive = try KernelAKSResolver.notifyActive.uniqueMatch(in: image, layout: layout)
-        let setPowerB = try KernelAKSResolver.setPowerB.uniqueMatch(in: image, layout: layout)
-        let reseed = try KernelAKSResolver.prngReseed.uniqueMatch(in: image, layout: layout)
+
+        // A profile without a `kernel-sep-silence` entry keeps the recorded
+        // iPhone words; a profile that names one must name a registered
+        // family, because silently falling back would let the recorded
+        // shapes stand in for recovered ones.
+        let profile = KernelResolverProfileRegistry.detect(in: image)
+        let selected = profile?.variants(for: Self.name)
+        let gates: KernelSEPGateSet
+        if let selected, selected.support == .supported,
+           let family = KernelSEPGateSignatures.variant(named: selected.signature) {
+            gates = family
+        } else if selected == nil {
+            gates = KernelSEPGateSignatures.recorded
+        } else {
+            throw PatchfinderError.unsupportedFirmwareProfile(
+                resolver: Self.name,
+                profile: profile?.id ?? "unidentified",
+                variant: selected?.signature ?? "none"
+            )
+        }
+
+        let setPowerA = try gates.setPowerA.uniqueMatch(in: image, layout: layout)
+        let notifyActive = try gates.notifyActive?.uniqueMatch(in: image, layout: layout)
+        let setPowerB = try gates.setPowerB.uniqueMatch(in: image, layout: layout)
+        let reseed = try gates.prngReseed.uniqueMatch(in: image, layout: layout)
 
         var patches: [PatchRecord] = []
         for (id, start, summary) in [
@@ -118,12 +139,17 @@ public struct KernelSEPSilenceResolver: Sendable {
                 image: image
             ))
         }
-        for (id, offset, summary) in [
+        // A nil offset declares the gate absent in this build family (b520
+        // merged the notifyOSActiveGated wait gate); the anchor is skipped
+        // rather than guessed at.
+        let gatePatches: [(String, UInt64?, String)] = [
             ("set-power-a", setPowerA, "Do not enter the first setPowerState SEP failure path"),
             ("notify-active", notifyActive, "Do not enter the notifyOSActiveGated SEP failure path"),
             ("set-power-b", setPowerB, "Do not enter the second setPowerState SEP failure path"),
             ("prng-reseed", reseed, "Do not enter the PRNG reseed failure path"),
-        ] {
+        ]
+        for (id, offset, summary) in gatePatches {
+            guard let offset else { continue }
             patches.append(try wordPatch(
                 id: "kernel.sep.\(id)",
                 offset: offset,
@@ -180,7 +206,9 @@ public struct KernelSEPResolver: Sendable {
 
 // MARK: - Relocation-masked semantic patterns
 
-private extension KernelAKSResolver {
+// Internal rather than private: KernelSEPGateSignatures builds the recorded
+// gate set from these same words, so the recorded family has one source.
+extension KernelAKSResolver {
     // Each value array below is a reference ARM64 instruction sequence. Branch
     // destinations and other build-dependent fields are cleared by the paired
     // mask array: a 1 bit must match, while a 0 bit is deliberately ignored.

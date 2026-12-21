@@ -493,6 +493,51 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(claiming.map(\.id), [profile.id])
     }
 
+    /// The HomePod mini profile names its own recovered SEP gate family.
+    ///
+    /// The b520 gates were restructured at this XNU patch level, so the
+    /// recorded words match nowhere on the image - and the recorded
+    /// prngReseed shape still matches once, in a different kext, where it
+    /// would silently mispatch. The family must therefore be named by the
+    /// profile, registered under that exact name, and carry the merged
+    /// notifyActive absence rather than a guessed replacement.
+    func testB520ProfileNamesItsOwnSEPGateFamily() throws {
+        let profile = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.covers(build: "24K312") },
+            "no kernel profile covers 24K312"
+        )
+        XCTAssertEqual(profile.id, "audioos273-24K312-b520")
+        // One profile claims 24K312; no iPhone build shares the fingerprint.
+        let claiming = KernelResolverProfileRegistry.profiles.filter { $0.covers(build: "24K312") }
+        XCTAssertEqual(claiming.map(\.id), ["audioos273-24K312-b520"])
+        let variants = try XCTUnwrap(
+            profile.variants(for: KernelSEPSilenceResolver.name),
+            "b520 has no kernel-sep-silence variant entry"
+        )
+        XCTAssertEqual(variants.signature, "audioos273-b520-sep-gates-v1")
+        XCTAssertEqual(variants.payload, "sep-failure-silence-v1")
+        XCTAssertEqual(variants.support, .supported)
+
+        let family = try XCTUnwrap(
+            KernelSEPGateSignatures.variant(named: variants.signature),
+            "b520 names an unregistered SEP gate family"
+        )
+        XCTAssertEqual(family.id, variants.signature)
+        // The notifyOSActiveGated wait gate merged into the first gate on
+        // b520: three SEP wait call sites kernel-wide, not four.
+        XCTAssertNil(family.notifyActive)
+
+        // An unregistered name resolves to nothing, so the resolver throws
+        // instead of falling back to the recorded words.
+        XCTAssertNil(KernelSEPGateSignatures.variant(named: "audioos273-b520-sep-gates-v2"))
+
+        // A profile without a variant entry keeps the recorded words: the
+        // fallback set is the recorded one, with all four gates present.
+        let recorded = KernelSEPGateSignatures.recorded
+        XCTAssertEqual(recorded.id, "recorded-iphone-v1")
+        XCTAssertNotNil(recorded.notifyActive)
+    }
+
     /// The 27.3 beta 1 device entries: n104 reviewed after its own device
     /// run, the Pro boards still experimental, all with measured oracles.
     ///
