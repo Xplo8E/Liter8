@@ -302,6 +302,63 @@ echo "PROBE_DONE"' < /dev/null | tr -d '\r') || die "failed to probe RootHide jb
     IRISIN_REG_MARKER="$JBROOT/.liter8-irisin-registered"
 }
 
+build_roothide_app_tar() {
+    python3 - "$@" <<'PY'
+import os, stat, sys, tarfile
+
+out_tar, payload_dir, bundle, gid_s, gname, setuid_rel = sys.argv[1:7]
+gid = int(gid_s)
+src_root = os.path.join(payload_dir, bundle)
+
+def add_tree(tf, host_path, arcname):
+    st = os.lstat(host_path)
+    info = tarfile.TarInfo(name=arcname)
+    info.uid = 0
+    info.gid = gid
+    info.uname = "root"
+    info.gname = gname
+    info.mtime = int(st.st_mtime)
+    if stat.S_ISLNK(st.st_mode):
+        info.type = tarfile.SYMTYPE
+        info.linkname = os.readlink(host_path)
+        info.mode = 0o777
+        tf.addfile(info)
+    elif stat.S_ISDIR(st.st_mode):
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        tf.addfile(info)
+        for name in sorted(os.listdir(host_path)):
+            if name.startswith("._"):
+                continue
+            if arcname == bundle and name == ".jbroot":
+                continue
+            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
+    elif stat.S_ISREG(st.st_mode):
+        info.type = tarfile.REGTYPE
+        info.size = st.st_size
+        if setuid_rel and arcname == f"{bundle}/{setuid_rel}":
+            info.mode = 0o4755
+        elif st.st_mode & 0o111:
+            info.mode = 0o755
+        else:
+            info.mode = 0o644
+        with open(host_path, "rb") as f:
+            tf.addfile(info, f)
+
+with tarfile.open(out_tar, "w:", format=tarfile.GNU_FORMAT) as tf:
+    add_tree(tf, src_root, bundle)
+    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
+    jb_link.type = tarfile.SYMTYPE
+    jb_link.linkname = "../../.jbroot"
+    jb_link.mode = 0o777
+    jb_link.uid = 0
+    jb_link.gid = gid
+    jb_link.uname = "root"
+    jb_link.gname = gname
+    tf.addfile(jb_link)
+PY
+}
+
 sync_staged_tweaks() {
     local pay_dir="payload"
     [[ "$JB_MODE" == roothide ]] && pay_dir="payload-roothide"
@@ -877,59 +934,8 @@ if [[ "$JB_MODE" == roothide ]]; then
             fi
         done
         sileo_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-sileo.XXXXXX.tar")
-        python3 - "$sileo_tar" "payload-roothide" "Sileo.app" <<'PY' || { rm -f "$sileo_tar"; die "failed to archive sanitized Sileo.app"; }
-import os, stat, sys, tarfile
-
-out_tar, payload_dir, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
-src_root = os.path.join(payload_dir, bundle)
-
-def add_tree(tf, host_path, arcname):
-    st = os.lstat(host_path)
-    info = tarfile.TarInfo(name=arcname)
-    info.uid = 0
-    info.gid = 80
-    info.uname = "root"
-    info.gname = "admin"
-    info.mtime = int(st.st_mtime)
-    if stat.S_ISLNK(st.st_mode):
-        info.type = tarfile.SYMTYPE
-        info.linkname = os.readlink(host_path)
-        info.mode = 0o777
-        tf.addfile(info)
-    elif stat.S_ISDIR(st.st_mode):
-        info.type = tarfile.DIRTYPE
-        info.mode = 0o755
-        tf.addfile(info)
-        for name in sorted(os.listdir(host_path)):
-            if name.startswith("._"):
-                continue
-            if arcname == bundle and name == ".jbroot":
-                continue
-            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
-    elif stat.S_ISREG(st.st_mode):
-        info.type = tarfile.REGTYPE
-        info.size = st.st_size
-        if arcname == f"{bundle}/giveMeRoot":
-            info.mode = 0o4755
-        elif st.st_mode & 0o111:
-            info.mode = 0o755
-        else:
-            info.mode = 0o644
-        with open(host_path, "rb") as f:
-            tf.addfile(info, f)
-
-with tarfile.open(out_tar, "w:", format=tarfile.GNU_FORMAT) as tf:
-    add_tree(tf, src_root, bundle)
-    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
-    jb_link.type = tarfile.SYMTYPE
-    jb_link.linkname = "../../.jbroot"
-    jb_link.mode = 0o777
-    jb_link.uid = 0
-    jb_link.gid = 80
-    jb_link.uname = "root"
-    jb_link.gname = "admin"
-    tf.addfile(jb_link)
-PY
+        build_roothide_app_tar "$sileo_tar" "payload-roothide" "Sileo.app" 80 admin giveMeRoot \
+            || { rm -f "$sileo_tar"; die "failed to archive sanitized Sileo.app"; }
         sh_dev "$RPATH
             if [ -e /Applications/Sileo.app ] || [ -L /Applications/Sileo.app ]; then
                 echo '/Applications/Sileo.app exists on System in roothide mode' >&2
@@ -1063,54 +1069,8 @@ PY
                 || die "$irisin_src/$IRISIN_BIN unexpectedly contains get-task-allow; re-run fetch_payloads.sh"
         fi
         irisin_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-irisin.XXXXXX.tar")
-        python3 - "$irisin_tar" "payload-roothide" "$IRISIN_APP" <<'PY' || { rm -f "$irisin_tar"; die "failed to archive sanitized $IRISIN_APP"; }
-import os, stat, sys, tarfile
-
-out_tar, payload_dir, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
-src_root = os.path.join(payload_dir, bundle)
-
-def add_tree(tf, host_path, arcname):
-    st = os.lstat(host_path)
-    info = tarfile.TarInfo(name=arcname)
-    info.uid = 0
-    info.gid = 0
-    info.uname = "root"
-    info.gname = "wheel"
-    info.mtime = int(st.st_mtime)
-    if stat.S_ISLNK(st.st_mode):
-        info.type = tarfile.SYMTYPE
-        info.linkname = os.readlink(host_path)
-        info.mode = 0o777
-        tf.addfile(info)
-    elif stat.S_ISDIR(st.st_mode):
-        info.type = tarfile.DIRTYPE
-        info.mode = 0o755
-        tf.addfile(info)
-        for name in sorted(os.listdir(host_path)):
-            if name.startswith("._"):
-                continue
-            if arcname == bundle and name == ".jbroot":
-                continue
-            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
-    elif stat.S_ISREG(st.st_mode):
-        info.type = tarfile.REGTYPE
-        info.size = st.st_size
-        info.mode = 0o755 if (st.st_mode & 0o111) else 0o644
-        with open(host_path, "rb") as f:
-            tf.addfile(info, f)
-
-with tarfile.open(out_tar, "w:", format=tarfile.GNU_FORMAT) as tf:
-    add_tree(tf, src_root, bundle)
-    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
-    jb_link.type = tarfile.SYMTYPE
-    jb_link.linkname = "../../.jbroot"
-    jb_link.mode = 0o777
-    jb_link.uid = 0
-    jb_link.gid = 0
-    jb_link.uname = "root"
-    jb_link.gname = "wheel"
-    tf.addfile(jb_link)
-PY
+        build_roothide_app_tar "$irisin_tar" "payload-roothide" "$IRISIN_APP" 0 wheel "" \
+            || { rm -f "$irisin_tar"; die "failed to archive sanitized $IRISIN_APP"; }
         sh_dev "$RPATH
             if [ -e '/Applications/$IRISIN_APP' ] || [ -L '/Applications/$IRISIN_APP' ]; then
                 echo '/Applications/$IRISIN_APP exists on System in roothide mode' >&2
@@ -1651,54 +1611,8 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
                 || die "$src_dir/$bin_name unexpectedly contains get-task-allow"
         fi
         app_tar=$(mktemp "${TMPDIR:-/tmp}/liter8-rh-app.XXXXXX.tar")
-        python3 - "$app_tar" "payload-roothide" "$app_name" <<'PY' || { rm -f "$app_tar"; die "failed to archive sanitized $app_name"; }
-import os, stat, sys, tarfile
-
-out_tar, payload_dir, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
-src_root = os.path.join(payload_dir, bundle)
-
-def add_tree(tf, host_path, arcname):
-    st = os.lstat(host_path)
-    info = tarfile.TarInfo(name=arcname)
-    info.uid = 0
-    info.gid = 80
-    info.uname = "root"
-    info.gname = "admin"
-    info.mtime = int(st.st_mtime)
-    if stat.S_ISLNK(st.st_mode):
-        info.type = tarfile.SYMTYPE
-        info.linkname = os.readlink(host_path)
-        info.mode = 0o777
-        tf.addfile(info)
-    elif stat.S_ISDIR(st.st_mode):
-        info.type = tarfile.DIRTYPE
-        info.mode = 0o755
-        tf.addfile(info)
-        for name in sorted(os.listdir(host_path)):
-            if name.startswith("._"):
-                continue
-            if arcname == bundle and name == ".jbroot":
-                continue
-            add_tree(tf, os.path.join(host_path, name), f"{arcname}/{name}")
-    elif stat.S_ISREG(st.st_mode):
-        info.type = tarfile.REGTYPE
-        info.size = st.st_size
-        info.mode = 0o755 if (st.st_mode & 0o111) else 0o644
-        with open(host_path, "rb") as f:
-            tf.addfile(info, f)
-
-with tarfile.open(out_tar, "w:", format=tarfile.GNU_FORMAT) as tf:
-    add_tree(tf, src_root, bundle)
-    jb_link = tarfile.TarInfo(name=f"{bundle}/.jbroot")
-    jb_link.type = tarfile.SYMTYPE
-    jb_link.linkname = "../../.jbroot"
-    jb_link.mode = 0o777
-    jb_link.uid = 0
-    jb_link.gid = 80
-    jb_link.uname = "root"
-    jb_link.gname = "admin"
-    tf.addfile(jb_link)
-PY
+        build_roothide_app_tar "$app_tar" "payload-roothide" "$app_name" 80 admin "" \
+            || { rm -f "$app_tar"; die "failed to archive sanitized $app_name"; }
         sh_dev "$RPATH
             if [ -L '$JBROOT/Applications' ]; then exit 1; fi
             mkdir -p '$JBROOT/Applications' &&

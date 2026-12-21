@@ -75,7 +75,6 @@ case "$PKG_MANAGER" in
         ;;
 esac
 want_sileo()  { [ "$PKG_MANAGER" = sileo ] || [ "$PKG_MANAGER" = both ]; }
-want_irisin() { [ "$PKG_MANAGER" = irisin ] || [ "$PKG_MANAGER" = both ]; }
 case "${1:-}" in
     --list|-h|--help) usage ;;
     --check) CHECK_ONLY=1; WANT="mounts verify" ;;
@@ -2270,7 +2269,7 @@ mkdir -p /mnt1/usr/local/bin "$TOOLS_JBROOT/bin" "$TOOLS_JBROOT/usr/bin" || exit
 echo DONE_OK' "could not create jbtools directories" >/dev/null
     deploy_jbtool_verified boot/jbboot.sh /mnt1/usr/local/bin/jbboot.sh "jbboot.sh (System)" 0
     deploy_jbtool_verified boot/jbboot.sh "$TOOLS_JBROOT/bin/jbboot.sh" "jbboot.sh (Data)" 0
-    for b in spawnprobe/personaalloc photodiag/photodiag spawnprobe/personaprobe; do
+    for b in spawnprobe/personaalloc spawnprobe/personaprobe; do
         [ -f "$b" ] || continue
         n=$(basename "$b")
         deploy_jbtool_verified "$b" "$TOOLS_JBROOT/usr/bin/$n" "$n (Data)" 1
