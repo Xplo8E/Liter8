@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pfwatch_jetsam.h"
 #include "pfwatch_reboot.h"
 
 #define PROC_ALL_PIDS 1
@@ -192,6 +193,20 @@ static void watch_logf(const char *fmt, ...) {
     vfprintf(log, fmt, ap);
     va_end(ap);
     fclose(log);
+}
+
+/* pfwatch_jetsam.h logs through this so it never opens its own log path. */
+__attribute__((format(printf, 2, 3)))
+static void pfwatch_jetsam_log_adapter(void *ctx, const char *fmt, ...) {
+    (void)ctx;
+    if (!fmt) return;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    watch_logf("%s", buf);
 }
 
 static uint32_t failure_backoff_ms(unsigned failures) {
@@ -385,10 +400,27 @@ int main(void) {
     struct watch_state st = {0};
     st.discovery_started_ns = monotonic_now_ns();
     pfwatch_reboot_state_t reboot_state = {0};
+    /* The jetsam watch keeps its own fd, vnode state and gate: a reboot
+     * request must never consume or pause a jetsam request, or vice versa. */
+    pfwatch_jetsam_state_t jetsam_state = {0};
+    int jetsam_dir_fd = -1;
+    bool jetsam_vnode_active = false;
+    bool jetsam_check_pending = true;
     bool need_target_scan = true;
     bool need_target_check = false;
 
     for (;;) {
+        if (kq >= 0 && !jetsam_vnode_active && jetsam_dir_fd < 0) {
+            jetsam_dir_fd = open_watch_dir_fd(PFWATCH_JETSAM_REQUEST_DIR);
+            if (jetsam_dir_fd >= 0) {
+                jetsam_vnode_active = kq_set_vnode_watch(kq, jetsam_dir_fd, EV_ADD | EV_CLEAR);
+                if (!jetsam_vnode_active) {
+                    close(jetsam_dir_fd);
+                    jetsam_dir_fd = -1;
+                }
+            }
+        }
+
         if (kq >= 0 && have_req_dir && req_dir_fd < 0) {
             req_dir_fd = open_watch_dir_fd(req_dir);
             if (req_dir_fd >= 0) {
@@ -431,6 +463,22 @@ int main(void) {
                         req_vnode_paused = true;
                     }
                 }
+            }
+        }
+
+        /* One monotonic gate: pending forces a poll, otherwise the 2s cooldown
+         * decides. Fail-soft, it never exits or blocks the loop. */
+        (void)pfwatch_jetsam_poll_if_due(&jetsam_state, pfwatch_jetsam_now_ns(),
+                                         jetsam_check_pending,
+                                         pfwatch_jetsam_log_adapter, NULL);
+        jetsam_check_pending = false;
+        uint64_t jetsam_wait_ns = UINT64_MAX;
+        if (jetsam_state.has_polled) {
+            uint64_t since_ns = now_ns >= jetsam_state.last_poll_ns
+                ? now_ns - jetsam_state.last_poll_ns
+                : (uint64_t)PFWATCH_JETSAM_POLL_INTERVAL_NS;
+            if (since_ns < (uint64_t)PFWATCH_JETSAM_POLL_INTERVAL_NS) {
+                jetsam_wait_ns = (uint64_t)PFWATCH_JETSAM_POLL_INTERVAL_NS - since_ns;
             }
         }
 
@@ -563,6 +611,9 @@ int main(void) {
         if (reboot_wait_ns < wait_ns) {
             wait_ns = reboot_wait_ns;
         }
+        if (jetsam_wait_ns < wait_ns) {
+            wait_ns = jetsam_wait_ns;
+        }
         if (!req_vnode_active && wait_ns > kFallbackPollMs * 1000000ULL) {
             wait_ns = kFallbackPollMs * 1000000ULL;
         }
@@ -579,8 +630,8 @@ int main(void) {
         timeout.tv_sec = (time_t)(wait_ns / 1000000000ULL);
         timeout.tv_nsec = (long)(wait_ns % 1000000000ULL);
 
-        struct kevent events[4];
-        int nev = kevent(kq, NULL, 0, events, 4, &timeout);
+        struct kevent events[5];
+        int nev = kevent(kq, NULL, 0, events, 5, &timeout);
         if (nev < 0) {
             if (errno == EINTR) {
                 continue;
@@ -623,6 +674,14 @@ int main(void) {
                     req_dir_fd = -1;
                     req_vnode_active = false;
                     req_vnode_paused = false;
+                }
+            } else if (ev->filter == EVFILT_VNODE &&
+                       jetsam_dir_fd >= 0 && ev->ident == (uintptr_t)jetsam_dir_fd) {
+                jetsam_check_pending = true;
+                if ((ev->fflags & (NOTE_DELETE | NOTE_REVOKE)) != 0) {
+                    close(jetsam_dir_fd);
+                    jetsam_dir_fd = -1;
+                    jetsam_vnode_active = false;
                 }
             } else if (ev->filter == EVFILT_PROC &&
                        watched_pid > 1 && ev->ident == (uintptr_t)watched_pid &&

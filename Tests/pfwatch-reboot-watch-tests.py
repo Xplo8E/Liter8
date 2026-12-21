@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PHOTOFORCE_DIR = ROOT / "device/photoforce"
 REBOOT_HDR = PHOTOFORCE_DIR / "pfwatch_reboot.h"
+JETSAM_HDR = PHOTOFORCE_DIR / "pfwatch_jetsam.h"
 PFWATCH_M = PHOTOFORCE_DIR / "pfwatch.m"
 PFWATCH_ENT = PHOTOFORCE_DIR / "pfruntimeprobe.ent"
 BUILD_SH = PHOTOFORCE_DIR / "build.sh"
@@ -266,6 +267,395 @@ int main(int argc, char **argv) {
     return MOCK_EXIT_CODE;
 }
 """
+
+JETSAM_HARNESS_C = r"""
+#include "pfwatch_jetsam.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static char g_log[4096];
+static size_t g_log_len;
+
+static void harness_log(void *ctx, const char *fmt, ...) {
+    (void)ctx;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(g_log + g_log_len, sizeof(g_log) - g_log_len, fmt, ap);
+    va_end(ap);
+    if (n > 0 && (size_t)n < sizeof(g_log) - g_log_len) {
+        g_log_len += (size_t)n;
+    }
+}
+
+static int dump_log(void) {
+    printf("LOG=%s", g_log_len ? g_log : "(empty)");
+    if (g_log_len && g_log[g_log_len - 1] != '\n') printf("\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *cmd = argv[1];
+
+    if (strcmp(cmd, "check") == 0) {
+        pfwatch_jetsam_state_t st = {0};
+        int r = pfwatch_jetsam_check_once(&st, harness_log, NULL);
+        printf("RESULT=%d\n", r);
+        dump_log();
+        return 0;
+    }
+
+    if (strcmp(cmd, "check-repeated") == 0) {
+        int count = argc > 2 ? atoi(argv[2]) : 3;
+        pfwatch_jetsam_state_t st = {0};
+        for (int i = 0; i < count; i++) {
+            int r = pfwatch_jetsam_check_once(&st, harness_log, NULL);
+            printf("RESULT=%d\n", r);
+        }
+        dump_log();
+        return 0;
+    }
+
+    if (strcmp(cmd, "poll-gate") == 0) {
+        pfwatch_jetsam_state_t st = {0};
+        int r0 = pfwatch_jetsam_poll_if_due(&st, 1000000000ULL, true, harness_log, NULL);
+        if (!st.has_polled || st.last_poll_ns != 1000000000ULL) {
+            printf("GATE=stale-timestamp\n");
+            return 20;
+        }
+
+        /* Rejection must still refresh the timestamp: no immediate re-run. */
+        int r1 = pfwatch_jetsam_poll_if_due(&st, 1000000000ULL +
+                                           (uint64_t)PFWATCH_JETSAM_POLL_INTERVAL_NS - 1ULL,
+                                           false, harness_log, NULL);
+        if (r1 != 0) {
+            printf("GATE=ran-before-cooldown\n");
+            return 21;
+        }
+        int r2 = pfwatch_jetsam_poll_if_due(&st, 500000000ULL, false, harness_log, NULL);
+        if (r2 != 0) {
+            printf("GATE=ran-on-backward-clock\n");
+            return 22;
+        }
+        int r3 = pfwatch_jetsam_poll_if_due(&st, 1000000000ULL +
+                                           (uint64_t)PFWATCH_JETSAM_POLL_INTERVAL_NS,
+                                           false, harness_log, NULL);
+        printf("GATE=ok r0=%d r3=%d\n", r0, r3);
+        dump_log();
+        return 0;
+    }
+
+    return 2;
+}
+"""
+
+
+class PfwatchJetsamWatchTests(unittest.TestCase):
+    """polls <jbroot>/etc/lhook.jetsam from a mobile-owned request file."""
+
+    work_tmp: tempfile.TemporaryDirectory[str]
+    work: Path
+    req_dir: Path
+    req_path: Path
+    jbroot: Path
+    config_path: Path
+    harness: Path
+
+    REAL_UID = 501
+    JBROOT_NAME = ".jbroot-A1B2C3D4E5F60710"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.work_tmp = tempfile.TemporaryDirectory(prefix="pfwatch-jetsam-test-")
+        cls.work = Path(cls.work_tmp.name)
+        cls.req_dir = cls.work / "mobile"
+        cls.req_dir.mkdir(mode=0o755)
+        cls.req_path = cls.req_dir / ".liter8-jetsam-request"
+        cls.jbroot = cls.work / "jbroot"
+        cls.jbroot.mkdir(mode=0o755)
+        cls.config_path = cls.jbroot / "etc" / "lhook.jetsam"
+        # Real jbroot locations replace the whole path, so the rootless tree is a
+        # mount point: tests that want it absent unmount it instead of deleting it.
+        cls.apps_dir = cls.work / "apps"
+        cls.jbroot_absent = cls.work / "no-jbroot"
+        cls.jbroot_absent.mkdir(mode=0o755)
+
+        harness_src = cls.work / "harness_jetsam.c"
+        harness_src.write_text(JETSAM_HARNESS_C)
+        cls.harness = cls.work / "harness_jetsam"
+        subprocess.run(
+            [
+                "xcrun",
+                "clang",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O2",
+                "-I",
+                str(PHOTOFORCE_DIR),
+                f"-DPFWATCH_JETSAM_REQUEST_DIR={c_string_literal(str(cls.req_dir))}",
+                f"-DPFWATCH_JETSAM_REQUEST_PATH={c_string_literal(str(cls.req_path))}",
+                f"-DPFWATCH_JETSAM_MOBILE_UID={cls.REAL_UID}",
+                "-DL8_JBROOT_SKIP_UID_CHECK",
+                "-DLHOOK_JETSAM_SKIP_UID_CHECK",
+                f"-DL8_JBROOT_VAR_JB_PATH={c_string_literal(str(cls.jbroot))}",
+                f"-DL8_JBROOT_APPS_DIR={c_string_literal(str(cls.apps_dir))}",
+                str(harness_src),
+                "-o",
+                str(cls.harness),
+            ],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.req_dir.exists():
+            cls.req_dir.chmod(0o755)
+        cls.work_tmp.cleanup()
+
+    def setUp(self) -> None:
+        self.req_dir.chmod(0o755)
+        for p in list(self.req_dir.iterdir()) + list(self.work.glob("extra_*")):
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+        if self.config_path.parent.exists():
+            shutil.rmtree(self.config_path.parent)
+
+    def run_harness(self, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        res = subprocess.run(
+            [str(self.harness), *args], capture_output=True, text=True, timeout=timeout
+        )
+        self.assertEqual(res.returncode, 0, f"harness failed: {res.stdout}\n{res.stderr}")
+        return res
+
+    def results(self, stdout: str) -> list[int]:
+        return [int(line.split("=", 1)[1]) for line in stdout.splitlines()
+                if line.startswith("RESULT=")]
+
+    def write_request(self, content: bytes, mode: int = 0o600) -> None:
+        self.req_path.write_bytes(content)
+        self.req_path.chmod(mode)
+
+    def use_rootless(self) -> None:
+        """Mount the rootless jbroot and unmount any roothide one."""
+        if self.apps_dir.exists():
+            shutil.rmtree(self.apps_dir)
+        self.jbroot.mkdir(mode=0o755, exist_ok=True)
+        self.jbroot_absent.rename(self.jbroot) if self.jbroot_absent.exists() else None
+
+    def use_roothide(self) -> Path:
+        """Mount one roothide jbroot and unmount the rootless one."""
+        self.jbroot.rename(self.jbroot_absent)
+        self.apps_dir.mkdir(mode=0o755, exist_ok=True)
+        root = self.apps_dir / self.JBROOT_NAME
+        root.mkdir(mode=0o755, exist_ok=True)
+        return root
+
+    def use_no_jbroot(self) -> None:
+        if self.apps_dir.exists():
+            shutil.rmtree(self.apps_dir)
+        if self.jbroot.exists():
+            self.jbroot.rename(self.jbroot_absent)
+
+    def test_jetsam_01_valid_request_applied_rootless(self) -> None:
+        self.use_rootless()
+        self.write_request(b"3\n")
+        res = self.run_harness("check")
+        self.assertEqual(self.results(res.stdout), [1])
+        self.assertFalse(self.req_path.exists(), "consumed request must be unlinked")
+        self.assertEqual(self.config_path.read_text(), "3\n")
+        self.assertEqual(stat.S_IMODE(self.config_path.stat().st_mode), 0o644)
+        self.assertIn("applied multiplier 3", res.stdout)
+
+    def test_jetsam_02_valid_request_applied_roothide(self) -> None:
+        roothide_root = self.use_roothide()
+        self.write_request(b"5\n")
+        res = self.run_harness("check")
+        self.assertEqual(self.results(res.stdout), [1])
+        self.assertFalse(self.req_path.exists())
+        written = roothide_root / "etc" / "lhook.jetsam"
+        self.assertEqual(written.read_text(), "5\n")
+        self.assertEqual(stat.S_IMODE(written.stat().st_mode), 0o644)
+        self.assertFalse(self.config_path.exists(), "must not also write the rootless tree")
+
+    def test_jetsam_03_numeric_forms(self) -> None:
+        for raw, expect in ((b"1", "1\n"), (b"4", "4\n"), (b"2\n", "2\n")):
+            with self.subTest(raw=raw):
+                self.setUp()
+                self.use_rootless()
+                self.write_request(raw)
+                res = self.run_harness("check")
+                self.assertEqual(self.results(res.stdout), [1])
+                self.assertEqual(self.config_path.read_text(), expect)
+
+    def test_jetsam_04_symlink_and_dangling_not_unlinked(self) -> None:
+        target = self.work / "extra_target"
+        target.write_text("3\n")
+        target.chmod(0o600)
+        for link in (target, self.work / "extra_dangling"):
+            with self.subTest(dangling=link != target):
+                self.setUp()
+                target.write_text("3\n")
+                target.chmod(0o600)
+                self.req_path.symlink_to(link)
+                res = self.run_harness("check")
+                self.assertEqual(self.results(res.stdout), [-1])
+                self.assertTrue(self.req_path.is_symlink(), "symlink must NOT be unlinked")
+                self.assertFalse(self.config_path.exists())
+                self.assertEqual(target.read_text(), "3\n")
+                self.assertIn("symlink", res.stdout)
+
+    def test_jetsam_05_fifo_directory_hardlink_not_unlinked(self) -> None:
+        os.mkfifo(self.req_path, 0o600)
+        self.assertEqual(self.results(self.run_harness("check", timeout=20).stdout), [-1])
+        self.assertTrue(self.req_path.exists(), "FIFO must not be unlinked")
+        self.assertFalse(self.config_path.exists())
+
+        self.setUp()
+        self.req_path.mkdir(mode=0o755)
+        res = self.run_harness("check-repeated", "3")
+        self.assertEqual(self.results(res.stdout), [-1, -1, -1])
+        self.assertTrue(self.req_path.is_dir(), "directory must not be unlinked")
+        self.assertEqual(res.stdout.count("LOG="), 1)
+        self.assertEqual(res.stdout.count("jetsam rejected:"), 1, "repeated code logged once")
+
+        self.setUp()
+        other = self.work / "extra_hardlink"
+        self.write_request(b"3\n")
+        os.link(self.req_path, other)
+        self.assertEqual(self.results(self.run_harness("check").stdout), [-1])
+        self.assertTrue(self.req_path.exists(), "hardlinked request must not be unlinked")
+        self.assertTrue(other.exists())
+        self.assertFalse(self.config_path.exists())
+
+    def test_jetsam_06_bad_mode_and_owner_not_unlinked(self) -> None:
+        for bad_mode in (0o666, 0o664):
+            with self.subTest(mode=oct(bad_mode)):
+                self.setUp()
+                self.write_request(b"3\n", mode=bad_mode)
+                self.assertEqual(self.results(self.run_harness("check").stdout), [-1])
+                self.assertTrue(self.req_path.exists(), "writable request must not be unlinked")
+                self.assertFalse(self.config_path.exists())
+
+        # Exercise wrong-owner rejection unconditionally as non-root by compiling
+        # a harness expecting a different mobile UID (REAL_UID + 1).
+        wrong_uid_bin = self.work / "jetsam_harness_wrong_uid"
+        harness_src = self.work / "harness_jetsam.c"
+        subprocess.run(
+            [
+                "xcrun",
+                "clang",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O2",
+                "-I",
+                str(PHOTOFORCE_DIR),
+                f"-DPFWATCH_JETSAM_REQUEST_DIR={c_string_literal(str(self.req_dir))}",
+                f"-DPFWATCH_JETSAM_REQUEST_PATH={c_string_literal(str(self.req_path))}",
+                f"-DPFWATCH_JETSAM_MOBILE_UID={self.REAL_UID + 1}",
+                "-DL8_JBROOT_SKIP_UID_CHECK",
+                "-DLHOOK_JETSAM_SKIP_UID_CHECK",
+                f"-DL8_JBROOT_VAR_JB_PATH={c_string_literal(str(self.jbroot))}",
+                f"-DL8_JBROOT_APPS_DIR={c_string_literal(str(self.apps_dir))}",
+                str(harness_src),
+                "-o",
+                str(wrong_uid_bin),
+            ],
+            check=True,
+        )
+        self.setUp()
+        self.write_request(b"3\n")
+        res = subprocess.run([str(wrong_uid_bin), "check"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.results(res.stdout), [-1])
+        self.assertTrue(self.req_path.exists(), "wrong-owner request must not be unlinked")
+        self.assertFalse(self.config_path.exists())
+        self.assertIn("owner is not mobile", res.stdout)
+
+    def test_jetsam_07_oversize_unlinked_and_rejected(self) -> None:
+        self.write_request(b"333333333\n")
+        res = self.run_harness("check")
+        self.assertEqual(self.results(res.stdout), [-1])
+        self.assertFalse(self.req_path.exists(), "oversized mobile-owned file is cleaned up")
+        self.assertFalse(self.config_path.exists())
+        self.assertIn("size out of range", res.stdout)
+
+    def test_jetsam_08_malformed_content_unlinked_and_rejected(self) -> None:
+        for raw in (b"0", b"6", b"2\n\n", b"2x", b"2\x00", b""):
+            with self.subTest(raw=raw):
+                self.setUp()
+                self.write_request(raw)
+                self.assertEqual(self.results(self.run_harness("check").stdout), [-1])
+                self.assertFalse(self.req_path.exists(), "malformed request must be unlinked")
+                self.assertFalse(self.config_path.exists())
+
+    def test_jetsam_09_unlink_failure_never_writes_config(self) -> None:
+        self.write_request(b"3\n")
+        self.req_dir.chmod(0o555)
+        try:
+            res = self.run_harness("check-repeated", "3")
+        finally:
+            self.req_dir.chmod(0o755)
+        if os.getuid() == 0:
+            self.skipTest("root ignores directory write permission")
+        self.assertEqual(self.results(res.stdout), [-1, -1, -1])
+        self.assertTrue(self.req_path.exists())
+        self.assertFalse(self.config_path.exists(), "config must NOT be written if unlink failed")
+        self.assertEqual(res.stdout.count("jetsam rejected:"), 1)
+        self.assertIn("failed to unlink request", res.stdout)
+
+    def test_jetsam_09b_missing_jbroot_fails_closed(self) -> None:
+        self.use_no_jbroot()
+        self.write_request(b"3\n")
+        res = self.run_harness("check")
+        self.assertEqual(self.results(res.stdout), [-1])
+        self.assertFalse(self.req_path.exists(), "request is consumed before jbroot discovery")
+        self.assertFalse(self.config_path.exists())
+        self.assertIn("jbroot discovery failed", res.stdout)
+
+    def test_jetsam_10_poll_gate_single_monotonic_cooldown(self) -> None:
+        res = self.run_harness("poll-gate")
+        self.assertIn("GATE=ok", res.stdout)
+
+    def test_jetsam_11_source_invariants(self) -> None:
+        text = JETSAM_HDR.read_text()
+        no_comments = re.sub(r"/\\*.*?\\*/", "", text, flags=re.DOTALL)
+        no_comments = re.sub(r"//.*", "", no_comments)
+        for banned in ("system(", "popen(", "execve(", "execl(", "execv(", "fork("):
+            self.assertNotIn(banned, no_comments, f"pfwatch_jetsam.h must not call {banned}")
+        for banned in ("Foundation", "@interface", "@implementation", "#import"):
+            self.assertNotIn(banned, no_comments)
+        self.assertIn('#include "../launchdhook/lhook_jetsam.h"', text)
+        self.assertIn('#include "../common/l8_jbroot.h"', text)
+        # Defining the syscall switch would pull the private memorystatus path in.
+        self.assertNotIn("#define LHOOK_JETSAM_ENABLE_SYSCALL", no_comments)
+        self.assertIn("PFWATCH_JETSAM_MOBILE_UID ((uid_t)501)", text)
+        self.assertIsNone(
+            re.search(r"posix_spawnattr|0x4[cC]|0x48", no_comments),
+            "pfwatch_jetsam.h must carry no private struct offsets",
+        )
+
+        pfw_text = PFWATCH_M.read_text()
+        self.assertEqual(pfw_text.count("pfwatch_jetsam_poll_if_due("), 1)
+        match = re.search(r"struct kevent events\[(\d+)\]", pfw_text)
+        if match is None:
+            self.fail("pfwatch.m must declare a fixed kevent events[] array")
+        cap = int(match.group(1))
+        self.assertGreaterEqual(cap, 5)
+        self.assertIn("jetsam_check_pending = true;", pfw_text)
+        self.assertIn("PFWATCH_JETSAM_REQUEST_DIR", pfw_text)
+        self.assertIn("pfwatch_jetsam_log_adapter", pfw_text)
 
 
 class PfwatchRebootWatchTests(unittest.TestCase):
@@ -901,6 +1291,12 @@ class PfwatchRebootWatchTests(unittest.TestCase):
                 if item.name in ("pfwatch", "pfruntimeprobe"):
                     continue
                 shutil.copy2(item, stage_pf / item.name)
+            # pfwatch_jetsam.h includes ../common/l8_jbroot.h and
+            # ../launchdhook/lhook_jetsam.h by relative path.
+            for rel_hdr in ("device/common/l8_jbroot.h", "device/launchdhook/lhook_jetsam.h"):
+                dst = stage / rel_hdr
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel_hdr, dst)
             if TOOLS_LDID.exists():
                 shutil.copy2(TOOLS_LDID, stage_tools / TOOLS_LDID.name)
 
