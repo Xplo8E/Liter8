@@ -56,7 +56,7 @@ PRs welcome on any of these, especially SEP.
 | iOS 27.2.1      | `24B156`   | run       | experimental | experimental |
 | iOS 27.3 beta 1 | `24C5037i` | run       | experimental | experimental |
 | iOS 27.3        | `24C69`    | experimental | experimental | experimental |
-| iOS 27.4 beta 1 | `24D5036h` | experimental | -         | -            |
+| iOS 27.4 beta 1 | `24D5036h` | experimental | experimental | experimental |
 
 **run**: I did an erase restore, booted it normally, then rebooted and it came back up.
 
