@@ -67,6 +67,21 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 #ifndef L8_RH_CLS_OPEN_CLIENT
 #define L8_RH_CLS_OPEN_CLIENT "_LSDOpenClient"
 #endif
+#ifndef L8_RH_CLS_QUERY_CTX
+#define L8_RH_CLS_QUERY_CTX   "_LSQueryContext"
+#endif
+#ifndef L8_RH_CLS_PI_UNITS
+#define L8_RH_CLS_PI_UNITS    "LSPlugInQueryWithUnits"
+#endif
+#ifndef L8_RH_CLS_PI_IDENT
+#define L8_RH_CLS_PI_IDENT    "LSPlugInQueryWithIdentifier"
+#endif
+#ifndef L8_RH_CLS_PI_QDICT
+#define L8_RH_CLS_PI_QDICT    "LSPlugInQueryWithQueryDictionary"
+#endif
+#ifndef L8_RH_CLS_PI_ALL
+#define L8_RH_CLS_PI_ALL      "LSPlugInQueryAllUnits"
+#endif
 #ifndef L8_RH_CLS_CM_WAKE
 #define L8_RH_CLS_CM_WAKE     "CMWakeGestureManager"
 #endif
@@ -91,9 +106,11 @@ static IMP gOrigCanOpenURL = NULL;
 static IMP gOrigLSDOpenApp = NULL;
 static IMP gOrigLSDOpenURLFileHandle = NULL;
 static IMP gOrigLSDOpenURLOptions = NULL;
+static IMP gOrigResolveQueries = NULL;
 
-/* Re-entrancy guard when our own lsd hook queries LSApplicationWorkspace. */
+/* Re-entrancy guards for lsd hooks that invoke LaunchServices helpers. */
 static __thread int gL8InSchemeLookup = 0;
+static __thread int gL8InResolveQueries = 0;
 
 /* Reusable DSO-first jbroot cache helper (tested directly in host self-tests). */
 typedef int (*l8_rh_jbroot_lookup_fn)(const void *addr, char *out, size_t out_size, int *out_is_rh);
@@ -950,6 +967,253 @@ static void l8_lsd_openURLOptions(id self, SEL _cmd, NSURL *url, id options,
     ((void (*)(id, SEL, id, id, id))origIMP)(self, _cmd, url, options, completionHandler);
 }
 
+/*
+ * _LSQueryContext -_resolveQueries:XPCConnection:error:
+ * Adapted from roothide/Dopamine-roothide@9617d75f (MIT license):
+ * BaseBin/roothidehooks/src/lsd.x:521-615.
+ *
+ * Pure-ObjC implementation with fail-closed guards for:
+ * - marker / blacklist / connection / query-set / dictionary / error pass-through
+ * - safe KVC access (@try/@catch) and _pluginUnits count bounds check
+ * - immutable NSDictionary / NSArray results without mutating during enumeration
+ * - non-recursive LSPlugInQueryAllUnits resolution via origIMP + depth guard
+ * - proper MRC ownership (-fno-objc-arc)
+ */
+static id l8_lsd_safe_kvc_get(id obj, NSString *key) {
+    if (obj == nil || key == nil) return nil;
+    @try {
+        return [obj valueForKey:key];
+    } @catch (NSException *ignored) {
+        (void)ignored;
+        return nil;
+    }
+}
+
+static void l8_lsd_safe_kvc_set(id obj, NSString *key, id value) {
+    if (obj == nil || key == nil) return;
+    @try {
+        [obj setValue:value forKey:key];
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+}
+
+static BOOL l8_lsd_bundle_is_hidden(id bundle, const char *jbroot) {
+    if (bundle == nil) return NO;
+    SEL bidSel = sel_registerName("bundleIdentifier");
+    if ([bundle respondsToSelector:bidSel]) {
+        id bid = ((id (*)(id, SEL))objc_msgSend)(bundle, bidSel);
+        if ([bid isKindOfClass:[NSString class]] &&
+            l8_rh_is_sensitive_app_id([(NSString *)bid UTF8String])) {
+            return YES;
+        }
+    }
+    SEL urlSel = sel_registerName("bundleURL");
+    if ([bundle respondsToSelector:urlSel]) {
+        id url = ((id (*)(id, SEL))objc_msgSend)(bundle, urlSel);
+        if ([url isKindOfClass:[NSURL class]]) {
+            NSString *p = [(NSURL *)url path];
+            if (p && l8_rh_is_jailbreak_bundle_path([p fileSystemRepresentation], jbroot)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static BOOL l8_lsd_plugin_is_hidden(id plugin, const char *jbroot) {
+    if (plugin == nil) return NO;
+    SEL containSel = sel_registerName("containingBundle");
+    if ([plugin respondsToSelector:containSel]) {
+        id appbundle = ((id (*)(id, SEL))objc_msgSend)(plugin, containSel);
+        if (l8_lsd_bundle_is_hidden(appbundle, jbroot)) {
+            return YES;
+        }
+    }
+    return l8_lsd_bundle_is_hidden(plugin, jbroot);
+}
+
+static NSArray *l8_lsd_filter_plugin_array(id key, NSArray *plugins, Class unitsCls,
+                                           const char *jbroot, BOOL *outDidFilter) {
+    if (outDidFilter) *outDidFilter = NO;
+    if (![plugins isKindOfClass:[NSArray class]]) return plugins;
+
+    NSUInteger origCount = [plugins count];
+    if (origCount == 0) return plugins;
+
+    NSMutableIndexSet *removed = [[NSMutableIndexSet alloc] init];
+    for (NSUInteger i = 0; i < origCount; i++) {
+        if (l8_lsd_plugin_is_hidden([plugins objectAtIndex:i], jbroot)) {
+            [removed addIndex:i];
+        }
+    }
+    if ([removed count] == 0) {
+        [removed release];
+        return plugins;
+    }
+
+    NSArray *filtered = plugins;
+    if ([plugins isKindOfClass:[NSMutableArray class]]) {
+        [(NSMutableArray *)plugins removeObjectsAtIndexes:removed];
+    } else {
+        NSMutableArray *copy = [plugins mutableCopy];
+        [copy removeObjectsAtIndexes:removed];
+        filtered = [copy autorelease];
+    }
+
+    if (unitsCls != Nil && [key isKindOfClass:unitsCls]) {
+        id rawUnits = l8_lsd_safe_kvc_get(key, @"_pluginUnits");
+        if ([rawUnits isKindOfClass:[NSArray class]] &&
+            [(NSArray *)rawUnits count] == origCount) {
+            NSMutableArray *units = [(NSArray *)rawUnits mutableCopy];
+            [units removeObjectsAtIndexes:removed];
+            NSArray *newUnits = [units copy];
+            [units release];
+            l8_lsd_safe_kvc_set(key, @"_pluginUnits", newUnits);
+            [newUnits release];
+        }
+    }
+
+    [removed release];
+    if (outDidFilter) *outDidFilter = YES;
+    return filtered;
+}
+
+static NSDictionary *l8_lsd_filter_plugin_query_result(
+    id self, SEL _cmd, IMP origIMP, NSDictionary *result,
+    id connection, const char *jbroot
+) {
+    Class unitsCls = objc_lookUpClass(L8_RH_CLS_PI_UNITS);
+    Class identCls = objc_lookUpClass(L8_RH_CLS_PI_IDENT);
+    Class qdictCls = objc_lookUpClass(L8_RH_CLS_PI_QDICT);
+    Class allCls = objc_lookUpClass(L8_RH_CLS_PI_ALL);
+    if (unitsCls == Nil && identCls == Nil && qdictCls == Nil && allCls == Nil) {
+        return result;
+    }
+
+    SEL initUnitsSel = sel_registerName("initWithPlugInUnits:forDatabaseWithUUID:");
+    NSArray *keys = [result allKeys];
+    NSMutableArray *repKeys = nil;
+    NSMutableArray *repVals = nil;
+
+    for (id key in keys) {
+        BOOL isDirectPluginQuery =
+            (unitsCls != Nil && [key isKindOfClass:unitsCls]) ||
+            (identCls != Nil && [key isKindOfClass:identCls]) ||
+            (qdictCls != Nil && [key isKindOfClass:qdictCls]);
+        if (isDirectPluginQuery) {
+            id rawVal = [result objectForKey:key];
+            if (![rawVal isKindOfClass:[NSArray class]]) continue;
+            BOOL didFilter = NO;
+            NSArray *filtered = l8_lsd_filter_plugin_array(
+                key, (NSArray *)rawVal, unitsCls, jbroot, &didFilter);
+            if (didFilter && filtered != rawVal &&
+                [key conformsToProtocol:@protocol(NSCopying)]) {
+                if (!repKeys) {
+                    repKeys = [[NSMutableArray alloc] init];
+                    repVals = [[NSMutableArray alloc] init];
+                }
+                [repKeys addObject:key];
+                [repVals addObject:filtered];
+            }
+            continue;
+        }
+
+        if (allCls != Nil && [key isKindOfClass:allCls] &&
+            origIMP != NULL && unitsCls != Nil &&
+            [unitsCls instancesRespondToSelector:initUnitsSel]) {
+            id rawUnitsArray = [result objectForKey:key];
+            if (![rawUnitsArray isKindOfClass:[NSArray class]]) continue;
+            for (id unitsResult in (NSArray *)rawUnitsArray) {
+                if (unitsResult == nil) continue;
+                id dbUUID = l8_lsd_safe_kvc_get(unitsResult, @"_dbUUID");
+                id pluginUnits = l8_lsd_safe_kvc_get(unitsResult, @"_pluginUnits");
+                if (![dbUUID isKindOfClass:[NSUUID class]] ||
+                    ![pluginUnits isKindOfClass:[NSArray class]] ||
+                    [(NSArray *)pluginUnits count] == 0) {
+                    continue;
+                }
+                id unitQuery = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                    [unitsCls alloc], initUnitsSel, pluginUnits, dbUUID);
+                if (unitQuery == nil) continue;
+                NSMutableSet *subQueries = [[NSMutableSet alloc] initWithObjects:unitQuery, nil];
+                NSError *subErr = nil;
+                gL8InResolveQueries++;
+                id subResult = ((id (*)(id, SEL, id, id, NSError **))origIMP)(
+                    self, _cmd, subQueries, connection, &subErr);
+                gL8InResolveQueries--;
+                [subQueries release];
+                if (subErr == nil && [subResult isKindOfClass:[NSDictionary class]]) {
+                    (void)l8_lsd_filter_plugin_query_result(
+                        self, _cmd, NULL, (NSDictionary *)subResult, connection, jbroot);
+                    for (id subKey in [(NSDictionary *)subResult allKeys]) {
+                        if (![subKey isKindOfClass:unitsCls]) continue;
+                        id filteredUnits = l8_lsd_safe_kvc_get(subKey, @"_pluginUnits");
+                        if ([filteredUnits isKindOfClass:[NSArray class]] &&
+                            [(NSArray *)filteredUnits count] < [(NSArray *)pluginUnits count]) {
+                            l8_lsd_safe_kvc_set(unitsResult, @"_pluginUnits", filteredUnits);
+                        }
+                        break;
+                    }
+                }
+                [unitQuery release];
+            }
+        }
+    }
+
+    if (repKeys == nil) {
+        return result;
+    }
+
+    NSMutableDictionary *target = [result isKindOfClass:[NSMutableDictionary class]]
+        ? (NSMutableDictionary *)result
+        : [[result mutableCopy] autorelease];
+    NSUInteger repCount = [repKeys count];
+    for (NSUInteger i = 0; i < repCount; i++) {
+        [target setObject:[repVals objectAtIndex:i] forKey:[repKeys objectAtIndex:i]];
+    }
+    [repKeys release];
+    [repVals release];
+    return target;
+}
+
+static id l8_lsd_resolveQueries(id self, SEL _cmd, id queries, id connection, NSError **perror) {
+    IMP origIMP = L8_RH_LOAD_IMP(gOrigResolveQueries);
+    if (!origIMP) return nil;
+
+    id result = ((id (*)(id, SEL, id, id, NSError **))origIMP)(
+        self, _cmd, queries, connection, perror);
+
+    if (gL8InResolveQueries > 0) {
+        return result;
+    }
+    if (perror != NULL && *perror != nil) {
+        return result;
+    }
+    if (result == nil || ![result isKindOfClass:[NSDictionary class]]) {
+        return result;
+    }
+    if (queries == nil || ![queries isKindOfClass:[NSSet class]]) {
+        return result;
+    }
+    if (connection == nil) {
+        return result;
+    }
+
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    if (!l8_rh_marker_armed(jbroot, sizeof(jbroot), NULL)) {
+        return result;
+    }
+
+    pid_t caller = l8_lsd_connection_pid(connection);
+    if (caller <= 1 || !l8_rh_pid_is_blacklisted(caller, jbroot)) {
+        return result;
+    }
+
+    return l8_lsd_filter_plugin_query_result(
+        self, _cmd, origIMP, (NSDictionary *)result, connection, jbroot);
+}
+
 /* ========================================================= Initialization */
 
 static void l8_rh_install_springboard_hooks(void) {
@@ -1095,10 +1359,23 @@ static void l8_rh_install_lsd_hooks(void) {
             (IMP)l8_lsd_openURLOptions, &gOrigLSDOpenURLOptions);
     }
 
+    Class qctxCls = objc_lookUpClass(L8_RH_CLS_QUERY_CTX);
+    BOOL okQuery = NO;
+    if (qctxCls != Nil) {
+        /* 24B156 CoreServices: -[_LSQueryContext _resolveQueries:XPCConnection:error:]
+         * verified via ipsw class-dump as -(id)_resolveQueries:(id)XPCConnection:(id)error:(id*) -> @@:@@^@. */
+        okQuery = l8_rh_swap_exact(
+            class_getInstanceMethod(
+                qctxCls, sel_registerName("_resolveQueries:XPCConnection:error:")),
+            "_LSQueryContext _resolveQueries:XPCConnection:error:", 5, "@@:@@^@",
+            (IMP)l8_lsd_resolveQueries, &gOrigResolveQueries);
+    }
+
     os_log(OS_LOG_DEFAULT,
-           "l8roothidehooks: lsd hooks installed ov=%d get=%d can=%d app=%d urlFH=%d urlOpt=%d",
+           "l8roothidehooks: lsd hooks installed ov=%d get=%d can=%d app=%d urlFH=%d urlOpt=%d query=%d",
            okOv ? 1 : 0, okGet ? 1 : 0, okCan ? 1 : 0,
-           okOpenApp ? 1 : 0, okOpenURLFH ? 1 : 0, okOpenURLOpt ? 1 : 0);
+           okOpenApp ? 1 : 0, okOpenURLFH ? 1 : 0, okOpenURLOpt ? 1 : 0,
+           okQuery ? 1 : 0);
 }
 
 #ifndef LITER8_ROOTHIDEHOOKS_TEST
@@ -1343,9 +1620,163 @@ completionHandler:(void (^)(BOOL, NSError *))completionHandler {
 /* Wrong-signature class to prove fail-closed encoding verification. */
 @interface L8WrongEncClass : NSObject
 - (int)badMethod:(int)x;
+- (void)_resolveQueries:(id)queries XPCConnection:(id)connection error:(NSError **)perror;
 @end
 @implementation L8WrongEncClass
 - (int)badMethod:(int)x { return x + 1; }
+- (void)_resolveQueries:(id)queries XPCConnection:(id)connection error:(NSError **)perror {
+    (void)queries; (void)connection; (void)perror;
+}
+@end
+
+/* _LSQueryContext & LSPlugInQuery* mocks */
+@interface L8MockPlugInBundle : NSObject
+@property (nonatomic, copy) NSString *bundleIdentifier;
+@property (nonatomic, retain) NSURL *bundleURL;
+@end
+@implementation L8MockPlugInBundle
++ (id)bundleWithID:(NSString *)bid url:(NSURL *)url {
+    L8MockPlugInBundle *b = [[[self alloc] init] autorelease];
+    b.bundleIdentifier = bid;
+    b.bundleURL = url;
+    return b;
+}
+- (void)dealloc { [_bundleIdentifier release]; [_bundleURL release]; [super dealloc]; }
+@end
+
+@interface L8MockPlugInProxy : NSObject
+@property (nonatomic, retain) L8MockPlugInBundle *containingBundle;
+@property (nonatomic, retain) NSURL *bundleURL;
+@end
+@implementation L8MockPlugInProxy
++ (id)pluginWithBundle:(L8MockPlugInBundle *)bundle pluginURL:(NSURL *)pluginURL {
+    L8MockPlugInProxy *p = [[[self alloc] init] autorelease];
+    p.containingBundle = bundle;
+    p.bundleURL = pluginURL;
+    return p;
+}
+- (void)dealloc { [_containingBundle release]; [_bundleURL release]; [super dealloc]; }
+@end
+
+@interface L8MockLSPlugInQueryBase : NSObject <NSCopying>
+@end
+@implementation L8MockLSPlugInQueryBase
+- (id)copyWithZone:(NSZone *)zone {
+    (void)zone;
+    return [self retain];
+}
+@end
+
+@interface L8MockLSPlugInQueryWithUnits : L8MockLSPlugInQueryBase {
+    NSArray *_pluginUnits;
+    NSUUID *_dbUUID;
+}
+- (id)initWithPlugInUnits:(id)units forDatabaseWithUUID:(id)dbUUID;
+- (NSArray *)pluginUnits;
+@end
+@implementation L8MockLSPlugInQueryWithUnits
+- (id)initWithPlugInUnits:(id)units forDatabaseWithUUID:(id)dbUUID {
+    self = [super init];
+    if (self) {
+        _pluginUnits = [units copy];
+        _dbUUID = [dbUUID retain];
+    }
+    return self;
+}
+- (id)copyWithZone:(NSZone *)zone {
+    return [[[self class] allocWithZone:zone] initWithPlugInUnits:_pluginUnits forDatabaseWithUUID:_dbUUID];
+}
+- (BOOL)isEqual:(id)object {
+    if (self == object) return YES;
+    if (![object isKindOfClass:[L8MockLSPlugInQueryWithUnits class]]) return NO;
+    L8MockLSPlugInQueryWithUnits *other = (L8MockLSPlugInQueryWithUnits *)object;
+    return [_dbUUID isEqual:other->_dbUUID] &&
+           (_pluginUnits == other->_pluginUnits || [_pluginUnits isEqualToArray:other->_pluginUnits]);
+}
+- (NSUInteger)hash {
+    return [_dbUUID hash];
+}
+- (NSArray *)pluginUnits { return _pluginUnits; }
+- (void)dealloc { [_pluginUnits release]; [_dbUUID release]; [super dealloc]; }
+@end
+
+@interface L8MockLSPlugInQueryWithIdentifier : L8MockLSPlugInQueryBase
+@end
+@implementation L8MockLSPlugInQueryWithIdentifier
+@end
+
+@interface L8MockLSPlugInQueryWithQueryDictionary : L8MockLSPlugInQueryBase
+@end
+@implementation L8MockLSPlugInQueryWithQueryDictionary
+@end
+
+@interface L8MockLSPlugInQueryAllUnits : L8MockLSPlugInQueryBase
+@end
+@implementation L8MockLSPlugInQueryAllUnits
+@end
+
+@interface L8MockLSPlugInQueryAllUnitsResult : NSObject {
+    NSArray *_pluginUnits;
+    NSUUID *_dbUUID;
+}
+- (id)initWithPlugInUnits:(NSArray *)units dbUUID:(NSUUID *)uuid;
+- (NSArray *)pluginUnits;
+@end
+@implementation L8MockLSPlugInQueryAllUnitsResult
+- (id)initWithPlugInUnits:(NSArray *)units dbUUID:(NSUUID *)uuid {
+    self = [super init];
+    if (self) {
+        _pluginUnits = [units copy];
+        _dbUUID = [uuid retain];
+    }
+    return self;
+}
+- (NSArray *)pluginUnits { return _pluginUnits; }
+- (void)dealloc { [_pluginUnits release]; [_dbUUID release]; [super dealloc]; }
+@end
+
+/* Key class lacking _pluginUnits ivar to verify @try/@catch guard. */
+@interface L8MockLSPlugInQueryWithUnitsBadKVC : L8MockLSPlugInQueryWithUnits
+@end
+@implementation L8MockLSPlugInQueryWithUnitsBadKVC
+- (id)valueForKey:(NSString *)key {
+    [NSException raise:NSUndefinedKeyException format:@"unexpected key %@", key];
+    return nil;
+}
+@end
+
+@interface L8MockLSQueryContext : NSObject
+@property (nonatomic, retain) id stubResult;
+@property (nonatomic, retain) NSError *stubError;
+@property (nonatomic, assign) BOOL returnCopiedUnitKey;
+@property (nonatomic, assign) int subQueryCalls;
+@property (nonatomic, retain) NSDictionary *unitLookup;
+- (id)_resolveQueries:(id)queries XPCConnection:(id)connection error:(NSError **)perror;
+@end
+@implementation L8MockLSQueryContext
+- (id)_resolveQueries:(id)queries XPCConnection:(id)connection error:(NSError **)perror {
+    (void)connection;
+    if (self.stubError != nil) {
+        if (perror) *perror = self.stubError;
+        return self.stubResult;
+    }
+    if ([queries isKindOfClass:[NSSet class]] && [(NSSet *)queries count] == 1) {
+        id q = [(NSSet *)queries anyObject];
+        if ([q isKindOfClass:[L8MockLSPlugInQueryWithUnits class]] && self.unitLookup != nil) {
+            self.subQueryCalls++;
+            NSArray *units = [(L8MockLSPlugInQueryWithUnits *)q pluginUnits];
+            NSMutableArray *resolved = [NSMutableArray array];
+            for (id u in units) {
+                id p = [self.unitLookup objectForKey:u];
+                if (p) [resolved addObject:p];
+            }
+            id dictKey = self.returnCopiedUnitKey ? [[q copy] autorelease] : q;
+            return [NSMutableDictionary dictionaryWithObject:resolved forKey:dictKey];
+        }
+    }
+    return self.stubResult;
+}
+- (void)dealloc { [_stubResult release]; [_stubError release]; [_unitLookup release]; [super dealloc]; }
 @end
 
 static void write_file_str(const char *path, const char *content, mode_t mode) {
@@ -1446,6 +1877,13 @@ int main(void) {
             "badMethod", 3, "@@:@", (IMP)l8_sb_applicationInfoForBundleIdentifier, &dummyOrig);
         check("wrong type encoding fails closed (refuses to hook)", !badSwap && dummyOrig == NULL);
 
+        BOOL badQSwap = l8_rh_swap_exact(
+            class_getInstanceMethod(
+                [L8WrongEncClass class],
+                sel_registerName("_resolveQueries:XPCConnection:error:")),
+            "_resolveQueries bad enc", 5, "@@:@@^@", (IMP)l8_lsd_resolveQueries, &dummyOrig);
+        check("_resolveQueries wrong type encoding fails closed", !badQSwap && dummyOrig == NULL);
+
         /* iOS 27 FBSystemService oneway void (Vv@:@@@@@?) encoding accepted and functional. */
         static const char *const kOnewayEncs[] = {
             "v@:@@@@@?",
@@ -1487,7 +1925,8 @@ int main(void) {
               gOrigCanOpenURL != NULL &&
               gOrigLSDOpenApp != NULL &&
               gOrigLSDOpenURLFileHandle != NULL &&
-              gOrigLSDOpenURLOptions != NULL);
+              gOrigLSDOpenURLOptions != NULL &&
+              gOrigResolveQueries != NULL);
 
         /* 4. Marker ABSENT -> 100% stock pass-through */
         gL8TestMockPid = 4242;
@@ -1633,6 +2072,176 @@ int main(void) {
         unlink(marker);
         check("kill-switch unlink: lsd sileo:// returns to stock immediately",
               [mgr canOpenURL:[NSURL URLWithString:@"sileo://"] publicSchemes:YES privateSchemes:YES XPCConnection:conn error:NULL] == YES);
+
+        /* _LSQueryContext -_resolveQueries:XPCConnection:error: tests */
+        L8MockLSQueryContext *qctx = [[[L8MockLSQueryContext alloc] init] autorelease];
+        L8MockPlugInBundle *appleBundle = [L8MockPlugInBundle
+            bundleWithID:@"com.apple.mobilesafari"
+                     url:[NSURL fileURLWithPath:@"/Applications/MobileSafari.app"]];
+        L8MockPlugInBundle *sileoBundle = [L8MockPlugInBundle
+            bundleWithID:@"org.coolstar.SileoStore"
+                     url:[NSURL fileURLWithPath:gMockJBAppPath]];
+        L8MockPlugInBundle *customJBBundle = [L8MockPlugInBundle
+            bundleWithID:@"com.custom.jbext"
+                     url:[NSURL fileURLWithPath:[gMockJBAppPath stringByAppendingString:@"/PlugIns/Ext.appex"]]];
+        L8MockPlugInBundle *sensOnlyBundle = [L8MockPlugInBundle
+            bundleWithID:@"com.tigisoftware.Filza"
+                     url:[NSURL fileURLWithPath:@"/Applications/Filza.app"]];
+        L8MockPlugInProxy *applePlugin = [L8MockPlugInProxy
+            pluginWithBundle:appleBundle
+                   pluginURL:[NSURL fileURLWithPath:@"/Applications/MobileSafari.app/PlugIns/Web.appex"]];
+        L8MockPlugInProxy *sileoPlugin = [L8MockPlugInProxy
+            pluginWithBundle:sileoBundle
+                   pluginURL:[NSURL fileURLWithPath:[gMockJBAppPath stringByAppendingString:@"/PlugIns/Widget.appex"]]];
+        L8MockPlugInProxy *jbOnlyPlugin = [L8MockPlugInProxy
+            pluginWithBundle:nil
+                   pluginURL:[NSURL fileURLWithPath:[gMockJBAppPath stringByAppendingString:@"/PlugIns/Standalone.appex"]]];
+        L8MockPlugInProxy *customPlugin = [L8MockPlugInProxy
+            pluginWithBundle:customJBBundle pluginURL:nil];
+        L8MockPlugInProxy *sensPlugin = [L8MockPlugInProxy
+            pluginWithBundle:sensOnlyBundle pluginURL:nil];
+
+        NSUUID *dbUUID = [NSUUID UUID];
+
+        /* Marker absent -> stock pass-through even for blacklisted PID */
+        L8MockLSPlugInQueryWithUnits *uqAbsent = [[[L8MockLSPlugInQueryWithUnits alloc]
+            initWithPlugInUnits:@[@1, @2] forDatabaseWithUUID:dbUUID] autorelease];
+        NSMutableArray *arrAbsent = [NSMutableArray arrayWithObjects:applePlugin, sileoPlugin, nil];
+        qctx.stubResult = [NSMutableDictionary dictionaryWithObject:arrAbsent forKey:uqAbsent];
+        id resAbsent = [qctx _resolveQueries:[NSSet setWithObject:uqAbsent] XPCConnection:conn error:NULL];
+        check("marker absent: _resolveQueries leaves PlugIns stock",
+              [[resAbsent objectForKey:uqAbsent] count] == 2 && [[uqAbsent pluginUnits] count] == 2);
+
+        /* Re-arm marker for active filtering tests */
+        write_file_str(marker, "", 0644);
+
+        /* Blacklisted PID: LSPlugInQueryWithUnits filters jbroot + sensitive entries and updates _pluginUnits */
+        L8MockLSPlugInQueryWithUnits *uq = [[[L8MockLSPlugInQueryWithUnits alloc]
+            initWithPlugInUnits:@[@10, @20, @30, @40, @50] forDatabaseWithUUID:dbUUID] autorelease];
+        NSMutableArray *uqArr = [NSMutableArray arrayWithObjects:
+            applePlugin, sileoPlugin, jbOnlyPlugin, customPlugin, sensPlugin, nil];
+        qctx.stubResult = [NSMutableDictionary dictionaryWithObject:uqArr forKey:uq];
+        id uqRes = [qctx _resolveQueries:[NSSet setWithObject:uq] XPCConnection:conn error:NULL];
+        id uqResKey = [[uqRes allKeys] firstObject];
+        NSArray *uqFiltered = [uqRes objectForKey:uqResKey];
+        check("blacklisted PID: LSPlugInQueryWithUnits hides jb/sensitive plugins",
+              uqFiltered.count == 1 && [uqFiltered objectAtIndex:0] == applePlugin);
+        check("blacklisted PID: LSPlugInQueryWithUnits syncs _pluginUnits",
+              [[uqResKey pluginUnits] isEqualToArray:@[@10]]);
+
+        /* Mismatched _pluginUnits count does not throw or corrupt _pluginUnits */
+        L8MockLSPlugInQueryWithUnits *uqMismatch = [[[L8MockLSPlugInQueryWithUnits alloc]
+            initWithPlugInUnits:@[@10] forDatabaseWithUUID:dbUUID] autorelease];
+        qctx.stubResult = [NSMutableDictionary dictionaryWithObject:
+            [NSMutableArray arrayWithObjects:applePlugin, sileoPlugin, nil] forKey:uqMismatch];
+        id mmRes = [qctx _resolveQueries:[NSSet setWithObject:uqMismatch] XPCConnection:conn error:NULL];
+        check("mismatched _pluginUnits count filters array without crash",
+              [[mmRes objectForKey:uqMismatch] count] == 1 && [[uqMismatch pluginUnits] isEqualToArray:@[@10]]);
+
+        /* Bad KVC on LSPlugInQueryWithUnits does not crash */
+        L8MockLSPlugInQueryWithUnitsBadKVC *uqBad = [[[L8MockLSPlugInQueryWithUnitsBadKVC alloc]
+            initWithPlugInUnits:@[@10, @20] forDatabaseWithUUID:dbUUID] autorelease];
+        qctx.stubResult = [NSMutableDictionary dictionaryWithObject:
+            [NSMutableArray arrayWithObjects:applePlugin, sileoPlugin, nil] forKey:uqBad];
+        id badRes = [qctx _resolveQueries:[NSSet setWithObject:uqBad] XPCConnection:conn error:NULL];
+        check("KVC exception on _pluginUnits is caught safely",
+              [[badRes objectForKey:uqBad] count] == 1);
+
+        /* LSPlugInQueryWithIdentifier & LSPlugInQueryWithQueryDictionary */
+        L8MockLSPlugInQueryWithIdentifier *iq = [[[L8MockLSPlugInQueryWithIdentifier alloc] init] autorelease];
+        L8MockLSPlugInQueryWithQueryDictionary *dq = [[[L8MockLSPlugInQueryWithQueryDictionary alloc] init] autorelease];
+        NSMutableDictionary *multiDict = [NSMutableDictionary dictionary];
+        [multiDict setObject:[NSMutableArray arrayWithObjects:sileoPlugin, applePlugin, nil] forKey:iq];
+        [multiDict setObject:[NSMutableArray arrayWithObjects:applePlugin, customPlugin, nil] forKey:dq];
+        qctx.stubResult = multiDict;
+        id multiRes = [qctx _resolveQueries:[NSSet setWithObjects:iq, dq, nil] XPCConnection:conn error:NULL];
+        check("blacklisted PID: WithIdentifier & WithQueryDictionary hide jb plugins",
+              [[multiRes objectForKey:iq] count] == 1 &&
+              [[multiRes objectForKey:iq] objectAtIndex:0] == applePlugin &&
+              [[multiRes objectForKey:dq] count] == 1 &&
+              [[multiRes objectForKey:dq] objectAtIndex:0] == applePlugin);
+
+        /* Immutable NSDictionary + immutable NSArray value */
+        NSDictionary *immDict = [NSDictionary dictionaryWithObject:
+            [NSArray arrayWithObjects:applePlugin, sileoPlugin, nil] forKey:dq];
+        qctx.stubResult = immDict;
+        id immRes = [qctx _resolveQueries:[NSSet setWithObject:dq] XPCConnection:conn error:NULL];
+        check("immutable NSDictionary/NSArray filters safely without crash",
+              [[immRes objectForKey:dq] count] == 1 &&
+              [[immRes objectForKey:dq] objectAtIndex:0] == applePlugin);
+
+        /* LSPlugInQueryAllUnits with copied key from origIMP */
+        L8MockLSPlugInQueryAllUnits *aq = [[[L8MockLSPlugInQueryAllUnits alloc] init] autorelease];
+        L8MockLSPlugInQueryAllUnitsResult *allItem = [[[L8MockLSPlugInQueryAllUnitsResult alloc]
+            initWithPlugInUnits:@[@100, @200, @300] dbUUID:dbUUID] autorelease];
+        qctx.stubResult = [NSMutableDictionary dictionaryWithObject:
+            [NSMutableArray arrayWithObject:allItem] forKey:aq];
+        qctx.unitLookup = @{ @100: applePlugin, @200: sileoPlugin, @300: jbOnlyPlugin };
+        qctx.returnCopiedUnitKey = YES;
+        qctx.subQueryCalls = 0;
+        (void)[qctx _resolveQueries:[NSSet setWithObject:aq] XPCConnection:conn error:NULL];
+        check("blacklisted PID: LSPlugInQueryAllUnits filters units (copied key)",
+              qctx.subQueryCalls == 1 && [[allItem pluginUnits] isEqualToArray:@[@100]]);
+        qctx.unitLookup = nil;
+
+        /* Non-blacklisted PID: 100% pass-through */
+        strlcpy(gL8TestMockPidPath, clean_exe, sizeof(gL8TestMockPidPath));
+        L8MockLSPlugInQueryWithUnits *uqClean = [[[L8MockLSPlugInQueryWithUnits alloc]
+            initWithPlugInUnits:@[@1, @2] forDatabaseWithUUID:dbUUID] autorelease];
+        qctx.stubResult = [NSMutableDictionary dictionaryWithObject:
+            [NSMutableArray arrayWithObjects:applePlugin, sileoPlugin, nil] forKey:uqClean];
+        id cleanRes = [qctx _resolveQueries:[NSSet setWithObject:uqClean] XPCConnection:conn error:NULL];
+        id cleanResKey = [[cleanRes allKeys] firstObject];
+        check("non-blacklisted PID: _resolveQueries preserves all PlugIns",
+              [[cleanRes objectForKey:cleanResKey] count] == 2 && [[cleanResKey pluginUnits] count] == 2);
+
+        /* Back to blacklisted PID for pass-through edge cases */
+        strlcpy(gL8TestMockPidPath, bank_exe, sizeof(gL8TestMockPidPath));
+
+        /* Non-PlugIn query key returns exact same dictionary untouched */
+        NSMutableDictionary *nonPlugin = [NSMutableDictionary dictionaryWithObject:
+            [NSMutableArray arrayWithObjects:sileoPlugin, nil] forKey:@"nonPluginQuery"];
+        qctx.stubResult = nonPlugin;
+        id npRes = [qctx _resolveQueries:[NSSet setWithObject:@"nonPluginQuery"] XPCConnection:conn error:NULL];
+        check("non-PlugIn query passes through untouched",
+              npRes == nonPlugin && [[npRes objectForKey:@"nonPluginQuery"] count] == 1);
+
+        /* Error from original method passes through untouched */
+        NSMutableDictionary *errDict = [NSMutableDictionary dictionaryWithObject:
+            [NSMutableArray arrayWithObjects:applePlugin, sileoPlugin, nil] forKey:iq];
+        qctx.stubResult = errDict;
+        qctx.stubError = [NSError errorWithDomain:@"L8Test" code:42 userInfo:nil];
+        NSError *outErr = nil;
+        id errRes = [qctx _resolveQueries:[NSSet setWithObject:iq] XPCConnection:conn error:&outErr];
+        check("orig error passes through without filtering",
+              errRes == errDict && outErr != nil && [[errRes objectForKey:iq] count] == 2);
+        qctx.stubError = nil;
+
+        /* Nil / malformed queries, connection, result, and array value pass through */
+        qctx.stubResult = errDict;
+        check("nil queries passes through",
+              [qctx _resolveQueries:nil XPCConnection:conn error:NULL] == errDict &&
+              [[errDict objectForKey:iq] count] == 2);
+        check("non-NSSet queries passes through",
+              [qctx _resolveQueries:(id)@"bad" XPCConnection:conn error:NULL] == errDict &&
+              [[errDict objectForKey:iq] count] == 2);
+        check("nil connection passes through",
+              [qctx _resolveQueries:[NSSet setWithObject:iq] XPCConnection:nil error:NULL] == errDict &&
+              [[errDict objectForKey:iq] count] == 2);
+        qctx.stubResult = (id)@"not-a-dict";
+        check("non-NSDictionary result passes through",
+              [[qctx _resolveQueries:[NSSet setWithObject:iq] XPCConnection:conn error:NULL]
+                  isEqual:@"not-a-dict"]);
+        NSMutableDictionary *badVal = [NSMutableDictionary dictionaryWithObject:@"not-an-array" forKey:iq];
+        qctx.stubResult = badVal;
+        check("non-NSArray result value skipped safely",
+              [qctx _resolveQueries:[NSSet setWithObject:iq] XPCConnection:conn error:NULL] == badVal);
+        qctx.stubResult = nil;
+        check("nil result passes through",
+              [qctx _resolveQueries:[NSSet setWithObject:iq] XPCConnection:conn error:NULL] == nil);
+
+        /* Re-arm test cleanup */
+        unlink(marker);
 
         /* DSO jbroot cache invokes lookup exactly once across repeated calls */
         gMockDsoLookupCalls = 0;

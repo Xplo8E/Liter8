@@ -49,6 +49,11 @@ if command -v xcrun >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then
         -DL8_RH_CLS_URL_OV='"L8MockLSURLOverride"' \
         -DL8_RH_CLS_CAN_OPEN='"L8MockLSCanOpenURLManager"' \
         -DL8_RH_CLS_OPEN_CLIENT='"L8MockLSDOpenClient"' \
+        -DL8_RH_CLS_QUERY_CTX='"L8MockLSQueryContext"' \
+        -DL8_RH_CLS_PI_UNITS='"L8MockLSPlugInQueryWithUnits"' \
+        -DL8_RH_CLS_PI_IDENT='"L8MockLSPlugInQueryWithIdentifier"' \
+        -DL8_RH_CLS_PI_QDICT='"L8MockLSPlugInQueryWithQueryDictionary"' \
+        -DL8_RH_CLS_PI_ALL='"L8MockLSPlugInQueryAllUnits"' \
         -fno-objc-arc -Wall -Wextra -Werror -O2 \
         -I../common -I../launchdhook \
         -framework Foundation l8roothidehooks.m -o "$TEST_BIN"
@@ -114,7 +119,7 @@ for arch in arm64 arm64e; do
 done
 
 strings -a l8roothidehooks.dylib > "$SANDBOX/strings.txt"
-for forbidden in LITER8_ROOTHIDEHOOKS_TEST L8MockBSServiceConnection L8MockLSDOpenClient; do
+for forbidden in LITER8_ROOTHIDEHOOKS_TEST L8MockBSServiceConnection L8MockLSDOpenClient L8MockLSQueryContext L8MockLSPlugInQueryWithUnits; do
     if grep -q "$forbidden" "$SANDBOX/strings.txt"; then
         echo "[!] production dylib contains forbidden test string: $forbidden" >&2
         exit 1
