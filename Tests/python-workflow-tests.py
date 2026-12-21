@@ -16,7 +16,7 @@ import tempfile
 import unittest
 import urllib.request
 from urllib.parse import quote_from_bytes
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,6 +38,7 @@ from boot_artifacts import (  # noqa: E402
 J171AAP_OPTIONAL = frozenset({"Ap,SecurePageTableMonitor", "PMP", "WCHFirmwareUpdater"})
 
 from device_boot import (  # noqa: E402
+    _warn_if_host_tool_failed,
     boot as boot_device,
     selected_firmware_sequence,
     validate_boot_set,
@@ -274,6 +275,23 @@ class WatchdogdJobPatchTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(JobShapeError, "ProgramArguments"):
             apply_mitigation(document)
+
+
+class HostStatusTests(unittest.TestCase):
+    def test_nonzero_status_warns_that_device_status_is_unverified(self):
+        for returncode in (23, -15):
+            with self.subTest(returncode=returncode):
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    _warn_if_host_tool_failed(returncode)
+                self.assertIn("reported an error", errors.getvalue())
+                self.assertIn("Device status is unverified", errors.getvalue())
+
+    def test_zero_status_does_not_warn(self):
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            _warn_if_host_tool_failed(0)
+        self.assertEqual(errors.getvalue(), "")
 
 
 class ContextTests(unittest.TestCase):
@@ -1448,6 +1466,66 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
         self.assertIn("length >= kRatchetStateBytes", coreauth_source)
         self.assertIn("method_setImplementation", coreauth_source)
         self.assertIn('"coreauthd": ("/usr/lib/l8coreauth.dylib"', fixups)
+
+    def test_every_single_line_must_dev_command_prints_its_marker(self):
+        """must_dev succeeds only when the device output contains DONE_OK.
+
+        A command that never echoes the marker fails even when it worked,
+        which is how the trustd backup stopped every fresh provision.
+        """
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        calls = re.findall(r'must_dev "([^"\n]*)"', provisioner)
+        self.assertTrue(calls, "no single-line must_dev calls found")
+        for command in calls:
+            self.assertIn("DONE_OK", command, f"must_dev command never prints DONE_OK: {command}")
+
+    def test_trustd_backup_transaction_passes_on_success_and_fails_closed(self):
+        """Run the real trustd backup must_dev calls against a scratch file.
+
+        sh_dev is stubbed to run locally. A fresh device (no trustd.orig)
+        must stage and publish the backup; a missing source binary must still
+        abort before anything is published.
+        """
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        must_dev = re.search(r"^must_dev\(\) {\n.*?^}\n", provisioner, re.M | re.S)
+        die = re.search(r"^die\(\) .*\n", provisioner, re.M)
+        self.assertIsNotNone(must_dev, "must_dev() is no longer defined in sshrd_provision.sh")
+        self.assertIsNotNone(die, "die() is no longer defined in sshrd_provision.sh")
+        stage = re.search(
+            r"must_dev \"cp '\$T_DEVICE' '\$T_DEVICE\.orig\.part'[^\n]*\\\n[^\n]*\n", provisioner
+        )
+        publish = re.search(
+            r"must_dev \"mv '\$T_DEVICE\.orig\.part' '\$T_DEVICE\.orig'[^\n]*\\\n[^\n]*\n", provisioner
+        )
+        self.assertIsNotNone(stage, "trustd backup staging call not found")
+        self.assertIsNotNone(publish, "trustd backup publish call not found")
+        helpers = 'sh_dev() { sh -c "$1"; }\n' + die.group(0) + must_dev.group(0)
+
+        def transaction(device_file):
+            script = (
+                helpers
+                + f"T_DEVICE='{device_file}'\n"
+                + stage.group(0)
+                + publish.group(0)
+                + "echo TRANSACTION_OK\n"
+            )
+            return subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trustd = Path(tmp) / "trustd"
+            trustd.write_bytes(b"stock trustd")
+            result = transaction(trustd)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("TRANSACTION_OK", result.stdout)
+            self.assertEqual((Path(tmp) / "trustd.orig").read_bytes(), b"stock trustd")
+            self.assertFalse((Path(tmp) / "trustd.orig.part").exists())
+
+            missing = Path(tmp) / "absent"
+            result = transaction(missing)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("could not stage the trustd backup", result.stdout)
+            self.assertNotIn("TRANSACTION_OK", result.stdout)
+            self.assertFalse((Path(tmp) / "absent.orig").exists())
 
     def test_keychain_master_is_owned_by_the_securityd_account(self):
         """A root-owned master is unreadable to securityd, which runs as _securityd.

@@ -40,6 +40,7 @@ device/remotexpcfix/l8remotepairing.dylib
 # Built by device/fdrfix/build.sh, reproduced from source each run.
 device/fdrfix/l8fdr.dylib
 device/keychainprobe/l8keychain.dylib
+device/acmucfix/l8acmuc.dylib
 device/fdrfix/l8radio
 # Built by device/wififix/build.sh, reproduced from source each run.
 device/wififix/l8wifi.dylib
@@ -49,6 +50,8 @@ device/launchdhook/lhookctl
 device/localauthfix/l8localauth.dylib
 # Built by device/personafix/build.sh, reproduced from source each run.
 device/personafix/l8persona.dylib
+# Built by device/trustdfix/build.sh, reproduced from source each run.
+device/trustdfix/l8trustd.dylib
 # Host-built/downloaded device payloads; always reproduced by fetch_payloads.sh.
 device/payload/
 .run-ios272b4/
@@ -62,3 +65,5 @@ device/payload/
 .ios2721-pro/
 .ios2721-pro-d431/
 .ios2721-se/
+.ios274/
+.ios274-pro/

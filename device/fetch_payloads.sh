@@ -160,7 +160,7 @@ fetch_cached() {
     || die "ldid at $LDID cannot run on this host; brew install ldid-procursus"
 mkdir -p "$OUT" "$WORK"
 
-WANT="${*:-sileo helpers cache injection tweaks pairing wifi cellular keychain}"
+WANT="${*:-sileo helpers cache injection tweaks pairing wifi cellular keychain truststore}"
 wants() { case " $WANT " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # Assert the boot-critical profile values only for the components that use them.
@@ -574,6 +574,23 @@ if wants keychain; then
     codesign -v "$OUT/l8keychain.dylib" \
         || die "l8keychain signature verification failed"
     ok "marker-gated securityd-only l8keychain.dylib ready"
+fi
+
+# -------------------------------------------------------------- trust store
+# The user-domain trust store: trustd refuses to create its user- and
+# admin-domain stores in ephemeral-storage mode, which the SEP-less DT
+# workaround makes global, so certificate profiles can never install. The
+# l8trustd interposer flips that one os_variant answer inside trustd only,
+# marker-gated. Delivery is provision's LC_LOAD_WEAK_DYLIB patch on trustd
+# (lhook kHardDeny means no tweak can load into it), so this stages at
+# $OUT/l8trustd.dylib rather than in TweakInject.
+if wants truststore; then
+    say "user-domain trust store"
+    ( cd trustdfix && ./build.sh ) || die "l8trustd build failed"
+    cp trustdfix/l8trustd.dylib "$OUT/l8trustd.dylib"
+    codesign -v "$OUT/l8trustd.dylib" \
+        || die "l8trustd signature verification failed"
+    ok "marker-gated trustd-only l8trustd.dylib ready"
 fi
 
 # ----------------------------------------------------------------- cellular

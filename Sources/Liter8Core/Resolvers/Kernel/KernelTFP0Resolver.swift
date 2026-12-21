@@ -29,6 +29,7 @@ struct KernelTFP0Resolver: Sendable {
         let patchIndex: Int
         let replacement: UInt32
         let allowDataLayoutDrift: Bool
+        var relaxedImmediates: [Int: UInt32] = [:]
     }
 
     private static let sites = [
@@ -62,6 +63,16 @@ struct KernelTFP0Resolver: Sendable {
             allowDataLayoutDrift: false
         ),
         // B.NE allowed becomes an unconditional B to the same target.
+        //
+        // The panic-path constant compared after the branch is a debug code
+        // Apple bumps between builds (0xB60 through 27.2, 0xB64 on 27.3), so
+        // its immediate is relaxed explicitly. The two trailing words (an
+        // ADRP+ADD pair loading the next kernel address bound) are part of
+        // the signature because they are what separates this site from a
+        // structurally identical bounds check elsewhere in the same code,
+        // whose tail is a MOVK+CMP pair on every measured build. True-site
+        // tails confirmed on 24A435, 24A437, 24A446, 24B5084k, 24B5089g,
+        // 24B5099f, 24B5110a, 24B119 and 24C69.
         Site(
             id: "kernel.tfp0.kernel-map",
             summary: "Skip the userspace kernel_pmap panic",
@@ -70,10 +81,12 @@ struct KernelTFP0Resolver: Sendable {
                 0xF2E4_A191, 0xDAC1_1A30, 0xAA10_03F1, 0xDAC1_47F1,
                 0xEB11_021F, 0x5400_0040, 0xD438_8E40, 0xB000_59A8,
                 0x9122_4108, 0xEB08_021F, 0x5400_0141, 0x5281_6C08,
+                0xB0FE_7269, 0x9137_5D29,
             ],
             patchIndex: 10,
             replacement: 0x1400_000A,
-            allowDataLayoutDrift: true
+            allowDataLayoutDrift: true,
+            relaxedImmediates: [11: 0xFFE0_001F]
         ),
     ]
 
@@ -101,7 +114,8 @@ struct KernelTFP0Resolver: Sendable {
                 name: site.name,
                 referenceWords: site.words,
                 allowDataLayoutDrift: site.allowDataLayoutDrift,
-                ignoring: [site.patchIndex]
+                ignoring: [site.patchIndex],
+                relaxations: site.relaxedImmediates
             )
             let start = try pattern.uniqueMatch(in: image, layout: layout)
             let offset = start + UInt64(site.patchIndex * 4)
