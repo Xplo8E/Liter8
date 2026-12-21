@@ -109,13 +109,19 @@ assistive_push_plist_atomically() {
     fi
 
     if ! sh_dev "cat > $remote_tmp" < "$local_path"; then
-        sh_dev "rm -f $remote_tmp" < /dev/null >/dev/null 2>&1 || true
+        sh_dev "$RPATH; rm -f $remote_tmp" < /dev/null >/dev/null 2>&1 || true
         die "could not stage $remote_path"
         return 1
     fi
-    if ! sh_dev "chown mobile:mobile $remote_tmp && chmod 0644 $remote_tmp && mv -f $remote_tmp $remote_path" \
+    # Dropbear's compiled-in PATH is /usr/bin:/bin:/tmp/bin:... with no
+    # /usr/sbin, so bare chown only resolves through the /tmp links l8boot
+    # recreates each boot. When the boot job is too unhealthy to have run
+    # l8boot, this install must still succeed, or d79ap ends Setup with no
+    # navigation. Every remote call below carries RPATH, and each sh_dev is
+    # a separate SSH session, so one prefix cannot serve another call.
+    if ! sh_dev "$RPATH; chown mobile:mobile $remote_tmp && chmod 0644 $remote_tmp && mv -f $remote_tmp $remote_path" \
         < /dev/null; then
-        sh_dev "rm -f $remote_tmp" < /dev/null >/dev/null 2>&1 || true
+        sh_dev "$RPATH; rm -f $remote_tmp" < /dev/null >/dev/null 2>&1 || true
         die "could not install $remote_path"
         return 1
     fi

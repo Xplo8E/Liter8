@@ -1242,6 +1242,10 @@ assistive_push_plist_atomically "$LOCAL_PLIST" "$REMOTE_PLIST"
                     f"mktemp {remote_root}/.liter8-accessibility.XXXXXX",
                     calls,
                 )
+                # Dropbear's PATH has no /usr/sbin, so the remote calls
+                # must carry RPATH or chown fails whenever l8boot's /tmp
+                # links are absent. The driver's RPATH is ":", so the
+                # expanded prefix shows up as ":; " in the log.
                 self.assertNotIn(f"cat > {remote}\n", calls)
                 self.assertEqual(victim.read_bytes(), b"victim sentinel")
                 self.assertTrue(planted.is_symlink())
@@ -1249,10 +1253,13 @@ assistive_push_plist_atomically "$LOCAL_PLIST" "$REMOTE_PLIST"
                 if mode == "ok":
                     self.assertEqual(remote.read_bytes(), b"plist payload")
                     self.assertIn(f"cat > {remote_root}/.liter8-accessibility.", calls)
+                    self.assertIn(":; chown mobile:mobile", calls)
                     self.assertIn(f"mv -f {remote_root}/.liter8-accessibility.", calls)
                 else:
                     self.assertEqual(remote.read_bytes(), b"live original")
                     self.assertIn(f"rm -f {remote_root}/.liter8-accessibility.", calls)
+                    # The failure-path cleanup carries the same RPATH prefix.
+                    self.assertIn(":; rm -f", calls)
 
     def test_finalize_surfaces_assistive_touch_before_incomplete_exit(self):
         """An unhealthy boot job must not leave d79ap without navigation."""
