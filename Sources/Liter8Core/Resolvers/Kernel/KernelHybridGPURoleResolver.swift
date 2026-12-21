@@ -57,8 +57,9 @@ import Foundation
 /// and a call into the entitlement lookup, so it is not attempted here.
 ///
 /// ## What this does and does not fix
-/// `runningboardd`'s role requests (`3`, `6`, `7`) return `EINVAL` on `22H390`
-/// without this patch, so this removes that `setpriority` failure. It does not
+/// `runningboardd`'s role requests (`3`, `6`, `7`) returned `EINVAL` on `22H390`
+/// without this patch (measured on the pre-widening Round 8 boot), so this
+/// removes that `setpriority` failure. It does not
 /// make `IOGPUFamily` honour a GPU role: a scan of `com.apple.iokit.IOGPUFamily`
 /// in both kernelcaches finds no access at `[proc+0x3f0]` or `[proc+0x3f1]` at
 /// all, so the submission path does not read the Darwin background bit written
