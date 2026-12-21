@@ -7,6 +7,8 @@
 #
 #   ./finalize.sh           finish bootstrap, shell and app registration
 #   ./finalize.sh --check   report state without changing the device
+#   ./finalize.sh --rearm-passcode
+#                           explicitly arm .liter8-localauth (l8localauth.dylib required)
 #
 # Every mutation is one-time and guarded. In particular, uicache -a must never
 # become a per-boot repair: after container applications exist it can classify
@@ -31,7 +33,17 @@ TOOLS_DIR=${0:A:h}/../tools
 LDID_HOST="$TOOLS_DIR/ldid_macosx_arm64"
 "$LDID_HOST" -v 2>&1 | grep -q "Link Identity Editor" || LDID_HOST=$(command -v ldid || true)
 CHECK_ONLY=0
-[[ "${1:-}" == "--check" ]] && CHECK_ONLY=1
+REARM_PASSCODE=0
+for arg in "$@"; do
+    case "$arg" in
+        --check) CHECK_ONLY=1 ;;
+        --rearm-passcode) REARM_PASSCODE=1 ;;
+        *)
+            printf '    [!] unknown argument: %s\n' "$arg"
+            exit 1
+            ;;
+    esac
+done
 WITH_SEP=0
 [[ "${LITER8_WITH_SEP:-0}" == "1" ]] && WITH_SEP=1
 
@@ -402,6 +414,50 @@ fi
 sh_dev "$RPATH; [ -x '$JBROOT/bin/sh' ] && [ -x '$JBROOT/usr/bin/zsh' ]" \
     || die "bootstrap shells are missing under $JBROOT"
 ok "bootstrap shells present"
+
+# dash half-install guard: procursus links usr/bin/sh to dash. When dash is
+# missing, usr/bin/sh dangles and every #!/usr/bin/sh script fails with ENOENT.
+sh_probe=$(sh_dev "$RPATH
+    SH='$JBROOT/usr/bin/sh'
+    if [ -L \"\$SH\" ] && [ ! -e \"\$SH\" ]; then
+        echo DANGLING
+    elif [ -e \"\$SH\" ]; then
+        if \"\$SH\" -c true >/dev/null 2>&1; then echo OK; else echo EXEC_FAIL; fi
+    else
+        echo ABSENT
+    fi" < /dev/null 2>/dev/null | tr -d '\r') || sh_probe="ERR"
+case "$sh_probe" in
+    OK)
+        ok "$JBROOT/usr/bin/sh resolves and executes"
+        ;;
+    ABSENT)
+        skip "$JBROOT/usr/bin/sh is absent; dash/sh integrity check skipped"
+        ;;
+    DANGLING)
+        if (( CHECK_ONLY )); then
+            skip "PENDING: $JBROOT/usr/bin/sh is a dangling symlink (dash missing)"
+            FINALIZE_INCOMPLETE=1
+        else
+            skip "WARNING: $JBROOT/usr/bin/sh is a dangling symlink (dash missing); reinstall dash on device"
+        fi
+        ;;
+    EXEC_FAIL)
+        if (( CHECK_ONLY )); then
+            skip "PENDING: $JBROOT/usr/bin/sh -c true failed (dash missing or broken)"
+            FINALIZE_INCOMPLETE=1
+        else
+            skip "WARNING: $JBROOT/usr/bin/sh -c true failed (dash missing or broken); reinstall dash on device"
+        fi
+        ;;
+    *)
+        if (( CHECK_ONLY )); then
+            skip "INCOMPLETE: could not verify $JBROOT/usr/bin/sh"
+            FINALIZE_INCOMPLETE=1
+        else
+            skip "WARNING: could not verify $JBROOT/usr/bin/sh"
+        fi
+        ;;
+esac
 
 bootstrap_complete() {
     if [[ "$JB_MODE" == roothide ]]; then
@@ -1278,13 +1334,31 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
 "
     FIXLINKS_DAEMON_SHA=$(printf '%s' "$FIXLINKS_DAEMON_TEXT" | shasum -a 256 | awk '{print $1}')
 
-    rh_fixlinks_daemon_installed() {
+    rh_fixlinks_daemon_state() {
         local got
         got=$(sh_dev "$RPATH
-            [ -f '$FIXLINKS_DAEMON_PLIST' ] && [ ! -L '$FIXLINKS_DAEMON_PLIST' ] || exit 1
-            set -- \$(ls -ln '$FIXLINKS_DAEMON_PLIST'); [ \"\${1%[.+@]}\" = -rw-r--r-- ] && [ \"\$3\" = 0 ] || exit 1
-            sha256sum '$FIXLINKS_DAEMON_PLIST'" < /dev/null 2>/dev/null) || return 1
-        [[ "$got" == *"$FIXLINKS_DAEMON_SHA"* ]]
+            P='$FIXLINKS_DAEMON_PLIST'
+            if [ -L \"\$P\" ]; then echo SYMLINK; exit 0; fi
+            if [ ! -e \"\$P\" ]; then echo MISSING; exit 0; fi
+            if [ ! -f \"\$P\" ]; then echo NOTFILE; exit 0; fi
+            set -- \$(ls -ln \"\$P\" 2>/dev/null) || { echo STAT_ERR; exit 0; }
+            [ \"\${1%[.+@]}\" = -rw-r--r-- ] && [ \"\$3\" = 0 ] || { echo BADMETA; exit 0; }
+            sha256sum \"\$P\"" < /dev/null 2>/dev/null | tr -d '\r') || { echo PROBE_ERR; return 0; }
+        case "$got" in
+            SYMLINK|MISSING|NOTFILE|STAT_ERR|BADMETA) echo "$got" ;;
+            "") echo PROBE_ERR ;;
+            *)
+                if [[ "$got" == *"$FIXLINKS_DAEMON_SHA"* ]]; then
+                    echo OK
+                else
+                    echo MODIFIED
+                fi
+                ;;
+        esac
+    }
+
+    rh_fixlinks_daemon_installed() {
+        [[ "$(rh_fixlinks_daemon_state)" == "OK" ]]
     }
 
     rh_install_fixlinks_daemon() {
@@ -1381,12 +1455,24 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             skip "PENDING: tweaksign dpkg hook missing or modified"
             FINALIZE_INCOMPLETE=1
         fi
-        if rh_fixlinks_daemon_installed; then
-            ok "com.liter8.roothide-fixlinks WatchPaths LaunchDaemon installed"
-        else
-            skip "PENDING: com.liter8.roothide-fixlinks LaunchDaemon missing or modified"
-            FINALIZE_INCOMPLETE=1
-        fi
+        fixlinks_daemon_state=$(rh_fixlinks_daemon_state)
+        case "$fixlinks_daemon_state" in
+            OK)
+                ok "com.liter8.roothide-fixlinks WatchPaths LaunchDaemon installed"
+                ;;
+            MISSING)
+                skip "PENDING: $FIXLINKS_DAEMON_PLIST is missing (com.liter8.roothide-fixlinks LaunchDaemon not installed)"
+                FINALIZE_INCOMPLETE=1
+                ;;
+            MODIFIED)
+                skip "PENDING: $FIXLINKS_DAEMON_PLIST content differs from expected com.liter8.roothide-fixlinks LaunchDaemon"
+                FINALIZE_INCOMPLETE=1
+                ;;
+            *)
+                skip "PENDING: $FIXLINKS_DAEMON_PLIST missing or modified (state=${fixlinks_daemon_state:-UNKNOWN})"
+                FINALIZE_INCOMPLETE=1
+                ;;
+        esac
     else
         # Install dpkg hooks first so dpkg -i triggers them cleanly, then also run explicitly below.
         if ! rh_hook_installed "$RF_SCRIPT" "$RF_CFG" "$RF_SCRIPT_SHA" "$RF_CFG_SHA"; then
@@ -3223,6 +3309,88 @@ if [[ "$JB_MODE" == roothide ]]; then
     fi
 fi
 
+# Explicit opt-in passcode stack rearm. Default finalize behavior never arms
+# .liter8-localauth: an existing com.liter8.passcode.db may mean the user
+# deliberately disarmed the passcode stack. --rearm-passcode overrides that
+# only when requested and l8localauth.dylib is installed.
+if [[ "$JB_MODE" == roothide ]]; then
+    LOCALAUTH_MARKER="$JBROOT/.liter8-localauth"
+else
+    LOCALAUTH_MARKER="/private/var/jb/.liter8-localauth"
+fi
+LOCALAUTH_DYLIB="$JBROOT/usr/lib/TweakInject/l8localauth.dylib"
+
+trusted_marker_on_device() {
+    local marker_path="$1"
+    sh_dev "$RPATH; m=${(q)marker_path}; [ ! -L \"\$m\" ] && [ -f \"\$m\" ] && { set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}; case \"\$mode\" in ?????w*|????????w*) exit 1 ;; esac; [ \"\$3\" = 0 ]; }" < /dev/null >/dev/null 2>&1
+}
+
+if (( REARM_PASSCODE )); then
+    say "passcode stack rearm (--rearm-passcode)"
+    rearm_probe=$(sh_dev "$RPATH
+        D='$LOCALAUTH_DYLIB'
+        M='$LOCALAUTH_MARKER'
+        if [ ! -f \"\$D\" ] || [ -L \"\$D\" ]; then echo DYLIB_MISSING; exit 0; fi
+        if [ -L \"\$M\" ] || [ -d \"\$M\" ]; then echo MARKER_UNSAFE; exit 0; fi
+        if [ ! -e \"\$M\" ]; then echo ABSENT; exit 0; fi
+        if [ ! -f \"\$M\" ]; then echo MARKER_UNSAFE; exit 0; fi
+        set -- \$(ls -ln \"\$M\" 2>/dev/null) || { echo PROBE_ERR; exit 0; }
+        m=\${1%[.+@]}
+        case \"\$m\" in ?????w*|????????w*) echo MARKER_UNTRUSTED; exit 0 ;; esac
+        [ \"\$3\" = 0 ] && echo ARMED || echo MARKER_UNTRUSTED" < /dev/null 2>/dev/null | tr -d '\r') || rearm_probe="PROBE_ERR"
+    case "$rearm_probe" in
+        ARMED)
+            ok "$LOCALAUTH_MARKER already armed (--rearm-passcode)"
+            ;;
+        ABSENT)
+            if (( CHECK_ONLY )); then
+                skip "PENDING: --rearm-passcode requested but $LOCALAUTH_MARKER is not armed"
+                FINALIZE_INCOMPLETE=1
+            else
+                sh_dev "$RPATH
+                    umask 022 && : > '$LOCALAUTH_MARKER' &&
+                    chown -h 0:0 '$LOCALAUTH_MARKER' && chmod 0644 '$LOCALAUTH_MARKER'" < /dev/null \
+                    || die "could not arm $LOCALAUTH_MARKER"
+                trusted_marker_on_device "$LOCALAUTH_MARKER" \
+                    || die "armed $LOCALAUTH_MARKER failed verification"
+                ok "armed $LOCALAUTH_MARKER (--rearm-passcode)"
+            fi
+            ;;
+        DYLIB_MISSING)
+            if (( CHECK_ONLY )); then
+                skip "PENDING: --rearm-passcode requested but $LOCALAUTH_DYLIB is not installed"
+                FINALIZE_INCOMPLETE=1
+            else
+                skip "skipped --rearm-passcode: $LOCALAUTH_DYLIB is not installed"
+            fi
+            ;;
+        MARKER_UNSAFE)
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: unsafe $LOCALAUTH_MARKER path for --rearm-passcode"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "unsafe $LOCALAUTH_MARKER path; refusing --rearm-passcode"
+            fi
+            ;;
+        MARKER_UNTRUSTED)
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: $LOCALAUTH_MARKER exists but is not a root-owned 0644 regular file"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "$LOCALAUTH_MARKER exists but is not a root-owned 0644 regular file; refusing --rearm-passcode"
+            fi
+            ;;
+        *)
+            if (( CHECK_ONLY )); then
+                skip "INCOMPLETE: could not verify passcode stack state for --rearm-passcode"
+                FINALIZE_INCOMPLETE=1
+            else
+                die "could not verify passcode stack state for --rearm-passcode"
+            fi
+            ;;
+    esac
+fi
+
 if (( CHECK_ONLY )); then
     if (( ${FINALIZE_INCOMPLETE:-0} )); then
         printf '\n    post-boot finalization is incomplete; run without --check\n'
@@ -3246,10 +3414,6 @@ sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 SpringBoard && { '$JBROOT/usr/bin/k
 ok "SpringBoard and iconservicesagent restart requested"
 
 say "install, files, and persona daemon restart"
-trusted_marker_on_device() {
-    local marker_path="$1"
-    sh_dev "$RPATH; m=${(q)marker_path}; [ ! -L \"\$m\" ] && [ -f \"\$m\" ] && { set -- \$(ls -ln \"\$m\"); mode=\${1%[.+@]}; case \"\$mode\" in ?????w*|????????w*) exit 1 ;; esac; [ \"\$3\" = 0 ]; }" < /dev/null >/dev/null 2>&1
-}
 LSD_RESTARTED=0
 if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^enabled'" < /dev/null >/dev/null 2>&1; then
     sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 installd installcoordinationd appstored 2>/dev/null || true" < /dev/null
@@ -3265,33 +3429,32 @@ if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^ena
     fi
     if [[ "$JB_MODE" == roothide ]]; then
         FILES_MARKER="$JBROOT/.liter8-files"
-        LOCALAUTH_MARKER="$JBROOT/.liter8-localauth"
     else
         FILES_MARKER="/private/var/jb/.liter8-files"
-        LOCALAUTH_MARKER="/private/var/jb/.liter8-localauth"
     fi
     if trusted_marker_on_device "$FILES_MARKER"; then
         sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 fileproviderd bird com.apple.CloudDocs.iCloudDriveFileProvider BrowserEngineKit.Intermediary 2>/dev/null || true" < /dev/null
         ok "restarted fileproviderd and CloudDocs/Safari download helpers under lhook"
     fi
     if trusted_marker_on_device "$LOCALAUTH_MARKER"; then
-        # finalize only consumes the marker; it never arms one. Arming happens
-        # in sshrd_hybrid_transplant.sh, and only when the dylib is installed
-        # and com.liter8.passcode.db is absent: an existing DB means the user
-        # may have deliberately disarmed the passcode stack, so re-arming here
-        # would silently override that. (Note: Settings "Turn Passcode Off"
-        # calls l8_passcode_store_clear(), which unlinks the DB while leaving
+        # finalize consumes the marker by default; it never arms one unless
+        # --rearm-passcode is passed explicitly. Arming during transplant
+        # happens only when the dylib is installed and com.liter8.passcode.db
+        # is absent: an existing DB means the user may have deliberately
+        # disarmed the passcode stack, so default re-arming here would
+        # silently override that. (Note: Settings "Turn Passcode Off" calls
+        # l8_passcode_store_clear(), which unlinks the DB while leaving
         # .liter8-localauth intact; disabling the tweak itself requires
         # removing <jbroot>/.liter8-localauth*.)
         # Both markers are read as root-owned, non-symlink regular files.
         sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 coreauthd 2>/dev/null || true" < /dev/null
         ok "restarted coreauthd under lhook (l8localauth armed)"
         # The passcode UI host builds LACSUnmanagedExtractablePassword before
-        # replying to coreauthd, so a copy launched before the dylib was
-        # installed keeps its old code. killall is a no-op when it is not
-        # running (it is launched on demand), so this is safe either way.
-        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 LocalAuthenticationUIService 2>/dev/null || true" < /dev/null
-        ok "restarted LocalAuthenticationUIService under lhook (l8localauth armed)"
+        # replying to coreauthd, and an already-running Preferences holds the
+        # old passcode-stack code too. killall is a no-op when a process is
+        # not running (both are launched on demand), so this is safe either way.
+        sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 LocalAuthenticationUIService Preferences 2>/dev/null || true" < /dev/null
+        ok "restarted LocalAuthenticationUIService and Preferences under lhook (l8localauth armed)"
     fi
 else
     skip "injection is disabled for this boot; installd, installcoordinationd, appstored, and fileproviderd were not restarted"
