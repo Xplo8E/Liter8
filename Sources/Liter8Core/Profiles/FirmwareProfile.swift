@@ -353,6 +353,32 @@ public enum KernelResolverProfileRegistry {
                 KernelTFP0Resolver.variantKey: tfp0Variant,
             ]
         ),
+        KernelResolverProfile(
+            // iOS 27.4 beta 1, a new XNU string on this component. Only the
+            // shipped iPhone 11 kernelcache was measured (69386240 bytes);
+            // no 27.4 Pro IPSW was extracted, so boards lists n104ap only.
+            // Plan counts match 24C69 (sep 32, sandbox 46, restore 20, aks
+            // 22, diagnostic 42, valeria 15, boot 169, credential-manager
+            // 52), and the tfp0 kernel-map signature finds its site on this
+            // kernelcache unchanged. Static resolution against clean inputs
+            // only; no device run of any kind on this build.
+            id: "ios274b1-24D5036h-n104ap",
+            productVersion: "27.4 beta 1",
+            builds: ["24D5036h"],
+            boards: ["n104ap"],
+            component: "kernelcache.release.iphone12b",
+            embeddedFingerprint: "xnu-13432.80.42~40/RELEASE_ARM64_T8030",
+            resolverVariants: [
+                // Shape-identical to 27.3; raw words differ only in the
+                // masked fields. See
+                // KernelCredentialManagerSignatures.release24D5036hV1.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios274b1-24D5036h-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
+            ]
+        ),
     ]
 
     /// Detect a profile using evidence embedded in the artifact itself.

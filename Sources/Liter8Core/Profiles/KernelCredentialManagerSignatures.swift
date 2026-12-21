@@ -798,6 +798,75 @@ enum KernelCredentialManagerSignatures {
         ]
     )
 
+    /// iOS 27.4 beta 1 (`24D5036h`), recovered from the same class in that
+    /// kernelcache. Probing `release24C69V1` matches 24 of 26 outright, the
+    /// two ambiguous entries (`updateAnalytics`, `unlockItem`) being
+    /// ambiguous on their own build too, and the positional rails hold at
+    /// the same deltas. Raw words differ only in the fields
+    /// `allowDataLayoutDrift` masks, so the family is recorded separately
+    /// per the standing rule. Method order, word counts and the scored pair
+    /// are identical to `release24C5037iV1`. Recorded from the extracted
+    /// 27.4 kernelcache only; no device run on this build.
+    static let release24D5036hV1 = KernelCredentialManagerSignatureVariant(
+        id: "ios274b1-24D5036h-acm-v1",
+        functions: [
+            // 27.4 file offset 0x21ca354
+            .init("sepManagerMatchedThreadCallHandler", words: "d503237f d10103ff a9037bfd 9100c3fd f9404c00 f9400010 aa0003f1 f2f9b431 dac11a30 f84e8e09 aa1003e8 b0000030"),
+            // 27.4 file offset 0x21caa38
+            .init("callPlatformFunction", words: "d503237f d10183ff a9057bfd 910143fd b40001a4 b9400088 b81e03a8 f9400488 f81e43a8 381ec3bf f81f53bf f81ed3bf d10083a4 94000037 a9457bfd 910183ff"),
+            // 27.4 file offset 0x21caac0
+            .init("cmdContextV2", words: "d503237f d10183ff a9057bfd 910143fd b40001c4 b9400088 b81e03a8 f8404088 f81e43a8 39403088 381ec3a8 f81f53bf f81ed3bf d10083a4 94000014 a9457bfd"),
+            // 27.4 file offset 0x21cab4c
+            .init("cmdContextV3", words: "d503237f d10283ff a90567fa a9065ff8 a90757f6 a9084ff4 a9097bfd 910243fd b40005e4 aa0403f8 aa0303f3 aa0203f4 aa0103f5 aa0003f7 97ffb391 aa0003f9"),
+            // 27.4 file offset 0x21caee4
+            .init("performCommandGated", words: "d503237f d10543ff a90f6ffc a91067fa a9115ff8 a91257f6 a9134ff4 a9147bfd 910503fd aa0403f4 aa0303f5 aa0203f6 aa0103f9 aa0003f8 6f00e400 ad3c03a0"),
+            // 27.4 file offset 0x21cb9d4
+            .init("_performKernelControl", words: "d503237f d10243ff a9036ffc a90467fa a9055ff8 a90657f6 a9074ff4 a9087bfd 910203fd aa0503f5 aa0403f6 aa0303f7 aa0203f8 aa0103f4 aa0003f3 d000f7fa"),
+            // 27.4 file offset 0x21cbd94
+            .init("_performCommand", words: "d503237f d102c3ff a9056ffc a90667fa a9075ff8 a90857f6 a9094ff4 a90a7bfd 910283fd aa0603f8 aa0503f9 aa0403f4 aa0303f7 aa0203f3 aa0103f5 aa0003f6"),
+            // 27.4 file offset 0x21cbfc0
+            .init("processSCRDResponsePayload", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd aa0103f4 aa0003f3 d000f7f5 394002a8 7100291f 540002e8 39423268 360001a8 f9400270 aa1303f1"),
+            // 27.4 file offset 0x21cc1f0
+            .init("scheduleDblClickDeferredAck", words: "d503237f d10143ff a9034ff4 a9047bfd 910103fd aa0003f3 52800001 94000fa6 f9408e60 f9400010 aa0003f1 f2f9b431 dac11a30 f84b0e08 f2f362d0 d73f0910"),
+            // 27.4 file offset 0x21cc314; located positionally, the only entry
+            // in its interval (delta 0x124 from scheduleDblClickDeferredAck)
+            .init("updateAnalytics", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd aa0103f4 aa0003f3 b000f7f6 394002c8 b0ff2855 91331ab5 7100291f 540002a8 39423268 360001a8 f9400270 aa1303f1 f2f9b431 dac11a30 d2803d11 8b110210 f9400208 aa1303e0 d2800001 f2e19390 d73f0910 14000003 90ff2840 9126d800 a90057e0 90ff27c0", needsScoring: true),
+            // 27.4 file offset 0x21cc47c
+            .init("performSCRDInitialization", words: "d503237f d10203ff a90557f6 a9064ff4 a9077bfd 9101c3fd aa0003f3 b000f7f4 39400288 7100291f 540002e8 39423268 360001a8 f9400270 aa1303f1 f2f9b431"),
+            // 27.4 file offset 0x21cc744
+            .init("sendSEPCommand", words: "d503237f d10443ff a90b6ffc a90c67fa a90d5ff8 a90e57f6 a90f4ff4 a9107bfd 910403fd aa0703fc aa0603f7 aa0503f9 aa0403f5 aa0303f8 aa0203f6 aa0103f4 aa0003f3 f81a03a4 b000f7fb 39400368 7100291f 540002e8 39423268 360001a8 f9400270 aa1303f1 f2f9b431 dac11a30 d2803d11 8b110210 f9400208 aa1303e0"),
+            // 27.4 file offset 0x21cd1c0
+            .init("_setPropertiesGated", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0103f3 aa0003f4 90ff6ae8 f9403908 f9400101 aa1303e0 94003dca b4001640"),
+            // 27.4 file offset 0x21cd64c
+            .init("performDoubleClickQueryGated", words: "d503237f d10143ff a9034ff4 a9047bfd 910103fd b4000261 aa0103f3 a9007fff 52800041 52800002 d2800003 d2800004 d2800005 d2800006 52800027 97fffc2e"),
+            // 27.4 file offset 0x21cd73c; entry is the BTI pad itself
+            .init("performLoggingLevelQueryGated", words: "d503245f b40000c1 52800000 9000f7e8 39400108 f9000028 d65f03c0 d503237f d10103ff a9037bfd"),
+            // 27.4 file offset 0x21cdb78
+            .init("lockItem", words: "d503237f d101c3ff a9035ff8 a90457f6 a9054ff4 a9067bfd 910183fd aa0203f3 aa0103f5 aa0003f4 9000f7f7 394002e8"),
+            // 27.4 file offset 0x21cdda8; located positionally, first of four
+            // candidates after lockItem (deltas 0x230, 0x3a0, 0x4c8, 0x5f0)
+            .init("unlockItem", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd aa0103f4 aa0003f3 9000f7f6 394002c8 90ff2855 910dbeb5 7100291f 540002a8 39423268 360001a8 f9400270 aa1303f1 f2f9b431 dac11a30 d2803d11 8b110210 f9400208 aa1303e0 d2800001 f2e19390 d73f0910 14000003 f0ff2820 9126d800 a90057e0 f0ff27a0", needsScoring: true),
+            // 27.4 file offset 0x21ce26c
+            .init("handleSEPMessage", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0103f4 aa0003f3 f9400058 d360ff19 f000f7d7 394002e8 53107f15 f0ff2836"),
+            // 27.4 file offset 0x21ce558
+            .init("readFromSEPBuffer", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd aa0203f4 aa0103f3 aa0003f5 f940a800 b50000a0 aa1503e0 9400022e f940aaa0 b4000760 f9400010"),
+            // 27.4 file offset 0x21ce6bc
+            .init("writeToSEPBuffer", words: "d503237f d10243ff a9036ffc a90467fa a9055ff8 a90657f6 a9074ff4 a9087bfd 910203fd aa0503f4 aa0403f5 aa0303f6 aa0203f7 aa0103f8 aa0003f3 f000f7dc"),
+            // 27.4 file offset 0x21cea68
+            .init("sendSEPMessage", words: "d503237f d10243ff a90467fa a9055ff8 a90657f6 a9074ff4 a9087bfd 910203fd aa0403f7 aa0303f5 aa0203f6 aa0103f4 aa0003f3 f000f7d9 39400328 7100291f"),
+            // 27.4 file offset 0x21ceca4
+            .init("clearSEPBuffer", words: "d503237f d10183ff a90357f6 a9044ff4 a9057bfd 910143fd b40008c1 aa0203f3 aa0103f4 f9400030 aa0103f1 f2f9b431 dac11a30 f8478e08 aa0103e0 f2e27af0"),
+            // 27.4 file offset 0x21cee44
+            .init("getSEPEndpoint", words: "d503237f d10243ff a9036ffc a90467fa a9055ff8 a90657f6 a9074ff4 a9087bfd 910203fd aa0003f3 f000f7db 39400368 7100291f 540002e8 39423268 360001a8"),
+            // 27.4 file offset 0x21cfa90
+            .init("powerOffActionGated", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0003f3 d000f7d9 39400328 7100a11f 540002e8 39423268 360001a8 f9400270"),
+            // 27.4 file offset 0x21cfd48
+            .init("sepManagerMatchedGated", words: "d503237f d10203ff a90367fa a9045ff8 a90557f6 a9064ff4 a9077bfd 9101c3fd aa0003f3 d000f7c8 39400108 7100a11f 540002e8 39423268 360001a8 f9400270"),
+            // 27.4 file offset 0x21dc1ec
+            .init("setPowerStateGated", words: "d503237f d101c3ff a9035ff8 a90457f6 a9054ff4 a9067bfd 910183fd aa0103f4 aa0003f3 b000f777 394002e8 b0ff27d6 91072ad6 7100291f 54000268 39423268 36000188 97ffd058 f2f9b431 dac11a30 d2803d11 8b110210 f9400208 aa1303e0 d2800001 f2e19390 d73f0910 14000002 97ffd047 a9005be0 90ff2740 911bd400"),
+        ]
+    )
+
     static func variant(named id: String) -> KernelCredentialManagerSignatureVariant? {
         switch id {
         case earlyBetaV1.id: return earlyBetaV1
@@ -809,6 +878,7 @@ enum KernelCredentialManagerSignatures {
         case release24B119V1.id: return release24B119V1
         case release24C5037iV1.id: return release24C5037iV1
         case release24C69V1.id: return release24C69V1
+        case release24D5036hV1.id: return release24D5036hV1
         default: return nil
         }
     }

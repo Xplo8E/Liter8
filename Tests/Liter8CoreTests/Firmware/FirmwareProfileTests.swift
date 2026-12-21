@@ -116,7 +116,7 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(resolverBuilds, [
             "24A435", "24A437", "24A446",
             "24B119", "24B156", "24B5084k", "24B5089g", "24B5099f", "24B5110a",
-            "24C5037i", "24C69",
+            "24C5037i", "24C69", "24D5036h",
         ])
 
         let enabledProfiles = DeviceWorkflowRegistry.profiles
@@ -617,6 +617,39 @@ final class FirmwareProfileTests: XCTestCase {
             Set(pro.map(\.launchdCacheSHA256)),
             ["a3d903ebba43975cb71d4a37e058d655d61d0895ce7cc99664970cb853598f74"]
         )
+    }
+
+    /// The 27.4 beta 1 (24D5036h) entries: one n104 device entry and one
+    /// kernel profile, all experimental, oracles measured from the build's
+    /// own rootfs, no device run of any kind. tfp0 stays off without
+    /// runtime evidence even though the kernel-map signature resolves.
+    func testTwoSevenFourBetaOneEntriesAreExperimentalWithMeasuredOracles() throws {
+        let kernel = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.covers(build: "24D5036h") }
+        )
+        XCTAssertEqual(kernel.id, "ios274b1-24D5036h-n104ap")
+        XCTAssertEqual(kernel.boards, ["n104ap"])
+        XCTAssertEqual(
+            kernel.embeddedFingerprint,
+            "xnu-13432.80.42~40/RELEASE_ARM64_T8030"
+        )
+        let variants = try XCTUnwrap(
+            kernel.variants(for: KernelCredentialManagerResolver.name)
+        )
+        XCTAssertEqual(variants.signature, "ios274b1-24D5036h-acm-v1")
+
+        let device = try XCTUnwrap(
+            DeviceWorkflowRegistry.profiles.first { $0.id == "iphone12,1-n104ap-24D5036h" }
+        )
+        XCTAssertEqual(device.validationState, .experimental)
+        XCTAssertEqual(device.launchdSHA256,
+                       "4fafb8931dbbd35b8c7eab2bdf3d31ab6b6a4d992473893eecb626c9b8af2841")
+        XCTAssertEqual(device.launchdCacheSHA256,
+                       "3cbfd6e11071a45fdd60b5b97d2ab71fcd885fb6d4c1c3b6cfc7e5bca7c9d4da")
+        XCTAssertEqual(device.launchdCacheDaemonCount, 739)
+        XCTAssertEqual(device.setupControllerMethodCount, 64)
+        XCTAssertEqual(device.bootPlan.normalIBSSAdditionalPlans, [.skipDisplayInitialization])
+        XCTAssertFalse(device.bootPlan.supportsTFP0KernelTaskPort)
     }
 
     /// The 27.2.1 (24B156) entries: n104 reviewed after its full device run,

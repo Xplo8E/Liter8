@@ -4,7 +4,7 @@
 
 Tethered iOS 27 jailbreak for iPhone 11.
 
-![iOS](https://img.shields.io/badge/iOS-27.0%20to%2027.3-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/device-iPhone%2011%20%28n104ap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
+![iOS](https://img.shields.io/badge/iOS-27.0%20to%2027.4-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/device-iPhone%2011%20%28n104ap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/images/hero-dark.png">
@@ -56,6 +56,7 @@ PRs welcome on any of these, especially SEP.
 | iOS 27.2.1      | `24B156`   | run       | experimental | experimental |
 | iOS 27.3 beta 1 | `24C5037i` | run       | experimental | experimental |
 | iOS 27.3        | `24C69`    | experimental | experimental | experimental |
+| iOS 27.4 beta 1 | `24D5036h` | experimental | -         | -            |
 
 **run**: I did an erase restore, booted it normally, then rebooted and it came back up.
 
