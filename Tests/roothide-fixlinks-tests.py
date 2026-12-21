@@ -1091,6 +1091,262 @@ class RoothideFixlinksTests(unittest.TestCase):
         self.assertEqual(lst.returncode, 2, lst.stderr)
         self.assertIn("WARNING", lst.stderr)
 
+    def test_fixlinks_py_only_dir_scoped_mode_and_idempotency(self):
+        self._populate_sample_tree(self.jbroot)
+        # Add an extra empty custom dir to prove --only-dir creates .jbroot in the scoped dir itself.
+        custom_empty = self.jbroot / "usr/lib/CustomScoped"
+        custom_empty.mkdir(parents=True)
+        # Add an internal absolute symlink inside usr/lib/ellekit pointing to another dir in jbroot.
+        os.symlink(
+            "/usr/lib/libellekit.dylib",
+            self.jbroot / "usr/lib/ellekit/libellekit_link.dylib",
+        )
+        # Add an untouched sibling with an unconverted absolute symlink and missing .jbroot.
+        os.symlink(
+            "/usr/lib/libellekit.dylib",
+            self.jbroot / "Library/PreferenceBundles/Foo.bundle/sibling_abs.dylib",
+        )
+
+        # Pre-fix scoped --check fails only for defects in the scoped subdirs.
+        pre = subprocess.run(
+            [
+                "python3",
+                str(FIXLINKS_PY),
+                str(self.jbroot),
+                "--only-dir",
+                "usr/lib/ellekit",
+                "--only-dir",
+                "usr/lib/CustomScoped",
+                "--check",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(pre.returncode, 0)
+        self.assertIn("usr/lib/ellekit/libellekit_link.dylib", pre.stderr)
+        self.assertNotIn("sibling_abs.dylib", pre.stderr)
+
+        # Scoped fix touches only root/.jbroot, usr/lib/ellekit, and usr/lib/CustomScoped.
+        fix1 = subprocess.run(
+            [
+                "python3",
+                str(FIXLINKS_PY),
+                str(self.jbroot),
+                "--only-dir",
+                "usr/lib/ellekit",
+                "--only-dir",
+                "usr/lib/CustomScoped",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fix1.returncode, 0, fix1.stderr)
+        self.assertEqual(os.readlink(self.jbroot / ".jbroot"), ".")
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/ellekit/.jbroot"), "../../../.jbroot"
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/CustomScoped/.jbroot"), "../../../.jbroot"
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/ellekit/libellekit_link.dylib"),
+            "../libellekit.dylib",
+        )
+
+        # Sibling dirs outside --only-dir MUST remain completely untouched.
+        self.assertFalse((self.jbroot / "usr/lib/TweakInject/.jbroot").exists())
+        self.assertFalse((self.jbroot / "usr/bin/.jbroot").exists())
+        self.assertFalse((self.jbroot / "bin/.jbroot").exists())
+        self.assertFalse(
+            (self.jbroot / "Library/PreferenceBundles/Foo.bundle/.jbroot").exists()
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/TweakLoader.dylib"),
+            "/usr/lib/ellekit/libinjector.dylib",
+        )
+        self.assertEqual(
+            os.readlink(
+                self.jbroot / "Library/PreferenceBundles/Foo.bundle/sibling_abs.dylib"
+            ),
+            "/usr/lib/libellekit.dylib",
+        )
+
+        # Scoped --check now passes while full-tree --check still catches untouched siblings.
+        chk_scoped = subprocess.run(
+            [
+                "python3",
+                str(FIXLINKS_PY),
+                str(self.jbroot),
+                "--only-dir",
+                "usr/lib/ellekit",
+                "--only-dir",
+                "usr/lib/CustomScoped",
+                "--check",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(chk_scoped.returncode, 0, chk_scoped.stderr)
+
+        chk_full = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_full.returncode, 0)
+        self.assertIn("TweakLoader.dylib", chk_full.stderr)
+
+        # Repeat scoped run is strictly idempotent: 0 conversions, 0 .jbroot writes.
+        fix2 = subprocess.run(
+            [
+                "python3",
+                str(FIXLINKS_PY),
+                str(self.jbroot),
+                "--only-dir",
+                "usr/lib/ellekit",
+                "--only-dir",
+                "usr/lib/CustomScoped",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fix2.returncode, 0, fix2.stderr)
+        self.assertIn("0 symlink(s) converted, 0 .jbroot link(s) written", fix2.stdout)
+
+        # Scoped fix on nested parent dir creates .jbroot in Mach-O child bundles too.
+        fix_pref = subprocess.run(
+            [
+                "python3",
+                str(FIXLINKS_PY),
+                str(self.jbroot),
+                "--only-dir",
+                "Library/PreferenceBundles",
+                "--only-dir",
+                "Library/PreferenceBundles/Foo.bundle",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fix_pref.returncode, 0, fix_pref.stderr)
+        self.assertEqual(
+            os.readlink(self.jbroot / "Library/PreferenceBundles/.jbroot"),
+            "../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "Library/PreferenceBundles/Foo.bundle/.jbroot"),
+            "../../../.jbroot",
+        )
+        self.assertEqual(
+            os.readlink(
+                self.jbroot / "Library/PreferenceBundles/Foo.bundle/sibling_abs.dylib"
+            ),
+            "../../../usr/lib/libellekit.dylib",
+        )
+
+        # Full-tree default still fixes everything remaining.
+        fix_full = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fix_full.returncode, 0, fix_full.stderr)
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/TweakLoader.dylib"),
+            "ellekit/libinjector.dylib",
+        )
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/TweakInject/.jbroot"),
+            "../../../.jbroot",
+        )
+
+    def test_fixlinks_py_only_dir_rejects_unsafe_and_missing_paths(self):
+        outside = self.tmp / "outside_dir"
+        outside.mkdir()
+        (self.jbroot / "usr/lib/ellekit").mkdir(parents=True)
+        os.symlink(outside, self.jbroot / "usr/lib/escape_dir")
+        (self.jbroot / "usr/lib/regular.dylib").write_bytes(b"\xfe\xed\xfa\xcf" + b"\x00" * 16)
+        (self.jbroot / "var/jb/usr/lib").mkdir(parents=True)
+        foreign_path = "/private/var/containers/Bundle/Application/.jbroot-1000000000000010/usr/lib"
+
+        cases = [
+            ("", "invalid empty"),
+            ("usr/lib/../../outside_dir", "'..' traversal"),
+            ("../outside_dir", "'..' traversal"),
+            ("/etc", "escapes jbroot"),
+            (str(outside), "escapes jbroot"),
+            ("/var/jb/usr/lib", "forbidden /var/jb"),
+            ("/private/var/jb/usr/lib", "forbidden /var/jb"),
+            ("var/jb/usr/lib", "forbidden /var/jb"),
+            (foreign_path, "foreign .jbroot"),
+            ("usr/lib/escape_dir", "must not be a symlink"),
+            ("usr/lib/regular.dylib", "not a directory"),
+            ("usr/lib/does_not_exist", "missing --only-dir"),
+        ]
+        for bad_dir, expected_msg in cases:
+            for extra in ([], ["--check"]):
+                res = subprocess.run(
+                    [
+                        "python3",
+                        str(FIXLINKS_PY),
+                        str(self.jbroot),
+                        "--only-dir",
+                        bad_dir,
+                        *extra,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(
+                    res.returncode,
+                    0,
+                    f"expected --only-dir {bad_dir!r} (extra={extra}) to fail",
+                )
+                self.assertIn(expected_msg, res.stderr, f"bad_dir={bad_dir!r}: {res.stderr}")
+
+        # Symlink inside scoped dir pointing outside (4 levels up from usr/lib/ellekit/) must still fail closed.
+        os.symlink("../../../../outside_dir", self.jbroot / "usr/lib/ellekit/bad_escape")
+        sym_res = subprocess.run(
+            [
+                "python3",
+                str(FIXLINKS_PY),
+                str(self.jbroot),
+                "--only-dir",
+                "usr/lib/ellekit",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(sym_res.returncode, 0)
+        self.assertIn("escapes jbroot", sym_res.stderr)
+        (self.jbroot / "usr/lib/ellekit/bad_escape").unlink()
+
+        # Absolute path strictly inside this jbroot is accepted and normalized.
+        abs_in = subprocess.run(
+            [
+                "python3",
+                str(FIXLINKS_PY),
+                str(self.jbroot),
+                "--only-dir",
+                str(self.jbroot / "usr/lib/ellekit"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(abs_in.returncode, 0, abs_in.stderr)
+        self.assertEqual(
+            os.readlink(self.jbroot / "usr/lib/ellekit/.jbroot"), "../../../.jbroot"
+        )
+
+        # Direct API: empty only_dirs=[] fails closed instead of silently scanning nothing.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("roothide_fixlinks", FIXLINKS_PY)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ok_empty, issues_empty, _ = mod.fix_or_check_jbroot(str(self.jbroot), only_dirs=[])
+        self.assertFalse(ok_empty)
+        self.assertTrue(any("at least one subdirectory" in msg for msg in issues_empty))
+
 
 if __name__ == "__main__":
     unittest.main()

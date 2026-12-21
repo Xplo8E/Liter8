@@ -171,9 +171,9 @@ def _atomic_symlink_replace(link_path: str, target: str) -> None:
         raise
 
 
-def _walk_tree(root_real: str):
+def _walk_tree(start_dir: str, start_rel: str = "."):
     """Yield (dir_path, rel_dir, symlinks, has_macho) top-down without following symlinks."""
-    stack = [(root_real, ".")]
+    stack = [(start_dir, start_rel)]
     while stack:
         dir_path, rel_dir = stack.pop()
         symlinks = []
@@ -192,6 +192,96 @@ def _walk_tree(root_real: str):
         yield dir_path, rel_dir, symlinks, has_macho
         for sub in reversed(subdirs):
             stack.append(sub)
+
+
+def _validate_only_dir(
+    raw: str, jbroot_name: str, root_real: str, abs_root: str
+) -> tuple[str | None, str | None, str | None]:
+    """Validate and normalize an --only-dir path strictly inside jbroot."""
+    if not raw or not raw.strip() or "\x00" in raw:
+        return None, None, f"invalid empty --only-dir path: {raw!r}"
+
+    if raw.startswith("/"):
+        if ".." in raw.split("/"):
+            return None, None, f"--only-dir escapes jbroot via '..' traversal: {raw}"
+        if (
+            raw == "/var/jb"
+            or raw.startswith("/var/jb/")
+            or raw == "/private/var/jb"
+            or raw.startswith("/private/var/jb/")
+        ):
+            return None, None, f"forbidden /var/jb --only-dir path: {raw}"
+        prefixes = [root_real, abs_root]
+        if is_jbroot_name(jbroot_name):
+            prefixes.extend(
+                [
+                    f"/private/var/containers/Bundle/Application/{jbroot_name}",
+                    f"/var/containers/Bundle/Application/{jbroot_name}",
+                ]
+            )
+        rel_candidate = None
+        for prefix in prefixes:
+            if raw == prefix:
+                rel_candidate = "."
+                break
+            if raw.startswith(prefix + "/"):
+                rel_candidate = raw[len(prefix) + 1 :]
+                break
+        if rel_candidate is None:
+            if ".jbroot-" in raw:
+                return None, None, f"--only-dir points to foreign .jbroot container: {raw}"
+            return None, None, f"--only-dir escapes jbroot: {raw}"
+    else:
+        rel_candidate = raw
+
+    parts = [seg for seg in rel_candidate.split("/") if seg not in ("", ".")]
+    if any(seg == ".." for seg in parts):
+        return None, None, f"--only-dir escapes jbroot via '..' traversal: {raw}"
+
+    if (
+        len(parts) >= 2 and parts[0] == "var" and parts[1] == "jb"
+    ) or (
+        len(parts) >= 3
+        and parts[0] == "private"
+        and parts[1] == "var"
+        and parts[2] == "jb"
+    ):
+        return None, None, f"forbidden /var/jb --only-dir path: {raw}"
+
+    rel_norm = "." if not parts else "/".join(parts)
+    cur = root_real
+    partial: list[str] = []
+    for seg in parts:
+        partial.append(seg)
+        cur = os.path.join(cur, seg)
+        partial_rel = "/".join(partial)
+        if not os.path.lexists(cur):
+            return None, None, f"missing --only-dir target: {partial_rel}"
+        if os.path.islink(cur):
+            return None, None, f"--only-dir component must not be a symlink: {partial_rel}"
+        if not os.path.isdir(cur):
+            return None, None, f"--only-dir target is not a directory: {partial_rel}"
+
+    cur_real = os.path.realpath(cur)
+    if cur_real != root_real and not cur_real.startswith(root_real + os.sep):
+        return None, None, f"--only-dir escapes jbroot: {raw}"
+    return rel_norm, cur_real, None
+
+
+def _prune_nested_walk_roots(targets: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Deduplicate and drop child directories already covered by a parent walk root."""
+    ordered = sorted(
+        set(targets),
+        key=lambda item: (0 if item[0] == "." else len(item[0].split("/")), item[0]),
+    )
+    pruned: list[tuple[str, str]] = []
+    for rel, path in ordered:
+        if rel == ".":
+            return [(".", path)]
+        if any(rel == parent or rel.startswith(parent + "/") for parent, _ in pruned):
+            continue
+        pruned.append((rel, path))
+    return pruned
 
 
 def _is_runtime_dangling_scope(rel_path: str) -> bool:
@@ -362,7 +452,11 @@ def _scan_launch_daemons(
 
 
 def fix_or_check_jbroot(
-    jbroot_dir: str, *, check_only: bool = False, allow_staging_name: bool = False
+    jbroot_dir: str,
+    *,
+    check_only: bool = False,
+    allow_staging_name: bool = False,
+    only_dirs: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, list[str], dict[str, int]]:
     """Validate, normalize internal symlinks, and synthesize .jbroot links."""
     abs_root = os.path.abspath(jbroot_dir)
@@ -382,107 +476,132 @@ def fix_or_check_jbroot(
     defects: list[str] = []
     stats = {"links_converted": 0, "jbroot_links_written": 0}
 
+    scoped_rel_dirs: set[str] = set()
+    if only_dirs is None:
+        walk_roots = [(root_real, ".")]
+    else:
+        if len(only_dirs) == 0:
+            return False, ["--only-dir requires at least one subdirectory"], stats
+        validated: list[tuple[str, str]] = []
+        for raw_dir in only_dirs:
+            rel_norm, abs_target, err = _validate_only_dir(
+                raw_dir, jbroot_name, root_real, abs_root
+            )
+            if err is not None:
+                fatal_errors.append(err)
+                continue
+            assert rel_norm is not None and abs_target is not None
+            scoped_rel_dirs.add(rel_norm)
+            validated.append((rel_norm, abs_target))
+        if fatal_errors:
+            return False, fatal_errors, stats
+        walk_roots = [(path, rel) for rel, path in _prune_nested_walk_roots(validated)]
+
     macho_rel_dirs: set[str] = set()
     existing_dirs: set[str] = set()
 
     # Pass 1: Validate all symlinks (fail closed on traversal/forbidden targets) and
     # convert internal absolute symlinks to relative paths.
-    for dir_path, rel_dir, symlinks, has_macho in _walk_tree(root_real):
-        existing_dirs.add(rel_dir)
-        if has_macho:
-            macho_rel_dirs.add(rel_dir)
+    for walk_path, walk_rel in walk_roots:
+        for dir_path, rel_dir, symlinks, has_macho in _walk_tree(walk_path, walk_rel):
+            existing_dirs.add(rel_dir)
+            if has_macho:
+                macho_rel_dirs.add(rel_dir)
 
-        parent_parts = [] if rel_dir == "." else rel_dir.split("/")
-        for entry in symlinks:
-            link_path = entry.path
-            rel_link = entry.name if rel_dir == "." else f"{rel_dir}/{entry.name}"
-            try:
-                target = os.readlink(link_path)
-            except OSError as exc:
-                fatal_errors.append(f"cannot readlink {rel_link}: {exc}")
-                continue
+            parent_parts = [] if rel_dir == "." else rel_dir.split("/")
+            for entry in symlinks:
+                link_path = entry.path
+                rel_link = entry.name if rel_dir == "." else f"{rel_dir}/{entry.name}"
+                try:
+                    target = os.readlink(link_path)
+                except OSError as exc:
+                    fatal_errors.append(f"cannot readlink {rel_link}: {exc}")
+                    continue
 
-            if not target:
-                fatal_errors.append(f"empty symlink target: {rel_link}")
-                continue
+                if not target:
+                    fatal_errors.append(f"empty symlink target: {rel_link}")
+                    continue
 
-            if not target.startswith("/"):
-                if _rel_no_escape(parent_parts, target) is None:
+                if not target.startswith("/"):
+                    if _rel_no_escape(parent_parts, target) is None:
+                        fatal_errors.append(
+                            f"symlink escapes jbroot via '..' traversal: {rel_link} -> {target}"
+                        )
+                        continue
+                    if check_only and (entry.name == ".jbroot" or _is_runtime_dangling_scope(rel_link)):
+                        state = _jbroot_path_state(rel_link, root_real, jbroot_name, abs_root)
+                        dangling = (
+                            not os.path.exists(link_path) if state is None else state is False
+                        )
+                        if dangling:
+                            defects.append(f"dangling symlink: {rel_link} -> {target}")
+                    continue
+
+                kind, rel_target = _classify_abs_target(target, jbroot_name, root_real, abs_root)
+                if kind == "escape":
                     fatal_errors.append(
-                        f"symlink escapes jbroot via '..' traversal: {rel_link} -> {target}"
+                        f"absolute symlink uses '..' traversal: {rel_link} -> {target}"
                     )
                     continue
-                if check_only and (entry.name == ".jbroot" or _is_runtime_dangling_scope(rel_link)):
-                    state = _jbroot_path_state(rel_link, root_real, jbroot_name, abs_root)
-                    dangling = (
-                        not os.path.exists(link_path) if state is None else state is False
+                if kind == "forbidden_varjb":
+                    fatal_errors.append(
+                        f"forbidden /var/jb symlink target in roothide tree: {rel_link} -> {target}"
                     )
-                    if dangling:
-                        defects.append(f"dangling symlink: {rel_link} -> {target}")
-                continue
-
-            kind, rel_target = _classify_abs_target(target, jbroot_name, root_real, abs_root)
-            if kind == "escape":
-                fatal_errors.append(
-                    f"absolute symlink uses '..' traversal: {rel_link} -> {target}"
-                )
-                continue
-            if kind == "forbidden_varjb":
-                fatal_errors.append(
-                    f"forbidden /var/jb symlink target in roothide tree: {rel_link} -> {target}"
-                )
-                continue
-            if kind == "forbidden_cross_jbroot":
-                fatal_errors.append(
-                    f"symlink points to foreign .jbroot container: {rel_link} -> {target}"
-                )
-                continue
-            if kind in ("external", "dual_container"):
-                continue
-
-            assert rel_target is not None
-            if target == "/" + rel_link:
-                # Host-iOS passthrough symlink (e.g. bin/df -> /bin/df,
-                # sbin/mount -> /sbin/mount, etc/hosts -> /etc/hosts):
-                # converting it to a relative path would create a self-loop.
-                continue
-            candidate = root_real if rel_target == "." else os.path.join(root_real, rel_target)
-            if not os.path.lexists(candidate):
-                if target.startswith("/var/") or target == "/var":
-                    # External iOS system /var target (e.g., /var/db/timezone/localtime)
                     continue
-                if check_only and _is_runtime_dangling_scope(rel_link):
-                    defects.append(
-                        f"dangling internal absolute symlink: {rel_link} -> {target}"
+                if kind == "forbidden_cross_jbroot":
+                    fatal_errors.append(
+                        f"symlink points to foreign .jbroot container: {rel_link} -> {target}"
                     )
-                continue
+                    continue
+                if kind in ("external", "dual_container"):
+                    continue
 
-            new_rel = os.path.relpath(candidate, dir_path)
-            if check_only:
-                if (
-                    _is_runtime_dangling_scope(rel_link)
-                    and _jbroot_path_state(rel_target, root_real, jbroot_name, abs_root)
-                    is False
-                ):
-                    defects.append(
-                        f"dangling internal absolute symlink: {rel_link} -> {target}"
-                    )
+                assert rel_target is not None
+                if target == "/" + rel_link:
+                    # Host-iOS passthrough symlink (e.g. bin/df -> /bin/df,
+                    # sbin/mount -> /sbin/mount, etc/hosts -> /etc/hosts):
+                    # converting it to a relative path would create a self-loop.
+                    continue
+                candidate = root_real if rel_target == "." else os.path.join(root_real, rel_target)
+                if not os.path.lexists(candidate):
+                    if target.startswith("/var/") or target == "/var":
+                        # External iOS system /var target (e.g., /var/db/timezone/localtime)
+                        continue
+                    if check_only and _is_runtime_dangling_scope(rel_link):
+                        defects.append(
+                            f"dangling internal absolute symlink: {rel_link} -> {target}"
+                        )
+                    continue
+
+                new_rel = os.path.relpath(candidate, dir_path)
+                if check_only:
+                    if (
+                        _is_runtime_dangling_scope(rel_link)
+                        and _jbroot_path_state(rel_target, root_real, jbroot_name, abs_root)
+                        is False
+                    ):
+                        defects.append(
+                            f"dangling internal absolute symlink: {rel_link} -> {target}"
+                        )
+                    else:
+                        defects.append(
+                            f"unconverted internal absolute symlink: {rel_link} -> {target} (expected {new_rel})"
+                        )
                 else:
-                    defects.append(
-                        f"unconverted internal absolute symlink: {rel_link} -> {target} (expected {new_rel})"
-                    )
-            else:
-                if target != new_rel:
-                    _atomic_symlink_replace(link_path, new_rel)
-                    stats["links_converted"] += 1
+                    if target != new_rel:
+                        _atomic_symlink_replace(link_path, new_rel)
+                        stats["links_converted"] += 1
 
     if fatal_errors:
         return False, fatal_errors + defects, stats
 
-    defects.extend(_scan_launch_daemons(root_real, jbroot_name, abs_root))
+    if only_dirs is None:
+        defects.extend(_scan_launch_daemons(root_real, jbroot_name, abs_root))
 
-    # Pass 2: Synthesize/verify .jbroot links at root, known runtime dirs, and Mach-O dirs.
-    required_dirs = {"."} | macho_rel_dirs
+    # Pass 2: Synthesize/verify .jbroot links at root, known runtime dirs, Mach-O dirs,
+    # and any explicitly requested --only-dir targets (modeled on upstream
+    # ensure_jbroot_symlink()).
+    required_dirs = {"."} | macho_rel_dirs | scoped_rel_dirs
     for known in KNOWN_RUNTIME_DIRS:
         if known in existing_dirs:
             required_dirs.add(known)
@@ -534,12 +653,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Allow non-.jbroot-<16HEX> directory basename (for pre-rename staging).",
     )
+    parser.add_argument(
+        "--only-dir",
+        action="append",
+        default=None,
+        dest="only_dirs",
+        metavar="RELPATH",
+        help=(
+            "Limit normalization and .jbroot synthesis to the given jbroot-relative "
+            "subdirectory (repeatable). Default scans the entire tree."
+        ),
+    )
     args = parser.parse_args(argv)
 
     ok, issues, stats = fix_or_check_jbroot(
         args.jbroot_dir,
         check_only=args.check,
         allow_staging_name=args.allow_staging_name,
+        only_dirs=args.only_dirs,
     )
     if not ok:
         for issue in issues:
