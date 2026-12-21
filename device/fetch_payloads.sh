@@ -257,6 +257,118 @@ if [ "$#" -eq 0 ]; then
 fi
 wants() { case " $WANT " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
+write_sanitized_app_entitlements() {
+    cat > "$1" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>platform-application</key><true/>
+	<key>com.apple.private.security.no-sandbox</key><true/>
+	<key>com.apple.private.security.no-container</key><true/>
+	<key>com.apple.private.security.container-required</key><false/>
+	<key>com.apple.private.skip-library-validation</key><true/>
+	<key>com.apple.private.security.storage-exempt.heritable</key><true/>
+	<key>com.apple.private.persona-mgmt</key><true/>
+	<key>com.apple.private.spawn-subsystem-root</key><true/>
+</dict></plist>
+EOF
+}
+
+patch_roothide_rpaths() {
+    python3 - "$@" <<'PY'
+import re, subprocess, sys
+
+binary, want_lib, old_lib = sys.argv[1:4]
+want_local = sys.argv[4] if len(sys.argv) > 4 else ""
+old_local = sys.argv[5] if len(sys.argv) > 5 else ""
+
+
+def read_rpaths(path: str) -> list[list[str]]:
+    out = subprocess.check_output(["otool", "-arch", "all", "-l", path], text=True)
+    slices: list[list[str]] = []
+    current: list[str] | None = None
+    in_rpath = False
+    for line in out.splitlines():
+        stripped = line.strip()
+        if stripped == "Load command 0":
+            if in_rpath:
+                raise SystemExit("malformed LC_RPATH block before new Mach-O slice")
+            current = []
+            slices.append(current)
+            in_rpath = False
+            continue
+        if stripped.startswith("Load command ") or stripped == "Section":
+            if in_rpath:
+                raise SystemExit("malformed LC_RPATH block without path")
+            in_rpath = False
+            continue
+        if stripped == "cmd LC_RPATH":
+            if current is None:
+                raise SystemExit("unexpected LC_RPATH before Load command 0")
+            in_rpath = True
+            continue
+        if in_rpath:
+            m = re.match(r"^\s*path\s+(.*?)\s+\(offset\s+\d+\)\s*$", line)
+            if m:
+                current.append(m.group(1))
+                in_rpath = False
+    if in_rpath:
+        raise SystemExit("truncated LC_RPATH block at end of otool output")
+    if not slices:
+        raise SystemExit(f"no Mach-O slices found in {path}")
+    return slices
+
+
+before = read_rpaths(binary)
+if old_local and any(old_local in rpaths for rpaths in before):
+    if all(want_local in rpaths for rpaths in before):
+        subprocess.check_call(["install_name_tool", "-delete_rpath", old_local, binary])
+    else:
+        subprocess.check_call(["install_name_tool", "-rpath", old_local, want_local, binary])
+if any(old_lib in rpaths for rpaths in before):
+    subprocess.check_call(["install_name_tool", "-delete_rpath", old_lib, binary])
+
+after = read_rpaths(binary)
+for idx, rpaths in enumerate(after):
+    if want_local and want_local not in rpaths:
+        raise SystemExit(f"slice {idx} missing LC_RPATH {want_local}: {rpaths}")
+    if want_lib not in rpaths:
+        raise SystemExit(f"slice {idx} missing LC_RPATH {want_lib}: {rpaths}")
+    leftover = [p for p in rpaths if "/var/jb" in p]
+    if leftover:
+        raise SystemExit(f"slice {idx} still contains /var/jb LC_RPATH(s): {leftover}")
+PY
+}
+
+sign_irisin_embedded_item() {
+    sie_target=$1
+    sie_bin=$2
+    sie_name=$3
+    sie_ent=$4
+    "$LDID" -e "$sie_bin" > "$sie_ent" 2>/dev/null || rm -f "$sie_ent"
+    sie_id=$("$LDID" -h "$sie_bin" 2>/dev/null | sed -n 's/^Identifier=//p' | sed -n '1p')
+    [ -n "$sie_id" ] || sie_id="$sie_name"
+    if [ -s "$sie_ent" ]; then
+        python3 - "$sie_ent" "$sie_bin" <<'PY' || die "unsafe entitlements in $sie_bin"
+import plistlib, sys
+ent_path, bin_path = sys.argv[1:]
+with open(ent_path, "rb") as f:
+    ents = plistlib.load(f)
+for forbidden in ("get-task-allow", "task_for_pid-allow", "run-unsigned-code"):
+    if forbidden in ents:
+        raise SystemExit(f"{bin_path} unexpectedly contains {forbidden}")
+PY
+        "$LDID" -I"$sie_id" -S"$sie_ent" -Cadhoc "$sie_bin" || die "ldid re-sign failed for $sie_bin"
+        codesign --force --sign - --entitlements "$sie_ent" "$sie_target" || die "codesign failed for $sie_target"
+    else
+        "$LDID" -I"$sie_id" -S -Cadhoc "$sie_bin" || die "ldid re-sign failed for $sie_bin"
+        codesign --force --sign - "$sie_target" || die "codesign failed for $sie_target"
+        [ -z "$("$LDID" -e "$sie_bin")" ] || die "$sie_bin gained entitlements during re-sign"
+    fi
+    codesign -v "$sie_target" || die "codesign -v failed for $sie_target"
+    codesign -dv "$sie_bin" 2>&1 | grep -q 'flags=0x2(adhoc)' || die "$sie_bin is not ad-hoc signed"
+}
+
 if [ -f "$BASE/irisin.pin" ]; then
     . "$BASE/irisin.pin"
 elif wants irisin; then
@@ -306,71 +418,10 @@ if wants sileo; then
         # (/var/jb/usr/local/lib and /var/jb/usr/lib). Rewrite before signing so
         # stock dyld resolves liblzma.5.dylib via @loader_path/.jbroot/usr/local/lib
         # and zero /var/jb LC_RPATH entries remain.
-        python3 - "$APP/Sileo" <<'PY' || die "Sileo LC_RPATH patch/verification failed"
-import re, subprocess, sys
-
-binary = sys.argv[1]
-want_local = "@loader_path/.jbroot/usr/local/lib"
-want_lib = "@loader_path/.jbroot/usr/lib"
-old_local = "/var/jb/usr/local/lib"
-old_lib = "/var/jb/usr/lib"
-
-
-def read_rpaths(path: str) -> list[list[str]]:
-    out = subprocess.check_output(["otool", "-arch", "all", "-l", path], text=True)
-    slices: list[list[str]] = []
-    current: list[str] | None = None
-    in_rpath = False
-    for line in out.splitlines():
-        stripped = line.strip()
-        if stripped == "Load command 0":
-            if in_rpath:
-                raise SystemExit("malformed LC_RPATH block before new Mach-O slice")
-            current = []
-            slices.append(current)
-            in_rpath = False
-            continue
-        if stripped.startswith("Load command ") or stripped == "Section":
-            if in_rpath:
-                raise SystemExit("malformed LC_RPATH block without path")
-            in_rpath = False
-            continue
-        if stripped == "cmd LC_RPATH":
-            if current is None:
-                raise SystemExit("unexpected LC_RPATH before Load command 0")
-            in_rpath = True
-            continue
-        if in_rpath:
-            m = re.match(r"^\s*path\s+(.*?)\s+\(offset\s+\d+\)\s*$", line)
-            if m:
-                current.append(m.group(1))
-                in_rpath = False
-    if in_rpath:
-        raise SystemExit("truncated LC_RPATH block at end of otool output")
-    if not slices:
-        raise SystemExit(f"no Mach-O slices found in {path}")
-    return slices
-
-
-before = read_rpaths(binary)
-if any(old_local in rpaths for rpaths in before):
-    if all(want_local in rpaths for rpaths in before):
-        subprocess.check_call(["install_name_tool", "-delete_rpath", old_local, binary])
-    else:
-        subprocess.check_call(["install_name_tool", "-rpath", old_local, want_local, binary])
-if any(old_lib in rpaths for rpaths in before):
-    subprocess.check_call(["install_name_tool", "-delete_rpath", old_lib, binary])
-
-after = read_rpaths(binary)
-for idx, rpaths in enumerate(after):
-    if want_local not in rpaths:
-        raise SystemExit(f"slice {idx} missing LC_RPATH {want_local}: {rpaths}")
-    if want_lib not in rpaths:
-        raise SystemExit(f"slice {idx} missing LC_RPATH {want_lib}: {rpaths}")
-    leftover = [p for p in rpaths if "/var/jb" in p]
-    if leftover:
-        raise SystemExit(f"slice {idx} still contains /var/jb LC_RPATH(s): {leftover}")
-PY
+        patch_roothide_rpaths "$APP/Sileo" \
+            "@loader_path/.jbroot/usr/lib" "/var/jb/usr/lib" \
+            "@loader_path/.jbroot/usr/local/lib" "/var/jb/usr/local/lib" \
+            || die "Sileo LC_RPATH patch/verification failed"
         ok "extracted RootHide Sileo, libroothide linkage and LC_RPATH confirmed"
     else
         ( cd "$WORK/sileo" && ar x "$deb" && xz -dc data.tar.xz | tar xf - )
@@ -416,20 +467,7 @@ PY
     # Sileo needs sandbox exemption to load dylibs out of /var/jb (or .jbroot). Its own
     # 34-entitlement set cannot be granted wholesale: AMFI SIGKILLs an ad-hoc
     # binary claiming all of them (one of the 30 we do not need is restricted).
-    cat > "$WORK/sileo.ent" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-	<key>platform-application</key><true/>
-	<key>com.apple.private.security.no-sandbox</key><true/>
-	<key>com.apple.private.security.no-container</key><true/>
-	<key>com.apple.private.security.container-required</key><false/>
-	<key>com.apple.private.skip-library-validation</key><true/>
-	<key>com.apple.private.security.storage-exempt.heritable</key><true/>
-	<key>com.apple.private.persona-mgmt</key><true/>
-	<key>com.apple.private.spawn-subsystem-root</key><true/>
-</dict></plist>
-EOF
+    write_sanitized_app_entitlements "$WORK/sileo.ent"
     "$LDID" -Iorg.coolstar.SileoStore -S"$WORK/sileo.ent" -Cadhoc "$APP/Sileo"
     "$LDID" -IgiveMeRoot -S"$WORK/sileo.ent" -Cadhoc "$APP/giveMeRoot"
     chmod 4755 "$APP/giveMeRoot"
@@ -509,20 +547,7 @@ fi
 
 if [ "$JB_MODE" = roothide ] && { wants sileo || wants irisin || wants roothide-apps; }; then
     # Shared sanitized 8-entitlement profile (zero get-task-allow) for RootHide Manager & Patcher.
-    cat > "$WORK/roothide-app.ent" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-	<key>platform-application</key><true/>
-	<key>com.apple.private.security.no-sandbox</key><true/>
-	<key>com.apple.private.security.no-container</key><true/>
-	<key>com.apple.private.security.container-required</key><false/>
-	<key>com.apple.private.skip-library-validation</key><true/>
-	<key>com.apple.private.security.storage-exempt.heritable</key><true/>
-	<key>com.apple.private.persona-mgmt</key><true/>
-	<key>com.apple.private.spawn-subsystem-root</key><true/>
-</dict></plist>
-EOF
+    write_sanitized_app_entitlements "$WORK/roothide-app.ent"
 
     say "RootHide Manager $ROOTHIDE_MANAGER_VER (optional, jbserver-free)"
     deb="$WORK/$ROOTHIDE_MANAGER_DEB"
@@ -646,62 +671,9 @@ if info.get("IrisinCurrentArchitecture") != want_arch:
 PY
 
     if [ "$JB_MODE" = roothide ]; then
-        python3 - "$APP/$IRISIN_BIN" <<'PY' || die "Irisin LC_RPATH patch/verification failed"
-import re, subprocess, sys
-
-binary = sys.argv[1]
-want_lib = "@loader_path/.jbroot/usr/lib"
-old_lib = "/var/jb/usr/lib"
-
-
-def read_rpaths(path: str) -> list[list[str]]:
-    out = subprocess.check_output(["otool", "-arch", "all", "-l", path], text=True)
-    slices: list[list[str]] = []
-    current: list[str] | None = None
-    in_rpath = False
-    for line in out.splitlines():
-        stripped = line.strip()
-        if stripped == "Load command 0":
-            if in_rpath:
-                raise SystemExit("malformed LC_RPATH block before new Mach-O slice")
-            current = []
-            slices.append(current)
-            in_rpath = False
-            continue
-        if stripped.startswith("Load command ") or stripped == "Section":
-            if in_rpath:
-                raise SystemExit("malformed LC_RPATH block without path")
-            in_rpath = False
-            continue
-        if stripped == "cmd LC_RPATH":
-            if current is None:
-                raise SystemExit("unexpected LC_RPATH before Load command 0")
-            in_rpath = True
-            continue
-        if in_rpath:
-            m = re.match(r"^\s*path\s+(.*?)\s+\(offset\s+\d+\)\s*$", line)
-            if m:
-                current.append(m.group(1))
-                in_rpath = False
-    if in_rpath:
-        raise SystemExit("truncated LC_RPATH block at end of otool output")
-    if not slices:
-        raise SystemExit(f"no Mach-O slices found in {path}")
-    return slices
-
-
-before = read_rpaths(binary)
-if any(old_lib in rpaths for rpaths in before):
-    subprocess.check_call(["install_name_tool", "-delete_rpath", old_lib, binary])
-
-after = read_rpaths(binary)
-for idx, rpaths in enumerate(after):
-    if want_lib not in rpaths:
-        raise SystemExit(f"slice {idx} missing LC_RPATH {want_lib}: {rpaths}")
-    leftover = [p for p in rpaths if "/var/jb" in p]
-    if leftover:
-        raise SystemExit(f"slice {idx} still contains /var/jb LC_RPATH(s): {leftover}")
-PY
+        patch_roothide_rpaths "$APP/$IRISIN_BIN" \
+            "@loader_path/.jbroot/usr/lib" "/var/jb/usr/lib" \
+            || die "Irisin LC_RPATH patch/verification failed"
         python3 "$BASE/roothide_fixlinks.py" --allow-staging-name "$WORK/irisin" \
             || die "roothide_fixlinks.py failed on $WORK/irisin"
         python3 "$BASE/roothide_fixlinks.py" --allow-staging-name --check "$WORK/irisin" \
@@ -715,56 +687,12 @@ PY
             fw_name=$(basename "$fw" .framework)
             fw_bin="$fw/$fw_name"
             [ -f "$fw_bin" ] && [ ! -L "$fw_bin" ] || die "framework binary missing: $fw_bin"
-            fw_ent="$WORK/irisin-fw-${fw_name}.ent"
-            "$LDID" -e "$fw_bin" > "$fw_ent" 2>/dev/null || rm -f "$fw_ent"
-            fw_id=$("$LDID" -h "$fw_bin" 2>/dev/null | sed -n 's/^Identifier=//p' | sed -n '1p')
-            [ -n "$fw_id" ] || fw_id="$fw_name"
-            if [ -s "$fw_ent" ]; then
-                python3 - "$fw_ent" "$fw_bin" <<'PY' || die "unsafe entitlements in $fw_bin"
-import plistlib, sys
-ent_path, bin_path = sys.argv[1:]
-with open(ent_path, "rb") as f:
-    ents = plistlib.load(f)
-for forbidden in ("get-task-allow", "task_for_pid-allow", "run-unsigned-code"):
-    if forbidden in ents:
-        raise SystemExit(f"{bin_path} unexpectedly contains {forbidden}")
-PY
-                "$LDID" -I"$fw_id" -S"$fw_ent" -Cadhoc "$fw_bin" || die "ldid re-sign failed for $fw_bin"
-                codesign --force --sign - --entitlements "$fw_ent" "$fw" || die "codesign failed for $fw"
-            else
-                "$LDID" -I"$fw_id" -S -Cadhoc "$fw_bin" || die "ldid re-sign failed for $fw_bin"
-                codesign --force --sign - "$fw" || die "codesign failed for $fw"
-                [ -z "$("$LDID" -e "$fw_bin")" ] || die "$fw_bin gained entitlements during re-sign"
-            fi
-            codesign -v "$fw" || die "codesign -v failed for $fw"
-            codesign -dv "$fw_bin" 2>&1 | grep -q 'flags=0x2(adhoc)' || die "$fw_bin is not ad-hoc signed"
+            sign_irisin_embedded_item "$fw" "$fw_bin" "$fw_name" "$WORK/irisin-fw-${fw_name}.ent"
         done
         for fw_dylib in "$APP/Frameworks"/*.dylib; do
             [ -f "$fw_dylib" ] || continue
             dylib_name=$(basename "$fw_dylib")
-            dylib_ent="$WORK/irisin-dylib-${dylib_name}.ent"
-            "$LDID" -e "$fw_dylib" > "$dylib_ent" 2>/dev/null || rm -f "$dylib_ent"
-            dylib_id=$("$LDID" -h "$fw_dylib" 2>/dev/null | sed -n 's/^Identifier=//p' | sed -n '1p')
-            [ -n "$dylib_id" ] || dylib_id="$dylib_name"
-            if [ -s "$dylib_ent" ]; then
-                python3 - "$dylib_ent" "$fw_dylib" <<'PY' || die "unsafe entitlements in $fw_dylib"
-import plistlib, sys
-ent_path, bin_path = sys.argv[1:]
-with open(ent_path, "rb") as f:
-    ents = plistlib.load(f)
-for forbidden in ("get-task-allow", "task_for_pid-allow", "run-unsigned-code"):
-    if forbidden in ents:
-        raise SystemExit(f"{bin_path} unexpectedly contains {forbidden}")
-PY
-                "$LDID" -I"$dylib_id" -S"$dylib_ent" -Cadhoc "$fw_dylib" || die "ldid re-sign failed for $fw_dylib"
-                codesign --force --sign - --entitlements "$dylib_ent" "$fw_dylib" || die "codesign failed for $fw_dylib"
-            else
-                "$LDID" -I"$dylib_id" -S -Cadhoc "$fw_dylib" || die "ldid re-sign failed for $fw_dylib"
-                codesign --force --sign - "$fw_dylib" || die "codesign failed for $fw_dylib"
-                [ -z "$("$LDID" -e "$fw_dylib")" ] || die "$fw_dylib gained entitlements during re-sign"
-            fi
-            codesign -v "$fw_dylib" || die "codesign -v failed for $fw_dylib"
-            codesign -dv "$fw_dylib" 2>&1 | grep -q 'flags=0x2(adhoc)' || die "$fw_dylib is not ad-hoc signed"
+            sign_irisin_embedded_item "$fw_dylib" "$fw_dylib" "$dylib_name" "$WORK/irisin-dylib-${dylib_name}.ent"
         done
     fi
 
@@ -1385,7 +1313,7 @@ fi
 # ------------------------------------------------------------------ helpers
 if wants helpers; then
     say "local helper binaries"
-    for d in photodiag appreg spawnprobe; do
+    for d in spawnprobe; do
         [ -d "$d" ] || continue
         if [ -x "$d/build.sh" ]; then
             # if-then-else, not A && B || C: with the latter, a failing ok()
@@ -1610,7 +1538,7 @@ SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/ellekit.deb \
     $OUT/tweaks/TweakInject/l8act.dylib \
     $OUT/tweaks/TweakInject/l8rebootui.dylib \
     $OUT/tweaks/l8sepbag \
-    photodiag/photodiag spawnprobe/personaalloc appreg/appreg \
+    spawnprobe/personaalloc \
     photoforce/pfruntimeprobe photoforce/pfwatch ddiwatch/ddiwatch boothelper/l8boot \
     reboot/l8reboot roothide/l8roothide"
 if [ "$JB_MODE" = rootless ]; then
