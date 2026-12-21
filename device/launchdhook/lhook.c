@@ -25,6 +25,10 @@
 
 #include "../common/l8_jbroot.h"
 #include "lhook_session.h"
+/* The syscall half of the jetsam helper is device-only: host tests provide a
+ * mock memorystatus_control() instead of linking libsystem_kernel. */
+#define LHOOK_JETSAM_ENABLE_SYSCALL 1
+#include "lhook_jetsam.h"
 #include "lhook_blacklist.h"
 
 #define DYLD_INTERPOSE(_replacement, _replacee)                                        \
@@ -1335,6 +1339,83 @@ static int envp_flag_truthy(char *const envp[], const char *key_eq) {
     return (val && val[0] != '\0' && strcmp(val, "0") != 0);
 }
 
+/* Stat-keyed cache for <jbroot>/etc/lhook.jetsam. PID 1 spawns constantly and
+ * the answer only changes when the operator rewrites the file, so the file is
+ * re-read only when (dev, ino, size, mtime, ctime, mode, uid) changes.
+ *
+ * The mutex guards the cache fields alone: lstat() and the file read run
+ * outside it, so no filesystem work can serialize spawns or deadlock in PID 1. */
+struct lhook_jetsam_cache {
+    int valid;
+    char path[L8_JBROOT_SCRATCH_MAX];
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+    struct timespec ctime;
+    mode_t mode;
+    uid_t uid;
+    int value;
+};
+
+static pthread_mutex_t g_jetsam_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct lhook_jetsam_cache g_jetsam_cache = {0};
+
+static int lhook_jetsam_cached_multiplier(const char *jbroot) {
+    char path[L8_JBROOT_SCRATCH_MAX];
+    if (!jbroot || l8_jbroot_join(path, sizeof(path), jbroot, LHOOK_JETSAM_REL) != 0) {
+        return LHOOK_JETSAM_DEFAULT;
+    }
+
+    struct lhook_jetsam_cache snap;
+    memset(&snap, 0, sizeof(snap));
+    pthread_mutex_lock(&g_jetsam_cache_mutex);
+    snap = g_jetsam_cache;
+    pthread_mutex_unlock(&g_jetsam_cache_mutex);
+
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT && snap.valid && strcmp(snap.path, path) == 0) {
+            pthread_mutex_lock(&g_jetsam_cache_mutex);
+            if (g_jetsam_cache.valid && strcmp(g_jetsam_cache.path, path) == 0) {
+                g_jetsam_cache.valid = 0;
+            }
+            pthread_mutex_unlock(&g_jetsam_cache_mutex);
+        }
+        return LHOOK_JETSAM_DEFAULT;
+    }
+
+    if (snap.valid && strcmp(snap.path, path) == 0 &&
+        snap.dev == st.st_dev && snap.ino == st.st_ino &&
+        snap.size == st.st_size && snap.mode == st.st_mode &&
+        snap.uid == st.st_uid &&
+        same_timespec(snap.mtime, st.st_mtimespec) &&
+        same_timespec(snap.ctime, st.st_ctimespec)) {
+        return snap.value;
+    }
+
+    int val = LHOOK_JETSAM_DEFAULT;
+    if (lhook_jetsam_read_at(path, &val, NULL, NULL) != 0) val = LHOOK_JETSAM_DEFAULT;
+
+    pthread_mutex_lock(&g_jetsam_cache_mutex);
+    if (l8_jbroot_copy_out(g_jetsam_cache.path, sizeof(g_jetsam_cache.path),
+                           path, strlen(path)) == 0) {
+        g_jetsam_cache.dev = st.st_dev;
+        g_jetsam_cache.ino = st.st_ino;
+        g_jetsam_cache.size = st.st_size;
+        g_jetsam_cache.mtime = st.st_mtimespec;
+        g_jetsam_cache.ctime = st.st_ctimespec;
+        g_jetsam_cache.mode = st.st_mode;
+        g_jetsam_cache.uid = st.st_uid;
+        g_jetsam_cache.value = val;
+        g_jetsam_cache.valid = 1;
+    } else {
+        g_jetsam_cache.valid = 0;
+    }
+    pthread_mutex_unlock(&g_jetsam_cache_mutex);
+    return val;
+}
+
 static int spawn_common(int (*real)(pid_t *, const char *,
                                     const posix_spawn_file_actions_t *,
                                     const posix_spawnattr_t *, char *const *, char *const *),
@@ -1344,6 +1425,10 @@ static int spawn_common(int (*real)(pid_t *, const char *,
                         char *const argv[], char *const envp[]) {
     static unsigned int g_h27_spawn_logs = 0;
     int is_pid1 = (getpid() == 1);
+#ifdef LHOOK_TEST_ASSUME_PID1
+    /* Host tests cannot run as PID 1, but the jetsam hook is PID 1-only. */
+    is_pid1 = 1;
+#endif
     int hybrid27_pid1_on = hybrid27_trusted_marker_at(kHybrid27Pid1Marker);
     int hybrid27_trace_on = (is_pid1 && hybrid27_pid1_on)
                                 ? hybrid27_trusted_marker_at(kHybrid27TraceMarker)
@@ -1466,6 +1551,26 @@ static int spawn_common(int (*real)(pid_t *, const char *,
     if (inject) trace(jbroot, "[lhook] injecting %s\n", path ? path : "(null)");
     int rc = real(pid, path, actions, attr, argv, child.values);
     free_child_env(&child);
+    /* Scale the new child's jetsam limit now: posix_spawn() has created the
+     * process and this is the only point where its pid is known. Skipped for
+     * POSIX_SPAWN_SETEXEC, which replaces the caller instead of forking.
+     * Never allowed to fail the spawn or disturb its rc/errno. */
+    if (is_pid1 && rc == 0 && pid != NULL && *pid > 0 &&
+        inject && !target_denied && have_root) {
+        int saved_errno = errno;
+        short spawn_flags = 0;
+        int do_apply = 1;
+        if (attr != NULL && *attr != NULL &&
+            posix_spawnattr_getflags(attr, &spawn_flags) == 0 &&
+            (spawn_flags & POSIX_SPAWN_SETEXEC) != 0) {
+            do_apply = 0;
+        }
+        if (do_apply) {
+            int mult = lhook_jetsam_cached_multiplier(jbroot);
+            if (mult > LHOOK_JETSAM_MIN) (void)lhook_jetsam_apply(*pid, mult);
+        }
+        errno = saved_errno;
+    }
     if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_rc_checked(path, argv, rc, pid ? *pid : -1);
     return rc;
 }

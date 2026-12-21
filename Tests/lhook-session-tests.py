@@ -2058,6 +2058,591 @@ def test_fchownat_disable_tweaks_and_trace_safety() -> None:
         print("PASS: fchownat PID 1 fallback, DISABLE_TWEAKS=1, and trace O_NOFOLLOW/crash signal-safety verified")
 
 
+JETSAM_HARNESS_C = r"""#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Included up front so the mock below can use the real types; the include
+ * guard makes lhook.c's own include a no-op. The mock is declared first
+ * because LHOOK_TEST_MEMORYSTATUS suppresses the header's own extern. */
+#define LHOOK_TEST_MEMORYSTATUS 1
+#define LHOOK_JETSAM_ENABLE_SYSCALL 1
+int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
+                         void *buffer, size_t buffersize);
+#include "lhook_jetsam.h"
+
+/* Test memorystatus_control(): records the last request and can refuse it. */
+static int g_ms_calls = 0;
+static int g_ms_gets = 0;
+static int g_ms_sets = 0;
+static uint32_t g_ms_last_cmd = 0;
+static uint32_t g_ms_last_size = 0;
+static int32_t g_ms_last_pid = 0;
+static lhook_memlimit_props_t g_ms_get_reply;
+static lhook_memlimit_props_t g_ms_last_set;
+static int g_ms_fail_get = 0;
+static int g_ms_fail_set = 0;
+
+int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
+                         void *buffer, size_t buffersize) {
+    (void)flags;
+    g_ms_calls++;
+    g_ms_last_cmd = command;
+    g_ms_last_size = (uint32_t)buffersize;
+    g_ms_last_pid = pid;
+    if (command == LHOOK_MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES) {
+        g_ms_gets++;
+        if (g_ms_fail_get) { errno = EPERM; return -1; }
+        if (buffer) memcpy(buffer, &g_ms_get_reply, sizeof(g_ms_get_reply));
+        return 0;
+    }
+    if (command == LHOOK_MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES) {
+        g_ms_sets++;
+        if (buffer) memcpy(&g_ms_last_set, buffer, sizeof(g_ms_last_set));
+        if (g_ms_fail_set) { errno = EPERM; return -1; }
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+/* Counts open() of one watched path so the stat-keyed cache can be checked:
+ * a warm cache must not touch the config file at all. */
+static const char *g_watched_path = NULL;
+static int g_watched_opens = 0;
+
+int open(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (g_watched_path && path && strcmp(path, g_watched_path) == 0) g_watched_opens++;
+    return openat(AT_FDCWD, path, flags, mode);
+}
+
+#define LHOOK_NO_CONSTRUCTOR 1
+static int mock_22h390_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                    void *newp, size_t newlen) {
+    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+
+#define LHOOK_TEST_SYSCTLBYNAME mock_22h390_sysctlbyname
+#include "lhook.c"
+
+static int failures = 0;
+static void check(const char *what, int cond) {
+    printf("%-78s %s\n", what, cond ? "ok" : "FAIL");
+    if (!cond) failures++;
+}
+
+static int g_spawn_calls = 0;
+static int g_spawn_ret = 0;
+
+static int mock_real_spawn(pid_t *pid, const char *path,
+                           const posix_spawn_file_actions_t *actions,
+                           const posix_spawnattr_t *attr,
+                           char *const argv[], char *const envp[]) {
+    (void)path; (void)actions; (void)attr; (void)argv; (void)envp;
+    g_spawn_calls++;
+    if (pid) *pid = 4242;
+    return g_spawn_ret;
+}
+
+static void reset_ms(void) {
+    g_ms_calls = g_ms_gets = g_ms_sets = 0;
+    g_ms_last_cmd = 0;
+    g_ms_last_size = 0;
+    g_ms_last_pid = 0;
+    g_ms_fail_get = g_ms_fail_set = 0;
+    memset(&g_ms_get_reply, 0, sizeof(g_ms_get_reply));
+    memset(&g_ms_last_set, 0, sizeof(g_ms_last_set));
+}
+
+static void write_file(const char *path, const char *content, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) { perror(path); exit(2); }
+    ssize_t n = write(fd, content, strlen(content));
+    (void)n;
+    close(fd);
+    if (chmod(path, mode) != 0) { perror(path); exit(2); }
+}
+
+static void test_parse_buffer(void) {
+    int v = 0;
+    char digit[2] = {0, 0};
+    char pair[3] = {0, 0, 0};
+    for (char d = '1'; d <= '5'; d++) {
+        digit[0] = d;
+        char label[64];
+        snprintf(label, sizeof(label), "parse_buffer accepts \"%c\"", d);
+        check(label, lhook_jetsam_parse_buffer(digit, 1, &v) == 0 && v == d - '0');
+        pair[0] = d; pair[1] = '\n';
+        snprintf(label, sizeof(label), "parse_buffer accepts \"%c\\n\"", d);
+        check(label, lhook_jetsam_parse_buffer(pair, 2, &v) == 0 && v == d - '0');
+    }
+    struct { const char *buf; size_t len; } bad[] = {
+        { "", 0 }, { "0", 1 }, { "6", 1 }, { "2\n\n", 3 }, { "2x", 2 },
+        { " 2", 2 }, { "2\0", 2 }, { "-1", 2 }, { "99", 2 },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        v = 99;
+        char label[72];
+        snprintf(label, sizeof(label), "parse_buffer rejects input %zu (len %zu)", i, bad[i].len);
+        check(label, lhook_jetsam_parse_buffer(bad[i].buf, bad[i].len, &v) == -1 && v == 1);
+    }
+    v = 7;
+    check("parse_buffer rejects NULL buf and resets to 1",
+          lhook_jetsam_parse_buffer(NULL, 1, &v) == -1 && v == 1);
+    check("parse_buffer rejects NULL out_val", lhook_jetsam_parse_buffer("3", 1, NULL) == -1);
+}
+
+static void test_scale_limit_mb(void) {
+    check("scale multiplier=1 leaves limit unchanged",
+          lhook_jetsam_scale_limit_mb(1000, 1) == 1000);
+    check("scale current=-1 (no limit sentinel) unchanged",
+          lhook_jetsam_scale_limit_mb(-1, 3) == -1);
+    check("scale current=0 unchanged", lhook_jetsam_scale_limit_mb(0, 3) == 0);
+    check("scale current=-50 unchanged", lhook_jetsam_scale_limit_mb(-50, 5) == -50);
+    for (int m = 2; m <= 5; m++) {
+        char label[64];
+        snprintf(label, sizeof(label), "scale 200 MB by %dx", m);
+        check(label, lhook_jetsam_scale_limit_mb(200, m) == 200 * m);
+    }
+    check("scale INT32_MAX by 2 clamps to INT32_MAX",
+          lhook_jetsam_scale_limit_mb(INT32_MAX, 2) == INT32_MAX);
+    check("scale INT32_MAX/2 by 5 clamps to INT32_MAX",
+          lhook_jetsam_scale_limit_mb(INT32_MAX / 2, 5) == INT32_MAX);
+    check("scale multiplier=6 (out of range) unchanged",
+          lhook_jetsam_scale_limit_mb(200, 6) == 200);
+    check("scale multiplier=0 unchanged", lhook_jetsam_scale_limit_mb(200, 0) == 200);
+    check("scale multiplier=-1 unchanged", lhook_jetsam_scale_limit_mb(200, -1) == 200);
+    check("scale never lowers a positive limit",
+          lhook_jetsam_scale_limit_mb(1, 5) >= 1);
+}
+
+static void test_read_at(const char *dir) {
+    char path[PATH_MAX];
+    char target[PATH_MAX];
+    int v = 99, from_file = 99;
+    const char *reason = NULL;
+
+    snprintf(path, sizeof(path), "%s/absent", dir);
+    check("read_at absent file -> 1/default, rc 0",
+          lhook_jetsam_read_at(path, &v, &from_file, &reason) == 0 &&
+          v == 1 && from_file == 0 && reason && strcmp(reason, "default") == 0);
+
+    snprintf(path, sizeof(path), "%s/valid", dir);
+    write_file(path, "3\n", 0644);
+    v = 0; from_file = 0; reason = NULL;
+    check("read_at valid \"3\\n\" -> 3/file",
+          lhook_jetsam_read_at(path, &v, &from_file, &reason) == 0 &&
+          v == 3 && from_file == 1 && reason && strcmp(reason, "file") == 0);
+
+    snprintf(path, sizeof(path), "%s/valid_bare", dir);
+    write_file(path, "5", 0644);
+    v = 0;
+    check("read_at valid bare \"5\" -> 5",
+          lhook_jetsam_read_at(path, &v, NULL, NULL) == 0 && v == 5);
+
+    snprintf(path, sizeof(path), "%s/corrupt", dir);
+    write_file(path, "9\n", 0644);
+    v = 5; reason = NULL;
+    check("read_at corrupt content -> -1/invalid_content, value 1",
+          lhook_jetsam_read_at(path, &v, &from_file, &reason) == -1 &&
+          v == 1 && reason && strcmp(reason, "invalid_content") == 0);
+
+    snprintf(path, sizeof(path), "%s/oversize", dir);
+    write_file(path, "3\n....................\n", 0644);
+    v = 5; reason = NULL;
+    check("read_at oversize (>8 B) -> -1/bad_size, value 1",
+          lhook_jetsam_read_at(path, &v, NULL, &reason) == -1 &&
+          v == 1 && reason && strcmp(reason, "bad_size") == 0);
+
+    snprintf(path, sizeof(path), "%s/empty", dir);
+    write_file(path, "", 0644);
+    v = 5;
+    check("read_at empty file -> -1, value 1",
+          lhook_jetsam_read_at(path, &v, NULL, NULL) == -1 && v == 1);
+
+    snprintf(path, sizeof(path), "%s/writable", dir);
+    write_file(path, "3\n", 0666);
+    v = 5; reason = NULL;
+    check("read_at group/world-writable -> -1/bad_mode, value 1",
+          lhook_jetsam_read_at(path, &v, NULL, &reason) == -1 &&
+          v == 1 && reason && strcmp(reason, "bad_mode") == 0);
+
+    snprintf(target, sizeof(target), "%s/symlink_target", dir);
+    write_file(target, "4\n", 0644);
+    snprintf(path, sizeof(path), "%s/symlink", dir);
+    (void)symlink(target, path);
+    v = 5; reason = NULL;
+    check("read_at symlink -> -1/not_regular, value 1",
+          lhook_jetsam_read_at(path, &v, NULL, &reason) == -1 &&
+          v == 1 && reason && strcmp(reason, "not_regular") == 0);
+
+    snprintf(path, sizeof(path), "%s/fifo", dir);
+    (void)mkfifo(path, 0644);
+    v = 5; reason = NULL;
+    check("read_at FIFO -> -1/not_regular without hanging",
+          lhook_jetsam_read_at(path, &v, NULL, &reason) == -1 &&
+          v == 1 && reason && strcmp(reason, "not_regular") == 0);
+
+    v = 9;
+    check("read_at NULL path -> -1, value 1",
+          lhook_jetsam_read_at(NULL, &v, NULL, NULL) == -1 && v == 1);
+    v = 9;
+    check("read_at empty path -> -1, value 1",
+          lhook_jetsam_read_at("", &v, NULL, NULL) == -1 && v == 1);
+}
+
+static void test_write_reset_at(const char *dir) {
+    char etc[PATH_MAX], cfg[PATH_MAX];
+    snprintf(etc, sizeof(etc), "%s/etc_new", dir);
+    snprintf(cfg, sizeof(cfg), "%s/lhook.jetsam", etc);
+    check("write_at creates etc dir and config",
+          lhook_jetsam_write_at(etc, cfg, 4) == 0);
+    struct stat st;
+    char content[16] = {0};
+    int fd = open(cfg, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, content, sizeof(content) - 1) : -1;
+    if (fd >= 0) close(fd);
+    check("write_at content is \"4\\n\" with mode 0644",
+          n == 2 && strcmp(content, "4\n") == 0 &&
+          stat(cfg, &st) == 0 && (st.st_mode & 07777) == 0644);
+
+    int v = 0;
+    check("written file reads back through read_at",
+          lhook_jetsam_read_at(cfg, &v, NULL, NULL) == 0 && v == 4);
+
+    check("write_at rejects value 0 with EINVAL",
+          lhook_jetsam_write_at(etc, cfg, 0) == -1 && errno == EINVAL);
+    check("write_at rejects value 6 with EINVAL",
+          lhook_jetsam_write_at(etc, cfg, 6) == -1 && errno == EINVAL);
+    check("write_at rejects NULL etc_dir",
+          lhook_jetsam_write_at(NULL, cfg, 3) == -1 && errno == EINVAL);
+    check("write_at rejects NULL config_path",
+          lhook_jetsam_write_at(etc, NULL, 3) == -1 && errno == EINVAL);
+
+    char link_etc[PATH_MAX], link_cfg[PATH_MAX], real_etc[PATH_MAX];
+    snprintf(link_etc, sizeof(link_etc), "%s/etc_link", dir);
+    snprintf(real_etc, sizeof(real_etc), "%s/etc_link_real", dir);
+    snprintf(link_cfg, sizeof(link_cfg), "%s/lhook.jetsam", real_etc);
+    if (mkdir(real_etc, 0755) != 0) { perror(real_etc); exit(2); }
+    (void)symlink(real_etc, link_etc);
+    check("write_at rejects symlinked etc dir",
+          lhook_jetsam_write_at(link_etc, link_cfg, 3) == -1);
+
+    char file_etc[PATH_MAX];
+    snprintf(file_etc, sizeof(file_etc), "%s/etc_is_file", dir);
+    write_file(file_etc, "x", 0644);
+    check("write_at rejects etc dir that is a regular file",
+          lhook_jetsam_write_at(file_etc, cfg, 3) == -1);
+
+    char wide_etc[PATH_MAX], wide_cfg[PATH_MAX];
+    snprintf(wide_etc, sizeof(wide_etc), "%s/etc_wide", dir);
+    snprintf(wide_cfg, sizeof(wide_cfg), "%s/etc_wide/lhook.jetsam", dir);
+    if (mkdir(wide_etc, 0700) != 0) { perror(wide_etc); exit(2); }
+    if (chmod(wide_etc, 0777) != 0) { perror(wide_etc); exit(2); }
+    check("write_at rejects group/world-writable etc dir",
+          lhook_jetsam_write_at(wide_etc, wide_cfg, 3) == -1);
+
+    check("reset_at unlinks the config",
+          lhook_jetsam_reset_at(cfg) == 0 && access(cfg, F_OK) != 0);
+    check("reset_at on a missing file returns 0 (ENOENT ok)",
+          lhook_jetsam_reset_at(cfg) == 0);
+    check("reset_at rejects NULL with EINVAL",
+          lhook_jetsam_reset_at(NULL) == -1 && errno == EINVAL);
+}
+
+static void test_apply(void) {
+    struct { int32_t a; uint32_t aa; int32_t i; uint32_t ia; } cases[] = {
+        { 400, LHOOK_MEMORYSTATUS_MEMLIMIT_ATTR_FATAL, 200, LHOOK_MEMORYSTATUS_MEMLIMIT_ATTR_FATAL },
+        { 400, 0u, 200, 0u },
+        { 400, LHOOK_MEMORYSTATUS_MEMLIMIT_ATTR_FATAL, 200, 0u },
+        { 400, 0u, 200, LHOOK_MEMORYSTATUS_MEMLIMIT_ATTR_FATAL },
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        reset_ms();
+        g_ms_get_reply.memlimit_active = cases[c].a;
+        g_ms_get_reply.memlimit_active_attr = cases[c].aa;
+        g_ms_get_reply.memlimit_inactive = cases[c].i;
+        g_ms_get_reply.memlimit_inactive_attr = cases[c].ia;
+        check("apply returns 0", lhook_jetsam_apply(777, 3) == 0);
+        char label[96];
+        snprintf(label, sizeof(label), "apply case %zu GET then SET, 16-byte buffers", c);
+        check(label, g_ms_gets == 1 && g_ms_sets == 1 &&
+                    g_ms_last_cmd == LHOOK_MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES &&
+                    g_ms_last_pid == 777 && g_ms_last_size == 16);
+        snprintf(label, sizeof(label), "apply case %zu preserves both attr words verbatim", c);
+        check(label, g_ms_last_set.memlimit_active_attr == cases[c].aa &&
+                    g_ms_last_set.memlimit_inactive_attr == cases[c].ia);
+        snprintf(label, sizeof(label), "apply case %zu scales active and inactive", c);
+        check(label, g_ms_last_set.memlimit_active == cases[c].a * 3 &&
+                    g_ms_last_set.memlimit_inactive == cases[c].i * 3);
+    }
+
+    reset_ms();
+    g_ms_get_reply.memlimit_active = -1;
+    g_ms_get_reply.memlimit_inactive = 0;
+    check("apply skips SET when both limits are -1/0",
+          lhook_jetsam_apply(777, 3) == 0 && g_ms_gets == 1 && g_ms_sets == 0);
+
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 400;
+    g_ms_get_reply.memlimit_active_attr = LHOOK_MEMORYSTATUS_MEMLIMIT_ATTR_FATAL;
+    g_ms_get_reply.memlimit_inactive = -1;
+    g_ms_get_reply.memlimit_inactive_attr = 0u;
+    check("apply scales positive active while leaving -1 inactive untouched",
+          lhook_jetsam_apply(777, 3) == 0 && g_ms_gets == 1 && g_ms_sets == 1 &&
+          g_ms_last_set.memlimit_active == 1200 &&
+          g_ms_last_set.memlimit_active_attr == LHOOK_MEMORYSTATUS_MEMLIMIT_ATTR_FATAL &&
+          g_ms_last_set.memlimit_inactive == -1 &&
+          g_ms_last_set.memlimit_inactive_attr == 0u);
+
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 400;
+    g_ms_get_reply.memlimit_inactive = 200;
+    check("apply multiplier=1 is a no-op",
+          lhook_jetsam_apply(777, 1) == 0 && g_ms_calls == 0);
+
+    reset_ms();
+    check("apply pid<=0 is a no-op", lhook_jetsam_apply(0, 3) == 0 && g_ms_calls == 0);
+    check("apply pid=-1 is a no-op", lhook_jetsam_apply(-1, 3) == 0 && g_ms_calls == 0);
+    check("apply multiplier=6 is a no-op", lhook_jetsam_apply(777, 6) == 0 && g_ms_calls == 0);
+
+    reset_ms();
+    g_ms_fail_get = 1;
+    check("apply returns -1 when GET fails", lhook_jetsam_apply(777, 3) == -1 && g_ms_sets == 0);
+
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 400;
+    g_ms_get_reply.memlimit_inactive = 200;
+    g_ms_fail_set = 1;
+    check("apply returns -1 when SET fails", lhook_jetsam_apply(777, 3) == -1 && g_ms_sets == 1);
+}
+
+static void test_spawn_common(const char *var_jb) {
+    char jbroot[L8_JBROOT_SCRATCH_MAX];
+    check("host harness discovers the test jbroot",
+          lhook_get_jbroot(jbroot, sizeof(jbroot), NULL) == 0 &&
+          strcmp(jbroot, var_jb) == 0);
+
+    char etc[PATH_MAX], cfg[PATH_MAX];
+    snprintf(etc, sizeof(etc), "%s/etc", var_jb);
+    snprintf(cfg, sizeof(cfg), "%s/lhook.jetsam", etc);
+    (void)lhook_jetsam_reset_at(cfg);
+
+    const char *target = "/usr/bin/true";
+    char *argv_ok[] = { (char *)target, NULL };
+    char *clean_env[] = { "PATH=/usr/bin", NULL };
+    pid_t pid = 0;
+
+    g_spawn_ret = 0;
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn: absent config -> multiplier 1, memorystatus_control not called",
+          g_ms_calls == 0);
+
+    if (lhook_jetsam_write_at(etc, cfg, 3) != 0) { perror(cfg); exit(2); }
+    g_watched_path = cfg;
+
+    reset_ms();
+    g_watched_opens = 0;
+    pid = 0;
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    int rc = spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn: config 3 -> one GET and one SET for the new pid",
+          rc == 0 && pid == 4242 && g_ms_gets == 1 && g_ms_sets == 1 &&
+          g_ms_last_pid == 4242);
+    check("spawn: SET carries scaled limits and preserved attrs",
+          g_ms_last_set.memlimit_active == 900 && g_ms_last_set.memlimit_inactive == 450);
+    check("spawn cache: first read opens the config once", g_watched_opens == 1);
+
+    reset_ms();
+    g_watched_opens = 0;
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    pid = 0;
+    (void)spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn cache: unchanged file -> warm hit with zero open() calls",
+          g_watched_opens == 0 && g_ms_sets == 1 &&
+          g_ms_last_set.memlimit_active == 900);
+
+    if (lhook_jetsam_write_at(etc, cfg, 5) != 0) { perror(cfg); exit(2); }
+    reset_ms();
+    g_watched_opens = 0;
+    g_ms_get_reply.memlimit_active = 100;
+    g_ms_get_reply.memlimit_inactive = 100;
+    pid = 0;
+    (void)spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn cache: rewritten file is re-read and 5x applied",
+          g_watched_opens == 1 && g_ms_sets == 1 &&
+          g_ms_last_set.memlimit_active == 500);
+
+    if (lhook_jetsam_reset_at(cfg) != 0) { perror(cfg); exit(2); }
+    reset_ms();
+    (void)spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn cache: removed file falls back to multiplier 1",
+          g_ms_calls == 0);
+    g_watched_path = NULL;
+
+    /* Re-enable 3x before the negative-path spawn tests so they prove the
+     * guards themselves block memorystatus_control rather than passing
+     * vacuously on multiplier 1. */
+    if (lhook_jetsam_write_at(etc, cfg, 3) != 0) { perror(cfg); exit(2); }
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    pid = 0;
+    rc = spawn_common(mock_real_spawn, &pid, "/usr/bin/sudo", NULL, NULL, argv_ok, clean_env);
+    check("spawn: denied target (/usr/bin/sudo) never calls memorystatus_control",
+          rc == 0 && g_ms_calls == 0);
+
+    g_spawn_ret = 1;
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    pid = 0;
+    rc = spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn: real() failure -> rc preserved, memorystatus_control not called",
+          rc == 1 && g_ms_calls == 0);
+    g_spawn_ret = 0;
+
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    rc = spawn_common(mock_real_spawn, NULL, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn: pid == NULL -> no memorystatus_control",
+          rc == 0 && g_ms_calls == 0);
+
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) { perror("posix_spawnattr_init"); exit(2); }
+    if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC) != 0) { perror("setflags"); exit(2); }
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    pid = 0;
+    rc = spawn_common(mock_real_spawn, &pid, target, NULL, &attr, argv_ok, clean_env);
+    check("spawn: POSIX_SPAWN_SETEXEC -> no memorystatus_control",
+          rc == 0 && g_ms_calls == 0);
+    (void)posix_spawnattr_destroy(&attr);
+
+    /* Prove the 3x config used above was actually live on an allowed spawn. */
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    pid = 0;
+    rc = spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn: same 3x config scales an allowed spawn (negative guards non-vacuous)",
+          rc == 0 && g_ms_sets == 1 && g_ms_last_set.memlimit_active == 900);
+
+    /* rc and errno must survive the hook unchanged whether the kernel call
+     * succeeds or fails. The baseline is a spawn where the hook does not run
+     * (multiplier 1), because spawn_common itself may leave errno set. */
+    if (lhook_jetsam_reset_at(cfg) != 0) { perror(cfg); exit(2); }
+    reset_ms();
+    pid = 0;
+    rc = spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    int rc_base = rc;
+    int errno_base = errno;
+    check("spawn: baseline (multiplier 1) leaves memorystatus_control alone",
+          g_ms_calls == 0);
+
+    if (lhook_jetsam_write_at(etc, cfg, 2) != 0) { perror(cfg); exit(2); }
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    pid = 0;
+    rc = spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn: rc and errno preserved when memorystatus_control succeeds",
+          rc == rc_base && errno == errno_base && g_ms_sets == 1);
+
+    reset_ms();
+    g_ms_get_reply.memlimit_active = 300;
+    g_ms_get_reply.memlimit_inactive = 150;
+    g_ms_fail_set = 1;
+    pid = 0;
+    rc = spawn_common(mock_real_spawn, &pid, target, NULL, NULL, argv_ok, clean_env);
+    check("spawn: rc and errno preserved when memorystatus_control fails (EPERM)",
+          rc == rc_base && errno == errno_base && g_ms_gets == 1 && g_ms_sets == 1);
+    (void)lhook_jetsam_reset_at(cfg);
+}
+
+int main(void) {
+    test_parse_buffer();
+    test_scale_limit_mb();
+    test_apply();
+
+    char tmpl[] = "/tmp/l8-jetsam-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    if (!dir) { perror("mkdtemp"); return 2; }
+    test_read_at(dir);
+    test_write_reset_at(dir);
+    test_spawn_common(TEST_JBROOT_PATH);
+    return failures ? 1 : 0;
+}
+"""
+
+
+def test_jetsam_multiplier() -> None:
+    with tempfile.TemporaryDirectory(prefix="l8-lhook-jetsam-") as work:
+        work = pathlib.Path(work).resolve()
+        var_jb = work / "var/jb"
+        apps_dir = work / "apps"
+        (var_jb / "usr/lib").mkdir(parents=True)
+        apps_dir.mkdir(parents=True)
+        (var_jb / "usr/lib/TweakLoader.dylib").write_bytes(b"")
+
+        mock_self = work / "usr_lib_lhook"
+        mock_icons = work / "usr_lib_systemhook.dylib"
+        mock_self.write_bytes(b"")
+        mock_icons.write_bytes(b"")
+
+        enable_file = var_jb / ".lhook_enabled"
+        boot_uuid = subprocess.check_output(
+            ["sysctl", "-n", "kern.bootsessionuuid"], text=True
+        ).strip()
+        enable_file.write_text(boot_uuid)
+        enable_file.chmod(0o644)
+
+        harness_c = work / "test_jetsam.c"
+        harness_c.write_text(JETSAM_HARNESS_C)
+        harness_bin = work / "test_jetsam"
+        flags = [
+            "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-I", str(SRC), "-I", str(COMMON),
+            "-DL8_JBROOT_SKIP_UID_CHECK",
+            "-DLHOOK_TEST_ASSUME_PID1=1",
+            f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(var_jb))}",
+            f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+            f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+            f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+            f"-DLHOOK_PAYLOAD_A={c_str(str(mock_icons))}",
+            f"-DTEST_JBROOT_PATH={c_str(str(var_jb))}",
+        ]
+        subprocess.run(["xcrun", "clang", *flags, str(harness_c), "-o", str(harness_bin)], check=True)
+        res = subprocess.run([str(harness_bin)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        print(res.stdout, end="")
+        print("PASS: jetsam parse/read/write/reset/apply guards, attr preservation, spawn integration and cache verified")
+
+
 if __name__ == "__main__":
     test_session_flags()
     test_setuid_and_fairplay_exclusions()
@@ -2066,3 +2651,4 @@ if __name__ == "__main__":
     test_hybrid27_roothide_dynamic_marker()
     test_hybrid27_early_boot_and_trace_gating()
     test_fchownat_disable_tweaks_and_trace_safety()
+    test_jetsam_multiplier()
