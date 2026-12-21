@@ -56,14 +56,26 @@ import Foundation
 /// The entitlement gate cannot be preserved at this site without a code cave
 /// and a call into the entitlement lookup, so it is not attempted here.
 ///
+/// ## What this does and does not fix
+/// `runningboardd`'s role requests (`3`, `6`, `7`) return `EINVAL` on `22H390`
+/// without this patch, so this removes that `setpriority` failure. It does not
+/// make `IOGPUFamily` honour a GPU role: a scan of `com.apple.iokit.IOGPUFamily`
+/// in both kernelcaches finds no access at `[proc+0x3f0]` or `[proc+0x3f1]` at
+/// all, so the submission path does not read the Darwin background bit written
+/// here, and the
+/// `kIOAccelCommandBufferCallbackErrorBackgroundExecutionNotPermitted` abort
+/// is not cleared by this widening alone
+/// (see `docs/research/ROUND9_PHOTOS_LOCK_WALLPAPER_BLACK.md`).
+///
 /// ## Discovery (no fixed offsets)
 /// Scans every executable range for the six-word accept test
 /// `cmp wR, #2; b.eq; cmp wR, #1|#7; b.ne|b.hi; mov w1, #0; b` and requires the
 /// surrounding case layout that identifies *this* site rather than a lookalike:
 /// - both branches target inside the same executable range,
 /// - the `b.ne`/`b.hi` target holds `mov wN, #EINVAL`,
-/// - the `b.eq` target holds `mov w1, #1` and the trailing `b` lands on the
-///   instruction after it (the allow path skips the deny `mov`).
+/// - the `b.eq` target holds `mov w1, #1`, and the trailing `b` branches to
+///   `denyTarget + 4` (the instruction after that `mov`), so the allow path
+///   skips the deny `mov`.
 /// Exactly one match is required; zero or several fail closed. Both edits must
 /// be in the same state (both shipped or both applied), so a half-patched image
 /// is rejected instead of silently producing a mixed plan.

@@ -190,6 +190,33 @@ registered `dtdeviceinfod` and `dtappserviced`, and allowed
 `devicectl device info processes` to complete without an SSH bootstrap or host
 service restart. The normal Xcode/debugserver/LLDB lifecycle remains untested.
 
+`device/acmucfix/` (`l8acmuc`) is research-only and is not shipped or deployed:
+no build step stages it and it is absent from `TWEAK_SET`. The domestic
+passcode design rejected it as an approach
+([`docs/superpowers/specs/2026-12-17-domestic-passcode-design.md`](../docs/superpowers/specs/2026-12-17-domestic-passcode-design.md))
+because the shipped build is an incomplete ACM wire stub with handle-aliasing
+bugs, and its global `com.apple.Foundation` injection filter would reach `akd`,
+`accountsd` and `ctkd`. The shipped `l8localauth.dylib` covers the ObjC
+`LocalAuthentication` facade instead, scoped to four processes.
+
+### RootHide `/var` path views
+
+In a RootHide SSH shell, `/var/...` can resolve through the AppGroup mirror
+(`/private/var/mobile/Containers/Shared/AppGroup/.jbroot-<HEX>/var`) instead of
+the real Data volume, and a partial mirror only shows part of the tree. Files
+written through it report success (`cp`, `mkdir`) but later lookups do not see
+them. Verify a path with both views before trusting a write or reporting a
+file missing:
+
+- real view: `/bin/ls`, `/bin/cat`, `/private/var/...`, `/rootfs/var/...`
+- translated view: `<jbroot>/usr/bin/ls` and other GNU tools. In
+  `docs/research/ROUND9_R8_FINDINGS.md` §3,
+  `/bin/ls /private/var/keybags/usersession.kb` works while
+  `<jbroot>/usr/bin/head` on the same path returns `ENOENT`.
+
+This is what made `oslog` look broken: the binary was fine, but it was placed
+at a `/var/...` path the mirror shadowed for root.
+
 ### Opt-in live-SEP and iCloud tweaks (`--with-sep`)
 
 The `tweaks` payload set also builds and stages four marker-gated `TweakInject`
