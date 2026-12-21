@@ -322,6 +322,68 @@ public enum KernelResolverProfileRegistry {
                 KernelTFP0Resolver.variantKey: tfp0Variant,
             ]
         ),
+        KernelResolverProfile(
+            // iOS 27.3 public release, a new XNU string on this component.
+            // Both shipped kernelcaches were measured: the iPhone 11
+            // kernelcache.release.iphone12b (68091904 bytes) and the 11
+            // Pro/Pro Max kernelcache.release.iphone12 (68124672 bytes)
+            // embed the same XNU string, so one profile covers all three
+            // boards and they cannot be split without making `detect`
+            // ambiguous. Every applicable plan resolves with the same
+            // record counts on both images (sep 32, sandbox 46, restore 20,
+            // aks 22, diagnostic 42, valeria 15, boot 169, boot-tfp0 140,
+            // credential-manager 52); the Pro survey total differs only by
+            // its iBEC carrying no pinot-panel-id, which skips
+            // ibec-ignore-pinot-failure. Static resolution against clean
+            // inputs only; no device run of any kind on this build.
+            id: "ios273-24C69-n104ap",
+            productVersion: "27.3",
+            builds: ["24C69"],
+            boards: ["n104ap", "d421ap", "d431ap"],
+            component: "kernelcache.release.iphone12b",
+            embeddedFingerprint: "xnu-13432.62.1~10/RELEASE_ARM64_T8030",
+            resolverVariants: [
+                // Shape-identical to 27.3 beta 1; raw words differ only in
+                // the masked fields. See
+                // KernelCredentialManagerSignatures.release24C69V1.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios273-24C69-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
+            ]
+        ),
+        KernelResolverProfile(
+            // iOS 27.4 beta 1, a new XNU string on this component. Both
+            // shipped kernelcaches were measured: the iPhone 11
+            // kernelcache.release.iphone12b (69386240 bytes) and the 11
+            // Pro/Pro Max kernelcache.release.iphone12 (69435392 bytes)
+            // embed the same XNU string, so one profile covers all three
+            // boards and they cannot be split without making `detect`
+            // ambiguous. Every applicable plan resolves with the same
+            // record counts on both images (sep 32, sandbox 46, restore 20,
+            // aks 22, diagnostic 42, valeria 15, boot 169, boot-tfp0 140,
+            // credential-manager 52); the Pro survey total differs only by
+            // its iBEC carrying no pinot-panel-id. Static resolution
+            // against clean inputs only; no device run of any kind on this
+            // build.
+            id: "ios274b1-24D5036h-n104ap",
+            productVersion: "27.4 beta 1",
+            builds: ["24D5036h"],
+            boards: ["n104ap", "d421ap", "d431ap"],
+            component: "kernelcache.release.iphone12b",
+            embeddedFingerprint: "xnu-13432.80.42~40/RELEASE_ARM64_T8030",
+            resolverVariants: [
+                // Shape-identical to 27.3; raw words differ only in the
+                // masked fields. See
+                // KernelCredentialManagerSignatures.release24D5036hV1.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios274b1-24D5036h-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
+            ]
+        ),
     ]
 
     /// Detect a profile using evidence embedded in the artifact itself.

@@ -116,7 +116,7 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(resolverBuilds, [
             "24A435", "24A437", "24A446",
             "24B119", "24B156", "24B5084k", "24B5089g", "24B5099f", "24B5110a",
-            "24C5037i",
+            "24C5037i", "24C69", "24D5036h",
         ])
 
         let enabledProfiles = DeviceWorkflowRegistry.profiles
@@ -556,6 +556,125 @@ final class FirmwareProfileTests: XCTestCase {
             allCaches.count,
             cachesPerBuild.values.flatMap { $0 }.count,
             "a launchd.plist digest is shared across builds: \(cachesPerBuild)"
+        )
+    }
+
+    /// The 24C69 kernel profile covers all three boards: both shipped
+    /// kernelcaches (iphone12b and iphone12) embed the same XNU string, so
+    /// they cannot be separate profiles without making `detect` ambiguous.
+    func testTwoSevenThreeReleaseKernelProfileCoversAllThreeBoards() throws {
+        let profile = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.id == "ios273-24C69-n104ap" }
+        )
+        XCTAssertEqual(profile.boards.sorted(), ["d421ap", "d431ap", "n104ap"])
+        XCTAssertEqual(profile.builds, ["24C69"])
+        XCTAssertEqual(
+            profile.embeddedFingerprint,
+            "xnu-13432.62.1~10/RELEASE_ARM64_T8030"
+        )
+
+        let claiming = KernelResolverProfileRegistry.profiles.filter { $0.covers(build: "24C69") }
+        XCTAssertEqual(claiming.map(\.id), [profile.id])
+    }
+
+    /// The 24C69 device entries, all experimental: oracles measured from
+    /// each board family's own volume, no device run of any kind. launchd
+    /// is byte-identical across the three boards, the Pro service cache
+    /// differs from n104's (separate OS volume), and tfp0 stays off
+    /// everywhere until a build has runtime evidence of its own.
+    func testTwoSevenThreeReleaseDeviceEntriesAreExperimentalWithMeasuredOracles() throws {
+        let n104 = try XCTUnwrap(
+            DeviceWorkflowRegistry.profiles.first { $0.id == "iphone12,1-n104ap-24C69" }
+        )
+        XCTAssertEqual(n104.validationState, .experimental)
+        XCTAssertEqual(n104.productVersion, "27.3")
+        XCTAssertEqual(n104.launchdSHA256,
+                       "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a")
+        XCTAssertEqual(n104.launchdCacheSHA256,
+                       "9a4df8911dc31978c94f261e8d9621c263e65f0d0d9510689a6be78af166ca54")
+        XCTAssertEqual(n104.launchdCacheDaemonCount, 738)
+        XCTAssertEqual(n104.setupControllerMethodCount, 64)
+        XCTAssertFalse(n104.bootPlan.supportsTFP0KernelTaskPort)
+
+        let pro = DeviceWorkflowRegistry.profiles.filter {
+            $0.build == "24C69" && $0.deviceClass.hasPrefix("d4")
+        }
+        XCTAssertEqual(pro.map(\.id).sorted(), [
+            "iphone12,3-d421ap-24C69",
+            "iphone12,5-d431ap-24C69",
+        ])
+        for entry in pro {
+            XCTAssertEqual(entry.validationState, .experimental)
+            XCTAssertEqual(entry.launchdSHA256, n104.launchdSHA256)
+            XCTAssertEqual(entry.launchdCacheDaemonCount, n104.launchdCacheDaemonCount)
+            XCTAssertEqual(entry.setupControllerMethodCount, n104.setupControllerMethodCount)
+            XCTAssertNotEqual(entry.launchdCacheSHA256, n104.launchdCacheSHA256)
+            XCTAssertEqual(entry.bootPlan.normalIBSSAdditionalPlans, [])
+            XCTAssertEqual(entry.bootPlan.restoreIBSSAdditionalPlans, [])
+            XCTAssertFalse(entry.bootPlan.supportsTFP0KernelTaskPort)
+        }
+        XCTAssertEqual(
+            Set(pro.map(\.launchdCacheSHA256)),
+            ["a3d903ebba43975cb71d4a37e058d655d61d0895ce7cc99664970cb853598f74"]
+        )
+    }
+
+    /// The 27.4 beta 1 (24D5036h) entries: one kernel profile covering all
+    /// three boards (both shipped kernelcaches embed the same XNU string),
+    /// one n104 device entry and two Pro entries, all experimental, oracles
+    /// measured from each board family's own rootfs, no device run of any
+    /// kind. tfp0 stays off without runtime evidence even though the
+    /// kernel-map signature resolves.
+    func testTwoSevenFourBetaOneEntriesAreExperimentalWithMeasuredOracles() throws {
+        let kernel = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.covers(build: "24D5036h") }
+        )
+        XCTAssertEqual(kernel.id, "ios274b1-24D5036h-n104ap")
+        XCTAssertEqual(kernel.boards.sorted(), ["d421ap", "d431ap", "n104ap"])
+        XCTAssertEqual(
+            kernel.embeddedFingerprint,
+            "xnu-13432.80.42~40/RELEASE_ARM64_T8030"
+        )
+        let variants = try XCTUnwrap(
+            kernel.variants(for: KernelCredentialManagerResolver.name)
+        )
+        XCTAssertEqual(variants.signature, "ios274b1-24D5036h-acm-v1")
+        let claiming = KernelResolverProfileRegistry.profiles.filter { $0.covers(build: "24D5036h") }
+        XCTAssertEqual(claiming.map(\.id), [kernel.id])
+
+        let device = try XCTUnwrap(
+            DeviceWorkflowRegistry.profiles.first { $0.id == "iphone12,1-n104ap-24D5036h" }
+        )
+        XCTAssertEqual(device.validationState, .experimental)
+        XCTAssertEqual(device.launchdSHA256,
+                       "4fafb8931dbbd35b8c7eab2bdf3d31ab6b6a4d992473893eecb626c9b8af2841")
+        XCTAssertEqual(device.launchdCacheSHA256,
+                       "3cbfd6e11071a45fdd60b5b97d2ab71fcd885fb6d4c1c3b6cfc7e5bca7c9d4da")
+        XCTAssertEqual(device.launchdCacheDaemonCount, 739)
+        XCTAssertEqual(device.setupControllerMethodCount, 64)
+        XCTAssertEqual(device.bootPlan.normalIBSSAdditionalPlans, [.skipDisplayInitialization])
+        XCTAssertFalse(device.bootPlan.supportsTFP0KernelTaskPort)
+
+        let pro = DeviceWorkflowRegistry.profiles.filter {
+            $0.build == "24D5036h" && $0.deviceClass.hasPrefix("d4")
+        }
+        XCTAssertEqual(pro.map(\.id).sorted(), [
+            "iphone12,3-d421ap-24D5036h",
+            "iphone12,5-d431ap-24D5036h",
+        ])
+        for entry in pro {
+            XCTAssertEqual(entry.validationState, .experimental)
+            XCTAssertEqual(entry.launchdSHA256, device.launchdSHA256)
+            XCTAssertEqual(entry.launchdCacheDaemonCount, device.launchdCacheDaemonCount)
+            XCTAssertEqual(entry.setupControllerMethodCount, device.setupControllerMethodCount)
+            XCTAssertNotEqual(entry.launchdCacheSHA256, device.launchdCacheSHA256)
+            XCTAssertEqual(entry.bootPlan.normalIBSSAdditionalPlans, [])
+            XCTAssertEqual(entry.bootPlan.restoreIBSSAdditionalPlans, [])
+            XCTAssertFalse(entry.bootPlan.supportsTFP0KernelTaskPort)
+        }
+        XCTAssertEqual(
+            Set(pro.map(\.launchdCacheSHA256)),
+            ["9bef781dbecba1658fc365690d8e05f20f3b3e1b9f611b20abdeded1796de092"]
         )
     }
 
