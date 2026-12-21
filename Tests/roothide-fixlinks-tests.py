@@ -2,6 +2,7 @@
 """Host-only unit tests for RootHide symlink normalization, tweaksign, and ellekit-roothide.pin."""
 
 import os
+import plistlib
 import shutil
 import stat
 import subprocess
@@ -404,6 +405,131 @@ class RoothideFixlinksTests(unittest.TestCase):
         )
         self.assertNotEqual(chk.returncode, 0, "dangling symlink in usr/lib must fail --check")
         self.assertIn("dangling symlink", chk.stderr)
+
+    def test_launchdaemon_plists_valid_and_external_targets_are_clean(self):
+        write_synthetic_macho(self.jbroot / "usr/bin/ok")
+        (self.jbroot / "usr/bin/ok").chmod(0o755)
+        ld_dir = self.jbroot / "Library/LaunchDaemons"
+        ld_dir.mkdir(parents=True)
+        ok_path = str(self.jbroot / "usr/bin/ok")
+        with open(ld_dir / "valid.plist", "wb") as fh:
+            plistlib.dump(
+                {"Program": ok_path, "ProgramArguments": [ok_path, "--flag"]},
+                fh,
+            )
+        with open(ld_dir / "external.plist", "wb") as fh:
+            plistlib.dump(
+                {"Program": "/bin/sh", "ProgramArguments": ["/bin/sh", "-c", "true"]},
+                fh,
+            )
+
+        fix = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fix.returncode, 0, f"{fix.stdout}\n{fix.stderr}")
+        chk = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(chk.returncode, 0, f"{chk.stdout}\n{chk.stderr}")
+        self.assertNotIn("LaunchDaemon", chk.stderr)
+        self.assertNotIn("dangling", chk.stderr)
+
+    def test_launchdaemon_plists_dangling_targets_reported_read_only(self):
+        write_synthetic_macho(self.jbroot / "usr/bin/ok")
+        ld_dir = self.jbroot / "Library/LaunchDaemons"
+        ld_dir.mkdir(parents=True)
+        ok_path = str(self.jbroot / "usr/bin/ok")
+        missing_path = str(self.jbroot / "usr/bin/missing")
+        app_prefix = f"/var/containers/Bundle/Application/{self.jbroot.name}"
+
+        os.symlink("dash", self.jbroot / "usr/bin/sh")
+        plists = {
+            "bad-program.plist": {"Program": missing_path, "ProgramArguments": [ok_path]},
+            "bad-arg.plist": {"Program": ok_path, "ProgramArguments": [f"{app_prefix}/usr/bin/missing"]},
+            "bad-link.plist": {"Program": str(self.jbroot / "usr/bin/sh")},
+        }
+        for name, data in plists.items():
+            with open(ld_dir / name, "wb") as fh:
+                plistlib.dump(data, fh)
+        (ld_dir / "malformed.plist").write_text("not a plist", encoding="utf-8")
+        before = {
+            p.name: p.read_bytes() for p in ld_dir.iterdir() if p.is_file()
+        }
+
+        for argv in ([str(self.jbroot)], [str(self.jbroot), "--check"]):
+            res = subprocess.run(
+                ["python3", str(FIXLINKS_PY), *argv],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, f"expected dangling report: {res.stderr}")
+            self.assertIn(
+                "dangling LaunchDaemon Program: Library/LaunchDaemons/bad-program.plist",
+                res.stderr,
+            )
+            self.assertIn(
+                "dangling LaunchDaemon ProgramArguments[0]: Library/LaunchDaemons/bad-arg.plist",
+                res.stderr,
+            )
+            self.assertIn(
+                "dangling LaunchDaemon Program: Library/LaunchDaemons/bad-link.plist",
+                res.stderr,
+            )
+            self.assertIn("warning: skipping unreadable LaunchDaemon plist", res.stderr)
+            self.assertIn("malformed.plist", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertNotIn("bad-program.plist Program", res.stderr)
+
+        after = {
+            p.name: p.read_bytes() for p in ld_dir.iterdir() if p.is_file()
+        }
+        self.assertEqual(before, after, "LaunchDaemon plists must never be modified")
+
+    def test_dangling_symlinks_reported_in_check_mode(self):
+        (self.jbroot / "usr/bin").mkdir(parents=True)
+        sh = self.jbroot / "usr/bin/sh"
+        os.symlink("dash", sh)
+        chk_rel = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_rel.returncode, 0)
+        self.assertIn("dangling symlink: usr/bin/sh -> dash", chk_rel.stderr)
+
+        sh.unlink()
+        os.symlink("/usr/bin/dash", sh)
+        chk_abs = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_abs.returncode, 0)
+        self.assertIn(
+            "dangling internal absolute symlink: usr/bin/sh -> /usr/bin/dash",
+            chk_abs.stderr,
+        )
+
+        sh.unlink()
+        write_synthetic_macho(self.jbroot / "usr/bin/dash")
+        os.symlink("dash", sh)
+        fix = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fix.returncode, 0, f"{fix.stdout}\n{fix.stderr}")
+        chk_ok = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(self.jbroot), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(chk_ok.returncode, 0, f"{chk_ok.stdout}\n{chk_ok.stderr}")
+        self.assertNotIn("dangling", chk_ok.stderr)
 
     def test_fixlinks_py_rejects_invalid_jbroot_name_without_allow_staging(self):
         bad_names = [

@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import plistlib
 import sys
 from pathlib import Path
 
@@ -200,6 +201,166 @@ def _is_runtime_dangling_scope(rel_path: str) -> bool:
     )
 
 
+def _jbroot_path_state(
+    rel_path: str, root_real: str, jbroot_name: str, abs_root: str
+) -> bool | None:
+    """Resolve rel_path inside jbroot following symlinks.
+
+    True = exists, False = missing/dangling, None = target leaves jbroot scope.
+    """
+    pending = [p for p in rel_path.split("/") if p not in ("", ".")]
+    stack: list[str] = []
+    hops = 0
+    while pending:
+        seg = pending.pop(0)
+        if seg == ".":
+            continue
+        if seg == "..":
+            if not stack:
+                return None
+            stack.pop()
+            continue
+        candidate_parts = stack + [seg]
+        candidate = os.path.join(root_real, *candidate_parts)
+        if os.path.islink(candidate):
+            hops += 1
+            if hops > 40:
+                return False
+            try:
+                target = os.readlink(candidate)
+            except OSError:
+                return False
+            if not target:
+                return False
+            if target.startswith("/"):
+                if target == "/" + "/".join(candidate_parts):
+                    return None  # host-iOS passthrough symlink
+                if target == "/var" or target.startswith("/var/"):
+                    return None  # external iOS /var path
+                kind, rel_target = _classify_abs_target(
+                    target, jbroot_name, root_real, abs_root
+                )
+                if kind != "internal_abs" or rel_target is None:
+                    return None
+                new_parts = (
+                    []
+                    if rel_target == "."
+                    else [p for p in rel_target.split("/") if p not in ("", ".")]
+                )
+                pending = new_parts + pending
+                stack = []
+                continue
+            new_parts = _rel_no_escape(stack, target)
+            if new_parts is None:
+                return None
+            pending = new_parts + pending
+            stack = []
+            continue
+        if not os.path.lexists(candidate):
+            return False
+        stack.append(seg)
+    return True
+
+
+def _jbroot_target_rel(
+    raw: str, jbroot_name: str, root_real: str, abs_root: str
+) -> str | None:
+    """Return jbroot-relative path if raw explicitly targets this jbroot."""
+    if not isinstance(raw, str) or not raw.startswith("/"):
+        return None
+    prefixes = {root_real, abs_root}
+    if is_jbroot_name(jbroot_name):
+        prefixes.update(
+            (
+                f"/private/var/containers/Bundle/Application/{jbroot_name}",
+                f"/var/containers/Bundle/Application/{jbroot_name}",
+            )
+        )
+    for prefix in prefixes:
+        if raw == prefix:
+            return "."
+        if raw.startswith(prefix + "/"):
+            parts = _rel_no_escape([], raw[len(prefix) + 1 :])
+            if parts is None:
+                return None
+            return "/".join(parts) if parts else "."
+    return None
+
+
+def _scan_launch_daemons(
+    root_real: str, jbroot_name: str, abs_root: str
+) -> list[str]:
+    """Report dangling jbroot Program/ProgramArguments[0] targets (read-only)."""
+    defects: list[str] = []
+    lib_dir = os.path.join(root_real, "Library")
+    ld_dir = os.path.join(lib_dir, "LaunchDaemons")
+    if not os.path.lexists(ld_dir):
+        return defects
+    if os.path.islink(lib_dir) or os.path.islink(ld_dir) or not os.path.isdir(ld_dir):
+        print(
+            "roothide_fixlinks: warning: skipping unsafe Library/LaunchDaemons path",
+            file=sys.stderr,
+        )
+        return defects
+    try:
+        with os.scandir(ld_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError as exc:
+        print(
+            f"roothide_fixlinks: warning: cannot scan Library/LaunchDaemons: {exc}",
+            file=sys.stderr,
+        )
+        return defects
+    for entry in entries:
+        if not entry.name.endswith(".plist"):
+            continue
+        rel_plist = f"Library/LaunchDaemons/{entry.name}"
+        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+            print(
+                f"roothide_fixlinks: warning: skipping non-regular LaunchDaemon plist: {rel_plist}",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            with open(entry.path, "rb") as fh:
+                data = plistlib.load(fh)
+        except Exception as exc:
+            print(
+                f"roothide_fixlinks: warning: skipping unreadable LaunchDaemon plist: {rel_plist}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if not isinstance(data, dict):
+            print(
+                f"roothide_fixlinks: warning: skipping non-dictionary LaunchDaemon plist: {rel_plist}",
+                file=sys.stderr,
+            )
+            continue
+        candidates: list[tuple[str, str]] = []
+        program = data.get("Program")
+        if isinstance(program, str) and program:
+            candidates.append(("Program", program))
+        args = data.get("ProgramArguments")
+        if (
+            isinstance(args, list)
+            and args
+            and isinstance(args[0], str)
+            and args[0]
+        ):
+            candidates.append(("ProgramArguments[0]", args[0]))
+        seen: set[str] = set()
+        for field, raw in candidates:
+            if raw in seen:
+                continue
+            seen.add(raw)
+            rel_target = _jbroot_target_rel(raw, jbroot_name, root_real, abs_root)
+            if rel_target is None:
+                continue
+            if _jbroot_path_state(rel_target, root_real, jbroot_name, abs_root) is False:
+                defects.append(f"dangling LaunchDaemon {field}: {rel_plist} -> {raw}")
+    return defects
+
+
 def fix_or_check_jbroot(
     jbroot_dir: str, *, check_only: bool = False, allow_staging_name: bool = False
 ) -> tuple[bool, list[str], dict[str, int]]:
@@ -252,7 +413,11 @@ def fix_or_check_jbroot(
                     )
                     continue
                 if check_only and (entry.name == ".jbroot" or _is_runtime_dangling_scope(rel_link)):
-                    if not os.path.exists(link_path):
+                    state = _jbroot_path_state(rel_link, root_real, jbroot_name, abs_root)
+                    dangling = (
+                        not os.path.exists(link_path) if state is None else state is False
+                    )
+                    if dangling:
                         defects.append(f"dangling symlink: {rel_link} -> {target}")
                 continue
 
@@ -294,9 +459,18 @@ def fix_or_check_jbroot(
 
             new_rel = os.path.relpath(candidate, dir_path)
             if check_only:
-                defects.append(
-                    f"unconverted internal absolute symlink: {rel_link} -> {target} (expected {new_rel})"
-                )
+                if (
+                    _is_runtime_dangling_scope(rel_link)
+                    and _jbroot_path_state(rel_target, root_real, jbroot_name, abs_root)
+                    is False
+                ):
+                    defects.append(
+                        f"dangling internal absolute symlink: {rel_link} -> {target}"
+                    )
+                else:
+                    defects.append(
+                        f"unconverted internal absolute symlink: {rel_link} -> {target} (expected {new_rel})"
+                    )
             else:
                 if target != new_rel:
                     _atomic_symlink_replace(link_path, new_rel)
@@ -304,6 +478,8 @@ def fix_or_check_jbroot(
 
     if fatal_errors:
         return False, fatal_errors + defects, stats
+
+    defects.extend(_scan_launch_daemons(root_real, jbroot_name, abs_root))
 
     # Pass 2: Synthesize/verify .jbroot links at root, known runtime dirs, and Mach-O dirs.
     required_dirs = {"."} | macho_rel_dirs
