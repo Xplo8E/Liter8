@@ -116,7 +116,7 @@ final class FirmwareProfileTests: XCTestCase {
         XCTAssertEqual(resolverBuilds, [
             "24A435", "24A437", "24A446",
             "24B119", "24B156", "24B5084k", "24B5089g", "24B5099f", "24B5110a",
-            "24C5037i",
+            "24C5037i", "24C69",
         ])
 
         let enabledProfiles = DeviceWorkflowRegistry.profiles

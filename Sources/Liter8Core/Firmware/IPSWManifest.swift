@@ -820,6 +820,34 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: []
             )
         ),
+        // iOS 27.3 public release. Host-side only, no device run: `fw
+        // prepare`, `survey` (29 resolved, 0 failed), the userland plans
+        // against this build's own restore ramdisk and mounted rootfs (asr
+        // 1, restored-fdr 1, coreauthd 1, ctkd 2, mobileactivationd 5,
+        // commcenter 3, the same counts as 24C5037i), and the four oracles
+        // below, measured with commands that first reproduced 24B156's
+        // recorded values. 738 launchd daemons, one over 24C5037i; 64 Setup
+        // methods. Nothing has booted this build, and tfp0 has resolver
+        // evidence only, so `supportsTFP0KernelTaskPort` stays off.
+        DeviceWorkflowProfile(
+            id: "iphone12,1-n104ap-24C69",
+            productVersion: "27.3",
+            build: "24C69",
+            productType: "iPhone12,1",
+            deviceClass: "n104ap",
+            chipID: 0x8030,
+            boardID: 0x04,
+            extractedDirectoryName: "iPhone12,1_27.3_24C69_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "9a4df8911dc31978c94f261e8d9621c263e65f0d0d9510689a6be78af166ca54",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [.skipDisplayInitialization],
+                restoreIBSSAdditionalPlans: [.skipDisplayInitialization]
+            )
+        ),
         // iOS 27.2.1, device-validated on an iPhone 11 (2026-11-14): erase
         // restore, SSHRD provisioning, normal boot, repeat boot, finalize and
         // setup-debugger all passed, 268 apps registered and visible on both
