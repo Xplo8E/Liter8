@@ -111,14 +111,28 @@ class L8RebootUIHostTests(unittest.TestCase):
         self.assertIsNone(re.search(r"\breboot\s*\(", no_comments))
         self.assertIsNone(re.search(r"\breboot3\s*\(", no_comments))
         self.assertIsNone(re.search(r"\bkill\s*\(", no_comments))
+        self.assertIsNone(re.search(r"\bsystem\s*\(", no_comments))
+        self.assertIsNone(re.search(r"\bpopen\s*\(", no_comments))
         self.assertNotIn("__interpose", src_text)
         self.assertNotIn("dynamic_lookup", src_text)
         self.assertNotIn("MSHookFunction", src_text)
+        self.assertNotRegex(no_comments, r"\b(?:0x48|0x4C)\b")
 
         self.assertIn('"/private/var/mobile/.liter8-reboot-request"', no_comments)
+        self.assertIn('"/private/var/mobile/.liter8-jetsam-request"', no_comments)
+        self.assertIn("lhook_jetsam_read_at", no_comments)
+        self.assertIn("l8_jbroot_from_dso", no_comments)
         self.assertIn("objc_addLoadImageFunc", no_comments)
         self.assertIn("class_getInstanceMethod", no_comments)
         self.assertIn("method_setImplementation", no_comments)
+        self.assertNotRegex(src_text, r'(?m)^\s*#\s*import\s+[<"](?:UIKit|Preferences|GeneralSettingsUI|PreferencesUI|LocalAuthentication)')
+
+        build_text = BUILD_SH.read_text()
+        self.assertIn('-I "$BASE/../common"', build_text)
+        self.assertIn('-I "$BASE/../launchdhook"', build_text)
+        self.assertIn("-framework Foundation", build_text)
+        for forbidden_fw in ("UIKit", "Preferences", "GeneralSettingsUI", "PreferencesUI", "LocalAuthentication"):
+            self.assertIn(forbidden_fw, build_text)
 
     def test_05_ios_sdk_build_sh_and_signature(self) -> None:
         sdk = resolve_ios_sdk()
@@ -131,6 +145,10 @@ class L8RebootUIHostTests(unittest.TestCase):
             stage_tools = stage / "tools"
             stage_ui.mkdir(parents=True)
             stage_tools.mkdir(parents=True)
+            (stage / "device/common").mkdir(parents=True)
+            (stage / "device/launchdhook").mkdir(parents=True)
+            shutil.copy2(ROOT / "device/common/l8_jbroot.h", stage / "device/common/l8_jbroot.h")
+            shutil.copy2(ROOT / "device/launchdhook/lhook_jetsam.h", stage / "device/launchdhook/lhook_jetsam.h")
 
             for item in REBOOTUI_DIR.iterdir():
                 if item.name.endswith(".dylib"):

@@ -4,7 +4,8 @@
 # signed, zero entitlements, and no framework linkage beyond Foundation/libSystem.
 set -eu
 
-cd "$(dirname "$0")"
+BASE=$(cd "$(dirname "$0")" && pwd)
+cd "$BASE"
 
 HOST_TEST_ONLY=0
 case "${1:-}" in
@@ -37,7 +38,9 @@ PY
 # so CLT-only hosts can run `make integration` without Xcode or mutating dylibs.
 if command -v xcrun >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then
     TEST_BIN="$SANDBOX/l8rebootui-test"
-    xcrun clang -DLITER8_REBOOTUI_TEST -fno-objc-arc -Wall -Wextra -Werror -O2 \
+    xcrun clang -DLITER8_REBOOTUI_TEST -DL8_JBROOT_SKIP_UID_CHECK -DLHOOK_JETSAM_SKIP_UID_CHECK \
+        -I "$BASE/../common" -I "$BASE/../launchdhook" \
+        -fno-objc-arc -Wall -Wextra -Werror -O2 \
         -framework Foundation l8rebootui.m -o "$TEST_BIN"
     "$TEST_BIN"
 fi
@@ -69,6 +72,7 @@ esac
 # Device fat dylib (arm64 + arm64e)
 for arch in arm64 arm64e; do
     xcrun clang -isysroot "$SDK" -arch "$arch" \
+        -I "$BASE/../common" -I "$BASE/../launchdhook" \
         -miphoneos-version-min=15.0 -O2 -fno-objc-arc -Wall -Wextra -Werror \
         -dynamiclib -Wl,-not_for_dyld_shared_cache \
         -install_name "$INSTALL_NAME" \
@@ -115,8 +119,8 @@ for arch in arm64 arm64e; do
 done
 
 strings -a l8rebootui.dylib > "$SANDBOX/strings.txt"
-if grep -q 'L8_REBOOTUI_REQUEST_PATH' "$SANDBOX/strings.txt"; then
-    echo "[!] production dylib contains forbidden test string: L8_REBOOTUI_REQUEST_PATH" >&2
+if grep -qE 'L8_REBOOTUI_REQUEST_PATH|LITER8_REBOOTUI_JETSAM_(REQUEST|CONFIG)_PATH' "$SANDBOX/strings.txt"; then
+    echo "[!] production dylib contains forbidden test path override string" >&2
     exit 1
 fi
 

@@ -30,8 +30,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../common/l8_jbroot.h"
+#include "../launchdhook/lhook_jetsam.h"
+
 #ifndef L8_REBOOTUI_REQUEST_PATH
 #define L8_REBOOTUI_REQUEST_PATH "/private/var/mobile/.liter8-reboot-request"
+#endif
+#ifndef L8_JETSAM_REQUEST_PATH
+#define L8_JETSAM_REQUEST_PATH "/private/var/mobile/.liter8-jetsam-request"
 #endif
 
 #ifndef LITER8_REBOOTUI_TEST
@@ -52,11 +58,21 @@ static NSString *const kL8RebootRowID = @"L8_USERSPACE_REBOOT";
 static NSString *const kL8RebootRowTitle = @"Userspace Reboot";
 static NSString *const kL8RebootAlertMessage =
     @"The screen will go dark for about a minute while userspace restarts. Your jailbreak will stay active.";
+static NSString *const kL8JetsamRowID = @"L8_JETSAM_MULTIPLIER";
+static NSString *const kL8JetsamAlertTitle = @"Jetsam Multiplier";
+static NSString *const kL8JetsamErrorTitle = @"Unable to Update Jetsam Multiplier";
 
 static pthread_mutex_t gL8SwizzleLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool gL8HooksInstalled = ATOMIC_VAR_INIT(false);
 static Class gGeneralClass = Nil;
 static dispatch_queue_t gL8InstallQueue = NULL;
+static pthread_mutex_t gL8JetsamLock = PTHREAD_MUTEX_INITIALIZER;
+static id gL8JetsamCtrlWeak = nil;
+static id gL8JetsamSpecWeak = nil;
+static int gL8JetsamCachedValue = 0;
+static uint64_t gL8JetsamCacheGeneration = 0;
+static BOOL gL8JetsamCacheInitialized = NO;
+static BOOL gL8JetsamRefreshPending = NO;
 
 static IMP gOrigSpecifiers = NULL;
 static IMP gOrigDidSelectRow = NULL;
@@ -94,6 +110,147 @@ static const char *l8_request_path(void) {
     }
 #endif
     return L8_REBOOTUI_REQUEST_PATH;
+}
+
+static const char *l8_jetsam_request_path(void) {
+#ifdef LITER8_REBOOTUI_TEST
+    const char *env = getenv("LITER8_REBOOTUI_JETSAM_REQUEST_PATH");
+    if (env != NULL && env[0] != '\0') return env;
+#endif
+    return L8_JETSAM_REQUEST_PATH;
+}
+
+static int l8_jetsam_current_value(void);
+
+static int l8_jetsam_read_value(void) {
+    char cfg_path[PATH_MAX];
+#ifdef LITER8_REBOOTUI_TEST
+    const char *override = getenv("LITER8_REBOOTUI_JETSAM_CONFIG_PATH");
+    if (override != NULL && override[0] != '\0') {
+        if (strlen(override) >= sizeof(cfg_path)) return 0;
+        strcpy(cfg_path, override);
+    } else
+#endif
+    {
+        char jbroot[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_from_dso((const void *)&l8_jetsam_current_value,
+                               jbroot, sizeof(jbroot), NULL) != 0 ||
+            l8_jbroot_join(cfg_path, sizeof(cfg_path), jbroot,
+                           LHOOK_JETSAM_REL) != 0) {
+            return 0;
+        }
+    }
+
+    int value = LHOOK_JETSAM_DEFAULT;
+    int from_file = 0;
+    const char *reason = NULL;
+    if (lhook_jetsam_read_at(cfg_path, &value, &from_file, &reason) != 0) {
+        return 0;
+    }
+    (void)from_file;
+    (void)reason;
+    return value;
+}
+
+static int l8_jetsam_refresh_sync(void) {
+    pthread_mutex_lock(&gL8JetsamLock);
+    uint64_t gen = gL8JetsamCacheGeneration;
+    pthread_mutex_unlock(&gL8JetsamLock);
+    int value = l8_jetsam_read_value();
+    pthread_mutex_lock(&gL8JetsamLock);
+    /* Do not overwrite a newer in-memory selection made while reading. */
+    if (gL8JetsamCacheGeneration == gen) {
+        gL8JetsamCachedValue = value;
+        gL8JetsamCacheInitialized = YES;
+    }
+    gL8JetsamRefreshPending = NO;
+    int result = gL8JetsamCachedValue;
+    pthread_mutex_unlock(&gL8JetsamLock);
+    return result;
+}
+
+static void l8_jetsam_refresh_async(void *context) {
+    (void)context;
+    (void)l8_jetsam_refresh_sync();
+}
+
+static void l8_jetsam_queue_refresh(void) {
+    pthread_mutex_lock(&gL8JetsamLock);
+    if (gL8JetsamRefreshPending || gL8InstallQueue == NULL) {
+        pthread_mutex_unlock(&gL8JetsamLock);
+        return;
+    }
+    gL8JetsamRefreshPending = YES;
+    pthread_mutex_unlock(&gL8JetsamLock);
+    dispatch_async_f(gL8InstallQueue, NULL, l8_jetsam_refresh_async);
+}
+
+static int l8_jetsam_current_value(void) {
+    pthread_mutex_lock(&gL8JetsamLock);
+    BOOL initialized = gL8JetsamCacheInitialized;
+    int value = gL8JetsamCachedValue;
+    pthread_mutex_unlock(&gL8JetsamLock);
+    if (!initialized) value = l8_jetsam_refresh_sync();
+    l8_jetsam_queue_refresh();
+    return value;
+}
+
+static NSString *l8_jetsam_row_title(int value) {
+    if (value == 1) return @"Jetsam Multiplier (Off)";
+    if (value >= 2 && value <= 5) {
+        return [NSString stringWithFormat:@"Jetsam Multiplier (%dx)", value];
+    }
+    return @"Jetsam Multiplier (Unavailable)";
+}
+
+static BOOL l8_write_jetsam_request(int value) {
+    if (value < LHOOK_JETSAM_MIN || value > LHOOK_JETSAM_MAX) return NO;
+    const char *path = l8_jetsam_request_path();
+    if (path == NULL || path[0] == '\0') return NO;
+
+    char temp[PATH_MAX];
+    int n = snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(temp)) return NO;
+    int fd = mkstemp(temp);
+    if (fd < 0) return NO;
+
+    BOOL ok = YES;
+    int saved_errno = 0;
+    if (fchmod(fd, 0600) != 0) {
+        ok = NO;
+        saved_errno = errno;
+    }
+    char payload[3] = {(char)('0' + value), '\n', '\0'};
+    size_t off = 0;
+    while (ok && off < 2) {
+        ssize_t written = write(fd, payload + off, 2 - off);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            ok = NO;
+            saved_errno = written < 0 ? errno : EIO;
+            break;
+        }
+        off += (size_t)written;
+    }
+    while (ok && fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        ok = NO;
+        saved_errno = errno;
+    }
+    if (close(fd) != 0) {
+        if (ok) saved_errno = errno;
+        ok = NO;
+    }
+    if (ok && rename(temp, path) != 0) {
+        ok = NO;
+        saved_errno = errno;
+    }
+    if (!ok) {
+        unlink(temp);
+        if (saved_errno != 0) errno = saved_errno;
+        return NO;
+    }
+    return YES;
 }
 
 /* Copy parent directory of path into a caller-provided stack buffer. */
@@ -204,23 +361,94 @@ static BOOL l8_swap_exact(Method method, const char *name, unsigned arguments,
     return l8_swap_any(method, name, arguments, &expected, 1, replacement, original);
 }
 
-static BOOL l8_is_reboot_specifier(id spec) {
+static BOOL l8_is_specifier_with_id(id spec, NSString *wantedID) {
     if (spec == nil) return NO;
     SEL idSel = sel_registerName("identifier");
     if (![spec respondsToSelector:idSel]) return NO;
     id ident = ((id (*)(id, SEL))objc_msgSend)(spec, idSel);
     return [ident isKindOfClass:[NSString class]] &&
-           [(NSString *)ident isEqualToString:kL8RebootRowID];
+           [(NSString *)ident isEqualToString:wantedID];
 }
 
-static BOOL l8_specifiers_contain_reboot_row(NSArray *specifiers) {
-    for (id item in specifiers) {
-        if (l8_is_reboot_specifier(item)) {
-            return YES;
-        }
-    }
-    return NO;
+static BOOL l8_is_reboot_specifier(id spec) {
+    return l8_is_specifier_with_id(spec, kL8RebootRowID);
 }
+
+static BOOL l8_is_jetsam_specifier(id spec) {
+    return l8_is_specifier_with_id(spec, kL8JetsamRowID);
+}
+
+static void l8_clear_jetsam_weak_slots(void) {
+    pthread_mutex_lock(&gL8JetsamLock);
+    objc_storeWeak(&gL8JetsamCtrlWeak, nil);
+    objc_storeWeak(&gL8JetsamSpecWeak, nil);
+    pthread_mutex_unlock(&gL8JetsamLock);
+}
+
+static void l8_present_jetsam_error_alert(id controller) {
+    if (controller == nil) return;
+    Class alertCls = objc_lookUpClass("UIAlertController");
+    Class actionCls = objc_lookUpClass("UIAlertAction");
+    if (alertCls == Nil || actionCls == Nil) return;
+    SEL factory = sel_registerName("alertControllerWithTitle:message:preferredStyle:");
+    SEL actionFactory = sel_registerName("actionWithTitle:style:handler:");
+    SEL addAction = sel_registerName("addAction:");
+    SEL present = sel_registerName("presentViewController:animated:completion:");
+    if (![alertCls respondsToSelector:factory] || ![actionCls respondsToSelector:actionFactory] ||
+        ![controller respondsToSelector:present]) return;
+    id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
+        (id)alertCls, factory, kL8JetsamErrorTitle,
+        @"The request could not be written. The current multiplier was not changed.", (NSInteger)1);
+    id action = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
+        (id)actionCls, actionFactory, @"OK", (NSInteger)0, nil);
+    if (alert == nil || action == nil || ![alert respondsToSelector:addAction]) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, addAction, action);
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(controller, present, alert, YES, nil);
+}
+
+extern id objc_loadWeakRetained(id *location);
+static void l8_jetsam_apply_selection(int value) {
+    pthread_mutex_lock(&gL8JetsamLock);
+    id controller = objc_loadWeakRetained(&gL8JetsamCtrlWeak);
+    id spec = objc_loadWeakRetained(&gL8JetsamSpecWeak);
+    pthread_mutex_unlock(&gL8JetsamLock);
+
+    if (controller == nil || spec == nil) {
+        [controller release];
+        [spec release];
+        l8_clear_jetsam_weak_slots();
+        return;
+    }
+    if (l8_write_jetsam_request(value)) {
+        pthread_mutex_lock(&gL8JetsamLock);
+        gL8JetsamCacheGeneration++;
+        gL8JetsamCachedValue = value;
+        gL8JetsamCacheInitialized = YES;
+        pthread_mutex_unlock(&gL8JetsamLock);
+        SEL setName = sel_registerName("setName:");
+        if ([spec respondsToSelector:setName]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(spec, setName, l8_jetsam_row_title(value));
+        }
+        SEL reload = sel_registerName("reloadSpecifier:");
+        if ([controller respondsToSelector:reload]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(controller, reload, spec);
+        }
+    } else {
+        l8_present_jetsam_error_alert(controller);
+    }
+    l8_clear_jetsam_weak_slots();
+    [spec release];
+    [controller release];
+}
+
+typedef void (^L8JetsamAlertActionHandler)(id action);
+#define L8_JETSAM_HANDLER(value) ^(id action) { (void)action; l8_jetsam_apply_selection(value); }
+static L8JetsamAlertActionHandler const gL8JetsamOffHandler = L8_JETSAM_HANDLER(1);
+static L8JetsamAlertActionHandler const gL8Jetsam2xHandler = L8_JETSAM_HANDLER(2);
+static L8JetsamAlertActionHandler const gL8Jetsam3xHandler = L8_JETSAM_HANDLER(3);
+static L8JetsamAlertActionHandler const gL8Jetsam4xHandler = L8_JETSAM_HANDLER(4);
+static L8JetsamAlertActionHandler const gL8Jetsam5xHandler = L8_JETSAM_HANDLER(5);
+#undef L8_JETSAM_HANDLER
 
 static void l8_update_specifiers_ivar(id controller, NSArray *updated) {
     if (controller == nil || updated == nil) return;
@@ -326,6 +554,8 @@ static BOOL l8_write_reboot_request(void) {
     return YES;
 }
 
+static void l8_present_jetsam_alert(id controller, id spec);
+
 static void l8_present_reboot_alert(id controller) {
     if (controller == nil) return;
 
@@ -400,6 +630,48 @@ static void l8_present_reboot_alert(id controller) {
         controller, presentSel, alert, YES, nil);
 }
 
+static void l8_present_jetsam_alert(id controller, id spec) {
+    if (controller == nil || spec == nil) return;
+    SEL presentedSel = sel_registerName("presentedViewController");
+    if ([controller respondsToSelector:presentedSel] &&
+        ((id (*)(id, SEL))objc_msgSend)(controller, presentedSel) != nil) return;
+    SEL presentSel = sel_registerName("presentViewController:animated:completion:");
+    Class alertCls = objc_lookUpClass("UIAlertController");
+    Class actionCls = objc_lookUpClass("UIAlertAction");
+    SEL factory = sel_registerName("alertControllerWithTitle:message:preferredStyle:");
+    SEL actionFactory = sel_registerName("actionWithTitle:style:handler:");
+    SEL addAction = sel_registerName("addAction:");
+    if (alertCls == Nil || actionCls == Nil || ![controller respondsToSelector:presentSel] ||
+        ![alertCls respondsToSelector:factory] || ![actionCls respondsToSelector:actionFactory]) return;
+
+    int current = l8_jetsam_current_value();
+    id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
+        (id)alertCls, factory, kL8JetsamAlertTitle, nil, (NSInteger)1);
+    if (alert == nil || ![alert respondsToSelector:addAction]) return;
+    static NSString *const labels[] = {@"Off (1x)", @"2x", @"3x", @"4x", @"5x"};
+    L8JetsamAlertActionHandler handlers[] = {gL8JetsamOffHandler, gL8Jetsam2xHandler,
+        gL8Jetsam3xHandler, gL8Jetsam4xHandler, gL8Jetsam5xHandler};
+    for (int value = 1; value <= 5; value++) {
+        NSString *label = labels[value - 1];
+        if (current == value) label = [@"✓ " stringByAppendingString:label];
+        id action = ((id (*)(id, SEL, id, NSInteger, L8JetsamAlertActionHandler))objc_msgSend)(
+            (id)actionCls, actionFactory, label, (NSInteger)0, handlers[value - 1]);
+        if (action == nil) return;
+        ((void (*)(id, SEL, id))objc_msgSend)(alert, addAction, action);
+    }
+    id cancel = ((id (*)(id, SEL, id, NSInteger, L8JetsamAlertActionHandler))objc_msgSend)(
+        (id)actionCls, actionFactory, @"Cancel", (NSInteger)1, nil);
+    if (cancel == nil) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, addAction, cancel);
+
+    pthread_mutex_lock(&gL8JetsamLock);
+    objc_storeWeak(&gL8JetsamCtrlWeak, controller);
+    objc_storeWeak(&gL8JetsamSpecWeak, spec);
+    pthread_mutex_unlock(&gL8JetsamLock);
+    ((void (*)(id, SEL, id, BOOL, void (^)(void)))objc_msgSend)(
+        controller, presentSel, alert, YES, nil);
+}
+
 static id l8_create_specifier(Class specCls, NSString *name, id target, NSInteger cellType) {
     SEL prefSel = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
     if (specCls == Nil || ![specCls respondsToSelector:prefSel]) {
@@ -410,6 +682,8 @@ static id l8_create_specifier(Class specCls, NSString *name, id target, NSIntege
 }
 
 /* --- Hooked PSGGeneralController / PSListController methods --- */
+
+static void l8_jetsamRowAction(id self, SEL _cmd, id spec);
 
 static id l8_specifiers(id self, SEL _cmd) {
     IMP origIMP = L8_LOAD_IMP(gOrigSpecifiers);
@@ -434,46 +708,72 @@ static id l8_specifiers(id self, SEL _cmd) {
     }
 
     NSArray *origArray = (NSArray *)orig;
-    if (l8_specifiers_contain_reboot_row(origArray)) {
-        return orig;
+    BOOL hasReboot = NO, hasJetsam = NO, hasGroup = NO;
+    for (id item in origArray) {
+        hasReboot |= l8_is_reboot_specifier(item);
+        hasJetsam |= l8_is_jetsam_specifier(item);
+        hasGroup |= l8_is_specifier_with_id(item, kL8RebootGroupID);
+    }
+    if (hasReboot && hasJetsam) return orig;
+
+    NSMutableArray *updated = [origArray mutableCopy];
+    if (updated == nil) return orig;
+    if (hasGroup || hasReboot || hasJetsam) {
+        for (NSInteger i = (NSInteger)[updated count] - 1; i >= 0; i--) {
+            id item = [updated objectAtIndex:(NSUInteger)i];
+            if (l8_is_specifier_with_id(item, kL8RebootGroupID) ||
+                l8_is_reboot_specifier(item) || l8_is_jetsam_specifier(item)) {
+                [updated removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
     }
 
     Class specCls = objc_lookUpClass("PSSpecifier");
     if (specCls == Nil) {
+        [updated release];
         return orig;
     }
 
-    /* PSGroupCell = 0, PSButtonCell = 13 */
+    /* PSGroupCell = 0, PSButtonCell = 13. Keep the reboot row even if jetsam
+     * specifier construction fails: this feature is optional. */
     id groupSpec = l8_create_specifier(specCls, nil, nil, (NSInteger)0);
-    id buttonSpec = l8_create_specifier(specCls, kL8RebootRowTitle, self, (NSInteger)13);
-    if (groupSpec == nil || buttonSpec == nil) {
-        return orig;
-    }
-
+    id rebootSpec = l8_create_specifier(specCls, kL8RebootRowTitle, self, (NSInteger)13);
+    BOOL jetsamActionAvailable = class_getInstanceMethod(generalCls,
+        sel_registerName("l8_jetsamRowAction:")) != NULL;
+    id jetsamSpec = jetsamActionAvailable
+        ? l8_create_specifier(specCls, l8_jetsam_row_title(l8_jetsam_current_value()),
+                              self, (NSInteger)13)
+        : nil;
     SEL setIDSel = sel_registerName("setIdentifier:");
     SEL setPropSel = sel_registerName("setProperty:forKey:");
     SEL setBtnActionSel = sel_registerName("setButtonAction:");
-
-    if ([groupSpec respondsToSelector:setIDSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(groupSpec, setIDSel, kL8RebootGroupID);
-    }
-    if ([buttonSpec respondsToSelector:setIDSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(buttonSpec, setIDSel, kL8RebootRowID);
-    }
-    if ([buttonSpec respondsToSelector:setPropSel]) {
-        ((void (*)(id, SEL, id, id))objc_msgSend)(buttonSpec, setPropSel, @YES, @"enabled");
-    }
-    if ([buttonSpec respondsToSelector:setBtnActionSel]) {
-        ((void (*)(id, SEL, SEL))objc_msgSend)(
-            buttonSpec, setBtnActionSel, sel_registerName("l8_rebootRowAction:"));
-    }
-
-    NSMutableArray *updated = [origArray mutableCopy];
-    if (updated == nil) {
+    if (groupSpec == nil || rebootSpec == nil) {
+        [updated release];
         return orig;
     }
+    if ([groupSpec respondsToSelector:setIDSel])
+        ((void (*)(id, SEL, id))objc_msgSend)(groupSpec, setIDSel, kL8RebootGroupID);
+    if (jetsamSpec != nil) {
+        if ([jetsamSpec respondsToSelector:setIDSel])
+            ((void (*)(id, SEL, id))objc_msgSend)(jetsamSpec, setIDSel, kL8JetsamRowID);
+        if ([jetsamSpec respondsToSelector:setPropSel])
+            ((void (*)(id, SEL, id, id))objc_msgSend)(jetsamSpec, setPropSel, @YES, @"enabled");
+        if ([jetsamSpec respondsToSelector:setBtnActionSel])
+            ((void (*)(id, SEL, SEL))objc_msgSend)(jetsamSpec, setBtnActionSel,
+                sel_registerName("l8_jetsamRowAction:"));
+    }
+    if (rebootSpec != nil) {
+        if ([rebootSpec respondsToSelector:setIDSel])
+            ((void (*)(id, SEL, id))objc_msgSend)(rebootSpec, setIDSel, kL8RebootRowID);
+        if ([rebootSpec respondsToSelector:setPropSel])
+            ((void (*)(id, SEL, id, id))objc_msgSend)(rebootSpec, setPropSel, @YES, @"enabled");
+        if ([rebootSpec respondsToSelector:setBtnActionSel])
+            ((void (*)(id, SEL, SEL))objc_msgSend)(rebootSpec, setBtnActionSel,
+                sel_registerName("l8_rebootRowAction:"));
+    }
     [updated addObject:groupSpec];
-    [updated addObject:buttonSpec];
+    if (jetsamSpec != nil) [updated addObject:jetsamSpec];
+    if (rebootSpec != nil) [updated addObject:rebootSpec];
 
     l8_update_specifiers_ivar(self, updated);
     return [updated autorelease];
@@ -488,13 +788,14 @@ static void l8_didSelectRowAtIndexPath(id self, SEL _cmd, id tableView, id index
         SEL specAtIdxSel = sel_registerName("specifierAtIndexPath:");
         if ([self respondsToSelector:specAtIdxSel]) {
             id spec = ((id (*)(id, SEL, id))objc_msgSend)(self, specAtIdxSel, indexPath);
-            if (l8_is_reboot_specifier(spec)) {
+            if (l8_is_reboot_specifier(spec) || l8_is_jetsam_specifier(spec)) {
                 SEL deselectSel = sel_registerName("deselectRowAtIndexPath:animated:");
                 if (tableView != nil && [tableView respondsToSelector:deselectSel]) {
                     ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
                         tableView, deselectSel, indexPath, YES);
                 }
-                l8_present_reboot_alert(self);
+                if (l8_is_jetsam_specifier(spec)) l8_present_jetsam_alert(self, spec);
+                else l8_present_reboot_alert(self);
                 return;
             }
         }
@@ -508,11 +809,11 @@ static void l8_didSelectRowAtIndexPath(id self, SEL _cmd, id tableView, id index
 
 static BOOL l8_performButtonActionForSpecifier(id self, SEL _cmd, id spec) {
     Class generalCls = L8_LOAD_CLASS(gGeneralClass);
-    if (l8_is_preferences_process() &&
-        generalCls != Nil &&
+    if (l8_is_preferences_process() && generalCls != Nil &&
         [self isKindOfClass:generalCls] &&
-        l8_is_reboot_specifier(spec)) {
-        l8_present_reboot_alert(self);
+        (l8_is_reboot_specifier(spec) || l8_is_jetsam_specifier(spec))) {
+        if (l8_is_jetsam_specifier(spec)) l8_present_jetsam_alert(self, spec);
+        else l8_present_reboot_alert(self);
         return YES;
     }
 
@@ -526,11 +827,18 @@ static BOOL l8_performButtonActionForSpecifier(id self, SEL _cmd, id spec) {
 static void l8_rebootRowAction(id self, SEL _cmd, id spec) {
     (void)_cmd;
     Class generalCls = L8_LOAD_CLASS(gGeneralClass);
-    if (l8_is_preferences_process() &&
-        generalCls != Nil &&
-        [self isKindOfClass:generalCls] &&
-        l8_is_reboot_specifier(spec)) {
+    if (l8_is_preferences_process() && generalCls != Nil &&
+        [self isKindOfClass:generalCls] && l8_is_reboot_specifier(spec)) {
         l8_present_reboot_alert(self);
+    }
+}
+
+static void l8_jetsamRowAction(id self, SEL _cmd, id spec) {
+    (void)_cmd;
+    Class generalCls = L8_LOAD_CLASS(gGeneralClass);
+    if (l8_is_preferences_process() && generalCls != Nil &&
+        [self isKindOfClass:generalCls] && l8_is_jetsam_specifier(spec)) {
+        l8_present_jetsam_alert(self, spec);
     }
 }
 
@@ -574,6 +882,13 @@ static void l8_rebootui_install_if_ready(void) {
     if (!okAction && (okSelect || okBtn)) {
         okAction = class_addMethod(
             generalCls, rowActionSel, (IMP)l8_rebootRowAction, "v@:@");
+    }
+
+    SEL jetsamActionSel = sel_registerName("l8_jetsamRowAction:");
+    BOOL okJetsamAction = class_getInstanceMethod(generalCls, jetsamActionSel) != NULL;
+    if (!okJetsamAction && (okSelect || okBtn)) {
+        okJetsamAction = class_addMethod(generalCls, jetsamActionSel,
+                                          (IMP)l8_jetsamRowAction, "v@:@");
     }
 
     os_log(OS_LOG_DEFAULT,
@@ -681,6 +996,16 @@ static void check(const char *label, bool cond) {
 
 static void drain_install_queue(void *ctx) {
     (void)ctx;
+}
+
+static void l8_jetsam_test_reset(void) {
+    l8_clear_jetsam_weak_slots();
+    pthread_mutex_lock(&gL8JetsamLock);
+    gL8JetsamCachedValue = 0;
+    gL8JetsamCacheGeneration = 0;
+    gL8JetsamCacheInitialized = NO;
+    gL8JetsamRefreshPending = NO;
+    pthread_mutex_unlock(&gL8JetsamLock);
 }
 
 /* Stand-ins for the pre-hook implementations of the swizzled selectors. */
@@ -852,6 +1177,7 @@ static BOOL l8_test_stock_button(id self, SEL _cmd, id specifier) {
 }
 @property (nonatomic, retain) id presentedViewController;
 @property (nonatomic, assign) NSInteger presentCount;
+@property (nonatomic, assign) NSInteger reloadSpecifierCount;
 @property (nonatomic, assign) BOOL lastPresentAnimated;
 @property (nonatomic, assign) NSInteger origDidSelectCount;
 @property (nonatomic, retain) id lastOrigIndexPath;
@@ -859,7 +1185,9 @@ static BOOL l8_test_stock_button(id self, SEL _cmd, id specifier) {
 @property (nonatomic, retain) id lastOrigPerformSpec;
 - (NSArray *)specifiers;
 - (NSArray *)rawSpecifiersIvar;
+- (void)setRawSpecifiersIvar:(NSArray *)specifiers;
 - (void)clearSpecifiersIvar;
+- (void)reloadSpecifier:(id)specifier;
 - (id)specifierAtIndexPath:(id)indexPath;
 - (void)tableView:(id)tableView didSelectRowAtIndexPath:(id)indexPath;
 - (BOOL)performButtonActionForSpecifier:(id)specifier;
@@ -883,6 +1211,17 @@ static BOOL l8_test_stock_button(id self, SEL _cmd, id specifier) {
 }
 - (NSArray *)rawSpecifiersIvar {
     return _specifiers;
+}
+- (void)setRawSpecifiersIvar:(NSArray *)specifiers {
+    if (_specifiers != specifiers) {
+        [specifiers retain];
+        [_specifiers release];
+        _specifiers = specifiers;
+    }
+}
+- (void)reloadSpecifier:(id)specifier {
+    (void)specifier;
+    self.reloadSpecifierCount++;
 }
 - (void)clearSpecifiersIvar {
     [_specifiers release];
@@ -1029,14 +1368,21 @@ int main(void) {
 
         char reqDir[PATH_MAX];
         char reqPath[PATH_MAX];
+        char jetsamReqPath[PATH_MAX];
+        char jetsamCfgPath[PATH_MAX];
         char roDir[PATH_MAX];
         char roReqPath[PATH_MAX];
         snprintf(reqDir, sizeof(reqDir), "%s/mobile", tmpDir);
         mkdir(reqDir, 0755);
         snprintf(reqPath, sizeof(reqPath), "%s/.liter8-reboot-request", reqDir);
+        snprintf(jetsamReqPath, sizeof(jetsamReqPath), "%s/.liter8-jetsam-request", reqDir);
+        snprintf(jetsamCfgPath, sizeof(jetsamCfgPath), "%s/lhook.jetsam", tmpDir);
         snprintf(roDir, sizeof(roDir), "%s/readonly", tmpDir);
         mkdir(roDir, 0555);
         snprintf(roReqPath, sizeof(roReqPath), "%s/.liter8-reboot-request", roDir);
+        setenv("LITER8_REBOOTUI_JETSAM_REQUEST_PATH", jetsamReqPath, 1);
+        setenv("LITER8_REBOOTUI_JETSAM_CONFIG_PATH", jetsamCfgPath, 1);
+        l8_jetsam_test_reset();
 
         /* Verify pure-C Mach-O watched-image matcher & encoding helper guards. */
         char smallEnc[4];
@@ -1123,32 +1469,60 @@ int main(void) {
 
         PSGGeneralController *general = [[PSGGeneralController alloc] init];
         NSArray *specs1 = [general specifiers];
-        check("specifiers appends group + button from immutable NSArray (count 2 -> 4)",
-              specs1 != nil &&
-                  [specs1 count] == 4 &&
-                  [[[specs1 objectAtIndex:0] identifier] isEqualToString:@"ABOUT_SPECIFIER"] &&
-                  [[[specs1 objectAtIndex:1] identifier] isEqualToString:@"SHUTDOWN_LABEL"] &&
+        check("specifiers appends group + jetsam + reboot from immutable NSArray (count 2 -> 5)",
+              specs1 != nil && [specs1 count] == 5 &&
                   [[[specs1 objectAtIndex:2] identifier] isEqualToString:kL8RebootGroupID] &&
                   [[specs1 objectAtIndex:2] cellType] == 0 &&
-                  [[[specs1 objectAtIndex:3] identifier] isEqualToString:kL8RebootRowID] &&
+                  [[[specs1 objectAtIndex:3] identifier] isEqualToString:kL8JetsamRowID] &&
                   [[specs1 objectAtIndex:3] cellType] == 13 &&
-                  [[[specs1 objectAtIndex:3] name] isEqualToString:kL8RebootRowTitle] &&
-                  [[[specs1 objectAtIndex:3] propertyForKey:@"enabled"] isEqual:@YES] &&
-                  [[specs1 objectAtIndex:3] target] == general &&
-                  [[specs1 objectAtIndex:3] buttonAction] == sel_registerName("l8_rebootRowAction:"));
+                  [[[specs1 objectAtIndex:3] name] isEqualToString:@"Jetsam Multiplier (Off)"] &&
+                  [[specs1 objectAtIndex:3] buttonAction] == sel_registerName("l8_jetsamRowAction:") &&
+                  [[[specs1 objectAtIndex:4] identifier] isEqualToString:kL8RebootRowID] &&
+                  [[specs1 objectAtIndex:4] cellType] == 13 &&
+                  [[[specs1 objectAtIndex:4] name] isEqualToString:kL8RebootRowTitle] &&
+                  [[[specs1 objectAtIndex:4] propertyForKey:@"enabled"] isEqual:@YES] &&
+                  [[specs1 objectAtIndex:4] target] == general &&
+                  [[specs1 objectAtIndex:4] buttonAction] == sel_registerName("l8_rebootRowAction:"));
         check("_specifiers ivar synced to returned array",
               [general rawSpecifiersIvar] == specs1);
 
         NSArray *specs2 = [general specifiers];
         NSArray *specs3 = [general specifiers];
         check("repeat specifiers calls are idempotent (no duplication)",
-              [specs2 count] == 4 && [specs3 count] == 4 && specs2 == specs1 && specs3 == specs1);
+              [specs2 count] == 5 && [specs3 count] == 5 && specs2 == specs1 && specs3 == specs1);
 
         [general clearSpecifiersIvar];
         NSArray *specsReloaded = [general specifiers];
-        check("reload after clearing _specifiers re-appends row once (count == 4)",
-              [specsReloaded count] == 4 &&
-                  [[[specsReloaded objectAtIndex:3] identifier] isEqualToString:kL8RebootRowID]);
+        check("reload after clearing _specifiers re-appends rows once (count == 5)",
+              [specsReloaded count] == 5 &&
+                  [[[specsReloaded objectAtIndex:3] identifier] isEqualToString:kL8JetsamRowID] &&
+                  [[[specsReloaded objectAtIndex:4] identifier] isEqualToString:kL8RebootRowID]);
+
+        check("jetsam row titles cover absent/default, 2x-5x, and invalid config", ({
+            unlink(jetsamCfgPath);
+            int absent = l8_jetsam_refresh_sync();
+            const char *contents[] = {"1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "x\n"};
+            int values[] = {1, 2, 3, 4, 5, 0, 0};
+            BOOL titlesOK = absent == 1 &&
+                [l8_jetsam_row_title(absent) isEqualToString:@"Jetsam Multiplier (Off)"];
+            for (NSUInteger i = 0; i < sizeof(contents) / sizeof(contents[0]); i++) {
+                int fd = open(jetsamCfgPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (fd >= 0) { (void)write(fd, contents[i], strlen(contents[i])); close(fd); }
+                int got = l8_jetsam_refresh_sync();
+                titlesOK = titlesOK && got == values[i];
+                if (values[i] > 0) titlesOK = titlesOK &&
+                    [l8_jetsam_row_title(got) isEqualToString:
+                        [NSString stringWithFormat:@"Jetsam Multiplier (%@)",
+                            values[i] == 1 ? @"Off" : [NSString stringWithFormat:@"%dx", values[i]]]];
+                else titlesOK = titlesOK &&
+                    [l8_jetsam_row_title(got) isEqualToString:@"Jetsam Multiplier (Unavailable)"];
+            }
+            unlink(jetsamCfgPath);
+            l8_jetsam_refresh_sync();
+            titlesOK = titlesOK && [l8_jetsam_row_title(l8_jetsam_current_value())
+                isEqualToString:@"Jetsam Multiplier (Off)"];
+            titlesOK;
+        }));
 
         /* 4. Unrelated controller and unrelated rows pass through untouched. */
         L8OtherListController *other = [[L8OtherListController alloc] init];
@@ -1187,7 +1561,7 @@ int main(void) {
         l8_set_test_progname("SpringBoard");
         [general clearSpecifiersIvar];
         NSArray *stockSpecs = [general specifiers];
-        L8TestIndexPath *rebootIP = [L8TestIndexPath indexPathForRow:3 inSection:0];
+        L8TestIndexPath *rebootIP = [L8TestIndexPath indexPathForRow:4 inSection:0];
         [general tableView:tv didSelectRowAtIndexPath:rebootIP];
         check("non-Preferences runtime guard restores stock pass-through",
               [stockSpecs count] == 2 &&
@@ -1195,6 +1569,56 @@ int main(void) {
                   general.presentCount == 0);
 
         l8_set_test_progname("Preferences");
+        [general clearSpecifiersIvar];
+        specsReloaded = [general specifiers];
+        int activeFD = open(jetsamCfgPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (activeFD >= 0) { (void)write(activeFD, "3\n", 2); close(activeFD); }
+        l8_jetsam_refresh_sync();
+
+        PSSpecifier *jetsamSpec = [specsReloaded objectAtIndex:3];
+        L8TestIndexPath *jetsamIP = [L8TestIndexPath indexPathForRow:3 inSection:0];
+        [general tableView:tv didSelectRowAtIndexPath:jetsamIP];
+        UIAlertController *jetsamAlert = (UIAlertController *)general.presentedViewController;
+        check("jetsam tap presents alert with five choices, Cancel, and active prefix",
+              jetsamAlert != nil && general.presentCount == 1 &&
+                  jetsamAlert.preferredStyle == 1 && [jetsamAlert.actions count] == 6 &&
+                  [[(UIAlertAction *)[jetsamAlert.actions objectAtIndex:2] title]
+                      isEqualToString:@"✓ 3x"] &&
+                  [(UIAlertAction *)[jetsamAlert.actions objectAtIndex:0] style] == 0 &&
+                  [[(UIAlertAction *)[jetsamAlert.actions objectAtIndex:5] title]
+                      isEqualToString:@"Cancel"]);
+        general.presentedViewController = nil;
+        ((void (*)(id, SEL, id))objc_msgSend)(general, jetsamSpec.buttonAction, jetsamSpec);
+        check("jetsam direct row action presents alert", general.presentCount == 2 &&
+              [(UIAlertController *)general.presentedViewController actions].count == 6);
+        general.presentedViewController = nil;
+        ((void (*)(id, SEL, id))objc_msgSend)(general, jetsamSpec.buttonAction,
+            [specsReloaded objectAtIndex:4]);
+        check("jetsam buttonAction ignores reboot specifier",
+              general.presentedViewController == nil && general.presentCount == 2);
+        general.presentedViewController = nil;
+        BOOL jetsamHandled = [general performButtonActionForSpecifier:jetsamSpec];
+        check("jetsam performButtonAction dispatch presents alert", jetsamHandled &&
+              general.presentCount == 3 &&
+              [(UIAlertController *)general.presentedViewController actions].count == 6);
+        general.presentedViewController = nil;
+        general.presentCount = 0;
+        tv.deselectCount = 0;
+
+        /* Reconstruct partial states to verify our three rows are cleaned before rebuilding. */
+        NSMutableArray *partial = [NSMutableArray arrayWithObjects:
+            [specsReloaded objectAtIndex:0], [specsReloaded objectAtIndex:1],
+            [specsReloaded objectAtIndex:2], [specsReloaded objectAtIndex:3], nil];
+        [general setRawSpecifiersIvar:partial];
+        NSArray *rebuilt = [general specifiers];
+        NSUInteger groupCount = 0, jetsamCount = 0, rebootCount = 0;
+        for (id item in rebuilt) {
+            groupCount += l8_is_specifier_with_id(item, kL8RebootGroupID) ? 1 : 0;
+            jetsamCount += l8_is_jetsam_specifier(item) ? 1 : 0;
+            rebootCount += l8_is_reboot_specifier(item) ? 1 : 0;
+        }
+        check("partial group+jetsam state is stripped and rebuilt without duplicates",
+              [rebuilt count] == 5 && groupCount == 1 && jetsamCount == 1 && rebootCount == 1);
         [general clearSpecifiersIvar];
         specsReloaded = [general specifiers];
 
@@ -1237,7 +1661,7 @@ int main(void) {
 
         /* Trigger via performButtonActionForSpecifier: as well. */
         general.presentedViewController = nil;
-        PSSpecifier *rebootSpec = [specsReloaded objectAtIndex:3];
+        PSSpecifier *rebootSpec = [specsReloaded objectAtIndex:4];
         BOOL handledBtn = [general performButtonActionForSpecifier:rebootSpec];
         UIAlertController *alert2 = (UIAlertController *)general.presentedViewController;
         check("performButtonActionForSpecifier: presents confirm alert and returns YES",
@@ -1273,7 +1697,40 @@ int main(void) {
                   alert3 != nil &&
                   [alert3.actions count] == 2);
 
-        /* 7. Confirm handler atomically creates request file with mode 0600, "1\n", no leftovers. */
+        /* 7. Jetsam selection publishes exact request and failure leaves the row unchanged. */
+        general.presentedViewController = nil;
+        [general tableView:tv didSelectRowAtIndexPath:jetsamIP];
+        jetsamAlert = (UIAlertController *)general.presentedViewController;
+        UIAlertAction *threeX = [jetsamAlert.actions objectAtIndex:2];
+        threeX.handler(threeX);
+        char jetsamBuf[8] = {0};
+        struct stat jetsamSt;
+        int jetsamFD = open(jetsamReqPath, O_RDONLY | O_NOFOLLOW);
+        ssize_t jetsamRead = jetsamFD >= 0 ? read(jetsamFD, jetsamBuf, sizeof(jetsamBuf)) : -1;
+        if (jetsamFD >= 0) close(jetsamFD);
+        PSSpecifier *jetsamReloaded = [specsReloaded objectAtIndex:3];
+        check("selecting 3x writes mode 0600 exact request and updates row title",
+              lstat(jetsamReqPath, &jetsamSt) == 0 && (jetsamSt.st_mode & 07777) == 0600 &&
+                  jetsamRead == 2 && memcmp(jetsamBuf, "3\n", 2) == 0 &&
+                  [jetsamReloaded.name isEqualToString:@"Jetsam Multiplier (3x)"] &&
+                  general.reloadSpecifierCount == 1);
+        unlink(jetsamReqPath);
+        setenv("LITER8_REBOOTUI_JETSAM_REQUEST_PATH", "/nonexistent-liter8-jetsam/request", 1);
+        general.presentedViewController = nil;
+        [general tableView:tv didSelectRowAtIndexPath:jetsamIP];
+        jetsamAlert = (UIAlertController *)general.presentedViewController;
+        UIAlertAction *fourX = [jetsamAlert.actions objectAtIndex:3];
+        general.presentedViewController = nil; /* UIKit dismisses an action alert before invoking its handler. */
+        fourX.handler(fourX);
+        check("unwritable jetsam request shows error and leaves row title unchanged",
+              general.presentCount == 6 &&
+                  [((UIAlertController *)general.presentedViewController).title
+                      isEqualToString:kL8JetsamErrorTitle] &&
+                  [jetsamReloaded.name isEqualToString:@"Jetsam Multiplier (3x)"] &&
+                  general.reloadSpecifierCount == 1);
+        unsetenv("LITER8_REBOOTUI_JETSAM_REQUEST_PATH");
+
+        /* 8. Confirm handler atomically creates reboot request with mode 0600, "1\n". */
         UIAlertAction *confirmAct = [alert2.actions objectAtIndex:1];
         confirmAct.handler(confirmAct);
 
@@ -1312,6 +1769,9 @@ int main(void) {
         rmdir(reqDir);
         rmdir(tmpDir);
         unsetenv("L8_REBOOTUI_REQUEST_PATH");
+        unsetenv("LITER8_REBOOTUI_JETSAM_REQUEST_PATH");
+        unsetenv("LITER8_REBOOTUI_JETSAM_CONFIG_PATH");
+        l8_jetsam_test_reset();
 
         /* 11. A class that exists while a selector does not must not latch the
          * install off: the deferred install for a later image must complete it.
@@ -1345,6 +1805,7 @@ int main(void) {
                       gOrigPerformButtonAction != NULL);
         }
 
+    l8_jetsam_test_reset();
     if (gTestFailures != 0) {
             printf("FAIL: %d l8rebootui host test(s) failed\n", gTestFailures);
             return 1;
