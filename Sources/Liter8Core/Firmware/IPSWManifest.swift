@@ -848,6 +848,54 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: [.skipDisplayInitialization]
             )
         ),
+        // 27.3 Pro boards, one shared OS volume (RaveC24C69.D421D431OS, a
+        // different image from n104's RaveC24C69.N104OS, which is why the
+        // service-cache digest differs while the launchd digest does not:
+        // /sbin/launchd is byte-identical across all three boards). Both
+        // kernelcaches were measured and resolve every applicable plan with
+        // n104's record counts; userland counts match too (coreauthd 1,
+        // ctkd 2, mobileactivationd 5, commcenter 3). No device run on
+        // either board. The Pro iBEC carries no pinot-panel-id, so
+        // ibec-ignore-pinot-failure is correctly skipped, and Pinot is the
+        // iPhone 11 LCD driver, so no display or tfp0 additions here.
+        DeviceWorkflowProfile(
+            id: "iphone12,3-d421ap-24C69",
+            productVersion: "27.3",
+            build: "24C69",
+            productType: "iPhone12,3",
+            deviceClass: "d421ap",
+            chipID: 0x8030,
+            boardID: 0x06,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.3_24C69_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "a3d903ebba43975cb71d4a37e058d655d61d0895ce7cc99664970cb853598f74",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
+        DeviceWorkflowProfile(
+            id: "iphone12,5-d431ap-24C69",
+            productVersion: "27.3",
+            build: "24C69",
+            productType: "iPhone12,5",
+            deviceClass: "d431ap",
+            chipID: 0x8030,
+            boardID: 0x02,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.3_24C69_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "a3d903ebba43975cb71d4a37e058d655d61d0895ce7cc99664970cb853598f74",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
         // iOS 27.2.1, device-validated on an iPhone 11 (2026-11-14): erase
         // restore, SSHRD provisioning, normal boot, repeat boot, finalize and
         // setup-debugger all passed, 268 apps registered and visible on both

@@ -324,17 +324,22 @@ public enum KernelResolverProfileRegistry {
         ),
         KernelResolverProfile(
             // iOS 27.3 public release, a new XNU string on this component.
-            // Only the shipped iPhone 11 kernelcache was measured (68091904
-            // bytes); no 27.3 Pro IPSW was extracted, so boards lists
-            // n104ap only. Measure a Pro kernelcache before adding its
-            // boards. Plan counts match 24C5037i (sep 32, sandbox 46,
-            // restore 20, aks 22, diagnostic 42, valeria 15, boot 169,
-            // credential-manager 52). Static resolution against clean
+            // Both shipped kernelcaches were measured: the iPhone 11
+            // kernelcache.release.iphone12b (68091904 bytes) and the 11
+            // Pro/Pro Max kernelcache.release.iphone12 (68124672 bytes)
+            // embed the same XNU string, so one profile covers all three
+            // boards and they cannot be split without making `detect`
+            // ambiguous. Every applicable plan resolves with the same
+            // record counts on both images (sep 32, sandbox 46, restore 20,
+            // aks 22, diagnostic 42, valeria 15, boot 169, boot-tfp0 140,
+            // credential-manager 52); the Pro survey total differs only by
+            // its iBEC carrying no pinot-panel-id, which skips
+            // ibec-ignore-pinot-failure. Static resolution against clean
             // inputs only; no device run of any kind on this build.
             id: "ios273-24C69-n104ap",
             productVersion: "27.3",
             builds: ["24C69"],
-            boards: ["n104ap"],
+            boards: ["n104ap", "d421ap", "d431ap"],
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.62.1~10/RELEASE_ARM64_T8030",
             resolverVariants: [
