@@ -636,13 +636,17 @@ static id l8_init_with_data_error(id self, SEL sel, id data, id *error,
     if (!l8_extractable_active() || pwOrig == NULL || self == nil || data == nil ||
         ![data isKindOfClass:[NSData class]] || [(NSData *)data length] == 0 ||
         [(NSData *)data length] > 4096) {
-        return stockOrig != NULL
-                   ? ((id (*)(id, SEL, id, id *))stockOrig)(self, sel, data, error)
-                   : nil;
+        if (stockOrig != NULL) {
+            return ((id (*)(id, SEL, id, id *))stockOrig)(self, sel, data, error);
+        }
+        [self release];
+        return nil;
     }
     NSString *str = [[[NSString alloc] initWithData:(NSData *)data
                                             encoding:NSUTF8StringEncoding] autorelease];
     if (str == nil) {
+        /* Cocoa init ownership: returning nil must release the unconsumed self. */
+        [self release];
         if (error != NULL) *error = l8_make_lac_error(-1000, @"l8acm: invalid password data");
         return nil;
     }
@@ -655,8 +659,9 @@ static id l8_init_with_data_error(id self, SEL sel, id data, id *error,
     }
     if (!l8_extractable_seal_data(result, data)) {
         /* Never report a successful init that data: cannot unseal: the caller
-         * would then hit the crashing stock data: path. */
-        if (result != self) [self release];
+         * would then hit the crashing stock data: path. pwOrig already
+         * transferred ownership of self into result (whether result == self
+         * or a replacement object), so release result once and never self. */
         [result release];
         if (error != NULL) *error = l8_make_lac_error(-1000, @"l8acm: seal failed");
         return nil;

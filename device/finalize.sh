@@ -3279,9 +3279,10 @@ if sh_dev "$RPATH; '$JBROOT/usr/bin/lhookctl' status 2>/dev/null | grep -q '^ena
         # in sshrd_hybrid_transplant.sh, and only when the dylib is installed
         # and com.liter8.passcode.db is absent: an existing DB means the user
         # may have deliberately disarmed the passcode stack, so re-arming here
-        # would silently override that. A user resetting the passcode removes
-        # the marker and the DB together and re-provisions; recovery from a
-        # stale DB is manual (rm <jbroot>/.liter8-localauth* plus the DB).
+        # would silently override that. (Note: Settings "Turn Passcode Off"
+        # calls l8_passcode_store_clear(), which unlinks the DB while leaving
+        # .liter8-localauth intact; disabling the tweak itself requires
+        # removing <jbroot>/.liter8-localauth*.)
         # Both markers are read as root-owned, non-symlink regular files.
         sh_dev "$RPATH; '$JBROOT/usr/bin/killall' -9 coreauthd 2>/dev/null || true" < /dev/null
         ok "restarted coreauthd under lhook (l8localauth armed)"

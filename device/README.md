@@ -208,7 +208,7 @@ written through it report success (`cp`, `mkdir`) but later lookups do not see
 them. Verify a path with both views before trusting a write or reporting a
 file missing:
 
-- real view: `/bin/ls`, `/bin/cat`, `/private/var/...`, `/rootfs/var/...`
+- real view: `/bin/ls`, `/bin/cat`, `/private/var/...`, `/rootfs/private/var/...`
 - translated view: `<jbroot>/usr/bin/ls` and other GNU tools. In
   `docs/research/ROUND9_R8_FINDINGS.md` §3,
   `/bin/ls /private/var/keybags/usersession.kb` works while
@@ -257,7 +257,8 @@ marker-gated domestic software passcode using PPL-safe Objective-C
 `method_setImplementation` swizzles (no inline C function hooks):
 
 - **Process scoping and marker gate:** `l8localauth.plist` filters injection
-  strictly to `SpringBoard`, `Preferences`, and `coreauthd` (never global
+  strictly to `SpringBoard`, `Preferences`, `coreauthd`, and
+  `LocalAuthenticationUIService` (never global
   `Foundation`). All hooks remain 100% dormant stock pass-through unless the
   root-owned, non-group/other-writable marker `/private/var/jb/.liter8-localauth`
   exists (`lstat`, `S_ISREG`, `st_uid == 0`, `!(st_mode & (S_IWGRP | S_IWOTH))`).
@@ -298,7 +299,8 @@ marker-gated domestic software passcode using PPL-safe Objective-C
   iOS 27 and System-volume SSHRD re-provisioning of the updated
   `/usr/lib/l8coreauth.dylib` and `/usr/local/bin/l8boot` remain host-tested
   only. This is a **domestic software lock** enforced by the hooked userspace
-  processes (`SpringBoard`, `Preferences`, `coreauthd`), not hardware SEP /
+  processes (`SpringBoard`, `Preferences`, `coreauthd`,
+  `LocalAuthenticationUIService`), not hardware SEP /
   kernel Data Protection: `/private/var` stays unencrypted (no APFS Content
   Protection or effaceable storage), and hardware SEP passcode enrollment and
   hardware Apple Pay remain unsupported.

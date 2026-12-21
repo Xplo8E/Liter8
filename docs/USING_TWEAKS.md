@@ -50,7 +50,7 @@ ssh -p 2222 root@localhost \
 ```
 
 - `.liter8-localauth` arms `l8localauth.dylib` (scoped strictly to `SpringBoard`,
-  `Preferences`, and `coreauthd`): enables native Settings Turn Passcode On,
+  `Preferences`, `coreauthd`, and `LocalAuthenticationUIService`): enables native Settings Turn Passcode On,
   Change Passcode, Turn Passcode Off, and Lock Screen passcode unlock backed by
   a PBKDF2-HMAC-SHA256 verifier at
   `/private/var/jb/var/mobile/Library/Preferences/com.liter8.passcode.db`

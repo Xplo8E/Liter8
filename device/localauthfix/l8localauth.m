@@ -4211,12 +4211,16 @@ static void test_extractable_init(void) {
           r == obj && err != nil && err.code == 7 && gPwCalls == 0);
     [obj release];
 
-    /* Inactive without a stock IMP: nil, no crash, and self is not consumed. */
+    /* Inactive without a stock IMP: nil, no crash, and self is released per
+     * Cocoa init ownership (not leaked). */
     obj = [[NSObject alloc] init];
+    [obj retain];
+    NSUInteger beforeRc = [obj retainCount];
     err = nil;
     r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"), good,
                                     &err, (IMP)l8_test_pw_init, NULL);
-    check("inactive initWithData:error: without stock IMP returns nil", r == nil);
+    check("inactive initWithData:error: without stock IMP returns nil and releases self",
+          r == nil && [obj retainCount] == beforeRc - 1);
     [obj release];
 
     create_regular_file(markerPath, 0600, NULL, 0);
@@ -4279,6 +4283,10 @@ static void test_extractable_init(void) {
     for (size_t i = 0; i < sizeof(badCases) / sizeof(badCases[0]); i++) {
         err = nil;
         obj = [[NSObject alloc] init];
+        if (!badCases[i].stock) {
+            [obj retain];
+            beforeRc = [obj retainCount];
+        }
         r = l8_acm_test_init_data_error(obj, sel_registerName("initWithData:error:"),
                                         badCases[i].data, &err,
                                         (IMP)l8_test_pw_init, (IMP)l8_test_stock_init);
@@ -4287,7 +4295,8 @@ static void test_extractable_init(void) {
                  badCases[i].stock ? "falls back to stock" : "fails with an explicit error");
         check(label, badCases[i].stock
                         ? (r == obj && err != nil && err.code == 7)
-                        : (r == nil && err != nil && err.code == -1000));
+                        : (r == nil && err != nil && err.code == -1000 &&
+                           [obj retainCount] == beforeRc - 1));
         [obj release];
     }
 
