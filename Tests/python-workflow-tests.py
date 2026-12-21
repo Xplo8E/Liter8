@@ -2383,8 +2383,19 @@ class ContextTests(unittest.TestCase):
         assert report is not None
         self.assertNotIn("FAIL=1", report.group(1))
 
-        # The host helper reads the device's log through the same path.
-        self.assertIn("/var/root/oslog", logdev)
+        # The host helper defaults to the Data-volume path the reader is
+        # installed at, and keeps the legacy path among its fallback probes.
+        default = re.search(r'^DEFAULT_DEVICE_OSLOG = "([^"]+)"', logdev, re.M)
+        self.assertIsNotNone(default, "the default oslog path is missing")
+        assert default is not None
+        self.assertEqual(default.group(1), "/private/var/root/oslog")
+        fallbacks = re.search(r'^FALLBACK_CANDIDATES = \((.*?)^\)', logdev, re.M | re.S)
+        self.assertIsNotNone(fallbacks, "the fallback oslog candidates are missing")
+        assert fallbacks is not None
+        self.assertEqual(
+            re.findall(r'"([^"]+)"', fallbacks.group(1)),
+            ["/private/var/root/oslog", "/var/root/oslog"],
+        )
 
     def test_oslog_reader_resolves_in_the_checkout_and_the_staged_runtime(self):
         """The reader is found wherever the provisioning script is run from.

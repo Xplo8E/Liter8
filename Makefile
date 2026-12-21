@@ -54,6 +54,9 @@ integration: build test-host-files
 	python3 Tests/ipsw-robustness-integration.py
 	python3 Tests/firmware-container-integration.py
 	python3 Tests/python-workflow-tests.py
+	# logdev oslog path resolution with a mocked sshdev: default, fallback,
+	# explicit override, probe failure and timeout.
+	python3 Tests/logdev-tests.py
 	# Which method type-encoding shapes the Setup patcher accepts. Assembles a
 	# synthetic Mach-O per shape (ObjC __objc_methtype, iOS 18 Swift __cstring)
 	# and pins that a third shape still fails rather than being patched.
