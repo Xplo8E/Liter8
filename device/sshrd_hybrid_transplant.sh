@@ -1091,6 +1091,7 @@ patch_keys = (
     ("required_cam_data", "dscA12CameraCapsDataPatch"),
     ("required_cam_avf", "dscA12CameraCapsAVFPatch"),
     ("required_cam_cm", "dscA12CameraCapsCMPatch"),
+    ("required_cam_cva_cm", "dscA12CameraCVACMPatch"),
     ("required_sb", "dscUnencryptedSplashBoardProtClassPatch"),
 )
 required_by_target = {}
@@ -1157,7 +1158,7 @@ sync_preboot_cryptex_if_needed() {
     local should_sync="$SYNC_CRYPTEX"
     if [[ "$should_sync" != "1" && -f "$preboot_stage/hybrid-cryptex-manifest.json" ]]; then
         local dsc_patched
-        dsc_patched="$(python3 -c 'import json, sys; m = json.loads(open(sys.argv[1]).read()); keys = ("dscA12VAMaskPatch", "dscA12BasebandBootStrategyPatch", "dscA12TelephonyCapabilitiesPatch", "dscA12CameraCapsDataPatch", "dscA12CameraCapsAVFPatch", "dscA12CameraCapsCMPatch", "dscUnencryptedSplashBoardProtClassPatch"); print("1" if any((m.get(k) or {}).get("applied") is True for k in keys) else "0")' "$preboot_stage/hybrid-cryptex-manifest.json")"
+        dsc_patched="$(python3 -c 'import json, sys; m = json.loads(open(sys.argv[1]).read()); keys = ("dscA12VAMaskPatch", "dscA12BasebandBootStrategyPatch", "dscA12TelephonyCapabilitiesPatch", "dscA12CameraCapsDataPatch", "dscA12CameraCapsAVFPatch", "dscA12CameraCapsCMPatch", "dscA12CameraCVACMPatch", "dscUnencryptedSplashBoardProtClassPatch"); print("1" if any((m.get(k) or {}).get("applied") is True for k in keys) else "0")' "$preboot_stage/hybrid-cryptex-manifest.json")"
         if [[ "$dsc_patched" == "1" ]]; then
             if ! verify_preboot_cryptex_headers 1; then
                 should_sync=1

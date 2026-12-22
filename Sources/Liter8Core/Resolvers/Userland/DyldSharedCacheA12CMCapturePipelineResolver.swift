@@ -73,14 +73,6 @@ public struct DyldSharedCacheA12CMCapturePipelineResolver: Sendable {
     private static let cincX2X8EqValue: UInt32 = 0x9A80_0400
     private static let blockWordCount = 10
 
-    // objc_msgSend stub shape: adrp x1; add x1, x1, #off; b <entry>; brk.
-    private static let stubWordCount = 3
-    private static let adrpX1Mask: UInt32 = 0x9F00_001F
-    private static let adrpX1Value: UInt32 = 0x9000_0001
-    private static let addX1X1Mask: UInt32 = 0xFFC0_03FF
-    private static let addX1X1Value: UInt32 = 0x9100_0021
-    private static let maxStubSearch = 64
-
     public init() {}
 
     // MARK: - Public API
