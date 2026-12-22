@@ -43,6 +43,7 @@ COMPONENTS AND PLANS:
               commcenter, dsc-a12-va-mask, dsc-a12-baseband-boot-strategy,
               dsc-a12-telephony-capabilities, dsc-a12-camera-caps-data,
               dsc-a12-camera-caps-avf, dsc-a12-camera-caps-cm,
+              dsc-a12-camera-cva-cm,
               dsc-unencrypted-splashboard-protclass
   devicetree  restore, normal, normal-sep, normal-hybrid-sep
 """

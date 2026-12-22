@@ -70,6 +70,7 @@ DSC_SUBCACHE_13_NAME = "dyld_shared_cache_arm64e.13"
 DSC_SUBCACHE_13_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_13_NAME}"
 DSC_SUBCACHE_13_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_13_RELPATH}"
 DSC_CAMERA_CAPS_CM_RECORDS_NAME = "dsc-a12-camera-caps-cm-records.json"
+DSC_CAMERA_CVA_CM_RECORDS_NAME = "dsc-a12-camera-cva-cm-records.json"
 DSC_SUBCACHE_25_DATA_NAME = "dyld_shared_cache_arm64e.25.dylddata"
 DSC_SUBCACHE_25_DATA_RELPATH = f"{DYLD_CACHE_DIR_RELPATH}/{DSC_SUBCACHE_25_DATA_NAME}"
 DSC_SUBCACHE_25_DATA_STAGE_RELPATH = f"Cryptexes/OS/{DSC_SUBCACHE_25_DATA_RELPATH}"
@@ -994,6 +995,32 @@ def apply_dsc_a12_camera_caps_cm_patch(
     )
 
 
+def apply_dsc_a12_camera_cva_cm_patch(
+    stage_root: Path | str,
+    *,
+    liter8_bin: Path | str | None = None,
+    records_out: Path | str | None = None,
+) -> dict[str, Any]:
+    """Restore the A12 ``D33x`` CVAVideoPipelineDevice enums in staged ``.13`` (CMCapture).
+
+    The resolver reads the ``"N104"`` ``__CFConstantString`` from the sibling
+    ``.25.dylddata``, so that subcache must already be staged. It only ever
+    rewrites the 4-byte model prefix and one ``mov w8`` immediate, both inside
+    ``CMCapture`` in ``.13``; an A13 ``N104`` userland (``iPhone12,1``) keeps its
+    own model name and never satisfies the ``D33x`` block anchor, so this fails
+    closed there instead of altering it.
+    """
+    return _apply_dsc_subcache_patch(
+        stage_root,
+        plan_name="dsc-a12-camera-cva-cm",
+        subcache_name=DSC_SUBCACHE_13_NAME,
+        subcache_stage_relpath=DSC_SUBCACHE_13_STAGE_RELPATH,
+        default_records_name=DSC_CAMERA_CVA_CM_RECORDS_NAME,
+        liter8_bin=liter8_bin,
+        records_out=records_out,
+    )
+
+
 def apply_dsc_unencrypted_splashboard_protclass_patch(
     stage_root: Path | str,
     *,
@@ -1244,6 +1271,10 @@ def plan_cryptex_preboot_staging(
                 ("dscA12CameraCapsDataPatch", apply_dsc_a12_camera_caps_data_patch, DSC_CAMERA_CAPS_DATA_RECORDS_NAME),
                 ("dscA12CameraCapsAVFPatch", apply_dsc_a12_camera_caps_avf_patch, DSC_CAMERA_CAPS_AVF_RECORDS_NAME),
                 ("dscA12CameraCapsCMPatch", apply_dsc_a12_camera_caps_cm_patch, DSC_CAMERA_CAPS_CM_RECORDS_NAME),
+                # Needs the CFString from the sibling .25.dylddata, so it runs in
+                # the same staged_dsc25 block. A12 hybrid only: the anchor is the
+                # D33x block, absent on A13 N104 userlands, where it fails closed.
+                ("dscA12CameraCVACMPatch", apply_dsc_a12_camera_cva_cm_patch, DSC_CAMERA_CVA_CM_RECORDS_NAME),
             ):
                 temp_rec = temp_stage_root / rec_name
                 final_rec = resolved_staging / rec_name

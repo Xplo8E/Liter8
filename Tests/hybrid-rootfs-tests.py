@@ -31,6 +31,7 @@ from hybrid_rootfs import (  # noqa: E402
     CRYPTEX_MANIFEST_NAME,
     HybridRootfsError,
     OVERLAY_MANIFEST_NAME,
+    apply_dsc_a12_camera_cva_cm_patch,
     apply_dsc_a12_va_mask_patch,
     build_donor_overlay_manifest,
     create_root_owned_tar,
@@ -736,6 +737,7 @@ def _write_mock_liter8(
     records_payload: object = None,
     append_bytes: bytes = b"",
     arg_log: Path | None = None,
+    expected_plan: str = "dsc-a12-va-mask",
 ) -> Path:
     records_obj = (
         [
@@ -774,7 +776,7 @@ if {exit_code} != 0:
     sys.stderr.write("mock liter8 failure\\n")
     sys.exit({exit_code})
 
-assert argv[:3] == ["apply", "userland", "dsc-a12-va-mask"], f"unexpected args: {{argv}}"
+assert argv[:3] == ["apply", "userland", {expected_plan!r}], f"unexpected args: {{argv}}"
 source = Path(argv[3])
 output = Path(argv[4])
 rec_idx = argv.index("--records-out")
@@ -962,6 +964,62 @@ class DscA12VAMaskPatchTests(unittest.TestCase):
         empty_stage.mkdir()
         with self.assertRaisesRegex(HybridRootfsError, "missing Cryptexes/OS"):
             apply_dsc_a12_va_mask_patch(empty_stage, liter8_bin=mock_bin)
+
+
+class DscA12CameraCVACMPatchTests(unittest.TestCase):
+    """.13 CMCapture CVA pipeline patch is wired through the shared subcache path."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.stage = self.root / "stage"
+        self.dsc13 = (
+            self.stage
+            / "Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.13"
+        )
+        self.dsc13_bytes = b"dyld_v1  arm64e\x00" + b"\x13" * 128
+        write_file(self.dsc13, self.dsc13_bytes)
+
+    def test_applies_dsc_a12_camera_cva_cm_plan_to_staged_13(self):
+        arg_log = self.root / "args.json"
+        mock_bin = _write_mock_liter8(
+            self.root / "cva-liter8",
+            patch_offset=16,
+            patch_bytes=b"\x01\x02\x03\x04",
+            arg_log=arg_log,
+            expected_plan="dsc-a12-camera-cva-cm",
+        )
+        records_out = self.root / "cva-records.json"
+
+        result = apply_dsc_a12_camera_cva_cm_patch(
+            self.stage, liter8_bin=mock_bin, records_out=records_out
+        )
+
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["recordCount"], 2)
+        self.assertEqual(
+            result["target"],
+            "Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.13",
+        )
+        self.assertTrue(records_out.is_file())
+        invoked = json.loads(arg_log.read_text(encoding="utf-8"))
+        self.assertEqual(invoked[:3], ["apply", "userland", "dsc-a12-camera-cva-cm"])
+        self.assertEqual(invoked[3], str(self.dsc13))
+        self.assertEqual(invoked[5], "--records-out")
+        self.assertEqual(invoked[6], str(records_out.resolve()))
+
+    def test_absent_13_is_reported_not_failed(self):
+        self.dsc13.unlink()
+        result = apply_dsc_a12_camera_cva_cm_patch(self.stage)
+        self.assertFalse(result["applied"])
+        self.assertEqual(result["reason"], "absent")
+
+    def test_non_dsc_magic_is_skipped_without_invoking_liter8(self):
+        write_file(self.dsc13, b"not-a-dsc" + b"\x00" * 128)
+        result = apply_dsc_a12_camera_cva_cm_patch(self.stage)
+        self.assertFalse(result["applied"])
+        self.assertEqual(result["reason"], "non_dsc_magic")
 
 
 class RootOwnedTarTests(unittest.TestCase):

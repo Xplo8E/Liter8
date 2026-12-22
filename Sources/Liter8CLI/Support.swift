@@ -115,6 +115,7 @@ let resolverGroups: [String: [String: String]] = [
         "dsc-a12-camera-caps-data": DyldSharedCacheA12CameraCapsResolver.dataPlanName,
         "dsc-a12-camera-caps-avf": DyldSharedCacheA12CameraCapsResolver.avfPlanName,
         "dsc-a12-camera-caps-cm": DyldSharedCacheA12CameraCapsResolver.cmPlanName,
+        "dsc-a12-camera-cva-cm": DyldSharedCacheA12CMCapturePipelineResolver.planName,
         "dsc-unencrypted-splashboard-protclass": DyldSharedCacheSplashBoardProtClassResolver.name,
     ],
     "devicetree": [
@@ -282,6 +283,15 @@ func resolveRecords(
             in: image,
             siblingOf: inputURL,
             target: .cm
+        )
+    case DyldSharedCacheA12CMCapturePipelineResolver.planName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CMCapturePipelineResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CMCapturePipelineResolver.resolveSibling(
+            in: image,
+            siblingOf: inputURL
         )
     case DyldSharedCacheSplashBoardProtClassResolver.name:
         try options.requireNoTuning(resolver: name)
