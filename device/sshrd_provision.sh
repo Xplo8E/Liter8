@@ -1786,6 +1786,8 @@ $PAYLOAD_DIR/tweaks/TweakInject/l8act.dylib:$JBROOT/usr/lib/TweakInject/l8act.dy
 $PAYLOAD_DIR/tweaks/TweakInject/l8act.plist:$JBROOT/usr/lib/TweakInject/l8act.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.dylib:$JBROOT/usr/lib/TweakInject/l8rebootui.dylib:0755:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8rebootui.plist:$JBROOT/usr/lib/TweakInject/l8rebootui.plist:0644:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8measure.dylib:$JBROOT/usr/lib/TweakInject/l8measure.dylib:0755:-
+$PAYLOAD_DIR/tweaks/TweakInject/l8measure.plist:$JBROOT/usr/lib/TweakInject/l8measure.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8roothidehooks.dylib:$JBROOT/usr/lib/TweakInject/l8roothidehooks.dylib:0755:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8roothidehooks.plist:$JBROOT/usr/lib/TweakInject/l8roothidehooks.plist:0644:-
 $PAYLOAD_DIR/tweaks/TweakInject/l8cfprefshook.dylib:$JBROOT/usr/lib/TweakInject/l8cfprefshook.dylib:0755:-
@@ -1823,6 +1825,8 @@ payload/tweaks/TweakInject/l8act.dylib:/mnt2/jb/usr/lib/TweakInject/l8act.dylib:
 payload/tweaks/TweakInject/l8act.plist:/mnt2/jb/usr/lib/TweakInject/l8act.plist:0644:-
 payload/tweaks/TweakInject/l8rebootui.dylib:/mnt2/jb/usr/lib/TweakInject/l8rebootui.dylib:0755:-
 payload/tweaks/TweakInject/l8rebootui.plist:/mnt2/jb/usr/lib/TweakInject/l8rebootui.plist:0644:-
+payload/tweaks/TweakInject/l8measure.dylib:/mnt2/jb/usr/lib/TweakInject/l8measure.dylib:0755:-
+payload/tweaks/TweakInject/l8measure.plist:/mnt2/jb/usr/lib/TweakInject/l8measure.plist:0644:-
 payload/tweaks/l8sepbag:/mnt2/jb/usr/bin/l8sepbag:0755:-
 "
     . ./ellekit.pin

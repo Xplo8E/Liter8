@@ -1063,11 +1063,12 @@ if [ "$EK_FETCHED" = 1 ]; then
     ( cd sepctkd && ./build.sh ) || die "l8ctkd build failed"
     ( cd realactfix && ./build.sh ) || die "l8act build failed"
     ( cd rebootui && ./build.sh ) || die "l8rebootui build failed"
+    ( cd measurefix && ./build.sh ) || die "l8measure build failed"
     for tweak in localauthfix/l8localauth personafix/l8persona \
                  filesfix/l8files lsrebuildfix/l8lsrebuild \
                  icloudfix/l8icloud cdpfix/l8cdp \
                  sepctkd/l8ctkd realactfix/l8act \
-                 rebootui/l8rebootui; do
+                 rebootui/l8rebootui measurefix/l8measure; do
         name=$(basename "$tweak")
         cp "$tweak.dylib" "$STAGE/TweakInject/$name.dylib"
         cp "$tweak.plist" "$STAGE/TweakInject/$name.plist"
@@ -1537,6 +1538,7 @@ SUMMARY_LIST="$SUMMARY_LIST $OUT/tweaks/ellekit.deb \
     $OUT/tweaks/TweakInject/l8ctkd.dylib \
     $OUT/tweaks/TweakInject/l8act.dylib \
     $OUT/tweaks/TweakInject/l8rebootui.dylib \
+    $OUT/tweaks/TweakInject/l8measure.dylib \
     $OUT/tweaks/l8sepbag \
     spawnprobe/personaalloc \
     photoforce/pfruntimeprobe photoforce/pfwatch ddiwatch/ddiwatch boothelper/l8boot \
