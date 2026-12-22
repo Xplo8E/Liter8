@@ -291,6 +291,11 @@ def _is_runtime_dangling_scope(rel_path: str) -> bool:
     )
 
 
+def _masked_by_jbroot(followed: list[str]) -> bool | None:
+    """False when a .jbroot hop masked a missing target, else None (out of scope)."""
+    return False if ".jbroot" in followed else None
+
+
 def _jbroot_path_state(
     rel_path: str, root_real: str, jbroot_name: str, abs_root: str
 ) -> bool | None:
@@ -301,6 +306,11 @@ def _jbroot_path_state(
     pending = [p for p in rel_path.split("/") if p not in ("", ".")]
     stack: list[str] = []
     hops = 0
+    # Components this resolution followed through a symlink. A hop that leaves
+    # jbroot (None) is only masking a missing target when one of these was a
+    # .jbroot link: then the "valid" path exists one level up, on the host, and
+    # would otherwise hide a dangling link (ROUND11_DASH_XRASH_SHSHD.md 1.4).
+    followed: list[str] = []
     while pending:
         seg = pending.pop(0)
         if seg == ".":
@@ -314,6 +324,7 @@ def _jbroot_path_state(
         candidate = os.path.join(root_real, *candidate_parts)
         if os.path.islink(candidate):
             hops += 1
+            followed.append(seg)
             if hops > 40:
                 return False
             try:
@@ -324,9 +335,9 @@ def _jbroot_path_state(
                 return False
             if target.startswith("/"):
                 if target == "/" + "/".join(candidate_parts):
-                    return None  # host-iOS passthrough symlink
+                    return _masked_by_jbroot(followed)  # host-iOS passthrough symlink
                 if target == "/var" or target.startswith("/var/"):
-                    return None  # external iOS /var path
+                    return _masked_by_jbroot(followed)  # external iOS /var path
                 kind, rel_target = _classify_abs_target(
                     target, jbroot_name, root_real, abs_root
                 )
@@ -342,7 +353,7 @@ def _jbroot_path_state(
                 continue
             new_parts = _rel_no_escape(stack, target)
             if new_parts is None:
-                return None
+                return _masked_by_jbroot(followed)
             pending = new_parts + pending
             stack = []
             continue
@@ -350,6 +361,72 @@ def _jbroot_path_state(
             return False
         stack.append(seg)
     return True
+
+
+def _regular_executable(rel_path: str, root_real: str) -> bool:
+    """True iff rel_path inside jbroot is a non-symlink executable regular file."""
+    if not rel_path or rel_path == ".":
+        return False
+    path = os.path.join(root_real, *[p for p in rel_path.split("/") if p not in ("", ".")])
+    try:
+        return (
+            os.path.isfile(path)
+            and not os.path.islink(path)
+            and os.access(path, os.X_OK)
+        )
+    except OSError:
+        return False
+
+
+def _shshd_program_defect(
+    data: dict, jbroot_name: str, root_real: str, abs_root: str
+) -> str | None:
+    """Report a us.diatr.shshd Program that runs the wrapper through a shell.
+
+    The package plist is Program=<jbroot>/bin/sh with
+    ProgramArguments=[<jbroot>/usr/bin/sh, <jbroot>/usr/libexec/shshd-wrapper].
+    launchd resolves Program in the kernel view, so one missing dash link makes
+    the daemon exit 78 (EX_CONFIG) before the wrapper runs. usr/sbin/shshd is
+    setuid and entitled and needs neither shell nor wrapper, so the fixed form
+    is Program=<jbroot>/usr/sbin/shshd with no ProgramArguments.
+
+    Returns "repair" when the plist has that shape and the binary is usable,
+    "missing-binary" when it does not, and None when nothing applies.
+    """
+    program = data.get("Program")
+    if not isinstance(program, str) or not program:
+        return None
+    if program.startswith("/"):
+        program_rel = _jbroot_target_rel(program, jbroot_name, root_real, abs_root)
+    else:
+        # A relative Program is resolved by launchd against the working
+        # directory, which is not meaningful here; only the .jbroot form is.
+        program_rel = None
+        if program.startswith(".jbroot/"):
+            program_rel = program[len(".jbroot/") :]
+    if program_rel is None or os.path.basename(program_rel) != "sh":
+        return None
+    args = data.get("ProgramArguments")
+    if not (
+        isinstance(args, list)
+        and all(isinstance(a, str) for a in args)
+        and any(a.endswith("/shshd-wrapper") for a in args)
+    ):
+        return None
+    if not _regular_executable("usr/sbin/shshd", root_real):
+        return "missing-binary"
+    wrapper = os.path.join(root_real, "usr/libexec/shshd-wrapper")
+    if not os.path.isfile(wrapper) or os.path.islink(wrapper):
+        return None
+    try:
+        with open(wrapper, "rb") as fh:
+            body = fh.read(512).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if len(lines) != 2 or not lines[0].startswith("#!") or "/shshd" not in lines[1]:
+        return None
+    return "repair"
 
 
 def _jbroot_target_rel(
@@ -378,9 +455,9 @@ def _jbroot_target_rel(
 
 
 def _scan_launch_daemons(
-    root_real: str, jbroot_name: str, abs_root: str
+    root_real: str, jbroot_name: str, abs_root: str, *, fix: bool, stats: dict[str, int]
 ) -> list[str]:
-    """Report dangling jbroot Program/ProgramArguments[0] targets (read-only)."""
+    """Report dangling jbroot targets and a shell-wrapped shshd (read-only unless fix)."""
     defects: list[str] = []
     lib_dir = os.path.join(root_real, "Library")
     ld_dir = os.path.join(lib_dir, "LaunchDaemons")
@@ -448,6 +525,39 @@ def _scan_launch_daemons(
                 continue
             if _jbroot_path_state(rel_target, root_real, jbroot_name, abs_root) is False:
                 defects.append(f"dangling LaunchDaemon {field}: {rel_plist} -> {raw}")
+        if entry.name == "us.diatr.shshd.plist":
+            shshd_state = _shshd_program_defect(data, jbroot_name, root_real, abs_root)
+            if shshd_state == "missing-binary":
+                defects.append(
+                    f"us.diatr.shshd runs a shell wrapper but usr/sbin/shshd is missing or not executable: {rel_plist}"
+                )
+            elif shshd_state == "repair":
+                if not fix:
+                    defects.append(
+                        "us.diatr.shshd runs shshd through a shell wrapper; set Program to "
+                        f"<jbroot>/usr/sbin/shshd with no ProgramArguments: {rel_plist}"
+                    )
+                else:
+                    data = dict(data)
+                    # abs_root, not root_real: the plist must name the path the
+                    # device has, not the host's resolved temp/private path.
+                    data["Program"] = os.path.join(abs_root, "usr/sbin/shshd")
+                    data.pop("ProgramArguments", None)
+                    tmp_plist = os.path.join(ld_dir, f".l8fixlinks.{os.getpid()}.{entry.name}")
+                    try:
+                        with open(tmp_plist, "wb") as fh:
+                            plistlib.dump(data, fh)
+                        os.chmod(tmp_plist, os.stat(entry.path).st_mode & 0o777)
+                        os.replace(tmp_plist, entry.path)
+                    except Exception:
+                        if os.path.lexists(tmp_plist):
+                            os.unlink(tmp_plist)
+                        raise
+                    stats["daemon_plists_repaired"] += 1
+                    print(
+                        f"roothide_fixlinks: repaired us.diatr.shshd Program -> usr/sbin/shshd: {rel_plist}",
+                        file=sys.stderr,
+                    )
     return defects
 
 
@@ -474,7 +584,7 @@ def fix_or_check_jbroot(
     root_real = os.path.realpath(abs_root)
     fatal_errors: list[str] = []
     defects: list[str] = []
-    stats = {"links_converted": 0, "jbroot_links_written": 0}
+    stats = {"links_converted": 0, "jbroot_links_written": 0, "daemon_plists_repaired": 0}
 
     scoped_rel_dirs: set[str] = set()
     if only_dirs is None:
@@ -596,7 +706,9 @@ def fix_or_check_jbroot(
         return False, fatal_errors + defects, stats
 
     if only_dirs is None:
-        defects.extend(_scan_launch_daemons(root_real, jbroot_name, abs_root))
+        defects.extend(
+            _scan_launch_daemons(root_real, jbroot_name, abs_root, fix=not check_only, stats=stats)
+        )
 
     # Pass 2: Synthesize/verify .jbroot links at root, known runtime dirs, Mach-O dirs,
     # and any explicitly requested --only-dir targets (modeled on upstream
@@ -682,7 +794,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(
             f"roothide_fixlinks: OK ({stats['links_converted']} symlink(s) converted, "
-            f"{stats['jbroot_links_written']} .jbroot link(s) written)"
+            f"{stats['jbroot_links_written']} .jbroot link(s) written, "
+            f"{stats['daemon_plists_repaired']} daemon plist(s) repaired)"
         )
     return 0
 

@@ -9,6 +9,8 @@
 #   ./finalize.sh --check   report state without changing the device
 #   ./finalize.sh --rearm-passcode
 #                           explicitly arm .liter8-localauth (l8localauth.dylib required)
+#   ./finalize.sh --repair-shell
+#                           reinstall the dash package when usr/bin/sh is broken
 #
 # Every mutation is one-time and guarded. In particular, uicache -a must never
 # become a per-boot repair: after container applications exist it can classify
@@ -34,10 +36,12 @@ LDID_HOST="$TOOLS_DIR/ldid_macosx_arm64"
 "$LDID_HOST" -v 2>&1 | grep -q "Link Identity Editor" || LDID_HOST=$(command -v ldid || true)
 CHECK_ONLY=0
 REARM_PASSCODE=0
+REPAIR_SHELL=0
 for arg in "$@"; do
     case "$arg" in
         --check) CHECK_ONLY=1 ;;
         --rearm-passcode) REARM_PASSCODE=1 ;;
+        --repair-shell) REPAIR_SHELL=1 ;;
         *)
             printf '    [!] unknown argument: %s\n' "$arg"
             exit 1
@@ -398,7 +402,12 @@ sh_dev "$RPATH; [ -x '$JBROOT/bin/sh' ] && [ -x '$JBROOT/usr/bin/zsh' ]" \
 ok "bootstrap shells present"
 
 # dash half-install guard: procursus links usr/bin/sh to dash. When dash is
-# missing, usr/bin/sh dangles and every #!/usr/bin/sh script fails with ENOENT.
+# missing, usr/bin/sh dangles and every #!/usr/bin/sh script fails with ENOENT,
+# including procursus's own maintainer scripts. This is a hard failure, not a
+# warning. --repair-shell is the only path that mutates, and it is opt-in
+# because the reinstall runs dash.postinst, which rewrites /bin/sh and
+# /usr/bin/sh. See docs/research/ROUND11_DASH_XRASH_SHSHD.md.
+DASH_HINT='apt-get install --reinstall -y dash'
 sh_probe=$(sh_dev "$RPATH
     SH='$JBROOT/usr/bin/sh'
     if [ -L \"\$SH\" ] && [ ! -e \"\$SH\" ]; then
@@ -408,6 +417,30 @@ sh_probe=$(sh_dev "$RPATH
     else
         echo ABSENT
     fi" < /dev/null 2>/dev/null | tr -d '\r') || sh_probe="ERR"
+if (( REPAIR_SHELL )) && [[ "$sh_probe" == DANGLING || "$sh_probe" == EXEC_FAIL ]]; then
+    if (( CHECK_ONLY )); then
+        skip "PENDING: --repair-shell is not run in --check mode ($JBROOT/usr/bin/sh: $sh_probe)"
+    else
+        say "dash repair (--repair-shell)"
+        sh_dev "$RPATH; apt-get install --reinstall -y dash" < /dev/null \
+            || die "$DASH_HINT failed"
+        # Verify the package, not only the exit status: dpkg -V must be silent,
+        # both shell entries must execute, and they must reach one target.
+        repair_probe=$(sh_dev "$RPATH
+            out=\$(dpkg -V dash 2>&1) || true
+            [ -z \"\$out\" ] || { echo \"DPKG_VERIFY:\$out\"; exit 0; }
+            '$JBROOT/usr/bin/sh' -c true >/dev/null 2>&1 || { echo USR_SH_EXEC_FAIL; exit 0; }
+            '$JBROOT/bin/sh' -c true >/dev/null 2>&1 || { echo BIN_SH_EXEC_FAIL; exit 0; }
+            a=\$(readlink -f '$JBROOT/bin/sh' 2>/dev/null) || a=\"\"
+            b=\$(readlink -f '$JBROOT/usr/bin/sh' 2>/dev/null) || b=\"\"
+            if [ -z \"\$a\" ] || [ \"\$a\" != \"\$b\" ]; then echo \"SH_LINK_MISMATCH:\${a:-none}:\${b:-none}\"; exit 0; fi
+            echo REPAIRED" < /dev/null 2>/dev/null | tr -d '\r') || repair_probe="PROBE_ERR"
+        [[ "$repair_probe" == REPAIRED ]] \
+            || die "dash reinstall did not restore the shell chain: $repair_probe"
+        ok "dash reinstalled: dpkg -V clean, $JBROOT/usr/bin/sh and $JBROOT/bin/sh execute, links agree"
+        sh_probe=OK
+    fi
+fi
 case "$sh_probe" in
     OK)
         ok "$JBROOT/usr/bin/sh resolves and executes"
@@ -417,18 +450,18 @@ case "$sh_probe" in
         ;;
     DANGLING)
         if (( CHECK_ONLY )); then
-            skip "PENDING: $JBROOT/usr/bin/sh is a dangling symlink (dash missing)"
+            skip "PENDING: $JBROOT/usr/bin/sh is a dangling symlink (dash missing); repair with: $DASH_HINT"
             FINALIZE_INCOMPLETE=1
         else
-            skip "WARNING: $JBROOT/usr/bin/sh is a dangling symlink (dash missing); reinstall dash on device"
+            die "$JBROOT/usr/bin/sh is a dangling symlink (dash missing); repair with: $DASH_HINT, or rerun with --repair-shell"
         fi
         ;;
     EXEC_FAIL)
         if (( CHECK_ONLY )); then
-            skip "PENDING: $JBROOT/usr/bin/sh -c true failed (dash missing or broken)"
+            skip "PENDING: $JBROOT/usr/bin/sh -c true failed (dash missing or broken); repair with: $DASH_HINT"
             FINALIZE_INCOMPLETE=1
         else
-            skip "WARNING: $JBROOT/usr/bin/sh -c true failed (dash missing or broken); reinstall dash on device"
+            die "$JBROOT/usr/bin/sh -c true failed (dash missing or broken); repair with: $DASH_HINT, or rerun with --repair-shell"
         fi
         ;;
     *)

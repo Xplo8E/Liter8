@@ -496,6 +496,7 @@ os.makedirs(tree_dir, exist_ok=True)
 with tarfile.open(raw_tar, "r:") as tf:
     members = tf.getmembers()
     entries = len(members)
+    member_names = {clean_rel(m.name) for m in members}
     uids = sorted({m.uid for m in members})
     setuids = sum(1 for m in members if m.isreg() and (m.mode & 0o4000))
     print(f"[*] preflight: {entries} entries, uids={uids}, {setuids} setuid")
@@ -505,6 +506,19 @@ with tarfile.open(raw_tar, "r:") as tf:
         raise SystemExit(f"[!] expected 8 setuid binaries in roothide bootstrap, got {setuids}")
     if not set(uids).issubset({0, 501}):
         raise SystemExit(f"[!] unexpected uid(s) in roothide bootstrap: {uids}")
+    # A count check cannot see a substitution: a tarball missing dash but
+    # carrying one extra file elsewhere still has 6597 entries. These are the
+    # shells and the daemon the boot chain and us.diatr.shshd depend on.
+    required_paths = (
+        "var/jb/usr/bin/dash",
+        "var/jb/bin/sh",
+        "var/jb/usr/bin/sh",
+        "var/jb/usr/sbin/shshd",
+        "var/jb/usr/bin/zsh",
+    )
+    missing_paths = [p for p in required_paths if p not in member_names]
+    if missing_paths:
+        raise SystemExit(f"[!] roothide bootstrap is missing required path(s): {missing_paths}")
 
     # Materialize a host staging tree without sudo so roothide_fixlinks.py can
     # inspect Mach-O headers and normalize symlinks without losing tar ownership/setuid.

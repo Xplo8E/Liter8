@@ -3619,6 +3619,93 @@ exec /bin/sh -c "$translated"
         )
         self.assertNotEqual(res_sym.returncode, 0, res_sym.stdout)
 
+    def test_install_bootstrap_roothide_preflight_requires_shell_paths(self):
+        # prepare_roothide_tgz() is host-side Python: drive its body directly on
+        # synthetic tarballs so the required-path preflight is exercised without
+        # the 20 MB pinned archive or any SSH.
+        import io
+        import tarfile
+
+        bs_work = self.root / "bs_preflight"
+        bs_work.mkdir(parents=True, exist_ok=True)
+        install_src = (DEVICE_SRC / "install_bootstrap.sh").read_text(encoding="utf-8")
+        body = next(
+            block
+            for block in install_src.split("<<'PY'\n")[1:]
+            for block in [block.split("\nPY\n", 1)[0]]
+            if "entries = len(members)" in block
+        )
+        body_path = bs_work / "prepare_body.py"
+        body_path.write_text(body, encoding="utf-8")
+        fixlinks = bs_work / "roothide_fixlinks.py"
+        fixlinks.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+
+        # Real members are ./var/jb/... (the archive is the rootless tree), and
+        # the script normalizes them before matching.
+        required = [
+            "./var/jb/usr/bin/dash",
+            "./var/jb/bin/sh",
+            "./var/jb/usr/bin/sh",
+            "./var/jb/usr/sbin/shshd",
+            "./var/jb/usr/bin/zsh",
+        ]
+        setuids = [f"./var/jb/usr/bin/suid{i}" for i in range(7)] + ["./var/jb/usr/sbin/shshd"]
+        filler = [
+            f"./var/jb/usr/share/filler/f{i:04d}"
+            for i in range(6597 - len(required) - (len(setuids) - 1) - 1)
+        ]
+
+        def make_tar(path: Path, names: list[str]) -> None:
+            with tarfile.open(path, "w:") as tf:
+                for name in names:
+                    info = tarfile.TarInfo(name)
+                    if name == "./.jbroot":
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = "."
+                        tf.addfile(info)
+                        continue
+                    if name in ("./var/jb/bin/sh", "./var/jb/usr/bin/sh"):
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = "/usr/bin/dash"
+                        tf.addfile(info)
+                        continue
+                    if name in setuids:
+                        info.mode = 0o4755
+                    payload = b"x"
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+
+        good_names = ["./.jbroot"] + required + filler + [u for u in setuids if u not in required]
+        assert len(good_names) == 6597, len(good_names)
+        tar_ok = bs_work / "ok.tar"
+        make_tar(tar_ok, good_names)
+        ok = subprocess.run(
+            ["python3", str(body_path), str(tar_ok), str(bs_work / "tree_ok"),
+             str(bs_work / "ok.tgz"), str(fixlinks)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+        # Same entry count and setuid count, but dash is gone and a filler entry
+        # took its place: only the required-path check can see this.
+        bad_names = [n for n in good_names if n != "./var/jb/usr/bin/dash"] + [
+            "./var/jb/usr/share/filler/extra"
+        ]
+        assert len(bad_names) == 6597
+        tar_bad = bs_work / "bad.tar"
+        make_tar(tar_bad, bad_names)
+        bad = subprocess.run(
+            ["python3", str(body_path), str(tar_bad), str(bs_work / "tree_bad"),
+             str(bs_work / "bad.tgz"), str(fixlinks)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("missing required path(s)", bad.stdout + bad.stderr)
+        self.assertIn("var/jb/usr/bin/dash", bad.stdout + bad.stderr)
+        self.assertNotIn("expected 6597 entries", bad.stdout + bad.stderr)
+
     def test_finalize_roothide_lhook_deny_merge_and_rhcfg_seed(self):
         jbroot = self._populate_roothide_finalize_env()
         rh_env = {"LITER8_JB_MODE": "roothide"}

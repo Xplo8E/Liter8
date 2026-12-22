@@ -439,6 +439,12 @@ args = sys.argv[1:]
 with log_path.open("a", encoding="utf-8") as lf:
     lf.write(json.dumps({{"kind": "dpkg", "args": args}}) + "\\n")
 state = json.loads(state_path.read_text())
+if args and args[0] == "-V":
+    # dpkg -V reports to stdout with status 0 when it finds problems; the
+    # caller only reads an empty output as "verified".
+    if "dash" in args[1:] and not (jbroot / "usr/bin/dash").exists():
+        print("missing     /usr/bin/dash")
+    sys.exit(0)
 if args and args[0] == "-i":
     for arg in args[1:]:
         name = Path(arg).name
@@ -508,12 +514,32 @@ sys.stdout.write(out)
         write_executable(
             jbroot / "usr/bin/apt-get",
             f"""#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 from pathlib import Path
 state = json.loads(Path({str(state_file)!r}).read_text())
+log_path = Path({str(log_path)!r})
+with log_path.open("a", encoding="utf-8") as lf:
+    lf.write(json.dumps({{"kind": "apt-get", "args": sys.argv[1:]}}) + "\\n")
 if "check" in sys.argv[1:]:
     has_pm = ("org.coolstar.sileo" in state["installed"]) or ({EXPECTED_IRISIN_PKG!r} in state["installed"])
     sys.exit(0 if has_pm else 1)
+jbroot = Path({str(jbroot)!r})
+if sys.argv[1:4] == ["install", "--reinstall", "-y"] and sys.argv[4:] == ["dash"]:
+    if not os.environ.get("FAKE_FIN_NO_DASH_REPAIR"):
+        dash = jbroot / "usr/bin/dash"
+        dash.write_text("#!/bin/sh\\nexit 0\\n")
+        dash.chmod(0o755)
+        # usr/bin/sh -> dash, and bin/sh -> .jbroot/usr/bin/dash like procursus.
+        usr_sh = jbroot / "usr/bin/sh"
+        if usr_sh.is_symlink() or usr_sh.exists():
+            usr_sh.unlink()
+        usr_sh.symlink_to("dash")
+        bin_sh = jbroot / "bin/sh"
+        if bin_sh.is_symlink() or bin_sh.exists():
+            bin_sh.unlink()
+        # /bin/.jbroot is only synthesized by roothide-fixlinks, which this
+        # sandbox does not run, so bin/sh points straight at the binary here.
+        bin_sh.symlink_to("../usr/bin/dash")
 sys.exit(0)
 """,
         )
@@ -862,6 +888,95 @@ sys.exit(subprocess.run(["/usr/bin/shasum", *args]).returncode)
             "resolves and executes",
             chk_ok.stdout,
         )
+
+    def test_dash_sh_dangling_is_hard_failure_in_apply_mode(self) -> None:
+        sb = self._create_sandbox(jb_mode="rootless")
+        jb = Path(sb["jbroot"])  # type: ignore[arg-type]
+        apply_res = self._run_finalize(sb, [], jb_mode="rootless", pkg_manager="sileo")
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        (jb / "usr/bin/sh").symlink_to("dash")
+
+        before = snapshot_tree(Path(sb["dev_root"]))  # type: ignore[arg-type]
+        res = self._run_finalize(sb, [], jb_mode="rootless", pkg_manager="sileo")
+        after = snapshot_tree(Path(sb["dev_root"]))  # type: ignore[arg-type]
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn(
+            "/var/jb/usr/bin/sh is a dangling symlink (dash missing)",
+            res.stdout,
+        )
+        self.assertIn("apt-get install --reinstall -y dash", res.stdout)
+        self.assertIn("--repair-shell", res.stdout)
+        self.assertEqual(before, after, "a failed apply must not mutate the device")
+        apt_calls = [e["args"] for e in log_events(sb) if e.get("kind") == "apt-get"]
+        self.assertNotIn(
+            ["install", "--reinstall", "-y", "dash"],
+            apt_calls,
+            "dash must never be reinstalled without --repair-shell",
+        )
+
+    def test_repair_shell_flag_reinstalls_and_verifies_dash(self) -> None:
+        sb = self._create_sandbox(jb_mode="rootless")
+        jb = Path(sb["jbroot"])  # type: ignore[arg-type]
+        apply_res = self._run_finalize(sb, [], jb_mode="rootless", pkg_manager="sileo")
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        (jb / "usr/bin/sh").unlink(missing_ok=True)
+        (jb / "usr/bin/sh").symlink_to("dash")
+
+        # --check never repairs, even when the flag is given.
+        chk = self._run_finalize(
+            sb, ["--check", "--repair-shell"], jb_mode="rootless", pkg_manager="sileo"
+        )
+        self.assertNotEqual(chk.returncode, 0, chk.stdout)
+        self.assertIn("PENDING: --repair-shell is not run in --check mode", chk.stdout)
+        self.assertNotIn(
+            ["install", "--reinstall", "-y", "dash"],
+            [e["args"] for e in log_events(sb) if e.get("kind") == "apt-get"],
+            "--check must not reinstall dash",
+        )
+        self.assertFalse((jb / "usr/bin/dash").exists())
+
+        # With the flag, apply reinstalls dash, re-verifies, and the tree ends healthy.
+        fix = self._run_finalize(sb, ["--repair-shell"], jb_mode="rootless", pkg_manager="sileo")
+        self.assertEqual(fix.returncode, 0, fix.stdout + fix.stderr)
+        self.assertIn("dash reinstalled:", fix.stdout)
+        self.assertIn("[+] /var/jb/usr/bin/sh resolves and executes", fix.stdout)
+        apt_calls = [e["args"] for e in log_events(sb) if e.get("kind") == "apt-get"]
+        self.assertIn(["install", "--reinstall", "-y", "dash"], apt_calls)
+        self.assertTrue((jb / "usr/bin/dash").is_file())
+        chk_ok = self._run_finalize(sb, ["--check"], jb_mode="rootless", pkg_manager="sileo")
+        self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
+
+    def test_repair_shell_flag_fails_when_reinstall_does_not_restore_chain(self) -> None:
+        sb = self._create_sandbox(jb_mode="rootless")
+        jb = Path(sb["jbroot"])  # type: ignore[arg-type]
+        apply_res = self._run_finalize(sb, [], jb_mode="rootless", pkg_manager="sileo")
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        (jb / "usr/bin/sh").unlink(missing_ok=True)
+        (jb / "usr/bin/sh").symlink_to("dash")
+
+        env = {"FAKE_FIN_NO_DASH_REPAIR": "1"}
+        path_parts = [str(sb["sha_shim_dir"]), str(sb["fake_bin"]), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        run_env = {
+            "PATH": ":".join(path_parts),
+            "HOME": str(sb["root"]),
+            "TMPDIR": str(sb["root"] / "tmp"),  # type: ignore[operator]
+            "FAKE_FIN_DEV": str(sb["dev_root"]),
+            "FAKE_FIN_LOG": str(sb["log_path"]),
+            "FAKE_FIN_BIN": str(sb["fake_dev_bin"]),
+            "FAKE_FIN_CHOWN_MAP": str(sb["chown_map_path"]),
+            "LITER8_JB_MODE": "rootless",
+            "LITER8_PKG_MANAGER": "sileo",
+            **env,
+        }
+        res = subprocess.run(
+            ["/bin/zsh", str(Path(sb["device_dir"]) / "finalize.sh"), "--repair-shell"],  # type: ignore[arg-type]
+            capture_output=True,
+            text=True,
+            env=run_env,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("dash reinstall did not restore the shell chain", res.stdout)
 
 
 if __name__ == "__main__":

@@ -531,6 +531,150 @@ class RoothideFixlinksTests(unittest.TestCase):
         self.assertEqual(chk_ok.returncode, 0, f"{chk_ok.stdout}\n{chk_ok.stderr}")
         self.assertNotIn("dangling", chk_ok.stderr)
 
+    def test_usr_bin_sh_dangling_when_dash_missing_under_jbroot_hop(self):
+        # bin/.jbroot is a valid one-level-up hop, so a plain os.path.exists on
+        # bin/sh succeeds even when usr/bin/dash is gone. --check must still
+        # report the link as dangling (ROUND11_DASH_XRASH_SHSHD.md 1.4).
+        root = self.jbroot
+        (root / "bin").mkdir(parents=True)
+        (root / "usr/bin").mkdir(parents=True)
+        (root / ".jbroot").symlink_to(".")
+        (root / "bin/.jbroot").symlink_to("../.jbroot")
+        (root / "usr/bin/.jbroot").symlink_to("../../.jbroot")
+        write_synthetic_macho(root / "usr/bin/zsh")
+        (root / "bin/sh").symlink_to(".jbroot/usr/bin/dash")
+        (root / "usr/bin/sh").symlink_to(".jbroot/usr/bin/dash")
+
+        before = {
+            str(p.relative_to(root)): os.readlink(p)
+            for p in root.rglob("*")
+            if p.is_symlink()
+        }
+        res = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(root), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("dangling symlink: bin/sh -> .jbroot/usr/bin/dash", res.stderr)
+        self.assertIn("dangling symlink: usr/bin/sh -> .jbroot/usr/bin/dash", res.stderr)
+        # Fix mode normalizes the .jbroot links but must never repoint a link whose
+        # target is missing: the package owns usr/bin/dash, not this script.
+        fix = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(root)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fix.returncode, 0, fix.stderr)
+        after = {
+            str(p.relative_to(root)): os.readlink(p)
+            for p in root.rglob("*")
+            if p.is_symlink()
+        }
+        self.assertEqual(before, after, "fix mode must not rewrite a dangling target")
+
+        # Healthy tree: the same links pass once dash exists.
+        write_synthetic_macho(root / "usr/bin/dash")
+        ok = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(root), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertNotIn("dangling", ok.stderr)
+
+    def test_shshd_plist_program_check_and_fix_mode_repair(self):
+        root = self.jbroot
+        for rel in ("bin", "usr/bin", "usr/sbin", "usr/libexec", "Library/LaunchDaemons"):
+            (root / rel).mkdir(parents=True)
+        (root / ".jbroot").symlink_to(".")
+        for rel in ("bin", "usr/bin", "usr/sbin", "usr/libexec"):
+            depth = len(rel.split("/"))
+            (root / rel / ".jbroot").symlink_to("../" * depth + ".jbroot")
+
+        wrapper = root / "usr/libexec/shshd-wrapper"
+        wrapper.write_text("#!/bin/sh\nexec /var/jb/usr/sbin/shshd $@\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+        shshd = root / "usr/sbin/shshd"
+        write_synthetic_macho(shshd)
+        shshd.chmod(0o4755)
+        (root / "usr/bin/dash").write_text("dash", encoding="utf-8")
+        (root / "bin/sh").symlink_to(".jbroot/usr/bin/dash")
+        (root / "usr/bin/sh").symlink_to(".jbroot/usr/bin/dash")
+
+        plist = root / "Library/LaunchDaemons/us.diatr.shshd.plist"
+        unrelated = root / "Library/LaunchDaemons/com.example.other.plist"
+        with open(plist, "wb") as fh:
+            plistlib.dump(
+                {
+                    "Label": "us.diatr.shshd",
+                    "Program": ".jbroot/bin/sh",
+                    "ProgramArguments": [".jbroot/usr/bin/sh", ".jbroot/usr/libexec/shshd-wrapper"],
+                    "RunAtLoad": True,
+                },
+                fh,
+            )
+        with open(unrelated, "wb") as fh:
+            plistlib.dump({"Label": "com.example.other", "Program": "/bin/sh"}, fh)
+        original = plist.read_bytes()
+        unrelated_before = unrelated.read_bytes()
+
+        # --check reports and changes nothing.
+        chk = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(root), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk.returncode, 0, chk.stdout)
+        self.assertIn(
+            "us.diatr.shshd runs shshd through a shell wrapper",
+            chk.stderr,
+        )
+        self.assertEqual(plist.read_bytes(), original, "--check must not rewrite the plist")
+
+        # Fix mode repoints Program at the setuid binary and drops the wrapper args.
+        fix = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(root)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fix.returncode, 0, fix.stderr)
+        self.assertIn("1 daemon plist(s) repaired", fix.stdout)
+        repaired = plistlib.loads(plist.read_bytes())
+        self.assertEqual(repaired["Program"], str(root / "usr/sbin/shshd"))
+        self.assertNotIn("ProgramArguments", repaired)
+        self.assertEqual(repaired["Label"], "us.diatr.shshd")
+        self.assertEqual(repaired["RunAtLoad"], True)
+        self.assertEqual(plist.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(unrelated.read_bytes(), unrelated_before)
+
+        again = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(root)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("0 daemon plist(s) repaired", again.stdout)
+
+        # Missing usr/sbin/shshd is reported, never "repaired" into a dead Program.
+        shshd.unlink()
+        with open(plist, "wb") as fh:
+            plistlib.dump(
+                {
+                    "Label": "us.diatr.shshd",
+                    "Program": ".jbroot/bin/sh",
+                    "ProgramArguments": [".jbroot/usr/bin/sh", ".jbroot/usr/libexec/shshd-wrapper"],
+                },
+                fh,
+            )
+        dead = subprocess.run(
+            ["python3", str(FIXLINKS_PY), str(root)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(dead.returncode, 0, dead.stdout)
+        self.assertIn("usr/sbin/shshd is missing or not executable", dead.stderr)
+
     def test_fixlinks_py_rejects_invalid_jbroot_name_without_allow_staging(self):
         bad_names = [
             ".jbroot-0000000000000000",  # zero value invalid
@@ -1341,6 +1485,7 @@ class RoothideFixlinksTests(unittest.TestCase):
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("roothide_fixlinks", FIXLINKS_PY)
+        assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         ok_empty, issues_empty, _ = mod.fix_or_check_jbroot(str(self.jbroot), only_dirs=[])
