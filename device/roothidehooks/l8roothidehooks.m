@@ -395,8 +395,9 @@ static BOOL l8_rh_hybrid27_marker_armed(void) {
  * assert at all: `sub w8,w2,#1; cmp w8,#2; b.hi -> nil` indexes a 3-entry
  * table, i.e. it only knows 1..3 and returns nil otherwise. 12 (Sleep) is the
  * first 27-only state the 18.7 AOP cannot produce, so it is translated to 11
- * (End), the last state the 27 consumer accepts; 13..255 have no 18.7 semantic
- * and become 0 (Unknown), which both consumers handle without asserting.
+ * (End), the last state +toPropertyC: accepts; 13..255 have no 18.7 semantic
+ * and map to 0 (Unknown), which keeps +toPropertyC: on its non-asserting
+ * return-0 path and +toState: on its existing nil branch.
  *
  * When .liter8-hybrid27 is armed only; without it the raw state is passed
  * through, i.e. 100% stock behavior. */
@@ -415,7 +416,11 @@ static unsigned char l8_cm_wake_sanitize_state(unsigned char state) {
 
 /* Capped diagnostics: first L8_CM_WAKE_LOG_CAP out-of-range events per process. */
 static void l8_cm_wake_log_clamp(unsigned char raw, unsigned char mapped) {
-    uint32_t n = __atomic_fetch_add(&gL8CMWakeLogged, 1u, __ATOMIC_RELAXED);
+    uint32_t n = __atomic_load_n(&gL8CMWakeLogged, __ATOMIC_RELAXED);
+    if (n >= L8_CM_WAKE_LOG_CAP) {
+        return;
+    }
+    n = __atomic_fetch_add(&gL8CMWakeLogged, 1u, __ATOMIC_RELAXED);
     if (n < L8_CM_WAKE_LOG_CAP) {
         os_log(OS_LOG_DEFAULT,
                "l8roothidehooks: CMWakeGesture state clamped raw=%u mapped=%u",
