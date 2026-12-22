@@ -101,7 +101,7 @@ class FinalizeR10Tests(unittest.TestCase):
         (dev_root / "Applications").mkdir(parents=True)
         (dev_root / "usr/local/bin").mkdir(parents=True)
         log_path.write_text("", encoding="utf-8")
-        state_file.write_text(json.dumps({"installed": {}, "holds": []}), encoding="utf-8")
+        state_file.write_text(json.dumps({"installed": {"dash": ["0.5.12", "install ok installed"]}, "holds": []}), encoding="utf-8")
         uicache_db_path.write_text("[]", encoding="utf-8")
         chown_map_path.write_text("{}", encoding="utf-8")
 
@@ -445,6 +445,9 @@ if args and args[0] == "-V":
     if "dash" in args[1:] and not (jbroot / "usr/bin/dash").exists():
         print("missing     /usr/bin/dash")
     sys.exit(0)
+if args == ["--configure", "-a"]:
+    # Maintainer scripts run through sh; without dash they cannot execute.
+    sys.exit(0 if (jbroot / "usr/bin/dash").is_file() else 1)
 if args and args[0] == "-i":
     for arg in args[1:]:
         name = Path(arg).name
@@ -493,6 +496,24 @@ sys.exit(0)
 """,
         )
         write_executable(
+            jbroot / "usr/bin/dpkg-deb",
+            """#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:1] == ["-f"] and len(args) == 3:
+    print({"Package": "dash", "Version": "0.5.12"}.get(args[2], ""))
+    sys.exit(0)
+if args[:1] == ["-x"] and len(args) == 3:
+    out = Path(args[2]) / "usr/bin"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "dash").write_text("#!/bin/sh\\nexit 0\\n")
+    (out / "dash").chmod(0o755)
+    sys.exit(0)
+sys.exit(2)
+""",
+        )
+        write_executable(
             jbroot / "usr/bin/dpkg-query",
             f"""#!/usr/bin/env python3
 import json, sys
@@ -524,7 +545,20 @@ if "check" in sys.argv[1:]:
     has_pm = ("org.coolstar.sileo" in state["installed"]) or ({EXPECTED_IRISIN_PKG!r} in state["installed"])
     sys.exit(0 if has_pm else 1)
 jbroot = Path({str(jbroot)!r})
+dash_ok = (jbroot / "usr/bin/dash").is_file()
+if sys.argv[1:] == ["install", "--reinstall", "-y", "--download-only", "dash"]:
+    # Download-only never runs dpkg, so it works while sh is broken.
+    if os.environ.get("FAKE_FIN_NO_DASH_DOWNLOAD"):
+        sys.exit(100)
+    cache = jbroot / "var/cache/apt/archives"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "dash_0.5.12_iphoneos-arm64e.deb").write_bytes(b"synthetic-dash-deb")
+    sys.exit(0)
 if sys.argv[1:4] == ["install", "--reinstall", "-y"] and sys.argv[4:] == ["dash"]:
+    # Real device: apt configures pending packages through sh first, so a
+    # reinstall fails while usr/bin/dash is missing (dpkg hook exit 32512).
+    if not dash_ok:
+        sys.exit(100)
     if not os.environ.get("FAKE_FIN_NO_DASH_REPAIR"):
         dash = jbroot / "usr/bin/dash"
         dash.write_text("#!/bin/sh\\nexit 0\\n")
@@ -656,6 +690,7 @@ sys.exit(subprocess.run(["/usr/bin/shasum", *args]).returncode)
         jb_mode: str,
         pkg_manager: str | None,
         use_sha_shim: bool = True,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         path_parts = [str(sb["fake_bin"]), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         if use_sha_shim:
@@ -673,6 +708,7 @@ sys.exit(subprocess.run(["/usr/bin/shasum", *args]).returncode)
         (sb["root"] / "tmp").mkdir(exist_ok=True)  # type: ignore[operator]
         if pkg_manager is not None:
             env["LITER8_PKG_MANAGER"] = pkg_manager
+        env.update(extra_env or {})
         return subprocess.run(
             ["/bin/zsh", str(sb["device_dir"] / "finalize.sh"), *args],  # type: ignore[operator]
             capture_output=True,
@@ -943,6 +979,24 @@ sys.exit(subprocess.run(["/usr/bin/shasum", *args]).returncode)
         apt_calls = [e["args"] for e in log_events(sb) if e.get("kind") == "apt-get"]
         self.assertIn(["install", "--reinstall", "-y", "dash"], apt_calls)
         self.assertTrue((jb / "usr/bin/dash").is_file())
+        # Order matters: download without dpkg, restore dash, configure the
+        # pending packages, and only then let dpkg reinstall dash.
+        seq = [
+            (e["kind"], e["args"])
+            for e in log_events(sb)
+            if (e.get("kind") == "apt-get" and "dash" in e["args"])
+            or (e.get("kind") == "dpkg" and e["args"] == ["--configure", "-a"])
+        ]
+        self.assertEqual(
+            seq,
+            [
+                ("apt-get", ["install", "--reinstall", "-y", "--download-only", "dash"]),
+                ("dpkg", ["--configure", "-a"]),
+                ("apt-get", ["install", "--reinstall", "-y", "dash"]),
+            ],
+        )
+        self.assertFalse((jb / "usr/bin/.dash.liter8").exists())
+        self.assertEqual(list((jb / "var/tmp").glob("liter8-dash.*")), [])
         chk_ok = self._run_finalize(sb, ["--check"], jb_mode="rootless", pkg_manager="sileo")
         self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
 
@@ -977,6 +1031,23 @@ sys.exit(subprocess.run(["/usr/bin/shasum", *args]).returncode)
         )
         self.assertNotEqual(res.returncode, 0, res.stdout)
         self.assertIn("dash reinstall did not restore the shell chain", res.stdout)
+
+    def test_repair_shell_fails_closed_when_dash_package_cannot_be_downloaded(self) -> None:
+        sb = self._create_sandbox(jb_mode="roothide")
+        jb = Path(sb["jbroot"])  # type: ignore[arg-type]
+        apply_res = self._run_finalize(sb, [], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        (jb / "usr/bin/sh").unlink(missing_ok=True)
+        (jb / "usr/bin/sh").symlink_to("dash")
+        res = self._run_finalize(
+            sb, ["--repair-shell"], jb_mode="roothide", pkg_manager="sileo",
+            extra_env={"FAKE_FIN_NO_DASH_DOWNLOAD": "1"},
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("could not restore usr/bin/dash from the dash package: DOWNLOAD_FAIL", res.stdout)
+        self.assertFalse((jb / "usr/bin/dash").exists())
+        dpkg_calls = [e["args"] for e in log_events(sb) if e.get("kind") == "dpkg"]
+        self.assertNotIn(["--configure", "-a"], dpkg_calls)
 
 
 if __name__ == "__main__":

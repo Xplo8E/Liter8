@@ -422,6 +422,38 @@ if (( REPAIR_SHELL )) && [[ "$sh_probe" == DANGLING || "$sh_probe" == EXEC_FAIL 
         skip "PENDING: --repair-shell is not run in --check mode ($JBROOT/usr/bin/sh: $sh_probe)"
     else
         say "dash repair (--repair-shell)"
+        # A plain reinstall cannot work while sh is broken: apt first configures
+        # any half-installed package, every maintainer script and dpkg hook runs
+        # through sh, and dpkg aborts (hook exit 32512) before dash is unpacked.
+        # Measured on iPhone11,6 24B156 RootHide. So: download the package
+        # without running dpkg, place only its usr/bin/dash so sh works again,
+        # finish the pending configures, then reinstall so dpkg owns the file.
+        dash_boot=$(sh_dev "$RPATH
+            apt-get install --reinstall -y --download-only dash >/dev/null 2>&1 || { echo DOWNLOAD_FAIL; exit 0; }
+            ver=\$(dpkg-query -W -f='\${Version}' dash 2>/dev/null) || { echo NOT_INSTALLED; exit 0; }
+            deb=''; n=0
+            for d in '$JBROOT/var/cache/apt/archives'/dash_*.deb; do
+                [ -f \"\$d\" ] || continue
+                [ \"\$(dpkg-deb -f \"\$d\" Package 2>/dev/null)\" = dash ] || continue
+                [ \"\$(dpkg-deb -f \"\$d\" Version 2>/dev/null)\" = \"\$ver\" ] || continue
+                deb=\$d; n=\$((n + 1))
+            done
+            [ \"\$n\" -eq 1 ] || { echo \"DEB_COUNT:\$n\"; exit 0; }
+            mkdir -p '$JBROOT/var/tmp' && tmp=\$(mktemp -d '$JBROOT/var/tmp/liter8-dash.XXXXXX') || { echo MKTEMP_FAIL; exit 0; }
+            if dpkg-deb -x \"\$deb\" \"\$tmp/x\" && [ -f \"\$tmp/x/usr/bin/dash\" ] && [ ! -L \"\$tmp/x/usr/bin/dash\" ] \\
+                && cp \"\$tmp/x/usr/bin/dash\" '$JBROOT/usr/bin/.dash.liter8' \\
+                && chown 0:0 '$JBROOT/usr/bin/.dash.liter8' && chmod 0755 '$JBROOT/usr/bin/.dash.liter8' \\
+                && mv -f '$JBROOT/usr/bin/.dash.liter8' '$JBROOT/usr/bin/dash' \\
+                && '$JBROOT/usr/bin/dash' -c true; then
+                rm -rf \"\$tmp\"; echo BOOTSTRAPPED
+            else
+                rm -rf \"\$tmp\"; rm -f '$JBROOT/usr/bin/.dash.liter8'; echo EXTRACT_FAIL
+            fi" < /dev/null 2>/dev/null | tr -d '\r') || dash_boot="PROBE_ERR"
+        [[ "$dash_boot" == BOOTSTRAPPED ]] \
+            || die "could not restore usr/bin/dash from the dash package: $dash_boot"
+        ok "usr/bin/dash restored from the cached dash package"
+        sh_dev "$RPATH; dpkg --configure -a" < /dev/null \
+            || die "dpkg --configure -a failed after restoring dash"
         sh_dev "$RPATH; apt-get install --reinstall -y dash" < /dev/null \
             || die "$DASH_HINT failed"
         # Verify the package, not only the exit status: dpkg -V must be silent,
