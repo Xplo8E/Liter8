@@ -387,13 +387,49 @@ static BOOL l8_rh_hybrid27_marker_armed(void) {
 /* On hybrid iOS 27 (24B156) over 22H390 A12 AOP/SPU, CMWakeGestureManager
  * +toPropertyC: (CMWakeGesturePhone.mm:591) hits assert(false) / SIGABRT when
  * an unrecognized wake-gesture state >= 12 arrives, crashing SpringBoard into
- * Safe Mode. When .liter8-hybrid27 is armed, map out-of-range states >= 12 to
- * 0 (unknown) while preserving 0..11 and stock pass-through otherwise. */
+ * Safe Mode.
+ *
+ * 24B156 enum evidence (CoreMotion, 24B156 shared cache): +toPropertyC:
+ * accepts only w2 < 12 and returns w2 itself (`cmp w2,#0xc; b.hs assert;
+ * mov w0,w2`), so 0..11 are the only values it forwards. +toState: has no
+ * assert at all: `sub w8,w2,#1; cmp w8,#2; b.hi -> nil` indexes a 3-entry
+ * table, i.e. it only knows 1..3 and returns nil otherwise. 12 (Sleep) is the
+ * first 27-only state the 18.7 AOP cannot produce, so it is translated to 11
+ * (End), the last state the 27 consumer accepts; 13..255 have no 18.7 semantic
+ * and become 0 (Unknown), which both consumers handle without asserting.
+ *
+ * When .liter8-hybrid27 is armed only; without it the raw state is passed
+ * through, i.e. 100% stock behavior. */
+#define L8_CM_WAKE_STATE_END 11u
+#define L8_CM_WAKE_LOG_CAP 8
+
+static uint32_t gL8CMWakeLogged = 0;
+
+/* Pure mapping, no globals: returns the state to hand to origIMP. */
+static unsigned char l8_cm_wake_sanitize_state(unsigned char state) {
+    if (state <= L8_CM_WAKE_STATE_END) {
+        return state;
+    }
+    return state == 12u ? (unsigned char)L8_CM_WAKE_STATE_END : 0u;
+}
+
+/* Capped diagnostics: first L8_CM_WAKE_LOG_CAP out-of-range events per process. */
+static void l8_cm_wake_log_clamp(unsigned char raw, unsigned char mapped) {
+    uint32_t n = __atomic_fetch_add(&gL8CMWakeLogged, 1u, __ATOMIC_RELAXED);
+    if (n < L8_CM_WAKE_LOG_CAP) {
+        os_log(OS_LOG_DEFAULT,
+               "l8roothidehooks: CMWakeGesture state clamped raw=%u mapped=%u",
+               (unsigned)raw, (unsigned)mapped);
+    }
+}
+
 static NSInteger l8_sb_cm_toPropertyC(id self, SEL _cmd, unsigned char state) {
     IMP origIMP = L8_RH_LOAD_IMP(gOrigCMWakeToPropertyC);
     if (!origIMP) return 0;
     if (state >= 12u && l8_rh_hybrid27_marker_armed()) {
-        return 0;
+        unsigned char mapped = l8_cm_wake_sanitize_state(state);
+        l8_cm_wake_log_clamp(state, mapped);
+        state = mapped;
     }
     return ((NSInteger (*)(id, SEL, unsigned char))origIMP)(self, _cmd, state);
 }
@@ -402,7 +438,9 @@ static NSInteger l8_sb_cm_toState(id self, SEL _cmd, unsigned char state) {
     IMP origIMP = L8_RH_LOAD_IMP(gOrigCMWakeToState);
     if (!origIMP) return 0;
     if (state >= 12u && l8_rh_hybrid27_marker_armed()) {
-        return 0;
+        unsigned char mapped = l8_cm_wake_sanitize_state(state);
+        l8_cm_wake_log_clamp(state, mapped);
+        state = mapped;
     }
     return ((NSInteger (*)(id, SEL, unsigned char))origIMP)(self, _cmd, state);
 }
@@ -1779,6 +1817,40 @@ completionHandler:(void (^)(BOOL, NSError *))completionHandler {
 - (void)dealloc { [_stubResult release]; [_stubError release]; [_unitLookup release]; [super dealloc]; }
 @end
 
+/* Records the state the CMWakeGestureManager hooks actually hand to origIMP. */
+@interface L8MockCMWakeGestureManager : NSObject
+@property (nonatomic, assign) unsigned char lastState;
+@property (nonatomic, assign) int calls;
++ (NSInteger)toPropertyC:(unsigned char)state;
++ (NSInteger)toState:(unsigned char)state;
+@end
+@implementation L8MockCMWakeGestureManager
++ (NSInteger)toPropertyC:(unsigned char)state {
+    (void)state;
+    return 0;
+}
++ (NSInteger)toState:(unsigned char)state {
+    (void)state;
+    return 0;
+}
+@end
+
+static L8MockCMWakeGestureManager *gMockCMWake = nil;
+
+static NSInteger mock_cm_toPropertyC_orig(id self, SEL _cmd, unsigned char state) {
+    (void)self; (void)_cmd;
+    gMockCMWake.lastState = state;
+    gMockCMWake.calls++;
+    return state;
+}
+
+static NSInteger mock_cm_toState_orig(id self, SEL _cmd, unsigned char state) {
+    (void)self; (void)_cmd;
+    gMockCMWake.lastState = state;
+    gMockCMWake.calls++;
+    return state;
+}
+
 static void write_file_str(const char *path, const char *content, mode_t mode) {
     FILE *f = fopen(path, "wb");
     if (!f) { gTestFailures++; return; }
@@ -2239,6 +2311,46 @@ int main(void) {
         qctx.stubResult = nil;
         check("nil result passes through",
               [qctx _resolveQueries:[NSSet setWithObject:iq] XPCConnection:conn error:NULL] == nil);
+
+        /* CMWakeGestureManager state mapping: pure helper, then the hooks. */
+        check("cm wake map: 0..11 pass through",
+              l8_cm_wake_sanitize_state(0) == 0 &&
+              l8_cm_wake_sanitize_state(6) == 6 &&
+              l8_cm_wake_sanitize_state(11) == 11);
+        check("cm wake map: 12 (Sleep) -> 11 (End)", l8_cm_wake_sanitize_state(12) == 11);
+        check("cm wake map: 13..255 -> 0 (Unknown)",
+              l8_cm_wake_sanitize_state(13) == 0 &&
+              l8_cm_wake_sanitize_state(15) == 0 &&
+              l8_cm_wake_sanitize_state(255) == 0);
+
+        gMockCMWake = [[[L8MockCMWakeGestureManager alloc] init] autorelease];
+        IMP savedPropOrig = gOrigCMWakeToPropertyC;
+        IMP savedStateOrig = gOrigCMWakeToState;
+        gOrigCMWakeToPropertyC = (IMP)mock_cm_toPropertyC_orig;
+        gOrigCMWakeToState = (IMP)mock_cm_toState_orig;
+
+        /* Hybrid27 marker present -> clamped before origIMP. */
+        char h27_marker[PATH_MAX];
+        snprintf(h27_marker, sizeof(h27_marker), "%s/.liter8-hybrid27", jbroot);
+        write_file_str(h27_marker, "", 0644);
+        gMockCMWake.calls = 0;
+        (void)l8_sb_cm_toPropertyC((id)[L8MockCMWakeGestureManager class], @selector(toPropertyC:), 12);
+        check("armed: toPropertyC 12 reaches origIMP as 11", gMockCMWake.lastState == 11);
+        (void)l8_sb_cm_toState((id)[L8MockCMWakeGestureManager class], @selector(toState:), 14);
+        check("armed: toState 14 reaches origIMP as 0", gMockCMWake.lastState == 0);
+        (void)l8_sb_cm_toState((id)[L8MockCMWakeGestureManager class], @selector(toState:), 5);
+        check("armed: in-range 5 reaches origIMP unchanged", gMockCMWake.lastState == 5);
+        check("armed: each state reaches origIMP exactly once", gMockCMWake.calls == 3);
+
+        /* Marker absent -> raw state, 100% stock pass-through. */
+        unlink(h27_marker);
+        (void)l8_sb_cm_toPropertyC((id)[L8MockCMWakeGestureManager class], @selector(toPropertyC:), 12);
+        check("unarmed: toPropertyC 12 passes through raw", gMockCMWake.lastState == 12);
+        (void)l8_sb_cm_toState((id)[L8MockCMWakeGestureManager class], @selector(toState:), 13);
+        check("unarmed: toState 13 passes through raw", gMockCMWake.lastState == 13);
+
+        gOrigCMWakeToPropertyC = savedPropOrig;
+        gOrigCMWakeToState = savedStateOrig;
 
         /* Re-arm test cleanup */
         unlink(marker);
