@@ -16,7 +16,10 @@ BASE="$(cd "$(dirname "$0")" && pwd)"
 TOOLS="$BASE/../../tools"
 LDID="$TOOLS/ldid_macosx_arm64"
 "$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
-SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+# Command Line Tools have no iPhoneOS SDK. Point LITER8_IOS_SDK at an
+# unpacked one (for example Theos's) to build without Xcode.
+SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
+[ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
 OUT="$BASE/l8fdr.dylib"
 
 "$LDID" -v 2>&1 | grep -q "Link Identity Editor" \
@@ -33,10 +36,10 @@ OUT="$BASE/l8fdr.dylib"
 for arch in arm64 arm64e; do
     COMMON="-arch $arch -miphoneos-version-min=15.0 -isysroot $SDK -O2 -Wall -Wextra -Werror"
     # shellcheck disable=SC2086
-    xcrun -sdk iphoneos clang $COMMON -c -o "$BASE/l8fdr_$arch.o" "$BASE/l8fdr.c"
+    xcrun clang $COMMON -c -o "$BASE/l8fdr_$arch.o" "$BASE/l8fdr.c"
     # shellcheck disable=SC2086
-    xcrun -sdk iphoneos clang++ $COMMON -std=c++17 -c -o "$BASE/l8ari_$arch.o" "$BASE/l8ari.cpp"
-    xcrun -sdk iphoneos clang++ -arch "$arch" -miphoneos-version-min=15.0 \
+    xcrun clang++ $COMMON -std=c++17 -c -o "$BASE/l8ari_$arch.o" "$BASE/l8ari.cpp"
+    xcrun clang++ -arch "$arch" -miphoneos-version-min=15.0 \
         -isysroot "$SDK" -dynamiclib \
         -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/l8fdr.dylib \
         -framework CoreFoundation \
@@ -86,7 +89,7 @@ echo "[+] $OUT ($archs, CommCenter-only marker-gated FDR sik bypass)"
 # of an injected payload. RadiosPreferences is private, so it is resolved at
 # runtime and nothing here links it.
 RADIO="$BASE/l8radio"
-xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 \
+xcrun clang -arch arm64e -miphoneos-version-min=15.0 \
     -isysroot "$SDK" -O2 -Wall -Wextra -Werror -fobjc-arc \
     -framework Foundation -o "$RADIO" "$BASE/l8radio.m"
 "$LDID" -S "$RADIO"
