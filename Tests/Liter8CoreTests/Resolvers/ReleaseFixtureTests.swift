@@ -605,9 +605,10 @@ final class Release22H390FixtureTests: XCTestCase {
 
         let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
         // 2223 after the 2 GPU-role records (compare + branch), minus 118 from
-        // KernelHybridBatteryPackResolver dropping its Round 7 child-iterator mirror
-        // (244 -> 126 shim words). Re-verified against the 22H390 kernelcache.
-        XCTAssertEqual(records.count, 2105)
+        // KernelHybridBatteryPackResolver dropping its Round 7 child-iterator mirror,
+        // plus 10 for its PackID/BankID publishes on AppleBatteryAuth::start
+        // (126 -> 136 shim words). Re-verified against the 22H390 kernelcache.
+        XCTAssertEqual(records.count, 2115)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -637,7 +638,7 @@ final class Release22H390FixtureTests: XCTestCase {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2105)
+        XCTAssertEqual(applied.dispositions.count, 2115)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

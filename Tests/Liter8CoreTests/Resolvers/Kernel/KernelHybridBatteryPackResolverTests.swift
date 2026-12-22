@@ -13,34 +13,30 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let resolver = KernelHybridBatteryPackResolver()
 
         let records = try resolver.resolve(in: image)
-        XCTAssertEqual(records.count, 131)
+        XCTAssertEqual(records.count, 141)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
-        XCTAssertFalse(records.contains { $0.summary.contains("PackID") || $0.summary.contains("BankID") })
-        XCTAssertFalse(records.contains {
-            $0.summary.contains("AppleSmartBatteryBank") && $0.summary.contains("BatteryData")
-        })
+        XCTAssertFalse(records.contains { $0.summary.contains("AppleSmartBatteryBank") && $0.summary.contains("BatteryData") })
 
         let expectedCave = builder.longCaveOffset + KernelHybridBatteryPackResolver.headSlackWords * 4
         XCTAssertEqual(records[0].offset, expectedCave)
         XCTAssertEqual(records[0].id, "kernel.hybrid-battery-pack.shim.0")
         let shimCount = records.filter { $0.id.hasPrefix("kernel.hybrid-battery-pack.shim.") }.count
-        XCTAssertEqual(shimCount, 126)
+        XCTAssertEqual(shimCount, 136)
         XCTAssertEqual(UInt64(shimCount), KernelHybridBatteryPackResolver.shimWordCount)
         XCTAssertLessThanOrEqual(UInt64(shimCount), KernelHybridBatteryPackResolver.maxShimWords)
-        XCTAssertEqual(records[126].id, "kernel.hybrid-battery-pack.asb-metaclass-ctor")
-        XCTAssertEqual(records[127].id, "kernel.hybrid-battery-pack.aba-metaclass-ctor")
-        XCTAssertEqual(records[128].id, "kernel.hybrid-battery-pack.asb-start-id")
-        XCTAssertEqual(records[129].id, "kernel.hybrid-battery-pack.aba-start-packindex")
-        XCTAssertEqual(records[130].id, "kernel.hybrid-battery-pack.batterydata-virtualtemp")
+        XCTAssertEqual(records[136].id, "kernel.hybrid-battery-pack.asb-metaclass-ctor")
+        XCTAssertEqual(records[137].id, "kernel.hybrid-battery-pack.aba-metaclass-ctor")
+        XCTAssertEqual(records[138].id, "kernel.hybrid-battery-pack.asb-start-id")
+        XCTAssertEqual(records[139].id, "kernel.hybrid-battery-pack.aba-start-packindex")
+        XCTAssertEqual(records[140].id, "kernel.hybrid-battery-pack.batterydata-virtualtemp")
 
-        // Verify inline NUL-terminated strings in the cave (bank/pack identifiers are no
-        // longer published from start(), so PackID/BankID must be absent).
-        let stringBytes = (107..<126).reduce(into: Data()) { $0.append(records[$1].replacementBytes) }
-        for expected in ["AppleSmartBatteryPack\0", "AppleSmartBatteryBank\0", "ID\0", "PackIndex\0", "BankCount\0"] {
+        // Verify inline NUL-terminated strings in the cave.
+        let stringBytes = (113..<136).reduce(into: Data()) { $0.append(records[$1].replacementBytes) }
+        for expected in [
+            "AppleSmartBatteryPack\0", "AppleSmartBatteryBank\0", "ID\0",
+            "PackIndex\0", "PackID\0", "BankID\0", "BankCount\0",
+        ] {
             XCTAssertNotNil(stringBytes.range(of: Data(expected.utf8)), "missing \(expected) in cave strings")
-        }
-        for removed in ["PackID\0", "BankID\0"] {
-            XCTAssertNil(stringBytes.range(of: Data(removed.utf8)), "unexpected \(removed) in cave strings")
         }
 
         // Guarded apply succeeds.
@@ -78,6 +74,12 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         var tinyCave = SyntheticBatteryKernel()
         tinyCave.caveWords = 100
         XCTAssertThrowsError(try resolver.resolve(in: tinyCave.buildImage()))
+
+        // Words already written inside the would-be cave slot (non-zero run): the zero scan
+        // rejects the cave even though no branch targets it.
+        var dirtyCave = SyntheticBatteryKernel()
+        dirtyCave.nonZeroWordWithinSlotWords = 12
+        XCTAssertThrowsError(try resolver.resolve(in: dirtyCave.buildImage()))
     }
 
     func testFailsClosedOnPartialPatchAndCorruptedCave() throws {
@@ -139,7 +141,7 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
 
     func testShimSlotStaysStrictlyBelowSkywalkSysctls() {
         // Exact emitted count, not a budget: the cave resolver reserves exactly this range.
-        XCTAssertEqual(KernelHybridBatteryPackResolver.shimWordCount, 126)
+        XCTAssertEqual(KernelHybridBatteryPackResolver.shimWordCount, 136)
         XCTAssertEqual(KernelHybridBatteryPackResolver.batteryDataShimWordCount, 33)
         XCTAssertLessThanOrEqual(KernelHybridBatteryPackResolver.shimWordCount, KernelHybridBatteryPackResolver.maxShimWords)
         // Even a shim at the hard ceiling must end at or before KernelHybridSkywalkSysctlsResolver's
@@ -194,8 +196,8 @@ final class KernelHybridBatteryPackResolverTests: XCTestCase {
         let image = try BinaryImage(contentsOf: URL(fileURLWithPath: Self.real22H390Path))
         let resolver = KernelHybridBatteryPackResolver()
         let records = try resolver.resolve(in: image)
-        XCTAssertEqual(records.count, 131)
-        XCTAssertEqual(Set(records.map(\.offset)).count, 131)
+        XCTAssertEqual(records.count, 141)
+        XCTAssertEqual(Set(records.map(\.offset)).count, 141)
         // Guarded apply + idempotent re-resolve/re-apply.
         let first = try GuardedPatchApplier.apply(records, to: image)
         XCTAssertTrue(first.dispositions.values.allSatisfy { $0 == .applied })
@@ -252,6 +254,9 @@ private struct SyntheticBatteryKernel {
     /// Offset (in words) inside this resolver's reserved cave slot for a planted foreign
     /// branch, or `nil` for none. Models a sibling resolver (e.g. SkywalkSysctls) overlapping.
     var foreignBranchOffsetWithinSlotWords: UInt64?
+    /// Offset (in words) inside the reserved cave slot for a planted non-zero word, or `nil`.
+    /// Models a sibling resolver whose code sits in the slot without branching into it.
+    var nonZeroWordWithinSlotWords: UInt64?
 
     private let baseVA: UInt64 = 0xFFFF_FFF0_0700_0000
     private let kernelCStrOff: UInt64 = 0x0C00
@@ -372,6 +377,10 @@ private struct SyntheticBatteryKernel {
             let branchOff = kernelExecOff + 0x500
             let target = va(longCaveOffset + (KernelHybridBatteryPackResolver.headSlackWords + slotWord) * 4)
             writeU32(branchOff, ARM64.encodeDirectBranch(link: false, instructionOffset: va(branchOff), target: target)!)
+        }
+        // Optional non-zero word inside the reserved slot (no branch targets it).
+        if let slotWord = nonZeroWordWithinSlotWords {
+            writeU32(longCaveOffset + (KernelHybridBatteryPackResolver.headSlackWords + slotWord) * 4, 0xD65F_03C0) // ret
         }
 
         writeU32(osMetaCtorOff, 0xD503_237F) // pacibsp

@@ -21,7 +21,7 @@ import Foundation
 ///   1-second auth spinner (`setIsAuthSpinner:YES`).
 ///
 /// ## Fix (hybrid-only; non-hybrid `boot-sep` stays unchanged)
-/// All five hooks share one exact `126`-word (`504`-byte) cave inside the `[2304..2560)` slot
+/// All five hooks share one exact `136`-word (`544`-byte) cave inside the `[2304..2560)` slot
 /// (`maxShimWords = 256`) of the longest zero run of `com.apple.kernel.__TEXT_EXEC,__text`
 /// (`headSlackWords = 2304`, `tailReserveWords = 896`), disjoint from
 /// `KernelHybridSysctlResolver` (`64`), `KernelHybridIOMFBResolver` (`256`),
@@ -59,13 +59,18 @@ import Foundation
 ///    Hooks `AppleSmartBattery::start` immediately after `super::start` returns
 ///    non-zero, invokes `IORegistryEntry::setProperty` (vtable `+0xe0`, PAC `0x13f6`),
 ///    executes the displaced `STRH WZR, [X19, #imm]`, and resumes.
-/// 3. **Publish `"PackIndex" = 0` on `AppleBatteryAuth`:**
+/// 3. **Publish `"PackIndex"`, `"PackID"` and `"BankID"` = 0 on `AppleBatteryAuth`:**
 ///    Hooks `AppleBatteryAuth::start` immediately before `registerService(0)` (vtable
 ///    `+0x2a0`, PAC `0x7d59`), invokes `IORegistryEntry::setProperty` (vtable `+0xe0`,
-///    PAC `0x13f6`) with `"PackIndex"`, executes the displaced `LDR X16, [X19]`, and resumes.
-///    `"PackID"`/`"BankID"` and an initial `"BatteryData"` copy were added here in Round 7;
-///    they are removed with the same reasoning as hook 4 (self-`setProperty` before
-///    `registerService`, plus an unverified parent-iterator lifetime).
+///    PAC `0x13f6`) three times with `"PackIndex"`, `"PackID"` and `"BankID"`, executes the
+///    displaced `LDR X16, [X19]`, and resumes. Every call's receiver is `x19` (`self`), the
+///    object whose own property table is written: no child iterator, no `metaCast`, no
+///    cross-object `setProperty`, no lock. `AppleBatteryAuth`'s class size is `0x110` and its
+///    table is its own, so `AppleSmartBattery`'s `[x20, #0x210]` `IOLock` is not involved.
+///    An initial dictionary-valued `"BatteryData"` is deliberately **not** published: the kext
+///    has no source-resolvable `OSDictionary::withCapacity`/`clone` anchor, `setProperty`'s
+///    retain of a dictionary argument is unverified, and a wrong release in kernel is a panic
+///    (`docs/research/ROUND11_POWERD_BANK0.md` §3 rules 3-4).
 ///
 /// Authenticity and FDR trust (`isTrustedForUI`, `FdrValidationStatus`,
 /// `TrustedBatteryEnabled`) are deliberately **not** modified.
@@ -97,11 +102,11 @@ public struct KernelHybridBatteryPackResolver: Sendable {
     private static let asbStartEntryWord: UInt64 = 55
     private static let asbStartDisplacedOffset: UInt64 = 9 // verified by buildShim guard
     private static let abaStartEntryWord: UInt64 = 66
-    private static let batteryDataEntryWord: UInt64 = 74
+    private static let batteryDataEntryWord: UInt64 = 80
     static let batteryDataShimWordCount: UInt64 = 33
     /// Exact number of words `buildShim` emits. `buildShim` asserts it, and it stays below
     /// `maxShimWords` so the cave can never reach `KernelHybridSkywalkSysctlsResolver` at `2560`.
-    static let shimWordCount: UInt64 = 126
+    static let shimWordCount: UInt64 = 136
 
     private static let pacibsp: UInt32 = 0xD503_237F
     private static let btiC: UInt32 = 0xD503_245F
@@ -218,7 +223,7 @@ public struct KernelHybridBatteryPackResolver: Sendable {
                 replacementBytes: replacement,
                 summary: "Install hybrid battery IORegistry compatibility shim word \(index)/\(shimWords.words.count).",
                 evidence: [
-                    "AppleSmartBatteryManagerEmbedded -> AppleSmartBatteryPack (ID=0, BankCount=1) + AppleBatteryAuth (PackIndex=0)",
+                    "AppleSmartBatteryManagerEmbedded -> AppleSmartBatteryPack (ID=0, BankCount=1) + AppleBatteryAuth (PackIndex=0, PackID=0, BankID=0)",
                     "Mirror top-level VirtualTemperature into AppleSmartBattery BatteryData",
                     "Cave inside com.apple.kernel.__TEXT_EXEC,__text (headSlack=\(Self.headSlackWords), max=\(Self.maxShimWords), tailReserve=\(Self.tailReserveWords))",
                 ]
@@ -273,11 +278,12 @@ public struct KernelHybridBatteryPackResolver: Sendable {
             offset: site.abaStartHookOffset,
             original: Self.ldrX16FromX19,
             replacement: abaStartPatch,
-            summary: "Publish PackIndex=0 on AppleBatteryAuth before registerService(0).",
+            summary: "Publish PackIndex=0, PackID=0 and BankID=0 on AppleBatteryAuth before registerService(0).",
             evidence: [
                 "AppleBatteryAuth::start entry: \(site.abaStartVA.hex)",
                 "Hook immediately before registerService(0) (+0x2a0, PAC 0x7d59)",
-                "Calls IORegistryEntry::setProperty(key, val, 32) at vtable +0xe0 (PAC 0x13f6)",
+                "Calls IORegistryEntry::setProperty(key, val, 32) at vtable +0xe0 (PAC 0x13f6) on self only",
+                "No getChildIterator/getParentIterator/metaCast/cross-object setProperty/release in this shim",
             ]
         ))
 
@@ -1119,7 +1125,13 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         s.emit(site.origAsbStartHookWord)
         s.bExternal(toVA: asbResumeVA)
 
-        // [66..73] abaStartShim: publish PackIndex=0 on AppleBatteryAuth (8w)
+        // [66..79] abaStartShim: publish PackIndex=0, PackID=0, BankID=0 on AppleBatteryAuth (14w)
+        //
+        // x19 is the fully constructed AppleBatteryAuth (`self`): its OSMetaClass and
+        // `[x19, #0x90]`/`[x19, #0xfc]` helper results are already stored, `registerService(0)`
+        // has not run, and no lock is held. Each call passes `x19` as the receiver, so only this
+        // object's own property table is written, and each value is a scalar passed by value:
+        // nothing is allocated, retained or released here.
         let abaStartEntry = UInt64(s.wordCount)
         precondition(abaStartEntry == Self.abaStartEntryWord)
         s.emit(0xA9BF_7BFD) // stp x29, x30, [sp, #-0x10]!
@@ -1127,11 +1139,17 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         s.adr(rd: 1, label: "str_packidx")
         s.emit(0xD280_0002) // mov x2, #0
         s.bl(label: "setU32Prop")
+        s.adr(rd: 1, label: "str_packid")
+        s.emit(0xD280_0002) // mov x2, #0
+        s.bl(label: "setU32Prop")
+        s.adr(rd: 1, label: "str_bankid")
+        s.emit(0xD280_0002) // mov x2, #0
+        s.bl(label: "setU32Prop")
         s.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #0x10
         s.emit(Self.ldrX16FromX19)
         s.bExternal(toVA: abaResumeVA)
 
-        // [74..106] batteryDataShim: mirror VirtualTemperature into newDict, then publish BatteryData (33w)
+        // [80..112] batteryDataShim: mirror VirtualTemperature into newDict, then publish BatteryData (33w)
         let batteryDataEntry = UInt64(s.wordCount)
         precondition(batteryDataEntry == Self.batteryDataEntryWord)
         s.emit(0xA9BF_7BFD) // stp x29, x30, [sp, #-0x10]!
@@ -1163,6 +1181,12 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         for w in packCStringWords("ID", expectedWords: 1) { s.emit(w) }
         s.label("str_packidx")
         for w in packCStringWords("PackIndex", expectedWords: 3) { s.emit(w) }
+        // "PackID\0" needs two words: the trailing NUL starts the second.
+        s.label("str_packid")
+        for word in packCStringWords("PackID", expectedWords: 2) { s.emit(word) }
+        // "BankID\0", same layout as "PackID\0".
+        s.label("str_bankid")
+        for word in packCStringWords("BankID", expectedWords: 2) { s.emit(word) }
         s.label("str_bankcount")
         for w in packCStringWords("BankCount", expectedWords: 3) { s.emit(w) }
 
@@ -1499,12 +1523,21 @@ public struct KernelHybridBatteryPackResolver: Sendable {
         throw PatchfinderError.noCandidate("reachable padding cave for hybrid battery-pack compatibility shim")
     }
 
-    /// True when no existing branch target in the executable ranges lands inside `reserved`.
+    /// True when no existing branch target in the executable ranges lands inside `reserved`
+    /// and every word in it is still zero. Both halves matter: a branch scan alone would accept
+    /// a cave whose words were already written by a resolver that emits no branch into them
+    /// (e.g. a sibling's inline data), and a zero scan alone would accept a cave a sibling
+    /// branches into. Together they fail closed instead of overlapping `SkywalkSysctls` at 2560.
     private func isUnclaimedCave(
         _ reserved: Range<UInt64>,
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> Bool {
+        var offset = (reserved.lowerBound + 3) & ~UInt64(3)
+        while offset + 4 <= reserved.upperBound {
+            if try image.readUInt32(at: offset) != 0 { return false }
+            offset += 4
+        }
         for range in layout.executableFileRanges {
             var offset = (range.lowerBound + 3) & ~UInt64(3)
             while offset + 4 <= range.upperBound {
