@@ -340,9 +340,17 @@ public enum KernelResolverProfileRegistry {
             // its iBEC carrying no pinot-panel-id, which skips
             // ibec-ignore-pinot-failure. Static resolution against clean
             // inputs only; no device run of any kind on this build.
+            //
+            // 24C101 (27.3.1) is this build's point release and the 24B156
+            // relationship again: the shipped kernelcache is byte-identical
+            // to 24C69's apart from the LC_UUID and the embedded build
+            // strings (897 differing bytes in 68091904, all in those two
+            // regions), so it joins `builds` with the same ACM family. One
+            // survey on its own tree confirms every plan resolves with this
+            // build's counts.
             id: "ios273-24C69-n104ap",
-            productVersion: "27.3",
-            builds: ["24C69"],
+            productVersion: "27.3, 27.3.1",
+            builds: ["24C69", "24C101"],
             boards: ["n104ap", "d421ap", "d431ap"],
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.62.1~10/RELEASE_ARM64_T8030",

@@ -901,6 +901,84 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: []
             )
         ),
+        // iOS 27.3.1 (24C101), the 24C69 point release. Host-side only, no
+        // device run: `fw prepare`, `survey` (29 resolved, 0 failed, every
+        // plan count matching 24C69 on a kernelcache byte-identical apart
+        // from UUID and build strings), the userland plans against this
+        // build's own restore ramdisk and mounted rootfs (asr 1, restored-fdr
+        // 1, coreauthd 1, ctkd 2, mobileactivationd 5, commcenter 3, the
+        // same counts as 24C69), and the four oracles below, measured with
+        // commands that first reproduced 24B156's recorded values. launchd
+        // shares 24C69's digest (byte-identical rootfs binaries) while the
+        // service-cache digest is this volume's own; 738 daemons and 64
+        // Setup methods, matching 24C69. Nothing has booted this build, so
+        // `supportsTFP0KernelTaskPort` stays off.
+        DeviceWorkflowProfile(
+            id: "iphone12,1-n104ap-24C101",
+            productVersion: "27.3.1",
+            build: "24C101",
+            productType: "iPhone12,1",
+            deviceClass: "n104ap",
+            chipID: 0x8030,
+            boardID: 0x04,
+            extractedDirectoryName: "iPhone12,1_27.3.1_24C101_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "c61441f98d264f596bdfce3cf569d9d6670f178dace4a05886b94954d71164a1",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [.skipDisplayInitialization],
+                restoreIBSSAdditionalPlans: [.skipDisplayInitialization]
+            )
+        ),
+        // 27.3.1 Pro boards, one shared OS volume (RaveC24C101.D421D431OS, a
+        // different image from n104's RaveC24C101.N104OS, which is why the
+        // service-cache digest differs while the launchd digest does not:
+        // /sbin/launchd is byte-identical across all three boards). The Pro
+        // kernelcache resolves every applicable plan with 24C69's record
+        // counts on this build too; userland counts match (coreauthd 1,
+        // ctkd 2, mobileactivationd 5, commcenter 3). No device run on
+        // either board, no display or tfp0 additions, and the Pro iBEC
+        // carries no pinot-panel-id.
+        DeviceWorkflowProfile(
+            id: "iphone12,3-d421ap-24C101",
+            productVersion: "27.3.1",
+            build: "24C101",
+            productType: "iPhone12,3",
+            deviceClass: "d421ap",
+            chipID: 0x8030,
+            boardID: 0x06,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.3.1_24C101_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "f17cb95a7c453672299f5a87c42e7903d5929289edd13c410951ae50dee02d42",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
+        DeviceWorkflowProfile(
+            id: "iphone12,5-d431ap-24C101",
+            productVersion: "27.3.1",
+            build: "24C101",
+            productType: "iPhone12,5",
+            deviceClass: "d431ap",
+            chipID: 0x8030,
+            boardID: 0x02,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.3.1_24C101_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "f17cb95a7c453672299f5a87c42e7903d5929289edd13c410951ae50dee02d42",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
         // iOS 27.4 beta 1 (24D5036h). Host-side only, no device run: `fw
         // prepare`, `survey` (29 resolved, 0 failed), the userland plans
         // against this build's own restore ramdisk and mounted rootfs (asr
