@@ -1853,7 +1853,7 @@ class RootHideProvisionGuardTests(unittest.TestCase):
                 p = host_tw / fname
                 p.write_bytes(data)
                 p.chmod(0o644 if fname == "LICENSE" else 0o755)
-            for tname in ("l8localauth", "l8persona", "l8files", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks", "l8cfprefshook"):
+            for tname in ("l8localauth", "l8persona", "l8files", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks", "l8cfprefshook", "l8measure"):
                 d = host_tw / f"TweakInject/{tname}.dylib"
                 d.write_bytes(f"\xcf\xfa\xed\xfe{tname}".encode())
                 d.chmod(0o755)
@@ -1885,7 +1885,7 @@ class RootHideProvisionGuardTests(unittest.TestCase):
                 dst.write_bytes((host_tw / fname).read_bytes() if include_host_tweaks else fname.encode())
                 dst.chmod(mode)
 
-            for tname in ("l8localauth", "l8persona", "l8files", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks", "l8cfprefshook"):
+            for tname in ("l8localauth", "l8persona", "l8files", "l8lsrebuild", "l8icloud", "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks", "l8cfprefshook", "l8measure"):
                 d = jbroot / f"usr/lib/TweakInject/{tname}.dylib"
                 d.write_bytes(
                     (host_tw / f"TweakInject/{tname}.dylib").read_bytes()

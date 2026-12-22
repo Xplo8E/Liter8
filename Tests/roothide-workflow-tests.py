@@ -1635,12 +1635,13 @@ class ProvisionHelperEntitlementTests(unittest.TestCase):
             tweak_names = (
                 "l8localauth", "l8persona", "l8files", "l8lsrebuild", "l8icloud",
                 "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8roothidehooks", "l8cfprefshook",
+                "l8measure",
             )
         else:
             shutil.copy2(host_tw / "libinjector.dylib", jbroot / "usr/lib/TweakLoader.dylib")
             tweak_names = (
                 "l8localauth", "l8persona", "l8files", "l8lsrebuild", "l8icloud",
-                "l8cdp", "l8ctkd", "l8act", "l8rebootui",
+                "l8cdp", "l8ctkd", "l8act", "l8rebootui", "l8measure",
             )
         (host_tw / "LICENSE").write_text("BSD-3-Clause\n", encoding="utf-8")
         (host_tw / "LICENSE").chmod(0o644)
