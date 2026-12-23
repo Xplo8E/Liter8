@@ -2554,6 +2554,29 @@ def _refresh_staged_donor_entries(
     overlay["donorTotalBytes"] = sum(item["size"] for item in refreshed)
 
 
+def _apply_board_asset_capture_completions(
+    temp_donor_dir: Path,
+    overlay: dict[str, Any],
+    resolved_boot: Path,
+    resolved_userland: Path,
+) -> list[dict[str, Any]]:
+    board_meta = overlay.get("boardAssets")
+    if not isinstance(board_meta, Mapping) or not board_meta.get("included"):
+        return []
+    try:
+        import hybrid_board_assets
+    except ImportError as exc:
+        raise HybridRootfsError(
+            f"board asset capture completions requested but hybrid_board_assets is unavailable: {exc}"
+        ) from exc
+    try:
+        return hybrid_board_assets.complete_staged_board_assets(
+            temp_donor_dir, overlay, resolved_boot, resolved_userland
+        )
+    except hybrid_board_assets.BoardAssetError as exc:
+        raise HybridRootfsError(str(exc)) from exc
+
+
 def _import_hybrid_macho_fix() -> Any:
     try:
         import hybrid_macho_fix
@@ -3051,6 +3074,10 @@ def prepare_hybrid_bundle(
                 _stage_donor_entry(entry, resolved_boot, temp_donor_dir)
                 staged_donor_count += 1
 
+            _apply_board_asset_capture_completions(
+                temp_donor_dir, overlay, resolved_boot, resolved_userland
+            )
+
             if include_virtualaudio_fix is not False:
                 va_report = _stage_patched_virtualaudio(
                     Path(userland_rootfs),
@@ -3091,6 +3118,12 @@ def prepare_hybrid_bundle(
                         overlay["machoFix"] = macho_fix_report
 
             _refresh_staged_donor_entries(temp_donor_dir, overlay)
+            if isinstance(overlay.get("boardAssets"), dict):
+                overlay["boardAssets"]["totalMissingBytes"] = sum(
+                    int(item["size"])
+                    for item in overlay["donorFiles"]
+                    if str(item.get("category", "")).startswith("board-assets-")
+                )
             _replace_directory_atomically(temp_donor_dir, donor_stage_dir, token=token)
         finally:
             if temp_donor_dir.exists():

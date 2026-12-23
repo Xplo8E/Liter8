@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pyright: reportMissingImports=false
 """Unit and negative tests for scripts/hybrid_board_assets.py."""
 
 from __future__ import annotations
@@ -6,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import sys
 import tempfile
 import unittest
@@ -44,6 +46,113 @@ def _populate_synthetic_donor(root: Path, board: str = "D331p") -> list[str]:
             f.write_bytes(f"donor:{rel}/sample.bin".encode("utf-8"))
             created.append(f"{rel}/sample.bin")
     return sorted(created)
+
+
+_CAPTURE_REL = "System/Library/PrivateFrameworks/CMCapture.framework"
+
+
+def _minimal_d331p_capture_session(*, overrides: object = None) -> dict:
+    dual: dict = {
+        "uniqueName": "Back Dual Camera",
+        "baseCaptureDeviceUniqueName": "Back Camera",
+        "mediaType": "vide",
+        "stillImageDepthDataType": 1,
+        "synchronizedStreamsSwitchOverParameters": {"minFocusDistanceChange": 15},
+        "synchronizedStreamsSlaveFrameRates": {
+            "NominalSlaveFrameRate": 3,
+            "ElevatedSlaveFrameRate": 7,
+            "ElevatedSlaveFrameRateZoomFactorRange": [1.5, 2.5],
+        },
+    }
+    if overrides is not None:
+        dual["synchronizedStreamsBaseZoomFactorOverrides"] = overrides
+    return {
+        "AVCaptureDevices": [
+            {"uniqueName": "Back Camera", "mediaType": "vide"},
+            {
+                "uniqueName": "Back Telephoto Camera",
+                "baseCaptureDeviceUniqueName": "Back Camera",
+                "mediaType": "vide",
+            },
+            dual,
+        ]
+    }
+
+
+def _minimal_d331p_camera_setup() -> dict:
+    return {
+        "TuningParameters": {
+            "DefaultSensorIDs": {
+                "PortTypeBack": "0x0403",
+                "PortTypeBackTelephoto": "0x0356",
+            },
+            "PortTypeBackTelephoto": {
+                "0x0356": {
+                    "BasicStillParameters": {
+                        "Calibration": {
+                            "defaultFocalLengthWideMicrometers": 4000.0,
+                            "defaultFocalLengthTeleMicrometers": 6600.0,
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+
+def _minimal_24b156_reference_plist(*, overrides: object = None) -> dict:
+    dual: dict = {
+        "uniqueName": "Back Dual Camera",
+        "baseCaptureDeviceUniqueName": "Back Camera",
+        "mediaType": "vide",
+    }
+    if overrides is not None:
+        dual["synchronizedStreamsBaseZoomFactorOverrides"] = overrides
+    return {
+        "AVCaptureDevices": [
+            {"uniqueName": "Back Camera", "mediaType": "vide"},
+            dual,
+        ]
+    }
+
+
+def _write_plist(path: Path, obj: dict) -> bytes:
+    data = plistlib.dumps(obj, fmt=plistlib.FMT_BINARY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return data
+
+
+def _install_capture_fixtures(
+    donor: Path,
+    target: Path,
+    *,
+    session: dict | None = None,
+    setup: dict | None = None,
+    reference: dict | None | bool = True,
+) -> tuple[bytes, bytes]:
+    session_bytes = _write_plist(
+        donor / _CAPTURE_REL / "D331p" / "AVCaptureSession.plist",
+        session if session is not None else _minimal_d331p_capture_session(),
+    )
+    setup_bytes = _write_plist(
+        donor / _CAPTURE_REL / "D331p" / "CameraSetup.plist",
+        setup if setup is not None else _minimal_d331p_camera_setup(),
+    )
+    if reference is True:
+        _write_plist(
+            target / _CAPTURE_REL / "D431" / "AVCaptureSession.plist",
+            _minimal_24b156_reference_plist(
+                overrides={"PortTypeBackWide": 1.0, "PortTypeBackTelephoto": 1.976}
+            ),
+        )
+        _write_plist(
+            target / _CAPTURE_REL / "iOS" / "AVCaptureSession.plist",
+            {"UnrelatedBasePlist": True},
+        )
+    elif isinstance(reference, dict):
+        _write_plist(target / _CAPTURE_REL / "D431" / "AVCaptureSession.plist", reference)
+    return session_bytes, setup_bytes
 
 
 class HybridBoardAssetsTests(unittest.TestCase):
@@ -238,6 +347,152 @@ class HybridBoardAssetsTests(unittest.TestCase):
             hba._validate_rel_path("../etc/passwd")
         with self.assertRaises(hba.BoardAssetError):
             hba._validate_rel_path("/abs/path")
+
+    def test_stage_adds_d331p_sync_base_zoom_when_24b156_schema_expects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            out = base / "staged"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+            donor_session, donor_setup = _install_capture_fixtures(donor, target)
+            rel_session = f"{_CAPTURE_REL}/D331p/AVCaptureSession.plist"
+
+            plan = hba.plan_board_assets(donor, target, "D331p")
+            self.assertEqual(
+                next(e["sha256"] for e in plan["files"] if e["path"] == rel_session),  # type: ignore[index]
+                hashlib.sha256(donor_session).hexdigest(),
+            )
+
+            staged = hba.stage_board_assets(donor, target, out, "D331p")
+            staged_session = (out / rel_session).read_bytes()
+            parsed = plistlib.loads(staged_session)
+            donor_parsed = plistlib.loads(donor_session)
+            dual = next(
+                d for d in parsed["AVCaptureDevices"] if d.get("uniqueName") == "Back Dual Camera"
+            )
+            donor_dual = next(
+                d for d in donor_parsed["AVCaptureDevices"] if d.get("uniqueName") == "Back Dual Camera"
+            )
+            self.assertEqual(
+                dual["synchronizedStreamsBaseZoomFactorOverrides"],
+                {"PortTypeBackWide": 1.0, "PortTypeBackTelephoto": 2.0},
+            )
+            for key, value in donor_dual.items():
+                self.assertEqual(dual[key], value)
+            self.assertEqual(dual["stillImageDepthDataType"], 1)
+            self.assertEqual((out / f"{_CAPTURE_REL}/D331p/CameraSetup.plist").read_bytes(), donor_setup)
+
+            manifest_entry = next(
+                e for e in staged["files"] if e["path"] == rel_session  # type: ignore[index]
+            )
+            self.assertEqual(manifest_entry["sha256"], hashlib.sha256(staged_session).hexdigest())
+            self.assertEqual(manifest_entry["size"], len(staged_session))
+            self.assertEqual(manifest_entry["bootSHA256"], hashlib.sha256(donor_session).hexdigest())
+            self.assertEqual(
+                staged["totalMissingBytes"],
+                sum(e["size"] for e in staged["files"]),  # type: ignore[index]
+            )
+            self.assertEqual(
+                json.loads((out / "hybrid-board-assets-manifest.json").read_text()),
+                staged,
+            )
+
+            rerun = hba.stage_board_assets(donor, target, out, "D331p")
+            self.assertEqual(rerun, staged)
+            self.assertEqual((out / rel_session).read_bytes(), staged_session)
+
+    def test_stage_never_overwrites_existing_d331p_sync_base_zoom(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            out = base / "staged"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+            existing = {"PortTypeBackWide": 1.0, "PortTypeBackTelephoto": 1.5}
+            donor_session, _ = _install_capture_fixtures(
+                donor,
+                target,
+                session=_minimal_d331p_capture_session(overrides=existing),
+            )
+            rel_session = f"{_CAPTURE_REL}/D331p/AVCaptureSession.plist"
+
+            staged = hba.stage_board_assets(donor, target, out, "D331p")
+            self.assertEqual((out / rel_session).read_bytes(), donor_session)
+            manifest_entry = next(
+                e for e in staged["files"] if e["path"] == rel_session  # type: ignore[index]
+            )
+            self.assertEqual(manifest_entry["sha256"], hashlib.sha256(donor_session).hexdigest())
+            self.assertNotIn("bootSHA256", manifest_entry)
+
+    def test_stage_skips_sync_base_zoom_when_24b156_schema_lacks_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            out = base / "staged"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+            donor_session, _ = _install_capture_fixtures(
+                donor,
+                target,
+                reference=_minimal_24b156_reference_plist(),
+            )
+            rel_session = f"{_CAPTURE_REL}/D331p/AVCaptureSession.plist"
+
+            staged = hba.stage_board_assets(donor, target, out, "D331p")
+            self.assertEqual((out / rel_session).read_bytes(), donor_session)
+            manifest_entry = next(
+                e for e in staged["files"] if e["path"] == rel_session  # type: ignore[index]
+            )
+            self.assertEqual(manifest_entry["sha256"], hashlib.sha256(donor_session).hexdigest())
+
+    def test_stage_fails_closed_on_unexpected_d331p_or_reference_structure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            out = base / "staged"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+
+            # Malformed existing override value must fail closed, not overwrite.
+            _install_capture_fixtures(
+                donor,
+                target,
+                session=_minimal_d331p_capture_session(overrides=["unexpected"]),
+            )
+            with self.assertRaises(hba.BoardAssetError):
+                hba.stage_board_assets(donor, target, out, "D331p")
+            self.assertFalse(out.exists())
+            self.assertEqual(
+                [p.name for p in base.iterdir() if p.name.startswith(".l8-board-assets-")],
+                [],
+            )
+
+            # Missing telephoto constituent must fail closed.
+            session = _minimal_d331p_capture_session()
+            session["AVCaptureDevices"] = [
+                d for d in session["AVCaptureDevices"] if d["uniqueName"] != "Back Telephoto Camera"
+            ]
+            _install_capture_fixtures(donor, target, session=session)
+            with self.assertRaises(hba.BoardAssetError):
+                hba.stage_board_assets(donor, target, out, "D331p")
+
+            # Malformed 24B156 reference schema fails closed.
+            _install_capture_fixtures(
+                donor,
+                target,
+                reference=_minimal_24b156_reference_plist(overrides={"PortTypeBackWide": 1.0}),
+            )
+            with self.assertRaises(hba.BoardAssetError):
+                hba.plan_board_assets(donor, target, "D331p")
 
 
 if __name__ == "__main__":

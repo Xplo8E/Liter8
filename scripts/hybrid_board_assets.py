@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import stat
 import sys
@@ -95,6 +96,263 @@ _IMAGING_NETWORK_E5_BUNDLES: Tuple[str, ...] = (
 
 _VALID_CATEGORIES: frozenset[str] = frozenset({"audio", "camera", "platform", "ane"})
 
+_CAPTURE_FRAMEWORK_RELPATH = "System/Library/PrivateFrameworks/CMCapture.framework"
+_AVCAPTURE_SESSION_BASENAME = "AVCaptureSession.plist"
+_CAMERA_SETUP_BASENAME = "CameraSetup.plist"
+_SYNC_BASE_ZOOM_OVERRIDES_KEY = "synchronizedStreamsBaseZoomFactorOverrides"
+_SYNC_BASE_ZOOM_PORT_TYPES = ("PortTypeBackWide", "PortTypeBackTelephoto")
+
+# D331p Back Dual Camera telephoto/wide base zoom factor.
+# The 22H390 D331p cameracaptured volatile source table measures
+# BravoSwitchOverVideoZoomFactors = [2.0] (and WithoutFudge = [2.0]) for the
+# built-in_video:3 virtual device. The CameraSetup.plist 6600/4000 um physical
+# focal lengths are not the AVFoundation FOV zoom ratio: 24B156 D431 ships the
+# same 6600/4000 focal calibration with a 1.976 base zoom override. Use the
+# measured D331p 2x telephoto ratio rather than copying D431's 1.976.
+_D331P_SYNC_BASE_ZOOM_OVERRIDES: dict[str, float] = {
+    "PortTypeBackWide": 1.0,
+    "PortTypeBackTelephoto": 2.0,
+}
+
+
+def _capture_session_rel_path(board_tag: str) -> str:
+    return f"{_CAPTURE_FRAMEWORK_RELPATH}/{board_tag}/{_AVCAPTURE_SESSION_BASENAME}"
+
+
+def _load_plist_dict(raw: bytes, label: str) -> dict[str, object]:
+    try:
+        parsed = plistlib.loads(raw)
+    except Exception as exc:
+        raise BoardAssetError(f"Invalid plist for {label}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise BoardAssetError(f"Plist root is not a dictionary for {label}")
+    return parsed
+
+
+def _target_24b156_expects_sync_base_zoom(target_root: Path) -> bool:
+    """Detect the 24B156 schema from the target CMCapture board plists."""
+    framework = target_root / _CAPTURE_FRAMEWORK_RELPATH
+    if not os.path.lexists(framework):
+        return False
+    if framework.is_symlink() or not framework.is_dir():
+        raise BoardAssetError(f"24B156 CMCapture.framework is not a directory: {framework}")
+    expects = False
+    for entry in sorted(framework.iterdir()):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        plist_path = entry / _AVCAPTURE_SESSION_BASENAME
+        if not os.path.lexists(plist_path):
+            continue
+        try:
+            st = os.lstat(plist_path)
+        except OSError as exc:
+            raise BoardAssetError(f"Cannot inspect 24B156 capture plist {plist_path}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise BoardAssetError(f"Unexpected 24B156 capture plist: {plist_path}")
+        data = _load_plist_dict(plist_path.read_bytes(), f"24B156 reference {plist_path}")
+        devices = data.get("AVCaptureDevices")
+        if devices is None:
+            continue  # Shared iOS base plist, not a board schema.
+        if not isinstance(devices, list):
+            raise BoardAssetError(f"Unexpected AVCaptureDevices in 24B156 reference {plist_path}")
+        for device in devices:
+            if not isinstance(device, dict):
+                raise BoardAssetError(f"Unexpected device entry in 24B156 reference {plist_path}")
+            if device.get("uniqueName") != "Back Dual Camera":
+                continue
+            if _SYNC_BASE_ZOOM_OVERRIDES_KEY not in device:
+                continue
+            overrides = device[_SYNC_BASE_ZOOM_OVERRIDES_KEY]
+            if not isinstance(overrides, dict) or any(
+                port not in overrides for port in _SYNC_BASE_ZOOM_PORT_TYPES
+            ):
+                raise BoardAssetError(
+                    f"Unexpected {_SYNC_BASE_ZOOM_OVERRIDES_KEY} structure in "
+                    f"24B156 reference {plist_path}"
+                )
+            expects = True
+    return expects
+
+
+def _validate_d331p_camera_setup(donor_root: Path) -> None:
+    rel = f"{_CAPTURE_FRAMEWORK_RELPATH}/D331p/{_CAMERA_SETUP_BASENAME}"
+    setup_path = _ensure_contained_no_symlink(donor_root, _validate_rel_path(rel), label="donor")
+    if not setup_path.is_file():
+        raise BoardAssetError(f"Missing D331p CameraSetup.plist: {rel}")
+    data = _load_plist_dict(setup_path.read_bytes(), rel)
+    tuning = data.get("TuningParameters")
+    if not isinstance(tuning, dict):
+        raise BoardAssetError("D331p CameraSetup.plist missing TuningParameters")
+    sensor_ids = tuning.get("DefaultSensorIDs")
+    if not isinstance(sensor_ids, dict):
+        raise BoardAssetError("D331p CameraSetup.plist missing DefaultSensorIDs")
+    wide_id = sensor_ids.get("PortTypeBack")
+    tele_id = sensor_ids.get("PortTypeBackTelephoto")
+    if (
+        not isinstance(wide_id, str)
+        or not isinstance(tele_id, str)
+        or not wide_id
+        or not tele_id
+        or wide_id == tele_id
+    ):
+        raise BoardAssetError("D331p CameraSetup.plist port sensors are missing or not distinct")
+
+    focal_pairs: list[tuple[float, float]] = []
+
+    def _walk(node: object) -> None:
+        if isinstance(node, dict):
+            if (
+                "defaultFocalLengthWideMicrometers" in node
+                or "defaultFocalLengthTeleMicrometers" in node
+            ):
+                wide = node.get("defaultFocalLengthWideMicrometers")
+                tele = node.get("defaultFocalLengthTeleMicrometers")
+                if (
+                    isinstance(wide, bool)
+                    or isinstance(tele, bool)
+                    or not isinstance(wide, (int, float))
+                    or not isinstance(tele, (int, float))
+                ):
+                    raise BoardAssetError("D331p CameraSetup.plist has invalid focal calibration")
+                focal_pairs.append((float(wide), float(tele)))
+            for value in node.values():
+                _walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                _walk(value)
+
+    _walk(tuning)
+    if not any(tele > wide > 0 for wide, tele in focal_pairs):
+        raise BoardAssetError("D331p CameraSetup.plist lacks positive wide/tele focal calibration")
+
+
+def _complete_capture_session_for_board(
+    board_tag: str,
+    raw: bytes,
+    donor_root: Path,
+    target_root: Path,
+) -> tuple[bytes | None, dict[str, object] | None]:
+    """Return transformed D331p AVCaptureSession bytes only when 24B156 expects it."""
+    if board_tag != "D331p":
+        return None, None
+    if not _target_24b156_expects_sync_base_zoom(target_root):
+        return None, None
+
+    fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+    data = _load_plist_dict(raw, "D331p AVCaptureSession.plist")
+    devices = data.get("AVCaptureDevices")
+    if not isinstance(devices, list):
+        raise BoardAssetError("D331p AVCaptureSession.plist missing AVCaptureDevices list")
+    by_name: dict[str, list[dict[str, object]]] = {}
+    for device in devices:
+        if not isinstance(device, dict):
+            raise BoardAssetError("D331p AVCaptureSession.plist has non-dictionary device")
+        name = device.get("uniqueName")
+        if isinstance(name, str):
+            by_name.setdefault(name, []).append(device)
+
+    for required in ("Back Camera", "Back Telephoto Camera", "Back Dual Camera"):
+        if len(by_name.get(required, ())) != 1:
+            raise BoardAssetError(f"D331p AVCaptureSession.plist lacks unique device {required!r}")
+
+    dual = by_name["Back Dual Camera"][0]
+    tele = by_name["Back Telephoto Camera"][0]
+    if dual.get("baseCaptureDeviceUniqueName") != "Back Camera":
+        raise BoardAssetError("D331p Back Dual Camera has unexpected base capture device")
+    if tele.get("baseCaptureDeviceUniqueName") != "Back Camera":
+        raise BoardAssetError("D331p Back Telephoto Camera has unexpected base capture device")
+    for companion in ("synchronizedStreamsSwitchOverParameters", "synchronizedStreamsSlaveFrameRates"):
+        if not isinstance(dual.get(companion), dict):
+            raise BoardAssetError(f"D331p Back Dual Camera missing synchronized key {companion!r}")
+
+    if _SYNC_BASE_ZOOM_OVERRIDES_KEY in dual:
+        existing = dual[_SYNC_BASE_ZOOM_OVERRIDES_KEY]
+        if not isinstance(existing, dict) or any(
+            port not in existing for port in _SYNC_BASE_ZOOM_PORT_TYPES
+        ):
+            raise BoardAssetError(
+                f"Existing {_SYNC_BASE_ZOOM_OVERRIDES_KEY} on D331p Back Dual Camera has unexpected structure"
+            )
+        return None, {"status": "already-present", "value": dict(existing)}
+
+    _validate_d331p_camera_setup(donor_root)
+    dual[_SYNC_BASE_ZOOM_OVERRIDES_KEY] = dict(_D331P_SYNC_BASE_ZOOM_OVERRIDES)
+    new_raw = plistlib.dumps(data, fmt=fmt, sort_keys=False)
+    reparsed = _load_plist_dict(new_raw, "completed D331p AVCaptureSession.plist")
+    re_devices = reparsed.get("AVCaptureDevices")
+    if not isinstance(re_devices, list):
+        raise BoardAssetError("Serialized D331p AVCaptureSession.plist lost AVCaptureDevices")
+    re_dual = next(
+        (
+            dev
+            for dev in re_devices
+            if isinstance(dev, dict) and dev.get("uniqueName") == "Back Dual Camera"
+        ),
+        None,
+    )
+    if not isinstance(re_dual, dict) or re_dual.get(_SYNC_BASE_ZOOM_OVERRIDES_KEY) != _D331P_SYNC_BASE_ZOOM_OVERRIDES:
+        raise BoardAssetError("Serialized D331p AVCaptureSession.plist failed override verification")
+    return new_raw, {"status": "applied", "value": dict(_D331P_SYNC_BASE_ZOOM_OVERRIDES)}
+
+
+def complete_staged_board_assets(
+    staged_root: Path,
+    overlay: object,
+    donor_root: Path,
+    target_root: Path,
+) -> list[dict[str, object]]:
+    """Apply per-board capture plist schema completions to staged donor files."""
+    if not isinstance(overlay, dict):
+        raise BoardAssetError("overlay manifest must be a dictionary")
+    board_meta = overlay.get("boardAssets")
+    if not isinstance(board_meta, dict):
+        return []
+    board_tag = board_meta.get("board")
+    if not isinstance(board_tag, str):
+        return []
+    rel = _capture_session_rel_path(board_tag)
+    donor_entries = overlay.get("donorFiles")
+    if not isinstance(donor_entries, list):
+        raise BoardAssetError("overlay donorFiles must be a list")
+    matches = [
+        entry
+        for entry in donor_entries
+        if isinstance(entry, dict) and entry.get("relativePath") == rel
+    ]
+    if not matches:
+        return []
+    if len(matches) != 1:
+        raise BoardAssetError(f"Duplicate staged board capture plist entries for {rel}")
+    entry = matches[0]
+    if entry.get("entryType", "file") != "file":
+        raise BoardAssetError(f"Board capture plist is not a regular file: {rel}")
+    staged_path = _ensure_contained_no_symlink(
+        Path(staged_root).resolve(strict=True), _validate_rel_path(rel), label="staged"
+    )
+    if not staged_path.is_file():
+        raise BoardAssetError(f"Staged board capture plist is missing: {rel}")
+    new_raw, report = _complete_capture_session_for_board(
+        board_tag,
+        staged_path.read_bytes(),
+        donor_root.resolve(strict=True),
+        target_root.resolve(strict=True),
+    )
+    if report is None:
+        return []
+    if new_raw is not None:
+        staged_path.write_bytes(new_raw)
+        new_sha = _sha256_file(staged_path)
+        try:
+            new_size = os.lstat(staged_path).st_size
+        except OSError as exc:
+            raise BoardAssetError(f"Cannot stat staged capture plist {rel}: {exc}") from exc
+        if entry.get("sha256") != new_sha or entry.get("size") != new_size:
+            entry.setdefault("bootSHA256", entry.get("sha256"))
+            entry.setdefault("bootSize", entry.get("size"))
+            entry["sha256"] = new_sha
+            entry["size"] = new_size
+    return [{"relativePath": rel, "board": board_tag, **report}]
+
 
 def asset_roots_for_board(profile: BoardProfile) -> List[Tuple[str, str]]:
     """Return `(category, relative_path)` entries required for `profile`."""
@@ -159,6 +417,17 @@ def _sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def _total_planned_bytes(files: Sequence[object]) -> int:
+    total = 0
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        size = item.get("size")
+        if isinstance(size, int) and not isinstance(size, bool):
+            total += size
+    return total
 
 
 def _validate_rel_path(rel: str) -> Path:
@@ -236,6 +505,7 @@ def plan_board_assets(
         raise BoardAssetError(f"Unknown categories: {sorted(unknown)}")
 
     target_real = target_root.resolve(strict=True)
+    donor_real = donor_root.resolve(strict=True)
     planned: List[Dict[str, object]] = []
     already_present: List[str] = []
     seen_rel: set[str] = set()
@@ -257,12 +527,17 @@ def plan_board_assets(
                 already_present.append(rel_str)
                 continue
             donor_stat = os.lstat(donor_file)
+            sha256 = _sha256_file(donor_file)
+            if rel_str == _capture_session_rel_path(profile.board_tag):
+                _complete_capture_session_for_board(
+                    profile.board_tag, donor_file.read_bytes(), donor_real, target_real
+                )
             planned.append({
                 "category": category,
                 "path": rel_str,
                 "size": donor_stat.st_size,
                 "mode": oct(stat.S_IMODE(donor_stat.st_mode)),
-                "sha256": _sha256_file(donor_file),
+                "sha256": sha256,
             })
 
     return {
@@ -274,7 +549,7 @@ def plan_board_assets(
         "categories": sorted(allowed_categories),
         "missingCount": len(planned),
         "alreadyPresentCount": len(already_present),
-        "totalMissingBytes": sum(int(item["size"]) for item in planned),
+        "totalMissingBytes": _total_planned_bytes(planned),
         "files": planned,
     }
 
@@ -289,6 +564,7 @@ def stage_board_assets(
     """Atomically stage planned missing donor files into `output_dir` with manifest."""
     plan = plan_board_assets(donor_root, target_root, board, categories=categories)
     donor_real = donor_root.resolve(strict=True)
+    target_real = target_root.resolve(strict=True)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".l8-board-assets-", dir=str(output_dir.parent)))
     try:
@@ -304,7 +580,18 @@ def stage_board_assets(
             copied_size = os.lstat(dst).st_size
             if copied_size != entry["size"]:
                 raise BoardAssetError(f"Size mismatch after staging {rel_path}")
+            if str(entry["path"]) == _capture_session_rel_path(str(plan["board"])):
+                new_raw, report = _complete_capture_session_for_board(
+                    str(plan["board"]), dst.read_bytes(), donor_real, target_real
+                )
+                if report is not None and new_raw is not None:
+                    dst.write_bytes(new_raw)
+                    entry["bootSHA256"] = entry["sha256"]
+                    entry["bootSize"] = entry["size"]
+                    entry["sha256"] = _sha256_file(dst)
+                    entry["size"] = os.lstat(dst).st_size
 
+        plan["totalMissingBytes"] = _total_planned_bytes(plan["files"])  # type: ignore[index]
         manifest_path = stage_dir / "hybrid-board-assets-manifest.json"
         manifest_bytes = (json.dumps(plan, indent=2, sort_keys=True) + "\n").encode("utf-8")
         manifest_path.write_bytes(manifest_bytes)

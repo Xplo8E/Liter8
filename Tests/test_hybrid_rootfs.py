@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pyright: reportMissingImports=false
 """Host integration tests for extensible hybrid iOS 27 bundle staging, verification,
 and incremental SSHRD deployment/rollback.
 """
@@ -1752,6 +1753,187 @@ class HybridBoardAssetsBundleVerificationTests(unittest.TestCase):
         overlay_path.write_text(json.dumps(bad_overlay3), encoding="utf-8")
         with self.assertRaisesRegex(HybridRootfsError, "unexpected categories"):
             verify_staged_bundle(self.stage)
+
+    def test_staged_bundle_completes_d331p_capture_sync_base_zoom(self) -> None:
+        framework_rel = "System/Library/PrivateFrameworks/CMCapture.framework"
+        donor_session = {
+            "AVCaptureDevices": [
+                {"uniqueName": "Back Camera", "mediaType": "vide"},
+                {
+                    "uniqueName": "Back Telephoto Camera",
+                    "baseCaptureDeviceUniqueName": "Back Camera",
+                    "mediaType": "vide",
+                },
+                {
+                    "uniqueName": "Back Dual Camera",
+                    "baseCaptureDeviceUniqueName": "Back Camera",
+                    "mediaType": "vide",
+                    "stillImageDepthDataType": 1,
+                    "synchronizedStreamsSwitchOverParameters": {"minFocusDistanceChange": 15},
+                    "synchronizedStreamsSlaveFrameRates": {
+                        "NominalSlaveFrameRate": 3,
+                        "ElevatedSlaveFrameRate": 7,
+                    },
+                },
+            ]
+        }
+        setup = {
+            "TuningParameters": {
+                "DefaultSensorIDs": {
+                    "PortTypeBack": "0x0403",
+                    "PortTypeBackTelephoto": "0x0356",
+                },
+                "PortTypeBackTelephoto": {
+                    "0x0356": {
+                        "Calibration": {
+                            "defaultFocalLengthWideMicrometers": 4000.0,
+                            "defaultFocalLengthTeleMicrometers": 6600.0,
+                        }
+                    }
+                },
+            }
+        }
+        reference = {
+            "AVCaptureDevices": [
+                {"uniqueName": "Back Camera", "mediaType": "vide"},
+                {
+                    "uniqueName": "Back Dual Camera",
+                    "synchronizedStreamsBaseZoomFactorOverrides": {
+                        "PortTypeBackWide": 1.0,
+                        "PortTypeBackTelephoto": 1.976,
+                    },
+                },
+            ]
+        }
+        donor_session_bytes = plistlib.dumps(donor_session, fmt=plistlib.FMT_BINARY)
+        _write_file(
+            self.boot / framework_rel / "D331p/AVCaptureSession.plist",
+            donor_session_bytes,
+        )
+        _write_file(
+            self.boot / framework_rel / "D331p/CameraSetup.plist",
+            plistlib.dumps(setup, fmt=plistlib.FMT_BINARY),
+        )
+        _write_file(
+            self.userland / framework_rel / "D431/AVCaptureSession.plist",
+            plistlib.dumps(reference, fmt=plistlib.FMT_BINARY),
+        )
+
+        prepare_hybrid_bundle(
+            self.boot,
+            self.userland,
+            self.cryptex_os,
+            self.stage,
+            self.guards,
+            apply_macho_fixes=False,
+            check_only=False,
+        )
+        staged_rel = (
+            "donor-overlay/System/Library/PrivateFrameworks/CMCapture.framework/"
+            "D331p/AVCaptureSession.plist"
+        )
+        staged_bytes = (self.stage / staged_rel).read_bytes()
+        parsed = plistlib.loads(staged_bytes)
+        dual = next(
+            device
+            for device in parsed["AVCaptureDevices"]
+            if device.get("uniqueName") == "Back Dual Camera"
+        )
+        self.assertEqual(
+            dual["synchronizedStreamsBaseZoomFactorOverrides"],
+            {"PortTypeBackWide": 1.0, "PortTypeBackTelephoto": 2.0},
+        )
+        self.assertEqual(dual["stillImageDepthDataType"], 1)
+
+        verified = verify_staged_bundle(self.stage)
+        self.assertTrue(verified["verified"])
+        overlay = json.loads((self.stage / OVERLAY_MANIFEST_NAME).read_text(encoding="utf-8"))
+        entry = next(
+            item
+            for item in overlay["donorFiles"]
+            if item["relativePath"]
+            == "System/Library/PrivateFrameworks/CMCapture.framework/D331p/AVCaptureSession.plist"
+        )
+        self.assertEqual(entry["sha256"], hashlib.sha256(staged_bytes).hexdigest())
+        self.assertEqual(
+            entry["bootSHA256"], hashlib.sha256(donor_session_bytes).hexdigest()
+        )
+        self.assertEqual(
+            overlay["boardAssets"]["totalMissingBytes"],
+            sum(
+                item["size"]
+                for item in overlay["donorFiles"]
+                if item["category"].startswith("board-assets-")
+            ),
+        )
+
+    def test_staged_bundle_rejects_malformed_d331p_capture_structure(self) -> None:
+        framework_rel = "System/Library/PrivateFrameworks/CMCapture.framework"
+        bad_session = {
+            "AVCaptureDevices": [
+                {"uniqueName": "Back Camera", "mediaType": "vide"},
+                {
+                    "uniqueName": "Back Telephoto Camera",
+                    "baseCaptureDeviceUniqueName": "Back Camera",
+                    "mediaType": "vide",
+                },
+                {
+                    "uniqueName": "Back Dual Camera",
+                    "baseCaptureDeviceUniqueName": "Back Camera",
+                    "mediaType": "vide",
+                    "synchronizedStreamsSwitchOverParameters": {},
+                    "synchronizedStreamsSlaveFrameRates": {},
+                    "synchronizedStreamsBaseZoomFactorOverrides": ["unexpected"],
+                },
+            ]
+        }
+        _write_file(
+            self.boot / framework_rel / "D331p/AVCaptureSession.plist",
+            plistlib.dumps(bad_session, fmt=plistlib.FMT_BINARY),
+        )
+        _write_file(
+            self.boot / framework_rel / "D331p/CameraSetup.plist",
+            plistlib.dumps(
+                {
+                    "TuningParameters": {
+                        "DefaultSensorIDs": {
+                            "PortTypeBack": "0x0403",
+                            "PortTypeBackTelephoto": "0x0356",
+                        }
+                    }
+                },
+                fmt=plistlib.FMT_BINARY,
+            ),
+        )
+        _write_file(
+            self.userland / framework_rel / "D431/AVCaptureSession.plist",
+            plistlib.dumps(
+                {
+                    "AVCaptureDevices": [
+                        {
+                            "uniqueName": "Back Dual Camera",
+                            "synchronizedStreamsBaseZoomFactorOverrides": {
+                                "PortTypeBackWide": 1.0,
+                                "PortTypeBackTelephoto": 1.976,
+                            },
+                        }
+                    ]
+                },
+                fmt=plistlib.FMT_BINARY,
+            ),
+        )
+        with self.assertRaisesRegex(HybridRootfsError, "synchronizedStreamsBaseZoomFactorOverrides"):
+            prepare_hybrid_bundle(
+                self.boot,
+                self.userland,
+                self.cryptex_os,
+                self.stage,
+                self.guards,
+                apply_macho_fixes=False,
+                check_only=False,
+            )
+        self.assertFalse((self.stage / "donor-overlay").exists())
+        self.assertFalse((self.stage / "hybrid-overlay-manifest.json").exists())
 
     def test_donor_overlay_cli_auto_selects_board_assets(self) -> None:
         stdout = io.StringIO()
