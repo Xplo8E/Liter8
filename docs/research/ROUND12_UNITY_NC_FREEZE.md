@@ -256,3 +256,49 @@ Optional one-shot probe of the running app's thread stack (note: `stackshot` use
 ## 7. Status
 
 **ISSUES** — proven defects: (1) QuartzCore `default.metallib` on the device is the 24B156 G13/G14 archive on A12 (no A12 slice, `hybrid_rootfs.py` has no QuartzCore transplant) and the NC pull gesture triggers 8 backboardd archive misses at that exact moment (all JIT-compile successfully on other sessions); (2) `KernelHybridIOSurfaceTransactionResolver` append path can evict an unsignaled pending transaction under its 32-per-surface/384-pool caps; (3) `KernelHybridIOMFBResolver`/`l8hybrid27.c` zero SwapEnd `[0x352..0x513]` except `0x3f0`/`0x50c..0x50f`. The persistent freeze itself is **narrowed**, not yet proven on a live frozen capture: GPU restart, crash/jetsam, ProMotion, and Unity-pause are ruled out; the remaining candidates are the `IOSurface` fence emulation (Fix A) and, secondarily, the A12 metallib gap (Fix B). Deterministic root-cause confirmation needs the §5 log capture during one reproduction.
+
+---
+
+## Round 12 implementation
+
+**Fix A (kernel emulation, `Sources/Liter8Core/Resolvers/Kernel/KernelHybridIOSurfaceTransactionResolver.swift`):**
+the `trap[11]` append slow path (`a_try_evict`) now checks the candidate entry with the
+same predicate as `pruneUnderLock` (`getSignaledValue() >= waitValue`; a null `fEvent` is
+reclaimable) before reusing its slot. An unsignaled pending fence is never evicted; when
+no signaled entry can be reclaimed, append still returns `kIOReturnNoResources` (`0x02be`).
+No offsets, anchors, or plan composition changed. Records: `678 -> 685` (`299` blockA
+unchanged + blockB `376 -> 383` + `3` hooks); the composed `boot-hybrid-sep` plan grows
+`2115 -> 2122` records. Exact 22H390 kernelcache resolution, all-word Capstone decode,
+sibling disjointness, 24B156 fail-closed, and idempotent re-apply pass in the debug and
+release kernelcache fixture test.
+
+**Fix B (userland overlay, `scripts/hybrid_rootfs.py`):**
+new `_scan_quartzcore_metallib_delta()` beside `_scan_mtl_compiler_delta()` parses the fat
+metallib header (no offsets) and, for a boot donor carrying the A12 `g11p` `APPLEGPU` slice
+(`cpusubtype 0x72`) plus its AIR slice, stages the 22H390
+`QuartzCore.framework/default.metallib` (and any `default.pipelinelib` files that differ)
+as category `framework_metallib` with a `frameworkMetallib` manifest section. A userland
+copy that already has the `0x72` slice is left untouched; an A12 donor archive lacking the
+`g11p` or AIR slice, a malformed fat container, or a staged file without `0x72` fails closed
+(staging/verification still uses the existing SHA-256 readback; QuartzCore's
+`CodeResources` has empty `files`/`files2` rules so no reseal is needed). Real read-only
+tree check (`/tmp/l9/os22` vs `/tmp/r12logs/os24`) reports `a12_slice_missing_in_userland`,
+boot `0x72`, userland `0xd2`, donor size `6370896`, SHA-256
+`e55ea3087accf9b80ef1fe0ea9106d271744e71448b4ae4a310126da4f0ba72e`.
+
+**Static compatibility check (22H390 archive on 24B156 Metal 383.1.2):** both archives use
+the same `0xcafebabe` fat container and `MTLB` version `1.2`; 22H390 carries an AIR slice
+(`air64_v18`, `air64_v16..v29` are all accepted/upgraded by 24B156 `Metal.framework`) and an
+`APPLEGPU` slice with `cpusubtype 0x72` (g11p/A12), while 24B156 carries `0xd2` (g13/g14).
+24B156 Metal selects the archive slice by GPU compatibility ("unable to find %s slice or a
+compatible one in binary archive"), so the container format is accepted; the live
+`AGXMetalA12` bundle is the 22H390 donor 328.5.
+
+**Verified:** static + synthetic host tests (`Tests/hybrid-rootfs-tests.py`) + exact 22H390
+kernelcache fixture (release) + Swift unit tests.
+**Needs device:** clean install with the overlay and `boot-hybrid-sep`; after reboot pull
+Notification Center while capturing `l8oslog -p backboardd` and confirm
+`Unable to find function` / `Metal failed to load render pipeline` no longer appears for the
+NC pipelines, and verify a Unity game + Photos avatar still render after pull-down/pull-up.
+The 24B156 `Metal` 383.1.2 / 22H390 `AGXMetalA12` 328.5 version skew and the freeze itself
+remain hardware-unverified until that run.

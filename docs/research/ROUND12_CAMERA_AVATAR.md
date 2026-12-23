@@ -172,3 +172,17 @@ log show --archive /tmp/r12.logarchive --info --debug --style compact --start '2
 ```
 
 **Status: BLOCKED** for the camera root-cause confirmation (device locked; no live capture session; app/daemon launch prohibited), with a **proven** `QuartzCore/default.metallib` A12 pipeline defect and a **refuted** `avatarsd`→`AvatarUI` launcher claim for Photos. Report: `docs/research/ROUND12_CAMERA_AVATAR.md`
+
+---
+
+## Round 12 implementation (GPU stack slice, §2 QuartzCore metallib)
+
+`scripts/hybrid_rootfs.py` now scans `QuartzCore.framework/default.metallib` by its fat
+container slices (not offsets): when the 22H390 donor has the A12/g11p `APPLEGPU` slice
+(`cpusubtype 0x72`) + AIR slice and the userland copy lacks `0x72`, it stages the donor
+`default.metallib` (and differing `default.pipelinelib` files) with category
+`framework_metallib` and a `frameworkMetallib` manifest section, with SHA-256 readback and
+fail-closed checks for a malformed/aslice-less archive or a staged file still missing
+`0x72`. Tests: `Tests/hybrid-rootfs-tests.py` synthetic cases. Host-verified only; on-device
+check is the same `backboardd` log check in `ROUND12_UNITY_NC_FREEZE.md` plus Photos profile
+avatar geometry after reboot. The poster scale mismatch in §2.2 is untouched.
