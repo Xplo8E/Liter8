@@ -925,6 +925,28 @@ sys.exit(subprocess.run(["/usr/bin/shasum", *args]).returncode)
             chk_ok.stdout,
         )
 
+    def test_roothide_liblzma_usr_lib_link_for_sileo(self) -> None:
+        sb = self._create_sandbox(jb_mode="roothide")
+        jb = Path(sb["jbroot"])  # type: ignore[arg-type]
+        first = self._run_finalize(sb, [], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        link = jb / "usr/lib/liblzma.5.dylib"
+        self.assertFalse(os.path.lexists(link))  # no liblzma5 installed: nothing to do
+        real = jb / "usr/local/lib/liblzma.5.dylib"
+        real.parent.mkdir(parents=True, exist_ok=True)
+        real.write_bytes(b"lzma")
+        before = snapshot_tree(Path(sb["dev_root"]))  # type: ignore[arg-type]
+        chk = self._run_finalize(sb, ["--check"], jb_mode="roothide", pkg_manager="sileo")
+        self.assertNotEqual(chk.returncode, 0, chk.stdout)
+        self.assertIn("usr/lib/liblzma.5.dylib is missing", chk.stdout)
+        self.assertEqual(before, snapshot_tree(Path(sb["dev_root"])))  # type: ignore[arg-type]
+        fix = self._run_finalize(sb, [], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(fix.returncode, 0, fix.stdout + fix.stderr)
+        self.assertEqual(os.readlink(link), "../local/lib/liblzma.5.dylib")
+        again = self._run_finalize(sb, ["--check"], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertIn("liblzma.5.dylib resolves under", again.stdout)
+
     def test_dash_sh_dangling_is_hard_failure_in_apply_mode(self) -> None:
         sb = self._create_sandbox(jb_mode="rootless")
         jb = Path(sb["jbroot"])  # type: ignore[arg-type]
