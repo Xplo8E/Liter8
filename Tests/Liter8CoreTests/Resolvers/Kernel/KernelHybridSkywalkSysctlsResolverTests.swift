@@ -171,12 +171,11 @@ final class KernelHybridSkywalkSysctlsResolverTests: XCTestCase {
         XCTAssertEqual(bootSep.count, 274)
 
         // Verify full boot-hybrid-sep composes cleanly with zero overlap.
-        // 2223 before KernelHybridBatteryPackResolver dropped its Round 7 child-iterator
-        // mirror, then +10 for its PackID/BankID publishes on AppleBatteryAuth::start
-        // (126 -> 136 shim words).
+        // 2115 prior to Round 12 wake-gesture bridge, plus 64 records from
+        // KernelHybridWakeGestureResolver (63-word cave shim + 1 dispatch hook).
         let hybrid = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(hybrid.count, 2115)
-        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2115)
+        XCTAssertEqual(hybrid.count, 2179)
+        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2179)
     }
 
     func testFailsClosedOnReal24B156Kernelcache() throws {

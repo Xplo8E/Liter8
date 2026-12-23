@@ -604,11 +604,10 @@ final class Release22H390FixtureTests: XCTestCase {
         XCTAssertTrue(machMsgRecords.isEmpty)
 
         let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
-        // 2223 after the 2 GPU-role records (compare + branch), minus 118 from
-        // KernelHybridBatteryPackResolver dropping its Round 7 child-iterator mirror,
-        // plus 10 for its PackID/BankID publishes on AppleBatteryAuth::start
-        // (126 -> 136 shim words). Re-verified against the 22H390 kernelcache.
-        XCTAssertEqual(records.count, 2115)
+        // 2115 prior to Round 12 wake-gesture bridge, plus 64 records from
+        // KernelHybridWakeGestureResolver (63-word cave shim + 1 dispatch hook).
+        // Re-verified against the 22H390 kernelcache.
+        XCTAssertEqual(records.count, 2179)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -633,12 +632,13 @@ final class Release22H390FixtureTests: XCTestCase {
             "kernel.hybrid-haptics.temp-reporter-metaclass-ctor",
             "kernel.hybrid-workloop-flag.shim.0",
             "kernel.hybrid-devmotion.prepare-hook",
+            "kernel.hybrid-wake-gesture.dispatch-hook",
             "kernel.hybrid-vm-flags.mach-vm-allocate-kernel",
         ] {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2115)
+        XCTAssertEqual(applied.dispositions.count, 2179)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.
