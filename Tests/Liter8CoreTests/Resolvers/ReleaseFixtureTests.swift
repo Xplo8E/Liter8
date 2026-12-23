@@ -604,10 +604,11 @@ final class Release22H390FixtureTests: XCTestCase {
         XCTAssertTrue(machMsgRecords.isEmpty)
 
         let records = try KernelBootHybridSEPResolver().resolve(in: snapshot.image)
-        // 2115 prior to Round 12 wake-gesture bridge, plus 64 records from
-        // KernelHybridWakeGestureResolver (63-word cave shim + 1 dispatch hook).
+        // 2115 before Round 12, plus 64 records from KernelHybridWakeGestureResolver
+        // (63-word cave shim + 1 dispatch hook) and 7 from the
+        // KernelHybridIOSurfaceTransactionResolver signaled-only eviction check.
         // Re-verified against the 22H390 kernelcache.
-        XCTAssertEqual(records.count, 2179)
+        XCTAssertEqual(records.count, 2186)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -638,7 +639,7 @@ final class Release22H390FixtureTests: XCTestCase {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2179)
+        XCTAssertEqual(applied.dispositions.count, 2186)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

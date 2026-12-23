@@ -183,3 +183,15 @@ log show --archive /tmp/r12.logarchive --info --debug --style compact --start '2
 - **Other 24B156-only keys (static check):** comparing 24B156 `D431` against 22H390 `D331p` `Back Dual Camera`, the only other missing key is `previewQualityAdjustedPhotoFilterRenderingSupported` (not a synchronized-stream key; a separate Round 6 item and intentionally unchanged here). No other plist-level synchronized dual-stream keys are missing; `stillImageDepthDataType` differs (1 vs 2) and D331p's `synchronizedStreamsSlaveFrameRates` carries the extra `ElevatedSlaveFrameRateZoomFactorRange = [1.5, 2.5]`, both left unchanged. Code-side 24B156 CMCapture strings `SynchronizedStreamsBaseZoomFactorCalibrations` / `baseZoomFactorsByPortType` are not plist keys and have no D331p plist omissions.
 - **Verified (static/fixture/host):** unit tests in `Tests/test_hybrid_board_assets.py` (positive transform on binary plist with key preservation; never overwrite existing value; skip when 24B156 reference lacks the key; fail closed on malformed existing override, missing telephoto device, malformed reference); host staging test in `Tests/test_hybrid_rootfs.py` (`prepare_hybrid_bundle` + `verify_staged_bundle` positive and malformed fail-closed). Also staged real 22H390 D331p donor files against the read-only 24B156 `/tmp/r12logs/os24` target: 46 camera files staged, override `{PortTypeBackWide: 1.0, PortTypeBackTelephoto: 2.0}`, manifest hashes match the transformed plist.
 - **Needs the device (unverified):** whether this plist completion causes `AVFoundation` to offer/activate the 2× telephoto lens on the hybrid 24B156 userland. Exact on-device check after the parent deploys the rebuilt bundle: confirm `plutil`/`base64` of `/System/Library/PrivateFrameworks/CMCapture.framework/D331p/AVCaptureSession.plist` shows the override, open Camera and switch 1x → 2x → 0.5x, then capture `cameracaptured` logs and look for a second active `PortTypeBackTelephoto` stream and absence of `Unable to build baseZoomFactors` / single-wide fallback during 2x.
+
+## Round 12 implementation (GPU stack slice, §2 QuartzCore metallib)
+
+`scripts/hybrid_rootfs.py` now scans `QuartzCore.framework/default.metallib` by its fat
+container slices (not offsets): when the 22H390 donor has the A12/g11p `APPLEGPU` slice
+(`cpusubtype 0x72`) + AIR slice and the userland copy lacks `0x72`, it stages the donor
+`default.metallib` (and differing `default.pipelinelib` files) with category
+`framework_metallib` and a `frameworkMetallib` manifest section, with SHA-256 readback and
+fail-closed checks for a malformed/aslice-less archive or a staged file still missing
+`0x72`. Tests: `Tests/hybrid-rootfs-tests.py` synthetic cases. Host-verified only; on-device
+check is the same `backboardd` log check in `ROUND12_UNITY_NC_FREEZE.md` plus Photos profile
+avatar geometry after reboot. The poster scale mismatch in §2.2 is untouched.

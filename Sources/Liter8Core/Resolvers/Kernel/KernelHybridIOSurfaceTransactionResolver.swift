@@ -17,7 +17,9 @@ import Foundation
 ///   Skips already-signaled events (`getSignaledValue() >= value`), retains the
 ///   `IOSurfaceSharedEventReference`, records/coalesces `(surfaceID, eventRef, waitValue, isWrite)`
 ///   under a sleeping `IOLock`, and on writes increments `[IOSurfaceShared + 0xc]` (`fSeed`)
-///   and sets `[IOSurface + fFlags] |= 0xc` under `[IOSurface + 0x50]`.
+///   and sets `[IOSurface + fFlags] |= 0xc` under `[IOSurface + 0x50]`. Eviction only
+///   reclaims already-signaled entries; a pending (unsignaled) fence is never evicted and
+///   the append fails closed with `kIOReturnNoResources` when nothing signaled can be reclaimed.
 /// - `sel[58]` (`0x3a`): `_IOSurfaceClientQueryTransactionList` —
 ///   `si=5, bi=0, so=3, bo=0`: inputs `{surfaceID, userBuf, maxCount, excludeFlags, prune}`
 ///   (`excludeFlags` bit 0 = exclude reads, bit 1 = exclude writes), outputs
@@ -2085,10 +2087,20 @@ public struct KernelHybridIOSurfaceTransactionResolver: Sendable {
         b.cbz64(rt: 19, label: "a_no_res")
         b.cmpImm32(rn: 28, imm: Self.maxPerSurface)
         b.bCond(.hs, label: "a_no_res")
-        // Evict x19: verify it still belongs to w20, push its eventRef onto pruned list, reuse slot x19.
+        // Evict x19 only if it still belongs to w20 and its fence is already signaled
+        // (getSignaledValue() >= waitValue; a null fEvent is reclaimable just like pruneUnderLock).
         b.ldr32(rt: 12, rn: 19, byteOffset: 0)
         b.cmpReg32(rn: 12, rm: 20)
         b.bCond(.ne, label: "a_no_res")
+        b.ldr64(rt: 13, rn: 19, byteOffset: 8)
+        b.ldr64(rt: 0, rn: 13, byteOffset: 0x10)
+        b.cbz64(rt: 0, label: "a_evict_signaled")
+        b.bl(toVA: getSignaledValueVA)
+        b.ldr64(rt: 12, rn: 19, byteOffset: 0x10)
+        b.cmpReg64(rn: 0, rm: 12)
+        b.bCond(.lo, label: "a_no_res")
+        b.label("a_evict_signaled")
+        // Push x19's eventRef onto pruned list and reuse slot x19 for the new transaction.
         b.ldr64(rt: 13, rn: 19, byteOffset: 8)
         b.lsl64(rd: 12, rn: 28, shift: 3)
         b.addExtSp64(rd: 12, rm: 12)
