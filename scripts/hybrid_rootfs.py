@@ -18,6 +18,7 @@ import os
 import plistlib
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -85,6 +86,16 @@ AGX_BUNDLE_PATTERNS = ("AGXMetalG11*.bundle", "AGXMetalA12*.bundle")
 AGX_A12_BUNDLE_NAME = "AGXMetalA12.bundle"
 AGX_A12_IMAGE_RELPATH = f"{EXTENSIONS_DIR_RELPATH}/{AGX_A12_BUNDLE_NAME}/AGXMetalA12"
 MTL_COMPILER_RELPATH = "System/Library/PrivateFrameworks/MTLCompiler.framework"
+QUARTZCORE_FRAMEWORK_RELPATH = "System/Library/Frameworks/QuartzCore.framework"
+QUARTZCORE_METALLIB_RELPATH = f"{QUARTZCORE_FRAMEWORK_RELPATH}/default.metallib"
+QUARTZCORE_PIPELINELIB_RELPATH = f"{QUARTZCORE_FRAMEWORK_RELPATH}/default.pipelinelib"
+# Metallib fat container + slice identities (22H390 QuartzCore/default.metallib is a
+# 2-slice fat archive: AIR slice + APPLEGPU slice for g11p/A12, cpusubtype 0x72).
+METALLIB_FAT_MAGIC = 0xCAFEBABE
+METALLIB_FAT_MAGIC_64 = 0xCAFEBABF
+METALLIB_CPU_TYPE_AIR = 0x01000017
+METALLIB_CPU_TYPE_APPLEGPU = 0x01000013
+A12_G11P_GPU_SUBTYPE = 0x72
 VIDEO_PLUGINS_DIR_RELPATH = "System/Library/Video/Plug-Ins"
 VIDEO_ENCODER_BUNDLE_NAME = "AppleVideoEncoder.bundle"
 VIDEO_MCTF_BUNDLE_NAME = "AppleMCTF.bundle"
@@ -1582,6 +1593,215 @@ def _scan_mtl_compiler_delta(
     }, donor_files
 
 
+
+def _metallib_fat_slices(path: Path, *, label: str) -> list[dict[str, Any]]:
+    """Parse a fat metallib container header into validated slice descriptors."""
+    size = path.lstat().st_size
+    if size < 8:
+        raise HybridRootfsError(f"{label} is too small to be a fat metallib: {path}")
+    with path.open("rb") as handle:
+        header = handle.read(8)
+        magic, nfat = struct.unpack(">II", header)
+        if magic not in (METALLIB_FAT_MAGIC, METALLIB_FAT_MAGIC_64):
+            raise HybridRootfsError(
+                f"{label} is not a fat metallib container (magic=0x{magic:08x}): {path}"
+            )
+        if nfat == 0 or nfat > 64:
+            raise HybridRootfsError(f"{label} has invalid slice count {nfat}: {path}")
+        entry_size = 32 if magic == METALLIB_FAT_MAGIC_64 else 20
+        raw_entries = handle.read(nfat * entry_size)
+    if len(raw_entries) != nfat * entry_size:
+        raise HybridRootfsError(f"{label} has a truncated fat header: {path}")
+    slices: list[dict[str, Any]] = []
+    for index in range(nfat):
+        chunk = raw_entries[index * entry_size:(index + 1) * entry_size]
+        if magic == METALLIB_FAT_MAGIC_64:
+            cputype, cpusubtype, offset, slice_size, align, _reserved = struct.unpack(
+                ">IIQQII", chunk
+            )
+        else:
+            cputype, cpusubtype, offset, slice_size, align = struct.unpack(">IIIII", chunk)
+        if slice_size == 0 or offset + slice_size > size:
+            raise HybridRootfsError(
+                f"{label} slice {index} is out of bounds: "
+                f"offset=0x{offset:x} size=0x{slice_size:x} file=0x{size:x}"
+            )
+        slices.append({
+            "cputype": cputype,
+            "cpusubtype": cpusubtype & 0x00FFFFFF,
+            "offset": offset,
+            "size": slice_size,
+            "align": align,
+        })
+    return slices
+
+
+def _boot_has_a12_agx_bundle(boot_rootfs: Path, resolved_boot: Path) -> bool:
+    boot_ext = _resolve_contained_optional_dir(
+        boot_rootfs, resolved_boot, EXTENSIONS_DIR_RELPATH, label="boot rootfs"
+    )
+    if boot_ext is None:
+        return False
+    return any(
+        any(fnmatch.fnmatch(entry.name, pattern) for pattern in AGX_BUNDLE_PATTERNS)
+        for entry in boot_ext.iterdir()
+    )
+
+
+def _scan_quartzcore_metallib_delta(
+    boot_rootfs: Path,
+    resolved_boot: Path,
+    userland_rootfs: Path,
+    resolved_userland: Path,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Transplant the A12/g11p 22H390 QuartzCore metallib over a newer-GPU userland copy."""
+    boot_metallib = _resolve_contained_regular_file(
+        boot_rootfs,
+        resolved_boot,
+        QUARTZCORE_METALLIB_RELPATH,
+        label="boot rootfs",
+        required=False,
+    )
+    section: dict[str, Any] = {
+        "relativePath": QUARTZCORE_FRAMEWORK_RELPATH,
+        "metallibRelativePath": QUARTZCORE_METALLIB_RELPATH,
+        "targetGpuSubtype": f"0x{A12_G11P_GPU_SUBTYPE:x}",
+        "bootGpuSubtypes": [],
+        "bootHasAIRSlice": False,
+        "userlandGpuSubtypes": [],
+        "userlandSHA256": None,
+        "userlandSize": None,
+        "bootSHA256": None,
+        "bootSize": None,
+    }
+    if boot_metallib is None:
+        boot_fw = _resolve_contained_optional_dir(
+            boot_rootfs, resolved_boot, QUARTZCORE_FRAMEWORK_RELPATH, label="boot rootfs"
+        )
+        if boot_fw is not None and _boot_has_a12_agx_bundle(boot_rootfs, resolved_boot):
+            raise HybridRootfsError(
+                "A12 boot rootfs QuartzCore.framework is missing default.metallib: "
+                f"{boot_rootfs / QUARTZCORE_FRAMEWORK_RELPATH}"
+            )
+        return {**section, "status": "absent_in_boot", "hasDelta": False, "stagedMetallib": False, "pipelinelibStagedCount": 0}, []
+
+    boot_slices = _metallib_fat_slices(boot_metallib, label="boot QuartzCore default.metallib")
+    boot_gpu_subtypes = sorted({
+        item["cpusubtype"] for item in boot_slices if item["cputype"] == METALLIB_CPU_TYPE_APPLEGPU
+    })
+    boot_has_air = any(item["cputype"] == METALLIB_CPU_TYPE_AIR for item in boot_slices)
+    boot_sha = _sha256_file_checked(boot_metallib)
+    boot_size = boot_metallib.lstat().st_size
+    section.update({
+        "bootSHA256": boot_sha,
+        "bootSize": boot_size,
+        "bootGpuSubtypes": [f"0x{subtype:x}" for subtype in boot_gpu_subtypes],
+        "bootHasAIRSlice": boot_has_air,
+    })
+
+    if A12_G11P_GPU_SUBTYPE not in boot_gpu_subtypes:
+        if _boot_has_a12_agx_bundle(boot_rootfs, resolved_boot):
+            raise HybridRootfsError(
+                "A12 boot rootfs QuartzCore default.metallib lacks the APPLEGPU g11p slice "
+                f"(cpusubtype 0x{A12_G11P_GPU_SUBTYPE:x}); found {section['bootGpuSubtypes']}"
+            )
+        return {**section, "status": "non_a12_donor", "hasDelta": False, "stagedMetallib": False, "pipelinelibStagedCount": 0}, []
+    if not boot_has_air:
+        raise HybridRootfsError(
+            "A12 boot rootfs QuartzCore default.metallib lacks the AIR fallback slice: "
+            f"{boot_metallib}"
+        )
+
+    userland_metallib = _resolve_contained_regular_file(
+        userland_rootfs,
+        resolved_userland,
+        QUARTZCORE_METALLIB_RELPATH,
+        label="userland rootfs",
+        required=False,
+    )
+    needs_metallib = True
+    if userland_metallib is None:
+        status = "missing_in_userland"
+    else:
+        userland_slices = _metallib_fat_slices(
+            userland_metallib, label="userland QuartzCore default.metallib"
+        )
+        userland_gpu_subtypes = sorted({
+            item["cpusubtype"] for item in userland_slices if item["cputype"] == METALLIB_CPU_TYPE_APPLEGPU
+        })
+        section.update({
+            "userlandSHA256": _sha256_file_checked(userland_metallib),
+            "userlandSize": userland_metallib.lstat().st_size,
+            "userlandGpuSubtypes": [f"0x{subtype:x}" for subtype in userland_gpu_subtypes],
+        })
+        if A12_G11P_GPU_SUBTYPE in userland_gpu_subtypes:
+            status = "a12_slice_present"
+            needs_metallib = False
+        else:
+            status = "a12_slice_missing_in_userland"
+
+    donor_files: list[dict[str, Any]] = []
+    if needs_metallib:
+        donor_files.append({
+            "relativePath": QUARTZCORE_METALLIB_RELPATH,
+            "category": "framework_metallib",
+            "sha256": boot_sha,
+            "size": boot_size,
+        })
+
+    boot_pipelinelib = boot_rootfs / QUARTZCORE_PIPELINELIB_RELPATH
+    boot_pipelinelib_files: list[dict[str, Any]] = []
+    if os.path.lexists(boot_pipelinelib):
+        if boot_pipelinelib.is_symlink():
+            _check_symlink_containment(
+                boot_pipelinelib, boot_rootfs, resolved_boot, label="boot rootfs"
+            )
+            raise HybridRootfsError(
+                f"QuartzCore default.pipelinelib in boot rootfs must not be a symbolic link: {boot_pipelinelib}"
+            )
+        if boot_pipelinelib.is_dir():
+            _validate_tree(boot_pipelinelib, resolved_boot, label="boot rootfs")
+            boot_pipelinelib_files, _ = _collect_validated_files(
+                boot_pipelinelib, boot_rootfs, resolved_boot, label="boot rootfs"
+            )
+        elif stat.S_ISREG(boot_pipelinelib.lstat().st_mode):
+            boot_pipelinelib_files = [{
+                "relativePath": QUARTZCORE_PIPELINELIB_RELPATH,
+                "sha256": _sha256_file_checked(boot_pipelinelib),
+                "size": boot_pipelinelib.lstat().st_size,
+            }]
+        else:
+            raise HybridRootfsError(
+                f"QuartzCore default.pipelinelib in boot rootfs must be a regular file or directory: {boot_pipelinelib}"
+            )
+
+    pipelinelib_staged = 0
+    for item in boot_pipelinelib_files:
+        rel = item["relativePath"]
+        user_path = userland_rootfs.joinpath(*_validate_relative_subpath(rel))
+        if os.path.lexists(user_path):
+            if user_path.is_symlink():
+                raise HybridRootfsError(
+                    f"userland rootfs {rel} must not be a symbolic link: {user_path}"
+                )
+            if not user_path.is_file():
+                raise HybridRootfsError(
+                    f"userland rootfs {rel} must be a regular file: {user_path}"
+                )
+            if _sha256_file_checked(user_path) == item["sha256"]:
+                continue
+        donor_files.append({**item, "category": "framework_metallib"})
+        pipelinelib_staged += 1
+
+    section.update({
+        "status": status,
+        "hasDelta": bool(donor_files),
+        "stagedMetallib": needs_metallib,
+        "pipelinelibStagedCount": pipelinelib_staged,
+    })
+    return section, donor_files
+
+
 def _jetsam_token_from_name(filename: str) -> str:
     if not (filename.startswith(JETSAM_PREFIX) and filename.endswith(JETSAM_SUFFIX)):
         raise HybridRootfsError(f"unexpected JetsamProperties filename: {filename}")
@@ -2095,6 +2315,9 @@ def build_donor_overlay_manifest(
     mtl_section, mtl_donor_files = _scan_mtl_compiler_delta(
         boot_root, resolved_boot, userland_root, resolved_userland
     )
+    framework_metallib_section, framework_metallib_donor_files = _scan_quartzcore_metallib_delta(
+        boot_root, resolved_boot, userland_root, resolved_userland
+    )
     jetsam_section, jetsam_donor_files = _build_jetsam_section(
         boot_root, resolved_boot, userland_root, resolved_userland
     )
@@ -2102,6 +2325,7 @@ def build_donor_overlay_manifest(
     donor_groups: list[Sequence[Mapping[str, Any]]] = [
         agx_donor_files,
         mtl_donor_files,
+        framework_metallib_donor_files,
         jetsam_donor_files,
     ]
     effective_collectors: dict[
@@ -2154,6 +2378,7 @@ def build_donor_overlay_manifest(
             "userlandRootfs",
             "agxBundles",
             "mtlCompiler",
+            "frameworkMetallib",
             "jetsamProperties",
             "donorFileCount",
             "donorTotalBytes",
@@ -2201,6 +2426,7 @@ def build_donor_overlay_manifest(
             "presentInBoth": agx_shared,
         },
         "mtlCompiler": mtl_section,
+        "frameworkMetallib": framework_metallib_section,
         "jetsamProperties": jetsam_section,
         **extra_sections,
         "donorFileCount": len(donor_files),
@@ -3286,6 +3512,56 @@ def verify_staged_bundle(bundle_dir: Path | str) -> dict[str, Any]:
         raise HybridRootfsError(
             f"hybrid-bundle.json boardAssets does not match hybrid-overlay-manifest.json: {bundle_path}"
         )
+
+    framework_metallib_meta = overlay.get("frameworkMetallib")
+    if framework_metallib_meta is not None:
+        if not isinstance(framework_metallib_meta, Mapping):
+            raise HybridRootfsError(
+                f"hybrid-overlay-manifest.json frameworkMetallib must be an object: {overlay_path}"
+            )
+        metallib_entries = [
+            entry
+            for entry in (_normalize_donor_entry(item) for item in raw_files)
+            if entry.get("category") == "framework_metallib"
+        ]
+        staged_metallib = next(
+            (entry for entry in metallib_entries if entry["relativePath"] == QUARTZCORE_METALLIB_RELPATH),
+            None,
+        )
+        status = framework_metallib_meta.get("status")
+        if status in ("a12_slice_missing_in_userland", "missing_in_userland"):
+            if staged_metallib is None:
+                raise HybridRootfsError(
+                    f"frameworkMetallib declares {status} but {QUARTZCORE_METALLIB_RELPATH} is missing from donorFiles"
+                )
+            if framework_metallib_meta.get("hasDelta") is not True:
+                raise HybridRootfsError(
+                    "frameworkMetallib declares a missing A12 slice without hasDelta=true"
+                )
+            if donor_dir is not None:
+                staged_path = donor_dir.joinpath(*_validate_relative_subpath(staged_metallib["relativePath"]))
+                staged_slices = _metallib_fat_slices(
+                    staged_path, label="staged QuartzCore default.metallib"
+                )
+                staged_gpu_subtypes = {
+                    item["cpusubtype"]
+                    for item in staged_slices
+                    if item["cputype"] == METALLIB_CPU_TYPE_APPLEGPU
+                }
+                if A12_G11P_GPU_SUBTYPE not in staged_gpu_subtypes:
+                    raise HybridRootfsError(
+                        "staged QuartzCore default.metallib lacks the required APPLEGPU g11p slice "
+                        f"(cpusubtype 0x{A12_G11P_GPU_SUBTYPE:x})"
+                    )
+        elif staged_metallib is not None:
+            raise HybridRootfsError(
+                f"frameworkMetallib status {status!r} must not stage {QUARTZCORE_METALLIB_RELPATH}"
+            )
+        if framework_metallib_meta.get("stagedMetallib") != (staged_metallib is not None):
+            raise HybridRootfsError(
+                "frameworkMetallib stagedMetallib does not match donorFiles for "
+                f"{QUARTZCORE_METALLIB_RELPATH}"
+            )
 
     video_plugins_meta = overlay.get("videoPlugins")
     if video_plugins_meta is not None:
