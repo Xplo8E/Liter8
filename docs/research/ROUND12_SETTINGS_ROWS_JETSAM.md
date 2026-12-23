@@ -413,3 +413,53 @@ root-side request, but that is outside the requested no-write scope.
   the `l8rebootui`/`lhook` entries quoted above resolved because their UUIDText
   files were copied.
 - No private device identifiers or secrets are included.
+
+---
+
+## Round 12 implementation
+
+### Seam chosen and 24B156 binary evidence **[STATIC]**
+
+Inspection of the `24B156` dyld shared cache (`/tmp/l8dsc/24B156__iPhone12,3_5/dyld_shared_cache_arm64e`) and mounted rootfs (`/tmp/r12logs/os24`) ruled out three alternatives and identified a pure-ObjC, PPL-safe seam:
+
+1. **No third-party Settings > General extension point:** `/Library/PreferenceLoader` does not exist on the device or `24B156` rootfs, and `Preferences.app` loads Settings > General strictly as the closed `SettingsExperience` plugin `GeneralSettingsUI.GeneralSettings` (`Info.plist` `SettingsExperienceAttributes.FullyQualifiedSettingsExperienceName`), which produces `Settings.SettingsPane<GeneralSettingsUI.GeneralSettingsList>`.
+2. **Swift `GeneralSettingsList` provider layer is unsuitable without Swift ABI / inline hooks:** `GeneralSettingsUI.tbd` exports zero `GeneralSettingsList*` Swift symbols, `GeneralSettingsListItemIdentifier` (37 cases) and `GeneralSettingsListSectionIdentifier` (14 cases) are closed internal Swift enums whose handlers are stripped, and A12 `22H390` PPL without `kernel-codesign-invalid` forbids inline code hooks (`MSHookFunction`).
+3. **Intercepting `UICollectionViewDataSource` is unsafe for SwiftUI `List`:** `SwiftUI.framework` drives `List` via `SwiftUI.UICollectionViewListCoordinatorBase` (`ShadowListDataSource`) and `UICollectionViewCompositionalLayout`; inflating section/item counts without mirroring SwiftUI's internal diff state risks out-of-bounds traps during `performBatchUpdates` or layout `sectionProvider` callbacks.
+4. **Chosen seam: pure-ObjC swizzle on `_TtC7SwiftUI30UpdateCoalescingCollectionView` (`SwiftUI.framework`)**:
+   - `GeneralSettingsUI.GeneralSettingsList.body` renders a `SwiftUI.List` backed by `_TtC7SwiftUI30UpdateCoalescingCollectionView : UICollectionView : UIScrollView` (`SwiftUI.framework` DSC), exposing direct `@objc` methods `- (void)layoutSubviews` (`v@:`) and `- (void)didMoveToWindow` (`v@:`) without touching `UIScrollView.contentInset`.
+   - `GeneralSettingsList.body` applies `Settings.View.settingsFeatureDescriptionNavigationTitle(_:)` (`Settings.framework`), which invokes `SwiftUI.View.navigationTitle(_:)` with `LocalizedStringResource("General", bundle: GeneralSettingsUI)` (present across all 56 locales in `GeneralSettingsUI.framework/Localizable.loctable`).
+   - `SettingsHostUI.SettingsListItem.body` attaches `.accessibilityIdentifier(model.id.automationIdentifier)` with prefix `com.apple.settings.general.` (verified unique to `GeneralSettingsUI` across the entire `24B156` DSC; `Preferences.app` sidebar uses `com.apple.settings.sidebar.collectionView` and `com.apple.settings.general` without a trailing dot, and search uses `com.apple.settings.applicationSearch.collectionView`).
+   - Instead of altering SwiftUI's data source, `l8rebootui.m` appends an inset-grouped `UIView` card (`L8_USERSPACE_REBOOT_GROUP`) below `contentSize.height` containing two `UIButton` rows (`L8_JETSAM_MULTIPLIER` and `L8_USERSPACE_REBOOT`), matches cell horizontal margins and corner radius when visible cells exist, and idempotently reconciles `contentInset.bottom` via an associated `L8SwiftUICardTarget` (`appliedBottomInset`) so repeated layouts never compound insets.
+   - Tapping either button walks `nextResponder` to the hosting `UIViewController` and calls the existing `l8_present_jetsam_alert` / `l8_present_reboot_alert` and atomic `0600` request-file writers unchanged (`L8SwiftUICardTarget` implements `-setName:` so `l8_jetsam_apply_selection` updates the button title directly).
+
+### Runtime backend selection and fail-closed diagnostics
+
+- `l8_method_matches_any` now logs an explicit `os_log_error` naming class and selector whenever `method == NULL`, argument count mismatches, or type encoding mismatches.
+- `l8_rebootui_install_if_ready()` checks `PSGGeneralController` at runtime:
+  - When any legacy `PSListController` selector (`specifiers`, `tableView:didSelectRowAtIndexPath:`, `performButtonActionForSpecifier:`) exists, it runs the legacy UIKit backend (`backend=legacy`).
+  - When `PSGGeneralController` exists with none of those three selectors (`24B156`), it logs the missing legacy selectors via `os_log_error` and selects the SwiftUI backend (`_TtC7SwiftUI30UpdateCoalescingCollectionView`).
+  - The SwiftUI backend preflights both `layoutSubviews` (`v@:`) and `didMoveToWindow` (`v@:`) all-or-nothing before calling `method_setImplementation`; if the class or either selector is absent or mismatched, zero hooks are installed (`backend=none`) and `gL8HooksInstalled` stays `false`.
+  - After latching the SwiftUI hooks on lazy `GeneralSettingsUI` load, a one-shot main-queue pass scans existing `UIApplication` scene windows to attach to an already-mounted General collection view.
+  - `l8_is_preferences_process()`, `l8_parent_dir_writable()`, single `objc_addLoadImageFunc` registration (`856af4c`), Foundation-only linkage, zero `__interpose`, and zero entitlements are preserved.
+
+### Verification status
+
+- **Verified statically and in host/SDK tests:**
+  - `bash device/rebootui/build.sh` builds fat `arm64 + arm64e` `device/rebootui/l8rebootui.dylib` (ad-hoc signed, `com.liter8.l8rebootui`, zero entitlements, links only `Foundation`/`CoreFoundation`/`libobjc`/`libSystem`).
+  - `bash device/rebootui/build.sh --host-test-only` runs all 56 host self-tests covering legacy `PSGGeneralController`, sparse controller missing-selector error logs, fail-closed missing/mismatched SwiftUI class/selectors (`backend=none`), SwiftUI backend selection, non-General collection view rejection (sidebar, search, other panes, `com.apple.settings.wifi`, small sheets), card metric matching, layout/inset idempotency, cold-open window scan, Jetsam `4x` write + title update + unwritable error path, Userspace Reboot confirm `1\n` write, and non-Preferences runtime guard.
+  - `python3 Tests/l8rebootui-tests.py` (6 tests, including iPhoneOS SDK rootless and RootHide builds) and `python3 Tests/pfwatch-reboot-watch-tests.py` (28 tests) pass.
+- **Unverified on hardware (awaiting deploy and operator check):**
+  - Actual `Preferences.app` rendering, scrolling, tap responsiveness, dark/light styling, and `navigationItem.title` matching on live `24B156` hardware.
+  - End-to-end Seatbelt write permission from `Preferences` to `/private/var/mobile/.liter8-jetsam-request` and `/private/var/mobile/.liter8-reboot-request` through `pfwatch` into `<jbroot>/etc/lhook.jetsam` and `l8reboot`.
+
+### Expected `os_log` lines when Settings > General opens on `24B156`
+
+Stream with `l8oslog --debug -p Preferences` while opening Settings > General:
+
+```text
+l8rebootui: PSGGeneralController lacks legacy selectors (specifiers, tableView:didSelectRowAtIndexPath:, performButtonActionForSpecifier:); selecting swiftui-collectionview backend
+l8rebootui: backend=swiftui-collectionview class=_TtC7SwiftUI30UpdateCoalescingCollectionView layout=1 window=1
+l8rebootui: attached Liter8 rows to GeneralSettings collectionView (sections=<N> match=nav-title)
+```
+
+(`match=cell-id` may appear instead of `match=nav-title` when accessibility identifiers are exposed on visible cells.) If any SwiftUI seam check fails on another OS build, `Preferences` remains unhooked and logs `l8rebootui: backend=none _TtC7SwiftUI30UpdateCoalescingCollectionView ...; hooks not installed`.
