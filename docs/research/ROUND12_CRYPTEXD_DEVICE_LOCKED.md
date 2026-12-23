@@ -137,3 +137,10 @@ alongside the existing `/chosen/ephemeral-storage` set. Keep `.normal`, `.normal
 - The `kks_services_t` `+0xf8` entry was proven by AMFI disassembly/log/error code, but its exported symbol name was not mapped (marked **narrowed** in verdict table).
 - Whether IM4M/trust-cache validation succeeds after the lock gate is bypassed is **unverified** until the smallest test above is run on hardware.
 - No source files were edited in this slice; only this report file was written.
+
+## Round 12 implementation
+
+- `Sources/Liter8Core/Resolvers/DeviceTree/DeviceTreePatcher.swift`: the `.normalHybridSEP` plan now sets `/chosen/amfi-allows-trust-cache-load = <01000000>` next to `/chosen/ephemeral-storage`. `.normal`, `.normalWithSEP` and `.restore` are unchanged.
+- Tests: `DeviceTreeAndIM4PTests` asserts the hybrid change list, the parsed value, idempotence, an in-place `.updated` from the stock 4-byte zero, and that `.normalWithSEP` neither adds nor changes the switch. `swift test --filter DeviceTree`: exit 0 (both hybrid tests pass; the n104 real-fixture tests skip because those private inputs are absent).
+- Real 22H390 `DeviceTree.d331pap.im4p` payload: `liter8 apply devicetree normal-hybrid-sep` exits 0 and reports `/chosen/amfi-allows-trust-cache-load [updated]`; the output holds `<01000000>`; a second apply is byte-identical.
+- Needs the device: boot the rebuilt set, then with a stored DDI present the kernel log must not contain `loading trust caches disallowed by system state` and cryptexd must not log `failed to load trust cache: device is locked`; USB must come up. If AMFI now allows the load but validation fails, record that error code before changing anything else.

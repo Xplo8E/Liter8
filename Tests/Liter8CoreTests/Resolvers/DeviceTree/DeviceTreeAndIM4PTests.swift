@@ -240,15 +240,37 @@ final class DeviceTreeAndIM4PTests: XCTestCase {
             chosen: []
         )
 
-        // Non-hybrid `.normalWithSEP` must NOT gain `/product/unique-model`.
+        // Non-hybrid `.normalWithSEP` must NOT gain `/product/unique-model` or the AMFI switch.
         let nonHybrid = try DeviceTreePatcher.patch(source, plan: .normalWithSEP)
-        XCTAssertNil(try parseSyntheticDeviceTree(nonHybrid.data)["product"]?["unique-model"])
+        let nonHybridParsed = try parseSyntheticDeviceTree(nonHybrid.data)
+        XCTAssertNil(nonHybridParsed["product"]?["unique-model"])
+        XCTAssertNil(nonHybridParsed["chosen"]?["amfi-allows-trust-cache-load"])
+
+        // The stock iBoot template publishes the switch as a 4-byte zero; the hybrid plan
+        // updates it in place to 1 and leaves the non-hybrid plans untouched.
+        let stockSwitch = makeSyntheticDeviceTree(
+            root: [("compatible", Data("D331pAP\0iPhone11,6\0AppleARM\0".utf8))],
+            defaults: [],
+            product: [],
+            chosen: [("amfi-allows-trust-cache-load", littleEndianUInt32(0))]
+        )
+        let switched = try DeviceTreePatcher.patch(stockSwitch, plan: .normalHybridSEP)
+        XCTAssertTrue(switched.changes.contains(
+            DeviceTreeChange(operation: "set-prop", path: "/chosen/amfi-allows-trust-cache-load", disposition: .updated)
+        ))
+        XCTAssertEqual(try parseSyntheticDeviceTree(switched.data)["chosen"]?["amfi-allows-trust-cache-load"], littleEndianOne)
+        let stockNonHybrid = try DeviceTreePatcher.patch(stockSwitch, plan: .normalWithSEP)
+        XCTAssertEqual(
+            try parseSyntheticDeviceTree(stockNonHybrid.data)["chosen"]?["amfi-allows-trust-cache-load"],
+            littleEndianUInt32(0)
+        )
 
         let hybrid = try DeviceTreePatcher.patch(source, plan: .normalHybridSEP)
         XCTAssertEqual(hybrid.changes, [
             DeviceTreeChange(operation: "del-prop", path: "/defaults/content-protect", disposition: .removed),
             DeviceTreeChange(operation: "set-prop", path: "/defaults/no-effaceable-storage", disposition: .added),
             DeviceTreeChange(operation: "set-prop", path: "/chosen/ephemeral-storage", disposition: .added),
+            DeviceTreeChange(operation: "set-prop", path: "/chosen/amfi-allows-trust-cache-load", disposition: .added),
             DeviceTreeChange(operation: "set-prop", path: "/product/unique-model", disposition: .added),
         ])
         try DeviceTreePatcher.verify(hybrid.data, plan: .normalHybridSEP)
@@ -257,6 +279,7 @@ final class DeviceTreeAndIM4PTests: XCTestCase {
         XCTAssertNil(parsed["defaults"]?["content-protect"])
         XCTAssertEqual(parsed["defaults"]?["no-effaceable-storage"], littleEndianOne)
         XCTAssertEqual(parsed["chosen"]?["ephemeral-storage"], littleEndianOne)
+        XCTAssertEqual(parsed["chosen"]?["amfi-allows-trust-cache-load"], littleEndianOne)
         XCTAssertNil(parsed["product"]?["boot-ios-diagnostics"])
         XCTAssertEqual(parsed["product"]?["unique-model"], Data("D331pAP\0".utf8))
         XCTAssertEqual(parsed["product"]?["product-name"], Data("iPhone XS Max\0".utf8))
@@ -299,7 +322,7 @@ final class DeviceTreeAndIM4PTests: XCTestCase {
             root: [("compatible", Data("D331pAP\0iPhone11,6\0AppleARM\0".utf8))],
             defaults: [("no-effaceable-storage", littleEndianOne)],
             product: [],
-            chosen: [("ephemeral-storage", littleEndianOne)]
+            chosen: [("ephemeral-storage", littleEndianOne), ("amfi-allows-trust-cache-load", littleEndianOne)]
         )
         XCTAssertThrowsError(try DeviceTreePatcher.verify(missingUM, plan: .normalHybridSEP)) { error in
             XCTAssertEqual(
@@ -312,7 +335,7 @@ final class DeviceTreeAndIM4PTests: XCTestCase {
             root: [("compatible", Data("D331pAP\0iPhone11,6\0AppleARM\0".utf8))],
             defaults: [("no-effaceable-storage", littleEndianOne)],
             product: [("unique-model", Data("D431AP\0".utf8))],
-            chosen: [("ephemeral-storage", littleEndianOne)]
+            chosen: [("ephemeral-storage", littleEndianOne), ("amfi-allows-trust-cache-load", littleEndianOne)]
         )
         XCTAssertThrowsError(try DeviceTreePatcher.verify(mismatchedUM, plan: .normalHybridSEP)) { error in
             XCTAssertEqual(

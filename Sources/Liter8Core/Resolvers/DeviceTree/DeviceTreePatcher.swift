@@ -205,9 +205,19 @@ public enum DeviceTreePatcher {
             // `/product/unique-model` derived strictly from root `/compatible[0]` so
             // iOS 27 `libMobileGestalt` resolves all `HWModelDescriptionFor*` queries
             // (Camera, Audio, Analytics, AutomatedTesting, PowerPerf, UserVisibility).
+            //
+            // `/chosen/amfi-allows-trust-cache-load=1`: AMFI reads this once at init
+            // (4-byte OSData, nonzero) and then skips only its `deviceUnlocked()`
+            // gate before loading an external-manifest trust cache. With ephemeral
+            // storage the SEP has no persistent device keybag, so that AKS extended
+            // lock-state query fails (0xe00002f0) and AMFI refuses every load with
+            // 0xe00002d8. cryptexd then waits forever on a stored DDI and lockdownd
+            // never enables USB. The entitlement check and trust-cache/IM4M
+            // validation still run. See docs/research/ROUND12_CRYPTEXD_DEVICE_LOCKED.md.
             operations += [
                 .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
                 .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
+                .set(nodePath: "/chosen", property: "amfi-allows-trust-cache-load", value: littleEndianOne),
                 .set(nodePath: "/product", property: "unique-model", value: try deriveUniqueModel(from: root)),
             ]
         }
