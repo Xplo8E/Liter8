@@ -62,6 +62,7 @@
 #define L8_MEASURE_MARKER_REL      ".liter8-hybrid27"
 #define L8_MEASURE_REQ_ANE         ((uint64_t)1)
 #define L8_MEASURE_ENGINE_MPS      ((uint64_t)5)
+#define L8_MEASURE_ML_ENCODINGS    "B@:Q|B@:q"
 
 #ifndef L8_MEASURE_EXPECTED_UID
 #define L8_MEASURE_EXPECTED_UID   ((uid_t)0)
@@ -190,8 +191,20 @@ static void l8measure_encoding_letters(const char *encoding, char *out, size_t s
 }
 
 /* Swaps one method after checking exact arity and stripped type encoding.
- * Refuses to claim success if the method is already pointing at replacement
- * without a recorded original IMP (prevents NULL orig calls on double load). */
+ * `expected` is one encoding, or several separated by '|'. Refuses to claim
+ * success if the method is already pointing at replacement without a
+ * recorded original IMP (prevents NULL orig calls on double load). */
+static bool l8measure_encoding_accepted(const char *letters, const char *expected) {
+    size_t len = strlen(letters);
+    for (const char *p = expected; p != NULL && *p != '\0';) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        if (n == len && strncmp(p, letters, n) == 0) return true;
+        p = bar ? bar + 1 : NULL;
+    }
+    return false;
+}
+
 static bool l8measure_swap(Class cls, const char *name, unsigned arguments,
                            const char *expected, IMP replacement, IMP *out_orig) {
     if (cls == Nil || out_orig == NULL) return false;
@@ -205,7 +218,7 @@ static bool l8measure_swap(Class cls, const char *name, unsigned arguments,
     }
     char letters[64];
     l8measure_encoding_letters(method_getTypeEncoding(method), letters, sizeof(letters));
-    if (strcmp(letters, expected) != 0) {
+    if (!l8measure_encoding_accepted(letters, expected)) {
         os_log_error(OS_LOG_DEFAULT,
                      "l8measure: %{public}s encoding is %{public}s, expected %{public}s; not hooked",
                      name, letters, expected);
@@ -245,8 +258,11 @@ static bool l8measure_try_hook_classes(const char *understanding_name,
         Class understanding = objc_lookUpClass(understanding_name);
         if (understanding != Nil) {
             IMP origML = (IMP)gOrigInitMLNetwork;
+            /* The engine argument is a 64-bit integer: unsigned (Q) in the
+             * headers this was written against, signed (q) in 24B156
+             * SceneIntelligence. The hook only compares it with 1 and 5. */
             if (l8measure_swap(understanding, "initMLNetworkWithComputeEngine:", 3,
-                               "B@:Q", (IMP)l8_initMLNetwork, &origML) &&
+                               L8_MEASURE_ML_ENCODINGS, (IMP)l8_initMLNetwork, &origML) &&
                 origML != NULL) {
                 gOrigInitMLNetwork = (L8InitMLNetworkIMP)origML;
                 atomic_store(&gHookedML, true);

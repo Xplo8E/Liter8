@@ -75,6 +75,22 @@ static int gContextsSeenDuringStock = -1;
 }
 @end
 
+/* 24B156 SceneIntelligence declares the engine as a signed 64-bit integer. */
+static int gSignedMLCalls = 0;
+static int64_t gSignedMLEngine = 0;
+
+@interface L8TestSignedUnderstanding : NSObject
+- (BOOL)initMLNetworkWithComputeEngine:(int64_t)engine;
+@end
+
+@implementation L8TestSignedUnderstanding
+- (BOOL)initMLNetworkWithComputeEngine:(int64_t)engine {
+    gSignedMLCalls++;
+    gSignedMLEngine = engine;
+    return NO;
+}
+@end
+
 /* Negative fixture: wrong selector encoding (int arg instead of uint64_t). */
 @interface L8TestBadSigUnderstanding : NSObject
 - (BOOL)initMLNetworkWithComputeEngine:(int)engine;
@@ -192,6 +208,48 @@ int main(void) {
               !l8measure_swap([L8TestBadSigUnderstanding class],
                               "initMLNetworkWithComputeEngine:", 3, "B@:Q",
                               (IMP)l8_initMLNetwork, &badOrig));
+        badOrig = NULL;
+        check("wrong selector encoding (int): still skipped with q|Q list",
+              !l8measure_swap([L8TestBadSigUnderstanding class],
+                              "initMLNetworkWithComputeEngine:", 3,
+                              L8_MEASURE_ML_ENCODINGS,
+                              (IMP)l8_initMLNetwork, &badOrig));
+        check("encoding list: exact q and Q accepted, others rejected",
+              l8measure_encoding_accepted("B@:q", L8_MEASURE_ML_ENCODINGS) &&
+              l8measure_encoding_accepted("B@:Q", L8_MEASURE_ML_ENCODINGS) &&
+              !l8measure_encoding_accepted("B@:i", L8_MEASURE_ML_ENCODINGS) &&
+              !l8measure_encoding_accepted("B@:", L8_MEASURE_ML_ENCODINGS) &&
+              !l8measure_encoding_accepted("B@:qQ", L8_MEASURE_ML_ENCODINGS));
+
+        /* 24B156 signed engine signature (B@:q): hooks, and the observed
+         * engine-1 failure routes the retry to engine 5. Runs on its own
+         * class so later checks keep their stock fixture. */
+        reset_state();
+        IMP signedOrig = NULL;
+        bool signedHooked = l8measure_swap([L8TestSignedUnderstanding class],
+                                           "initMLNetworkWithComputeEngine:", 3,
+                                           L8_MEASURE_ML_ENCODINGS,
+                                           (IMP)l8_initMLNetwork, &signedOrig);
+        check("signed q signature: hooked", signedHooked && signedOrig != NULL);
+        if (signedHooked && signedOrig != NULL) {
+            L8InitMLNetworkIMP savedOrig = gOrigInitMLNetwork;
+            gOrigInitMLNetwork = (L8InitMLNetworkIMP)signedOrig;
+            L8TestSignedUnderstanding *su = [[L8TestSignedUnderstanding alloc] init];
+            gSignedMLCalls = 0;
+            (void)[su initMLNetworkWithComputeEngine:1];
+            check("signed q: first engine-1 call passes 1 through",
+                  gSignedMLCalls == 1 && gSignedMLEngine == 1);
+            (void)[su initMLNetworkWithComputeEngine:1];
+            check("signed q: retry after failure uses engine 5",
+                  gSignedMLCalls == 2 && gSignedMLEngine == 5);
+            [su release];
+            method_setImplementation(
+                class_getInstanceMethod([L8TestSignedUnderstanding class],
+                                        sel_registerName("initMLNetworkWithComputeEngine:")),
+                signedOrig);
+            gOrigInitMLNetwork = savedOrig;
+        }
+        reset_state();
 
         /* 6. Trusted marker: both swizzles install regardless of ANE state. */
         put_marker();
