@@ -67,6 +67,30 @@ class L8RebootUIHostTests(unittest.TestCase):
             f"build.sh --host-test-only failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
         )
         self.assertIn("PASS: all l8rebootui host tests passed", res.stdout)
+        self.assertIn(
+            "Preferences + writable dir installs all three PSGGeneralController hooks ok",
+            res.stdout,
+        )
+        self.assertIn(
+            "iOS 27 stub + missing SwiftUI CV class installs zero hooks and logs error ok",
+            res.stdout,
+        )
+        self.assertIn(
+            "iOS 27 stub + missing didMoveToWindow fails closed all-or-nothing ok",
+            res.stdout,
+        )
+        self.assertIn(
+            "iOS 27 stub + mismatched SwiftUI selector signature fails closed all-or-nothing ok",
+            res.stdout,
+        )
+        self.assertIn(
+            "iOS 27 stub selects swiftui-collectionview backend and latches hooks ok",
+            res.stdout,
+        )
+        self.assertIn(
+            "General SwiftUI CV attaches inset-grouped card matching cell metrics and logs ok",
+            res.stdout,
+        )
         if not existed_before:
             self.assertFalse(dylib.exists(), "--host-test-only must not create l8rebootui.dylib")
 
@@ -125,7 +149,12 @@ class L8RebootUIHostTests(unittest.TestCase):
         self.assertIn("objc_addLoadImageFunc", no_comments)
         self.assertIn("class_getInstanceMethod", no_comments)
         self.assertIn("method_setImplementation", no_comments)
-        self.assertNotRegex(src_text, r'(?m)^\s*#\s*import\s+[<"](?:UIKit|Preferences|GeneralSettingsUI|PreferencesUI|LocalAuthentication)')
+        self.assertIn("_TtC7SwiftUI30UpdateCoalescingCollectionView", no_comments)
+        self.assertIn("backend=legacy", no_comments)
+        self.assertIn("backend=swiftui-collectionview", no_comments)
+        self.assertIn("backend=none", no_comments)
+        self.assertIn("missing; not hooked", no_comments)
+        self.assertNotRegex(src_text, r'(?m)^\s*#\s*import\s+[<"](?:UIKit|Preferences|GeneralSettingsUI|PreferencesUI|LocalAuthentication|SwiftUI|CoreGraphics|QuartzCore)')
 
         build_text = BUILD_SH.read_text()
         self.assertIn('-I "$BASE/../common"', build_text)
@@ -197,6 +226,11 @@ class L8RebootUIHostTests(unittest.TestCase):
 
             all_strings = subprocess.check_output(["strings", "-a", str(built)], text=True)
             self.assertNotIn("L8_REBOOTUI_REQUEST_PATH", all_strings)
+            self.assertNotIn("LITER8_REBOOTUI_JETSAM_REQUEST_PATH", all_strings)
+            self.assertNotIn("LITER8_REBOOTUI_JETSAM_CONFIG_PATH", all_strings)
+            self.assertIn("_TtC7SwiftUI30UpdateCoalescingCollectionView", all_strings)
+            self.assertIn("backend=swiftui-collectionview", all_strings)
+            self.assertIn("backend=legacy", all_strings)
 
             ldid = resolve_ldid()
             for arch in ("arm64", "arm64e"):
@@ -229,6 +263,9 @@ class L8RebootUIHostTests(unittest.TestCase):
                     "GeneralSettingsUI",
                     "PreferencesUI",
                     "LocalAuthentication",
+                    "SwiftUI",
+                    "CoreGraphics",
+                    "QuartzCore",
                 ):
                     self.assertNotIn(forbidden_fw, linked)
 
