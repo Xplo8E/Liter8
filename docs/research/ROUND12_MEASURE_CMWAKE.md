@@ -238,3 +238,46 @@ Not run (read-only slice; requires a kernel-payload reboot and an operator gestu
 - **What changed:** removed the `Espresso::hardware::supports_platform(0x2717)` probe and `gSubstitute` gate entirely. With the trusted `<jbroot>/.liter8-hybrid27` marker armed, the existing arity/type-encoding-checked swizzles on `-[SISceneUnderstanding initMLNetworkWithComputeEngine:]` and `-[SIBaseNetworkEspresso initContext]` always install. The `initMLNetwork` hook forwards every non-1 engine unchanged and forwards the first engine-1 call unchanged; only when that real init returns `NO` does it set `gAneInitFailed` (atomic), and the next engine-1 call is sent to engine 5. The `initContext` ivar substitution is gated on the same failure flag and still restores the original `_engineType` when the stock call returns `NO`. A behavior change logs once with `raw_engine=1 substitute=5 result=<0|1>`. Marker trust checks (`lstat`, regular file, root-owned, no group/other write) and the lazy image-add callback are unchanged; marker absent/untrusted installs no swizzles (stock).
 - **Verified (host / static):** `device/measurefix/build.sh` exit 0 (arm64+arm64e fat dylib, install-name/entitlement/no-ObjC-test-strings/adhoc-sign checks, host self-tests all pass). Host tests cover marker absent/directory/symlink/world-writable/group-writable -> no hooks; trusted marker -> both hooks; first engine-1 `YES` -> engine 5 never used and `initContext` stays stock engine 1; non-1 engines (0, 2, 5, 0x2716, 0x2717, 0x2718) passed through before and after failure; first engine-1 `NO` -> flag set, call not retried; second engine-1 call -> engine 5; `initContext` engine-1 sees 5 and restores 1 on `NO`; double-install idempotence. `Tests/roothide-workflow-tests.py` (21 tests, OK) and `Tests/l8-jbroot-tests.py` passed.
 - **Needs device (unverified):** whether engine-5 substitution lets the 90-layer `SceneSegmentationLegacy` network succeed on MPS (or still fails in `add_net`/plan bind), and whether Measure later aborts in another ARKit technique (e.g. `ARCubemapCompletion init`). Exact on-device check after the parent deploys the rebuilt `l8measure.dylib`: launch Measure with the marker armed and confirm no `ARKitCore` `_prepareOnce+0x650` `SIGABRT`; in the unified log expect `l8measure: failure-observed engine5 fallback armed mlNetwork=1 initContext=1`, then `l8measure: engine 1 init returned NO...` and `l8measure: fallback raw_engine=1 substitute=5 result=1`. Negative control: rename/remove the marker, relaunch Measure and confirm it aborts at the same address with no `l8measure` log. If it still aborts with the marker armed, the `result=0` line proves the MPS plan/`add_net` failed and the next fix is in legacy network/engine-5 lowering.
+
+---
+
+## Round 12 implementation (Bug 2 — kernel HID boundary)
+
+### Binary proof of the exact 22H390 -> 24B156 mismatch [STATIC]
+
+Disassembly of `22H390` `aopfw-iphone11aop.RELEASE.im4p`, `24B156` `aopfw-iphone12aop.RELEASE.im4p`, `22H390` `com.apple.driver.AppleSPU`, and `24B156` `CoreMotion` established the exact wire-format mismatch:
+
+1. **`22H390` AOP (`0x104e3c0..0x104e4a0`)** sends `type 6` Lift-To-Wake (`LTW`) reports on HID `{usagePage=0xff0c, usage=3}` with length **`24` (`0x18`) bytes**: `[0]=6, [1]=notification, [2]=startPose, [3]=viewPose, [4]=runMode, [5]=hostPowerState, [6]=inferredOrientation, [7]=isSuppressionActive, [8..15]=timestamp1, [16..23]=timestamp2`.
+2. **`24B156` AOP (`0x10514b8..0x10515b8`) and `24B156` `CoreMotion` (`0x1a88fb2e8`, size table `0x1a8b359c0`)** expect `type 6` reports of length **`26` (`0x1a`) bytes**, inserting `config` at `[0x07]` and `propertyC` at `[0x08]`, shifting `isSuppressionActive` to `[0x09]` and timestamps to `[0x0a..0x19]`. Because `24 != 26`, `0x1a88fb2e8` sets `buf[0] = 0xff`; `CLGestureService` (`0x1a877f940`) then writes a fallback type-6 header covering only `buf[0..6]` and leaves stack bytes `buf[7]` (`config`) and `buf[8]` (`propertyC`) uninitialized. `onWakeUpdated:` copies `buf[0..25]` after an 8-byte C++ vtable pointer (`0x1a8780e20`), so `obj[0x0f]` (`buf[7]`) feeds `+toConfig:` (asserts `!= 5`) and `obj[0x10]` (`buf[8]`) feeds `+toPropertyC:` (asserts `< 12`).
+3. **`22H390` `AppleSPUHIDDriver::handleInterruptReport` (`0xfffffff009437f10`)** tail-branches to `dispatchVendorDefinedEvent` (`0xfffffff00945e95c`), which calls `IOHIDEvent::vendorDefinedEvent(ts, usagePage, usage, 0, data, len, 0)` at `0xfffffff00945ea10`.
+
+### What changed
+
+- Added `Sources/Liter8Core/Resolvers/Kernel/KernelHybridWakeGestureResolver.swift` (`kernel-hybrid-wake-gesture`):
+  - Semantically discovers the unique `AppleSPUHIDDriver::dispatchVendorDefinedEvent` call setup (`ldrb w8, [x19, #0x113] ... bl IOHIDEvent::vendorDefinedEvent; cbz x0, epilogue; mov x20, x0`) and verifies the `IOHIDEvent::vendorDefinedEvent` target (`pacibsp` + `strh w25/w24; stp w22, w21`, invariant under `KernelHybridDevMotionResolver`).
+  - Emits 64 `PatchRecord`s (63-word shim in `com.apple.kernel.__TEXT_EXEC,__text` at `headSlackWords = 320`, `tailReserveWords = 2900`, disjoint from `IOMFB` `[256..275)` and `HIDEvent` `[512..681)`, plus 1 inline `bl` replacement).
+  - Non-`{0xff0c, 3}`, `NULL`, and non-`type 6` reports tail-branch directly to `IOHIDEvent::vendorDefinedEvent` untouched.
+  - `24`-byte `type 6` reports are expanded on a 16-byte-aligned stack buffer into the exact `26`-byte `24B156` layout (`config = 0`, `propertyC = 0`, `isSuppressionActive` and timestamps shifted `+2`) without mutating caller memory.
+  - `26`-byte `type 6` reports get defense-in-depth bounds clamping (`propertyC`: `<= 11` unchanged, `12 -> 11`, `>= 13 -> 0`; `config`: `5 -> 0`; all other bytes and length preserved).
+  - Fails closed on missing, ambiguous, mixed, or corrupted anchors/shims or insufficient cave space.
+- Wired `KernelHybridWakeGestureResolver` into `KernelBootHybridSEPResolver` (`boot-hybrid-sep`) only in `Sources/Liter8Core/Resolvers/Kernel/KernelPlanResolvers.swift` and added CLI alias `hybrid-wake-gesture` in `Sources/Liter8CLI/Support.swift`.
+- Added `Tests/Liter8CoreTests/Resolvers/Kernel/KernelHybridWakeGestureResolverTests.swift` and updated `Tests/Liter8CoreTests/Resolvers/ReleaseFixtureTests.swift` (`boot-hybrid-sep` record count `2115 -> 2179`).
+
+### Verified vs unverified
+
+- **Verified (static / host / fixture):**
+  - Capstone ARM64 decode of all 63 emitted shim words (synthetic + real `22H390` kernelcache).
+  - Native ARM64 host execution of the assembled 63-word shim across 1,799 test vectors (pass-through paths, 24B -> 26B layout remapping, exhaustive `config` 0..6 x `propertyC` 0..255 sweep, caller-buffer immutability).
+  - Synthetic positive, idempotent re-resolve/re-apply, and 10 fail-closed negative tests.
+  - Real `22H390` kernelcache fixture: 64 records, strict cave containment in `com.apple.kernel.__TEXT_EXEC,__text`, full `boot-hybrid-sep` plan (`2179` records, zero overlap with all siblings), `boot-sep` untouched (`274` records), guarded apply + idempotent re-resolve/re-apply; real `24B156` `kc24.bin` fails closed.
+- **Unverified (needs real device):**
+  - Live boot on `iPhone11,6` (`d331pap`) with rebuilt `boot-hybrid-sep` kernelcache and real raise-to-wake / sleep gesture delivery to `SpringBoard` and `audiomxd`.
+
+### Exact on-device check after deploy
+
+1. Rebuild and boot the `boot-hybrid-sep` kernelcache on `iPhone11,6` (`d331pap`).
+2. Perform raise-to-wake and sleep transitions during early boot (`< 30 s`, before `l8boot` enables `lhook`/ElleKit) and after `SpringBoard` restarts.
+3. Confirm via `./tools/sshdev`:
+   - Zero new `SpringBoard-*.ips` or `audiomxd-*.ips` crashes containing `CMWakeGesturePhonePrivateQueue` / `CoreMotion +0xc1b9c` (`toPropertyC:`).
+   - `SpringBoard` and `audiomxd` stay up across raise-to-wake gestures, and raise-to-wake still wakes the display cleanly.
+   - No `Undecodable data` fault spam from `CLGestureService::onGestureService` in unified logs when raising the phone.
