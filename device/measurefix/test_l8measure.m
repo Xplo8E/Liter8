@@ -13,7 +13,7 @@
 
 #define L8_MEASURE_UNDERSTANDING_CLASS "L8TestSceneUnderstanding"
 #define L8_MEASURE_NETWORK_CLASS       "L8TestNetworkEspresso"
-#define L8_MEASURE_EXPECTED_UID       getuid()
+#define L8_MEASURE_EXPECTED_UID        getuid()
 
 #include "l8measure.m"
 
@@ -90,7 +90,9 @@ static int gContextsSeenDuringStock = -1;
 /* --------------------------------------------------------------- helpers */
 
 static void reset_state(void) {
-    atomic_store(&gSubstitute, false);
+    atomic_store(&gAneInitFailed, false);
+    atomic_store(&gLoggedFailure, false);
+    atomic_store(&gLoggedSubstitution, false);
     atomic_store(&gHookedML, false);
     atomic_store(&gHookedCtx, false);
     gInstallOnce = 0;
@@ -125,18 +127,17 @@ int main(void) {
         L8TestSceneUnderstanding *understanding = [L8TestSceneUnderstanding new];
         L8TestNetworkEspresso *network = [L8TestNetworkEspresso new];
 
-        /* 1. Marker absent: no gate passes, no swizzle, stock pass-through. */
+        /* 1. Marker absent: no swizzles, stock behavior. */
         clear_marker();
         reset_state();
-        gTestProbeInstalled = true;
-        gTestProbeResult = L8AneProbeUnusable;
         l8measure_install();
-        network->_engineType = L8_MEASURE_REQ_ANE;
-        check("marker absent: no substitution flag", !l8measure_substituting());
         check("marker absent: mlNetwork not hooked", gOrigInitMLNetwork == NULL);
+        check("marker absent: initContext not hooked", gOrigInitContext == NULL);
+        network->_engineType = L8_MEASURE_REQ_ANE;
         (void)[understanding initMLNetworkWithComputeEngine:1];
         check("marker absent: stock mlNetwork engine 1 kept",
               gStockMLCalls == 1 && gStockMLEngine == 1);
+        gStockMLCalls = 0;
         (void)[network initContext];
         check("marker absent: stock initContext ivar 1 untouched",
               gStockCtxCalls == 1 && gContextsSeenDuringStock == 1);
@@ -146,7 +147,8 @@ int main(void) {
         mkdir(gMarker, 0755);
         reset_state();
         l8measure_install();
-        check("marker directory: rejected", !l8measure_substituting());
+        check("marker directory: no hooks",
+              gOrigInitMLNetwork == NULL && gOrigInitContext == NULL);
         rmdir(gMarker);
 
         /* 3. Marker symlink: rejected. */
@@ -159,7 +161,8 @@ int main(void) {
         symlink(real, gMarker);
         reset_state();
         l8measure_install();
-        check("marker symlink: rejected", !l8measure_substituting());
+        check("marker symlink: no hooks",
+              gOrigInitMLNetwork == NULL && gOrigInitContext == NULL);
         unlink(gMarker);
         unlink(real);
 
@@ -168,30 +171,15 @@ int main(void) {
         chmod(gMarker, 0666);
         reset_state();
         l8measure_install();
-        check("marker world-writable: rejected", !l8measure_substituting());
+        check("marker world-writable: no hooks",
+              gOrigInitMLNetwork == NULL && gOrigInitContext == NULL);
         chmod(gMarker, 0664);
         reset_state();
         l8measure_install();
-        check("marker group-writable: rejected", !l8measure_substituting());
+        check("marker group-writable: no hooks",
+              gOrigInitMLNetwork == NULL && gOrigInitContext == NULL);
 
-        /* 5. Trusted marker, ANE usable: fail open to stock. */
-        put_marker();
-        gTestProbeResult = L8AneProbeUsable;
-        reset_state();
-        l8measure_install();
-        check("marker ok + ANE usable: no substitution", !l8measure_substituting());
-        check("marker ok + ANE usable: mlNetwork not hooked", gOrigInitMLNetwork == NULL);
-
-        /* 6. Trusted marker, ANE probe unknown: fail open to stock (no hook). */
-        gTestProbeResult = L8AneProbeUnknown;
-        reset_state();
-        l8measure_install();
-        check("marker ok + ANE unknown: no substitution", !l8measure_substituting());
-        check("marker ok + ANE unknown: mlNetwork not hooked", gOrigInitMLNetwork == NULL);
-        check("marker ok + ANE unknown: initContext not hooked", gOrigInitContext == NULL);
-
-        /* 7. Negative class/ivar/signature checks (before live hook installs). */
-        gTestProbeResult = L8AneProbeUnusable;
+        /* 5. Negative class/ivar/signature checks (before live hook installs). */
         reset_state();
         check("missing classes: returns false, no crash",
               !l8measure_try_hook_classes("L8NoSuchUnderstanding", "L8NoSuchNetwork"));
@@ -205,21 +193,37 @@ int main(void) {
                               "initMLNetworkWithComputeEngine:", 3, "B@:Q",
                               (IMP)l8_initMLNetwork, &badOrig));
 
-        /* 8. Trusted marker + ANE unusable: both swizzles install. */
-        gTestProbeResult = L8AneProbeUnusable;
+        /* 6. Trusted marker: both swizzles install regardless of ANE state. */
+        put_marker();
         reset_state();
         l8measure_install();
-        check("marker ok + ANE unusable: substituting", l8measure_substituting());
-        check("marker ok + ANE unusable: mlNetwork hooked", gOrigInitMLNetwork != NULL);
-        check("marker ok + ANE unusable: initContext hooked", gOrigInitContext != NULL);
-        check("engine ivar offset resolved dynamically",
+        check("marker ok: mlNetwork hooked", gOrigInitMLNetwork != NULL);
+        check("marker ok: initContext hooked", gOrigInitContext != NULL);
+        check("marker ok: engine ivar offset resolved dynamically",
               gEngineIvarOffset == (ptrdiff_t)ivar_getOffset(
                   class_getInstanceVariable([L8TestNetworkEspresso class], "_engineType")));
+        check("install starts with failure flag false",
+              !atomic_load(&gAneInitFailed) && !atomic_load(&gLoggedSubstitution));
 
-        /* 9. Caller ANE request (1) maps to 5; every other value passes through. */
+        /* 7. First engine-1 init succeeds: engine 5 is never used. */
+        gStockMLResult = YES;
         gStockMLCalls = 0;
-        (void)[understanding initMLNetworkWithComputeEngine:1];
-        check("engine request 1 -> 5", gStockMLCalls == 1 && gStockMLEngine == 5);
+        BOOL ok = [understanding initMLNetworkWithComputeEngine:1];
+        check("first engine-1 YES: passed through raw engine 1",
+              ok && gStockMLCalls == 1 && gStockMLEngine == 1);
+        check("first engine-1 YES: failure flag stays false",
+              !atomic_load(&gAneInitFailed));
+        check("first engine-1 YES: engine 5 never used",
+              !atomic_load(&gLoggedSubstitution) && gStockMLEngine != 5);
+        network->_engineType = L8_MEASURE_REQ_ANE;
+        gStockCtxCalls = 0;
+        gContextsSeenDuringStock = -1;
+        ok = [network initContext];
+        check("healthy engine-1: initContext sees stock ivar 1",
+              ok && gStockCtxCalls == 1 && gContextsSeenDuringStock == 1 &&
+              network->_engineType == L8_MEASURE_REQ_ANE);
+
+        /* 8. Non-1 engines pass through unchanged before any failure. */
         const uint64_t others[] = {0, 2, 5, 0x2716, 0x2717, 0x2718};
         bool untouched = true;
         for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
@@ -229,8 +233,44 @@ int main(void) {
             if (gStockMLCalls != 1 || gStockMLEngine != others[i]) untouched = false;
         }
         check("other engines (incl 0,2,5,0x2717) pass through unchanged", untouched);
+        check("other engines never arm the failure flag", !atomic_load(&gAneInitFailed));
 
-        /* 10. initContext: _engineType == 1 becomes 5 during stock call, kept on YES. */
+        /* 9. First engine-1 init returns NO: flag arms, same call NOT retried. */
+        gStockMLResult = NO;
+        gStockMLCalls = 0;
+        gStockMLEngine = 0;
+        ok = [understanding initMLNetworkWithComputeEngine:1];
+        check("first engine-1 NO: returned NO after raw engine 1 call",
+              !ok && gStockMLCalls == 1 && gStockMLEngine == 1);
+        check("first engine-1 NO: failure flag set", atomic_load(&gAneInitFailed));
+        check("first engine-1 NO: substitution not yet used",
+              !atomic_load(&gLoggedSubstitution));
+
+        /* 10. Next engine-1 call (ARKit retry, fresh object) uses engine 5. */
+        gStockMLResult = YES;
+        gStockMLCalls = 0;
+        gStockMLEngine = 0;
+        L8TestSceneUnderstanding *fresh = [L8TestSceneUnderstanding new];
+        ok = [fresh initMLNetworkWithComputeEngine:1];
+        check("second engine-1 YES: engine 5 substituted",
+              ok && gStockMLCalls == 1 && gStockMLEngine == 5);
+        check("substitution logged once", atomic_load(&gLoggedSubstitution));
+        gStockMLCalls = 0;
+        ok = [fresh initMLNetworkWithComputeEngine:1];
+        check("later engine-1 keeps using engine 5",
+              ok && gStockMLCalls == 1 && gStockMLEngine == 5);
+
+        /* 11. Non-1 engines stay unchanged after failure is observed. */
+        bool untouchedAfter = true;
+        for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+            gStockMLCalls = 0;
+            gStockMLEngine = 0;
+            (void)[understanding initMLNetworkWithComputeEngine:others[i]];
+            if (gStockMLCalls != 1 || gStockMLEngine != others[i]) untouchedAfter = false;
+        }
+        check("post-failure non-1 engines pass through unchanged", untouchedAfter);
+
+        /* 12. initContext after failure: 1 becomes 5 during stock call, kept on YES. */
         network->_engineType = 1;
         gStockCtxResult = YES;
         gStockCtxCalls = 0;
@@ -241,7 +281,7 @@ int main(void) {
         check("initContext 1: value kept after YES",
               network->_engineType == L8_MEASURE_ENGINE_MPS);
 
-        /* 11. initContext restores 1 when stock returns NO. */
+        /* 13. initContext restores 1 when stock returns NO. */
         network->_engineType = 1;
         gStockCtxResult = NO;
         gStockCtxCalls = 0;
@@ -252,7 +292,7 @@ int main(void) {
         check("initContext 1: original 1 restored on NO",
               network->_engineType == 1);
 
-        /* 12. initContext: non-1 engines pass through untouched. */
+        /* 14. initContext: non-1 engines pass through untouched. */
         const uint64_t ctxOthers[] = {0, 2, 5, 0x2717};
         bool ctxUntouched = true;
         for (size_t i = 0; i < sizeof(ctxOthers) / sizeof(ctxOthers[0]); i++) {
@@ -268,7 +308,7 @@ int main(void) {
         }
         check("initContext other engines pass through unchanged", ctxUntouched);
 
-        /* 13. Double install is idempotent and swap rejects already-hooked with NULL orig. */
+        /* 15. Double install is idempotent and swap rejects already-hooked with NULL orig. */
         IMP afterFirstML = method_getImplementation(
             class_getInstanceMethod([L8TestSceneUnderstanding class],
                                     sel_registerName("initMLNetworkWithComputeEngine:")));
