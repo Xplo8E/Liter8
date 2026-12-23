@@ -1,6 +1,6 @@
 /*
- * l8measure.dylib - marker+capability gated engine-5 (MPS/CPU) fallback for
- * the Measure app's SceneIntelligence networks on a hybrid boot.
+ * l8measure.dylib - marker-gated, failure-observed engine-5 (MPS/CPU)
+ * fallback for the Measure app's SceneIntelligence networks on a hybrid boot.
  *
  * On an A12 hybrid boot (iOS 27 userland, 22H390 kernel/SEP) the ANE device
  * cannot be opened, so espresso_create_context(0x2717, -1) returns NULL and
@@ -14,27 +14,27 @@
  *   -[SIBaseNetworkEspresso initContext]  _engineType ivar:
  *       0 -> 5, 1 -> 0x2717, 2 -> 0, anything else -> 5
  *
- * Note that callers request ANE with engine value 1 (NOT 0x2717). Both sites
- * are swizzled only when BOTH gates explicitly agree:
+ * Note that callers request ANE with engine value 1 (NOT 0x2717). Do not ask
+ * Espresso::hardware::supports_platform(0x2717) whether the ANE is usable:
+ * on A12 that is MGGetBoolAnswer("HasAppleNeuralEngine") and returns true
+ * even when the 24B156 host stack cannot drive the 22H390 ANE kext.
+ * Substitution is instead triggered by the real init result:
  *
  *   1. Marker gate (lstat): <jbroot>/.liter8-hybrid27 must be a regular file,
  *      root-owned, not a symlink, not group/other writable. The jbroot comes
  *      from l8_jbroot_from_dso() with l8_jbroot_discover() as the fallback,
  *      the same shared helper the other device tweaks use. If jbroot
- *      discovery fails, fail closed (no substitution).
- *   2. Capability gate (tri-state): Espresso's own
- *      Espresso::hardware::supports_platform(0x2717), resolved via dlsym.
- *      Only an explicit false result (L8AneProbeUnusable) enables
- *      substitution. True (L8AneProbeUsable) or missing/ambiguous symbol
- *      (L8AneProbeUnknown) fails open to stock.
- *
- * No board string, product type or OS version is consulted: a real A13 whose
- * ANE works gets supports_platform == true and stays byte-for-byte stock.
+ *      discovery fails, fail closed (no swizzles, stock).
+ *   2. Failure observation: the first engine-1 init is forwarded unchanged.
+ *      Only when it returns NO does the process set gAneInitFailed; the next
+ *      engine-1 call (ARKit retries with a fresh algorithm object) is sent
+ *      to engine 5. A successful engine-1 init leaves engine 5 unused, so a
+ *      working ANE device stays byte-for-byte stock.
  *
  * Because SceneIntelligence may be loaded lazily after this tweak's
- * constructor runs, installation registers a dyld image-add callback (only
- * when the marker is armed and the probe is not already known-usable) and
- * hooks each class as soon as it becomes resident.
+ * constructor runs, installation registers a dyld image-add callback when
+ * the marker was armed and the classes are not resident yet, and hooks each
+ * class as soon as it becomes resident.
  *
  * Build: device/measurefix/build.sh. Install as an ElleKit tweak:
  *   <tweak-dir>/l8measure.dylib and l8measure.plist
@@ -61,10 +61,7 @@
 
 #define L8_MEASURE_MARKER_REL      ".liter8-hybrid27"
 #define L8_MEASURE_REQ_ANE         ((uint64_t)1)
-#define L8_MEASURE_PLATFORM_ANE    ((int)0x2717)
 #define L8_MEASURE_ENGINE_MPS      ((uint64_t)5)
-#define L8_MEASURE_SUPPORTS_PLATFORM_SYM \
-    "__ZN8Espresso8hardware17supports_platformENS_8platformE"
 
 #ifndef L8_MEASURE_EXPECTED_UID
 #define L8_MEASURE_EXPECTED_UID   ((uid_t)0)
@@ -83,27 +80,16 @@
 
 typedef BOOL (*L8InitMLNetworkIMP)(id, SEL, uint64_t);
 typedef BOOL (*L8InitContextIMP)(id, SEL);
-typedef bool (*L8SupportsPlatformFN)(int platform);
-
-typedef enum {
-    L8AneProbeUnknown = 0,
-    L8AneProbeUsable = 1,
-    L8AneProbeUnusable = 2,
-} L8AneProbeResult;
 
 static L8InitMLNetworkIMP gOrigInitMLNetwork;
 static L8InitContextIMP gOrigInitContext;
 static ptrdiff_t gEngineIvarOffset = -1;
 static atomic_bool gHookedML;
 static atomic_bool gHookedCtx;
-static atomic_bool gSubstitute;
+static atomic_bool gAneInitFailed;
+static atomic_bool gLoggedFailure;
+static atomic_bool gLoggedSubstitution;
 static os_unfair_lock gHookLock = OS_UNFAIR_LOCK_INIT;
-
-#ifdef LITER8_MEASURE_TEST
-/* Host seam: there is no Espresso on macOS to answer the probe. */
-static bool gTestProbeInstalled;
-static L8AneProbeResult gTestProbeResult;
-#endif
 
 /* ------------------------------------------------------------ marker gate */
 
@@ -142,55 +128,33 @@ static bool l8measure_marker_armed(void) {
            (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
 
-/* ------------------------------------------------------- capability probe */
-
-/* Tri-state probe: only explicit L8AneProbeUnusable enables substitution.
- * Missing Espresso symbol or ambiguous state returns L8AneProbeUnknown so we
- * fail open to stock rather than forcing MPS on a healthy ANE device. */
-static L8AneProbeResult l8measure_probe_ane(void) {
-#ifdef LITER8_MEASURE_TEST
-    if (gTestProbeInstalled) {
-        return gTestProbeResult;
-    }
-#endif
-    L8SupportsPlatformFN fn =
-        (L8SupportsPlatformFN)dlsym(RTLD_DEFAULT, L8_MEASURE_SUPPORTS_PLATFORM_SYM);
-    if (fn == NULL) {
-        return L8AneProbeUnknown;
-    }
-    return fn(L8_MEASURE_PLATFORM_ANE) ? L8AneProbeUsable : L8AneProbeUnusable;
-}
-
-#ifndef LITER8_MEASURE_TEST
-static bool l8measure_decide(void) {
-    if (!l8measure_marker_armed()) {
-        atomic_store(&gSubstitute, false);
-        return false;
-    }
-    L8AneProbeResult probe = l8measure_probe_ane();
-    if (probe == L8AneProbeUnknown) {
-        os_log_info(OS_LOG_DEFAULT,
-                    "l8measure: ANE capability probe inconclusive; staying stock");
-    }
-    bool substitute = (probe == L8AneProbeUnusable);
-    atomic_store(&gSubstitute, substitute);
-    return substitute;
-}
-#endif
-
-static bool l8measure_substituting(void) {
-    return atomic_load(&gSubstitute);
-}
-
 /* ------------------------------------------------------------- swizzle A */
 
 static BOOL l8_initMLNetwork(id self, SEL _cmd, uint64_t engine) {
     L8InitMLNetworkIMP orig = gOrigInitMLNetwork;
     if (orig == NULL) return NO;
-    if (engine == L8_MEASURE_REQ_ANE && l8measure_substituting()) {
-        return orig(self, _cmd, L8_MEASURE_ENGINE_MPS);
+    if (engine != L8_MEASURE_REQ_ANE) {
+        return orig(self, _cmd, engine);
     }
-    return orig(self, _cmd, engine);
+    if (atomic_load(&gAneInitFailed)) {
+        BOOL ok = orig(self, _cmd, L8_MEASURE_ENGINE_MPS);
+        if (!atomic_exchange(&gLoggedSubstitution, true)) {
+            os_log(OS_LOG_DEFAULT,
+                   "l8measure: fallback raw_engine=%llu substitute=%llu result=%d",
+                   (unsigned long long)L8_MEASURE_REQ_ANE,
+                   (unsigned long long)L8_MEASURE_ENGINE_MPS, ok ? 1 : 0);
+        }
+        return ok;
+    }
+    BOOL ok = orig(self, _cmd, L8_MEASURE_REQ_ANE);
+    if (!ok && !atomic_exchange(&gAneInitFailed, true) &&
+        !atomic_exchange(&gLoggedFailure, true)) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "l8measure: engine %llu init returned NO; next engine-1 call uses %llu",
+                     (unsigned long long)L8_MEASURE_REQ_ANE,
+                     (unsigned long long)L8_MEASURE_ENGINE_MPS);
+    }
+    return ok;
 }
 
 /* ------------------------------------------------------------- swizzle B */
@@ -199,7 +163,7 @@ static BOOL l8_initContext(id self, SEL _cmd) {
     L8InitContextIMP orig = gOrigInitContext;
     if (orig == NULL) return NO;
     ptrdiff_t offset = gEngineIvarOffset;
-    if (!l8measure_substituting() || offset < 0) {
+    if (!atomic_load(&gAneInitFailed) || offset < 0) {
         return orig(self, _cmd);
     }
     uint64_t *engine = (uint64_t *)((char *)(void *)self + offset);
@@ -312,7 +276,7 @@ static bool l8measure_try_hook_classes(const char *understanding_name,
     os_unfair_lock_unlock(&gHookLock);
     if (hookedA || hookedB) {
         os_log(OS_LOG_DEFAULT,
-               "l8measure: engine5 substitution active mlNetwork=%d initContext=%d",
+               "l8measure: failure-observed engine5 fallback armed mlNetwork=%d initContext=%d",
                hookedA ? 1 : 0, hookedB ? 1 : 0);
     }
     return hookedA && hookedB;
@@ -327,11 +291,11 @@ static bool l8measure_path_is_relevant(const char *path) {
 
 static void l8measure_on_add_image(const struct mach_header *mh, intptr_t vmaddr_slide) {
     (void)vmaddr_slide;
+    if (!l8measure_marker_armed()) return;
     if (atomic_load(&gHookedML) && atomic_load(&gHookedCtx)) return;
     Dl_info info;
     if (dladdr((const void *)mh, &info) == 0 || info.dli_fname == NULL) return;
     if (!l8measure_path_is_relevant(info.dli_fname)) return;
-    if (!l8measure_substituting() && !l8measure_decide()) return;
     (void)l8measure_try_hook_classes(L8_MEASURE_UNDERSTANDING_CLASS,
                                      L8_MEASURE_NETWORK_CLASS);
 }
@@ -341,22 +305,10 @@ static dispatch_once_t gInstallOnce;
 
 static void l8measure_install_once(void) {
     if (!l8measure_marker_armed()) {
-        atomic_store(&gSubstitute, false);
         return;
     }
-    L8AneProbeResult probe = l8measure_probe_ane();
-    if (probe == L8AneProbeUsable) {
-        atomic_store(&gSubstitute, false);
-        return;
-    }
-    if (probe == L8AneProbeUnusable) {
-        atomic_store(&gSubstitute, true);
-        (void)l8measure_try_hook_classes(L8_MEASURE_UNDERSTANDING_CLASS,
-                                         L8_MEASURE_NETWORK_CLASS);
-    } else {
-        os_log_info(OS_LOG_DEFAULT,
-                    "l8measure: ANE capability probe inconclusive at load; deferring to image load");
-    }
+    (void)l8measure_try_hook_classes(L8_MEASURE_UNDERSTANDING_CLASS,
+                                     L8_MEASURE_NETWORK_CLASS);
 #ifndef LITER8_MEASURE_TEST
     if (!(atomic_load(&gHookedML) && atomic_load(&gHookedCtx))) {
         _dyld_register_func_for_add_image(l8measure_on_add_image);

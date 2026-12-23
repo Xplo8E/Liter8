@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build l8measure.dylib (marker+capability gated Measure engine-5 fallback) and
+# Build l8measure.dylib (marker-gated failure-observed Measure engine-5 fallback) and
 # run its host self-tests. Fat arm64+arm64e, -fno-objc-arc, method swizzles only
 # (no MSHookFunction, no __interpose), ad-hoc signed, and zero entitlements.
 set -eu
