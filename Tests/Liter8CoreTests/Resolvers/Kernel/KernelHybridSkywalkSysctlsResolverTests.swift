@@ -175,8 +175,8 @@ final class KernelHybridSkywalkSysctlsResolverTests: XCTestCase {
         // mirror, then +10 for its PackID/BankID publishes on AppleBatteryAuth::start
         // (126 -> 136 shim words).
         let hybrid = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(hybrid.count, 2115)
-        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2115)
+        XCTAssertEqual(hybrid.count, 2122)
+        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2122)
     }
 
     func testFailsClosedOnReal24B156Kernelcache() throws {

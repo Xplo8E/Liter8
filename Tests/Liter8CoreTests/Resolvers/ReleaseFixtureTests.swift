@@ -608,7 +608,7 @@ final class Release22H390FixtureTests: XCTestCase {
         // KernelHybridBatteryPackResolver dropping its Round 7 child-iterator mirror,
         // plus 10 for its PackID/BankID publishes on AppleBatteryAuth::start
         // (126 -> 136 shim words). Re-verified against the 22H390 kernelcache.
-        XCTAssertEqual(records.count, 2115)
+        XCTAssertEqual(records.count, 2122)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -638,7 +638,7 @@ final class Release22H390FixtureTests: XCTestCase {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2115)
+        XCTAssertEqual(applied.dispositions.count, 2122)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

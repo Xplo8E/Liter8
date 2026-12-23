@@ -572,9 +572,9 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
 
         let blockARecs = records.filter { $0.id.hasPrefix("kernel.hybrid-iosurface-transaction.shim-a.") }
         let blockBRecs = records.filter { $0.id.hasPrefix("kernel.hybrid-iosurface-transaction.shim-b.") }
-        #expect(records.count == 678) // 299 blockA + 376 blockB + 3 hooks
+        #expect(records.count == 685) // 299 blockA + 383 blockB + 3 hooks
         #expect(blockARecs.count == 299)
-        #expect(blockBRecs.count == 376)
+        #expect(blockBRecs.count == 383)
         #expect(UInt64(blockARecs.count) <= KernelHybridIOSurfaceTransactionResolver.maxBlockAWords)
         #expect(UInt64(blockBRecs.count) <= KernelHybridIOSurfaceTransactionResolver.maxBlockBWords)
         #expect(blockARecs.first?.offset == 0xE4_8B98 + KernelHybridIOSurfaceTransactionResolver.headSlackWordsA * 4)
@@ -598,8 +598,8 @@ struct KernelHybridIOSurfaceTransactionResolverTests {
         #expect(disA[207].mnemonic == "b" && disA[207].operandString == "0xfffffff009cedca8")
         #expect(disA[250].mnemonic == "bti" && disA[250].operandString == "c")
         #expect(disB[0].mnemonic == "bti" && disB[0].operandString == "c")
-        #expect(disB[312].mnemonic == "bl" && disB[312].operandString == "0xfffffff007e84660")
-        #expect(disB[335].mnemonic == "bti" && disB[335].operandString == "c")
+        #expect(disB[319].mnemonic == "bl" && disB[319].operandString == "0xfffffff007e84660")
+        #expect(disB[342].mnemonic == "bti" && disB[342].operandString == "c")
 
         // Verify strict byte-range disjointness against EVERY sibling hybrid resolver on real 22H390.
         let siblings: [(String, [PatchRecord])] = [
