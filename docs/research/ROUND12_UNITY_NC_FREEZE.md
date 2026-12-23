@@ -302,3 +302,9 @@ Notification Center while capturing `l8oslog -p backboardd` and confirm
 NC pipelines, and verify a Unity game + Photos avatar still render after pull-down/pull-up.
 The 24B156 `Metal` 383.1.2 / 22H390 `AGXMetalA12` 328.5 version skew and the freeze itself
 remain hardware-unverified until that run.
+
+## Round 12 hardware result: Fix B reverted
+
+Deployed on 2026-12-23 (SSHRD transplant of the 22H390 `default.metallib`, `e55ea308...`, over the 24B156 one). On the next boot `backboardd` aborted every ~20 s in `CA::OGL::MetalContext::create_fragment_shader` with `COREANIMATION` termination `Function glass_background_cr_lph was not found in the library` (spec `TgbgA3Xhf_Isrc_Isrc`). The 24B156 archive references `glass_background*` 175 times; the 22H390 archive has 0. [HW][LOG]
+
+The static checks (fat container, MTLB version, AIR/APPLEGPU slices) were not enough: the replacement must also contain every function 24B156 QuartzCore can request. Commit 207848e is reverted, the device copy was restored from `/private/var/root/Library/Liter8/r12-sshrd-bak/default.metallib.24B156`. A future fix must keep the 24B156 archive and add A12-compiled functions only for names proven missing, verified by enumerating the function table of both archives.
