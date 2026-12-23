@@ -200,3 +200,13 @@ Archive rebuilt from the device's `Persist/015f..0160`, `Special/017a..017c`, ti
 - `ic-key-11711224381910920077d.dat` (5140 bytes) is still dated Dec 17 21:25.
 
 Conclusion [INFER]: the failing input is the stale cached shared key. Music never refreshes it because it only renews on its own schedule, so every lossless play replays the same rejected key. Next discriminating test (operator-approved device change): move `ic-key-*.dat` to a backup, then play one lossless track on working Wi-Fi; Music must fetch a new key (`isRenewal` or a server request instead of `Returning cached key`). Restore the backup if the new key also fails.
+
+## Round 12 key-file test (2026-12-23 11:17-11:22, operator-approved)
+
+Moved `ic-key-11711224381910920077d.dat` aside, played one lossless track on Wi-Fi, captured `l8oslog --debug` live (`/tmp/r12logs/l2.txt`), then restored the file (same size, owner `mobile`, Dec 17 mtime). [HW][LOG]
+
+- With no cached key, Music no longer logs `Returning cached key`; it builds an `ICSecureKeyDeliveryRequest` to fetch a fresh key from the server.
+- To build that server request (the SPC, "server playback context"), `mediaplaybackd` calls the same obfuscated FairPlay entry `ojnLk5bGHv1gfF2B7KE62ErZzpg` with the same `30 82 04 CE` certificate, and it returns `-42650` again, before any network request is sent: `FigPKDCPECryptorCreateKeyRequest ... err=-42650 keyRequest:0x0` -> `FAILED to create SPC` -> Music `ICError -7101 "Failed to generate server playback context data"`. Music then skips to the next track, and every track repeats it (363 `createMovieID ... -42650` lines in the capture).
+- `lskdd` starts and resolves its container; the only SEP error in the window is the unrelated `AppleSEPKeyStore ... sel: 43 ret: e00002e2` (already present on every boot).
+
+Conclusion: the stale `ic-key-*.dat` is **not** the cause; disproven. `-42650` comes from FairPlay's `createMovieID` for the packaged-offline-key (Pastis) path, inside `mediaplaybackd`, before any server round trip, so it fails both for a cached key and for a fresh key request. The fault is inside FairPlay on this hybrid (24B156 `libCoreFP`/`lskdd` against the 22H390 SEP/kernel), not in the key cache. Next: disassemble the `createMovieID` / `ojnLk5bGHv1gfF2B7KE62ErZzpg` failure branch that yields -42650 in 24B156 and trace which lskdd/SEP/kernel call it depends on.
