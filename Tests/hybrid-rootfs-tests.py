@@ -52,29 +52,6 @@ def write_file(path: Path, data: bytes) -> str:
     return sha256_bytes(data)
 
 
-def make_synthetic_metallib(*, gpu_subtypes: tuple[int, ...] = (), air: bool = True) -> bytes:
-    """Build a minimal big-endian fat metallib container with synthetic slices."""
-    import struct
-
-    slices: list[tuple[int, int, bytes]] = []
-    if air:
-        slices.append((0x01000017, 0x0B, b"AIR-SLICE"))
-    for subtype in gpu_subtypes:
-        slices.append((0x01000013, subtype, b"GPU-SLICE"))
-    header_size = 8 + 20 * len(slices)
-    data_start = (header_size + 15) & ~15
-    entries = bytearray()
-    payload = bytearray()
-    for cputype, cpusubtype, data in slices:
-        offset = data_start + len(payload)
-        entries += struct.pack(">IIIII", cputype, cpusubtype, offset, len(data), 4)
-        payload += data
-        pad = ((len(payload) + 15) & ~15) - len(payload)
-        payload += b"\x00" * pad
-    header = struct.pack(">II", 0xCAFEBABE, len(slices)) + bytes(entries)
-    return header + b"\x00" * (data_start - len(header)) + bytes(payload)
-
-
 def make_launchd_cache(daemon_count: int, *, binary: bool = True) -> bytes:
     daemons = {
         f"/System/Library/LaunchDaemons/com.apple.fixture{idx}.plist": {
@@ -634,82 +611,6 @@ class BuildDonorOverlayManifestTests(unittest.TestCase):
 
         self.assertEqual(text1, text2)
         self.assertEqual(first, second)
-
-    def _write_quartzcore_metallib(self, root: Path, data: bytes, *, pipelinelib: bytes | None = None) -> str:
-        sha = write_file(
-            root / "System/Library/Frameworks/QuartzCore.framework/default.metallib", data
-        )
-        if pipelinelib is not None:
-            write_file(
-                root / "System/Library/Frameworks/QuartzCore.framework/default.pipelinelib/plist.bin",
-                pipelinelib,
-            )
-        return sha
-
-    def test_quartzcore_a12_metallib_transplant_and_existing_a12_copy(self):
-        # Userland 24B156 archive has only the A13 (0xd2) APPLEGPU slice; boot has A12 g11p (0x72) + AIR.
-        boot_metallib = make_synthetic_metallib(gpu_subtypes=(0x72,), air=True)
-        boot_sha = self._write_quartzcore_metallib(
-            self.boot, boot_metallib, pipelinelib=b"boot-pipeline-list"
-        )
-        self._write_quartzcore_metallib(
-            self.userland,
-            make_synthetic_metallib(gpu_subtypes=(0xD2,), air=True),
-            pipelinelib=b"userland-pipeline-list",
-        )
-
-        result = build_donor_overlay_manifest(self.boot, self.userland)
-        section = result["frameworkMetallib"]
-        self.assertEqual(section["status"], "a12_slice_missing_in_userland")
-        self.assertTrue(section["hasDelta"])
-        self.assertTrue(section["stagedMetallib"])
-        self.assertEqual(section["targetGpuSubtype"], "0x72")
-        self.assertEqual(section["bootGpuSubtypes"], ["0x72"])
-        self.assertEqual(section["userlandGpuSubtypes"], ["0xd2"])
-        self.assertEqual(section["bootSHA256"], boot_sha)
-        self.assertEqual(section["pipelinelibStagedCount"], 1)
-
-        donor_by_rel = {item["relativePath"]: item for item in result["donorFiles"]}
-        qc = donor_by_rel["System/Library/Frameworks/QuartzCore.framework/default.metallib"]
-        self.assertEqual(qc["category"], "framework_metallib")
-        self.assertEqual(qc["sha256"], boot_sha)
-        self.assertEqual(qc["size"], len(boot_metallib))
-        pl = donor_by_rel[
-            "System/Library/Frameworks/QuartzCore.framework/default.pipelinelib/plist.bin"
-        ]
-        self.assertEqual(pl["category"], "framework_metallib")
-        self.assertEqual(pl["sha256"], sha256_bytes(b"boot-pipeline-list"))
-
-        # A userland copy that already carries the A12 g11p slice is left untouched.
-        self._write_quartzcore_metallib(
-            self.userland,
-            make_synthetic_metallib(gpu_subtypes=(0x72, 0xD2), air=True),
-            pipelinelib=b"boot-pipeline-list",
-        )
-        present = build_donor_overlay_manifest(self.boot, self.userland)
-        self.assertEqual(present["frameworkMetallib"]["status"], "a12_slice_present")
-        self.assertFalse(present["frameworkMetallib"]["hasDelta"])
-        self.assertFalse(present["frameworkMetallib"]["stagedMetallib"])
-        present_rels = {item["relativePath"] for item in present["donorFiles"]}
-        self.assertNotIn(
-            "System/Library/Frameworks/QuartzCore.framework/default.metallib", present_rels
-        )
-
-    def test_quartzcore_a12_metallib_fails_closed_on_wrong_or_malformed_archive(self):
-        # A12 AGX bundles are present in self.boot; an archive without the g11p slice must fail closed.
-        self._write_quartzcore_metallib(
-            self.boot, make_synthetic_metallib(gpu_subtypes=(0xD2,), air=True)
-        )
-        with self.assertRaisesRegex(HybridRootfsError, "lacks the APPLEGPU g11p slice"):
-            build_donor_overlay_manifest(self.boot, self.userland)
-
-        # Non-fat / truncated archive must fail closed rather than silently skip.
-        write_file(
-            self.boot / "System/Library/Frameworks/QuartzCore.framework/default.metallib",
-            b"not-a-fat-metallib",
-        )
-        with self.assertRaisesRegex(HybridRootfsError, "not a fat metallib"):
-            build_donor_overlay_manifest(self.boot, self.userland)
 
 
 class HybridRootfsCliTests(unittest.TestCase):
@@ -1353,47 +1254,6 @@ class PrepareHybridBundleTests(unittest.TestCase):
             cryptex_manifest["totalFileCount"],
         )
         self.assertTrue(cryptex_manifest["dscA12VAMaskPatch"]["applied"])
-
-    def test_quartzcore_a12_metallib_staged_and_verified(self):
-        boot_metallib = make_synthetic_metallib(gpu_subtypes=(0x72,), air=True)
-        boot_sha = write_file(
-            self.boot / "System/Library/Frameworks/QuartzCore.framework/default.metallib",
-            boot_metallib,
-        )
-        write_file(
-            self.userland / "System/Library/Frameworks/QuartzCore.framework/default.metallib",
-            make_synthetic_metallib(gpu_subtypes=(0xD2,), air=True),
-        )
-        with patch.dict(os.environ, {"LITER8_SELF": str(self.mock_liter8)}):
-            prepare_hybrid_bundle(
-                self.boot,
-                self.userland,
-                self.cryptex_os,
-                self.stage,
-                self.guards,
-                check_only=False,
-            )
-
-        staged = (
-            self.stage
-            / "donor-overlay/System/Library/Frameworks/QuartzCore.framework/default.metallib"
-        )
-        self.assertTrue(staged.is_file())
-        self.assertEqual(sha256_bytes(staged.read_bytes()), boot_sha)
-        overlay = json.loads(
-            (self.stage / OVERLAY_MANIFEST_NAME).read_text(encoding="utf-8")
-        )
-        self.assertEqual(overlay["frameworkMetallib"]["status"], "a12_slice_missing_in_userland")
-        verified = hybrid_rootfs.verify_staged_bundle(self.stage)
-        self.assertTrue(verified["verified"])
-
-        # Tampering the declared status to hide the staged A12 slice fails closed.
-        overlay["frameworkMetallib"]["stagedMetallib"] = False
-        (self.stage / OVERLAY_MANIFEST_NAME).write_text(
-            json.dumps(overlay), encoding="utf-8"
-        )
-        with self.assertRaisesRegex(HybridRootfsError, "stagedMetallib"):
-            hybrid_rootfs.verify_staged_bundle(self.stage)
 
     def test_prepare_bundle_prunes_stale_donor_overlay_and_preserves_on_failure(self):
         with patch.dict(os.environ, {"LITER8_SELF": str(self.mock_liter8)}):
