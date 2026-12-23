@@ -188,3 +188,15 @@ A quicker secondary check (no UI run needed) is that `MKBGetDeviceLockState` is 
 - Exact call sites of `iTunesCloud.framework`'s MKB imports (could not map the extracted DSC image's undefined-symbol call sites); only the startup log usage is observed.
 - Whether moving the single `ic-key-*.dat` aside makes lossless play (needs operator write approval; not executed here).
 - No reboot, no daemon restarts, no device writes, no key/certificate contents read or printed.
+
+## Round 12 live capture (2026-12-23 10:54:52, operator-triggered lossless play)
+
+Archive rebuilt from the device's `Persist/015f..0160`, `Special/017a..017c`, timesync and uuidtext, decoded with `log show --archive` (host copy `/tmp/r12logs/ll_show.txt`). [LOG]
+
+- `Music` (`ICMusicContentKeySession`): `Requesting persistable content key ... skd://itunes.apple.com/P000000000/s1/e1`, then `isRenewal=NO`, then `Returning cached key ... renewalDate=Fri Dec 18 21:25:54 2026`. Music hands the Dec 17 `ic-key-*.dat` key to playback without renewing it, although its renewal date passed five days ago.
+- `mediaplaybackd` (`FigPKDKeyManager`): `use offline key:1`, `set packaged offline key`, connects to `com.apple.lskdd.xpc`, and 132 ms later `ojnLk5bGHv1gfF2B7KE62ErZzpg returned with status: -42650` -> `keyManager_createMovieIDInternal ... err=-42650` -> `Key load FAILED`.
+- No `AppleSEPKeyStore` failure, no `deviceUnlocked` / AMFI line, and no sandbox denial in the window: the lock-state hypothesis stays disproven.
+- `lskdd` logs nothing itself. Its only side effect is an `AppleKeyServicesCRL2` metadata refresh that failed with `MADownloadNotConnectedToInternet` (Wi-Fi was re-associating; the Dec 21 failure had a successful CRL download and still returned -42650, so the CRL is not the cause).
+- `ic-key-11711224381910920077d.dat` (5140 bytes) is still dated Dec 17 21:25.
+
+Conclusion [INFER]: the failing input is the stale cached shared key. Music never refreshes it because it only renews on its own schedule, so every lossless play replays the same rejected key. Next discriminating test (operator-approved device change): move `ic-key-*.dat` to a backup, then play one lossless track on working Wi-Fi; Music must fetch a new key (`isRenewal` or a server request instead of `Returning cached key`). Restore the backup if the new key also fails.
