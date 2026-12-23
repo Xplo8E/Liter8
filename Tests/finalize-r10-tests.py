@@ -984,7 +984,7 @@ sys.exit(subprocess.run(["/usr/bin/shasum", *args]).returncode)
         seq = [
             (e["kind"], e["args"])
             for e in log_events(sb)
-            if (e.get("kind") == "apt-get" and "dash" in e["args"])
+            if (e.get("kind") == "apt-get" and "dash" in list(e["args"]))  # type: ignore[call-overload]
             or (e.get("kind") == "dpkg" and e["args"] == ["--configure", "-a"])
         ]
         self.assertEqual(
@@ -1048,6 +1048,56 @@ sys.exit(subprocess.run(["/usr/bin/shasum", *args]).returncode)
         self.assertFalse((jb / "usr/bin/dash").exists())
         dpkg_calls = [e["args"] for e in log_events(sb) if e.get("kind") == "dpkg"]
         self.assertNotIn(["--configure", "-a"], dpkg_calls)
+
+    def _plant_stored_ddi(self, sb: dict[str, object]) -> Path:
+        ddi = Path(sb["dev_root"]) / (  # type: ignore[arg-type]
+            "private/var/db/com.apple.security.cryptexd/codex.system/cryptex/com.apple.MobileAsset.DDI"
+        )
+        ddi.mkdir(parents=True)
+        for name in ("cx1p", "gdmg", "ginf", "gtcd", "gtgv", "im4m"):
+            (ddi / name).write_bytes(name.encode())
+        return ddi
+
+    def test_stored_ddi_is_reported_by_check_without_mutation(self) -> None:
+        sb = self._create_sandbox(jb_mode="roothide")
+        apply_res = self._run_finalize(sb, [], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        self.assertIn("no stored Xcode DDI cryptex", apply_res.stdout)
+        ddi = self._plant_stored_ddi(sb)
+        before = snapshot_tree(Path(sb["dev_root"]))  # type: ignore[arg-type]
+        chk = self._run_finalize(
+            sb, ["--check", "--clear-stale-ddi"], jb_mode="roothide", pkg_manager="sileo"
+        )
+        self.assertNotEqual(chk.returncode, 0, chk.stdout)
+        self.assertIn("PENDING: stored Xcode DDI cryptex", chk.stdout)
+        self.assertIn("--clear-stale-ddi", chk.stdout)
+        self.assertEqual(before, snapshot_tree(Path(sb["dev_root"])))  # type: ignore[arg-type]
+        self.assertTrue(ddi.is_dir())
+        # Apply without the flag warns but never moves it.
+        warn = self._run_finalize(sb, [], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(warn.returncode, 0, warn.stdout + warn.stderr)
+        self.assertIn("WARNING: stored Xcode DDI cryptex", warn.stdout)
+        self.assertTrue(ddi.is_dir())
+        killed = " ".join(self._killall_args(sb))
+        self.assertNotIn("cryptexd", killed)
+
+    def test_clear_stale_ddi_moves_it_aside_and_check_passes(self) -> None:
+        sb = self._create_sandbox(jb_mode="roothide")
+        apply_res = self._run_finalize(sb, [], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        ddi = self._plant_stored_ddi(sb)
+        fix = self._run_finalize(sb, ["--clear-stale-ddi"], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(fix.returncode, 0, fix.stdout + fix.stderr)
+        self.assertIn("moved the stored DDI cryptex to", fix.stdout)
+        self.assertFalse(ddi.exists())
+        baks = list((Path(sb["dev_root"]) / "private/var/root/Library/Liter8").glob("ddi-bak-*/com.apple.MobileAsset.DDI"))  # type: ignore[arg-type]
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(sorted(p.name for p in baks[0].iterdir()), ["cx1p", "gdmg", "ginf", "gtcd", "gtgv", "im4m"])
+        self.assertEqual((baks[0] / "gdmg").read_bytes(), b"gdmg")
+        self.assertNotIn("cryptexd", " ".join(self._killall_args(sb)))
+        chk = self._run_finalize(sb, ["--check"], jb_mode="roothide", pkg_manager="sileo")
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        self.assertIn("no stored Xcode DDI cryptex", chk.stdout)
 
 
 if __name__ == "__main__":

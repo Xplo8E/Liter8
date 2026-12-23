@@ -11,6 +11,8 @@
 #                           explicitly arm .liter8-localauth (l8localauth.dylib required)
 #   ./finalize.sh --repair-shell
 #                           reinstall the dash package when usr/bin/sh is broken
+#   ./finalize.sh --clear-stale-ddi
+#                           move a stored Xcode DDI cryptex aside (it blocks USB at boot)
 #
 # Every mutation is one-time and guarded. In particular, uicache -a must never
 # become a per-boot repair: after container applications exist it can classify
@@ -37,11 +39,13 @@ LDID_HOST="$TOOLS_DIR/ldid_macosx_arm64"
 CHECK_ONLY=0
 REARM_PASSCODE=0
 REPAIR_SHELL=0
+CLEAR_STALE_DDI=0
 for arg in "$@"; do
     case "$arg" in
         --check) CHECK_ONLY=1 ;;
         --rearm-passcode) REARM_PASSCODE=1 ;;
         --repair-shell) REPAIR_SHELL=1 ;;
+        --clear-stale-ddi) CLEAR_STALE_DDI=1 ;;
         *)
             printf '    [!] unknown argument: %s\n' "$arg"
             exit 1
@@ -503,6 +507,54 @@ case "$sh_probe" in
         else
             skip "WARNING: could not verify $JBROOT/usr/bin/sh"
         fi
+        ;;
+esac
+
+# Stored DDI cryptex guard. When Xcode mounts its Developer Disk Image,
+# cryptexd stores it under codex.system/cryptex and re-installs it on every
+# boot. On this hybrid its trust cache load fails with "device is locked"
+# (0xe00002d8), cryptexd's bootstrap never completes, lockdownd blocks in
+# MobileStorageCopyDevices -> cryptex_copy_list behind it, and USB device mode
+# never comes up (measured on iPhone11,6 24B156 RootHide; see
+# docs/research/ROUND12_CRYPTEXD_DEVICE_LOCKED.md). --check reports it;
+# --clear-stale-ddi moves it aside. Never restart cryptexd here: that unmounts
+# the live cryptexes and hung the device. The move takes effect on next boot.
+DDI_REL=private/var/db/com.apple.security.cryptexd/codex.system/cryptex/com.apple.MobileAsset.DDI
+ddi_probe=$(sh_dev "$RPATH
+    # RootHide jbroot tools see the real root under /rootfs; rootless sees it
+    # directly. Report which view matched, not a path, and build it host-side.
+    if ls -d '/rootfs/$DDI_REL' >/dev/null 2>&1; then echo PRESENT:/rootfs
+    elif ls -d '/$DDI_REL' >/dev/null 2>&1; then echo PRESENT:
+    else echo ABSENT; fi" < /dev/null 2>/dev/null | tr -d '\r') || ddi_probe=ERR
+case "$ddi_probe" in
+    ABSENT)
+        ok "no stored Xcode DDI cryptex (USB is not blocked by cryptexd)"
+        ;;
+    PRESENT:*)
+        ddi_root=${ddi_probe#PRESENT:}
+        ddi_path="$ddi_root/$DDI_REL"
+        if (( CLEAR_STALE_DDI )) && (( ! CHECK_ONLY )); then
+            say "stored DDI cryptex (--clear-stale-ddi)"
+            # Not /private/var/tmp: it is wiped at boot, and the move only
+            # takes effect on the next boot. Same volume, so mv is a rename.
+            ddi_bak="$ddi_root/private/var/root/Library/Liter8/ddi-bak-$(date +%Y%m%d%H%M%S)"
+            ddi_move=$(sh_dev "$RPATH
+                ls -d '$ddi_bak' >/dev/null 2>&1 && { echo BACKUP_EXISTS; exit 0; }
+                mkdir -p '$ddi_bak' && mv '$ddi_path' '$ddi_bak/' || { echo MOVE_FAIL; exit 0; }
+                ls -d '$ddi_path' >/dev/null 2>&1 && { echo STILL_PRESENT; exit 0; }
+                ls '$ddi_bak/com.apple.MobileAsset.DDI' | grep -q . || { echo BACKUP_EMPTY; exit 0; }
+                sync; echo MOVED" < /dev/null 2>/dev/null | tr -d '\r') || ddi_move=PROBE_ERR
+            [[ "$ddi_move" == MOVED ]] || die "could not move the stored DDI cryptex aside: $ddi_move"
+            ok "moved the stored DDI cryptex to $ddi_bak; reboot to bring USB back"
+        elif (( CHECK_ONLY )); then
+            skip "PENDING: stored Xcode DDI cryptex at $ddi_path blocks lockdownd and USB at boot; clear with: finalize.sh --clear-stale-ddi"
+            FINALIZE_INCOMPLETE=1
+        else
+            skip "WARNING: stored Xcode DDI cryptex at $ddi_path blocks lockdownd and USB at boot; rerun with --clear-stale-ddi"
+        fi
+        ;;
+    *)
+        skip "WARNING: could not check for a stored DDI cryptex"
         ;;
 esac
 
