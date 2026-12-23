@@ -72,6 +72,7 @@ let resolverGroups: [String: [String: String]] = [
         "hybrid-haptics": KernelHybridHapticsResolver.name,
         "hybrid-workloop-flag": KernelHybridWorkloopFlagResolver.name,
         "hybrid-devmotion": KernelHybridDevMotionResolver.name,
+        "hybrid-wake-gesture": KernelHybridWakeGestureResolver.name,
         "hybrid-vm-flags": KernelHybridVMFlagsResolver.name,
         "hybrid-gpu-role": KernelHybridGPURoleResolver.name,
         "hybrid-sandbox-builtin-profile": KernelHybridSandboxBuiltinProfileResolver.name,
@@ -406,6 +407,9 @@ func resolveRecords(
     case KernelHybridDevMotionResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridDevMotionResolver().resolve(in: image)
+    case KernelHybridWakeGestureResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridWakeGestureResolver().resolve(in: image)
     case KernelHybridVMFlagsResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelHybridVMFlagsResolver().resolve(in: image)
