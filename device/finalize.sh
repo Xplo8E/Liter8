@@ -956,6 +956,39 @@ if [[ "$JB_MODE" == roothide ]]; then
         return 0
     }
 
+    # Upstream Sileo-roothide links @rpath/liblzma.5.dylib and only carries the
+    # @loader_path/.jbroot/usr/lib RootHide rpath. The bootstrap ships liblzma in
+    # usr/lib, but liblzma5 5.4.4-1 from the roothide repo moves it to
+    # usr/local/lib, after which a Sileo updated from its own repo (which drops our
+    # host-patched rpath) aborts at launch. Measured on iPhone11,6 24B156 RootHide,
+    # 2026-12-23. A relative usr/lib link to the package's file fixes it; it is only
+    # created when usr/lib has no entry at all, so a real file is never replaced.
+    rh_lzma_compat_state() {
+        sh_dev "$RPATH
+            L='$JBROOT/usr/lib/liblzma.5.dylib'
+            if [ -e \"\$L\" ]; then echo OK
+            elif [ -L \"\$L\" ]; then echo DANGLING
+            elif [ -f '$JBROOT/usr/local/lib/liblzma.5.dylib' ]; then echo MISSING
+            else echo NO_LZMA; fi" < /dev/null 2>/dev/null | tr -d '\r'
+    }
+
+    rh_ensure_lzma_compat() {
+        local state
+        state=$(rh_lzma_compat_state)
+        case "$state" in
+            OK) skip "$JBROOT/usr/lib/liblzma.5.dylib already resolves" ;;
+            NO_LZMA) skip "liblzma5 is not installed; no usr/lib compat link needed" ;;
+            MISSING)
+                sh_dev "$RPATH; ln -s ../local/lib/liblzma.5.dylib '$JBROOT/usr/lib/liblzma.5.dylib'" < /dev/null >/dev/null \
+                    || die "could not link $JBROOT/usr/lib/liblzma.5.dylib"
+                [[ "$(rh_lzma_compat_state)" == OK ]] \
+                    || die "$JBROOT/usr/lib/liblzma.5.dylib does not resolve after linking"
+                ok "linked $JBROOT/usr/lib/liblzma.5.dylib -> ../local/lib/liblzma.5.dylib for Sileo"
+                ;;
+            *) die "$JBROOT/usr/lib/liblzma.5.dylib is a dangling link or could not be checked ($state)" ;;
+        esac
+    }
+
     rh_overlay_sileo() {
         local sileo_src="payload-roothide/Sileo.app" sileo_tar ents bin_check
         [[ -d "$sileo_src" && ! -L "$sileo_src" ]] \
@@ -1404,6 +1437,11 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
                 skip "PENDING: org.coolstar.sileo is not installed"
                 FINALIZE_INCOMPLETE=1
             fi
+            case "$(rh_lzma_compat_state)" in
+                OK|NO_LZMA) ok "liblzma.5.dylib resolves under $JBROOT/usr/lib" ;;
+                *) skip "PENDING: $JBROOT/usr/lib/liblzma.5.dylib is missing (Sileo aborts at launch with 'Library not loaded: @rpath/liblzma.5.dylib')"
+                   FINALIZE_INCOMPLETE=1 ;;
+            esac
         fi
         if want_irisin; then
             IRISIN_ST=$(rh_pkg_status "$IRISIN_PKG" || true)
@@ -1545,6 +1583,7 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             else
                 skip "sanitized Sileo.app already overlaid and held"
             fi
+            rh_ensure_lzma_compat
         fi
 
         if want_irisin; then
