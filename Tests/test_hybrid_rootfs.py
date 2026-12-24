@@ -1844,6 +1844,10 @@ class HybridBoardAssetsBundleVerificationTests(unittest.TestCase):
             {"PortTypeBackWide": 1.0, "PortTypeBackTelephoto": 2.0},
         )
         self.assertEqual(dual["stillImageDepthDataType"], 1)
+        self.assertEqual(
+            dual["synchronizedStreamsSwitchOverParameters"]["teleExposureLimitsDisabled"],
+            True,
+        )
 
         verified = verify_staged_bundle(self.stage)
         self.assertTrue(verified["verified"])

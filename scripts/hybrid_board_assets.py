@@ -101,6 +101,12 @@ _AVCAPTURE_SESSION_BASENAME = "AVCaptureSession.plist"
 _CAMERA_SETUP_BASENAME = "CameraSetup.plist"
 _SYNC_BASE_ZOOM_OVERRIDES_KEY = "synchronizedStreamsBaseZoomFactorOverrides"
 _SYNC_BASE_ZOOM_PORT_TYPES = ("PortTypeBackWide", "PortTypeBackTelephoto")
+# Round 13 measured 2x switching from PortTypeBackTelephoto back to
+# PortTypeBack after a few frames. 22H390 tele AE properties are read under
+# 24B156 userland, so BWBravoStreamSelector can treat every tele frame as at
+# max gain/EIT and take its exposure-limit fallback. Disable that optional
+# switch-over gate; focus-distance and other stream-selection checks remain.
+_SYNC_TELE_EXPOSURE_LIMITS_DISABLED_KEY = "teleExposureLimitsDisabled"
 
 # D331p Back Dual Camera telephoto/wide base zoom factor.
 # The 22H390 D331p cameracaptured volatile source table measures
@@ -265,18 +271,30 @@ def _complete_capture_session_for_board(
         if not isinstance(dual.get(companion), dict):
             raise BoardAssetError(f"D331p Back Dual Camera missing synchronized key {companion!r}")
 
-    if _SYNC_BASE_ZOOM_OVERRIDES_KEY in dual:
-        existing = dual[_SYNC_BASE_ZOOM_OVERRIDES_KEY]
-        if not isinstance(existing, dict) or any(
-            port not in existing for port in _SYNC_BASE_ZOOM_PORT_TYPES
-        ):
-            raise BoardAssetError(
-                f"Existing {_SYNC_BASE_ZOOM_OVERRIDES_KEY} on D331p Back Dual Camera has unexpected structure"
-            )
-        return None, {"status": "already-present", "value": dict(existing)}
+    existing_overrides = dual.get(_SYNC_BASE_ZOOM_OVERRIDES_KEY)
+    if existing_overrides is not None and (
+        not isinstance(existing_overrides, dict)
+        or any(port not in existing_overrides for port in _SYNC_BASE_ZOOM_PORT_TYPES)
+    ):
+        raise BoardAssetError(
+            f"Existing {_SYNC_BASE_ZOOM_OVERRIDES_KEY} on D331p Back Dual Camera has unexpected structure"
+        )
+    switch_over = dual["synchronizedStreamsSwitchOverParameters"]
+    assert isinstance(switch_over, dict)
+    existing_limits_disabled = switch_over.get(_SYNC_TELE_EXPOSURE_LIMITS_DISABLED_KEY)
+    if existing_limits_disabled is not None and not isinstance(existing_limits_disabled, bool):
+        raise BoardAssetError(
+            f"Existing {_SYNC_TELE_EXPOSURE_LIMITS_DISABLED_KEY} on D331p Back Dual Camera is not a boolean"
+        )
+
+    if existing_overrides is not None and existing_limits_disabled is not None:
+        return None, {"status": "already-present", "value": dict(existing_overrides)}
 
     _validate_d331p_camera_setup(donor_root)
-    dual[_SYNC_BASE_ZOOM_OVERRIDES_KEY] = dict(_D331P_SYNC_BASE_ZOOM_OVERRIDES)
+    if existing_overrides is None:
+        dual[_SYNC_BASE_ZOOM_OVERRIDES_KEY] = dict(_D331P_SYNC_BASE_ZOOM_OVERRIDES)
+    if existing_limits_disabled is None:
+        switch_over[_SYNC_TELE_EXPOSURE_LIMITS_DISABLED_KEY] = True
     new_raw = plistlib.dumps(data, fmt=fmt, sort_keys=False)
     reparsed = _load_plist_dict(new_raw, "completed D331p AVCaptureSession.plist")
     re_devices = reparsed.get("AVCaptureDevices")
@@ -290,10 +308,15 @@ def _complete_capture_session_for_board(
         ),
         None,
     )
-    if not isinstance(re_dual, dict) or re_dual.get(_SYNC_BASE_ZOOM_OVERRIDES_KEY) != _D331P_SYNC_BASE_ZOOM_OVERRIDES:
+    expected_overrides = (
+        existing_overrides if existing_overrides is not None else _D331P_SYNC_BASE_ZOOM_OVERRIDES
+    )
+    if not isinstance(re_dual, dict) or re_dual.get(_SYNC_BASE_ZOOM_OVERRIDES_KEY) != expected_overrides:
         raise BoardAssetError("Serialized D331p AVCaptureSession.plist failed override verification")
-    return new_raw, {"status": "applied", "value": dict(_D331P_SYNC_BASE_ZOOM_OVERRIDES)}
-
+    re_switch = re_dual.get("synchronizedStreamsSwitchOverParameters")
+    if not isinstance(re_switch, dict) or re_switch.get(_SYNC_TELE_EXPOSURE_LIMITS_DISABLED_KEY) is not True:
+        raise BoardAssetError("Serialized D331p AVCaptureSession.plist failed telephoto limit override verification")
+    return new_raw, {"status": "applied", "value": dict(expected_overrides)}
 
 def complete_staged_board_assets(
     staged_root: Path,
@@ -442,7 +465,10 @@ def _ensure_contained_no_symlink(root: Path, rel: Path, *, label: str) -> Path:
     current = root_real
     for part in rel.parts:
         current = current / part
-        st = os.lstat(current)
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            raise BoardAssetError(f"Cannot lstat {current}: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
             raise BoardAssetError(f"Refusing symlink in {label}: {current}")
     resolved = current.resolve(strict=True)
@@ -459,7 +485,10 @@ def _collect_donor_files(donor_root: Path, rel_root: str) -> List[Tuple[str, Pat
     if not os.path.lexists(candidate):
         raise BoardAssetError(f"Required donor asset missing: {rel_root}")
     base = _ensure_contained_no_symlink(donor_root, rel, label="donor")
-    st = os.lstat(base)
+    try:
+        st = os.lstat(base)
+    except OSError as exc:
+        raise BoardAssetError(f"Cannot lstat donor asset {base}: {exc}") from exc
     if stat.S_ISREG(st.st_mode):
         return [(rel.as_posix(), base)]
     if not stat.S_ISDIR(st.st_mode):
@@ -472,11 +501,18 @@ def _collect_donor_files(donor_root: Path, rel_root: str) -> List[Tuple[str, Pat
         dpath = Path(dirpath)
         for dname in dirnames:
             sub = dpath / dname
-            if stat.S_ISLNK(os.lstat(sub).st_mode):
+            try:
+                dst = os.lstat(sub)
+            except OSError as exc:
+                raise BoardAssetError(f"Cannot lstat donor directory {sub}: {exc}") from exc
+            if stat.S_ISLNK(dst.st_mode):
                 raise BoardAssetError(f"Refusing symlink directory in donor tree: {sub}")
         for fname in filenames:
             fpath = dpath / fname
-            fst = os.lstat(fpath)
+            try:
+                fst = os.lstat(fpath)
+            except OSError as exc:
+                raise BoardAssetError(f"Cannot lstat donor file {fpath}: {exc}") from exc
             if stat.S_ISLNK(fst.st_mode):
                 raise BoardAssetError(f"Refusing symlink file in donor tree: {fpath}")
             if not stat.S_ISREG(fst.st_mode):
@@ -521,12 +557,18 @@ def plan_board_assets(
             target_path = target_real / rel_path
             if os.path.lexists(target_path):
                 # Never follow symlink in target tree.
-                tst = os.lstat(target_path)
+                try:
+                    tst = os.lstat(target_path)
+                except OSError as exc:
+                    raise BoardAssetError(f"Cannot lstat target path {target_path}: {exc}") from exc
                 if stat.S_ISLNK(tst.st_mode):
                     raise BoardAssetError(f"Refusing to shadow symlink in target root: {rel_str}")
                 already_present.append(rel_str)
                 continue
-            donor_stat = os.lstat(donor_file)
+            try:
+                donor_stat = os.lstat(donor_file)
+            except OSError as exc:
+                raise BoardAssetError(f"Cannot lstat donor file {donor_file}: {exc}") from exc
             sha256 = _sha256_file(donor_file)
             if rel_str == _capture_session_rel_path(profile.board_tag):
                 _complete_capture_session_for_board(

@@ -381,7 +381,16 @@ class HybridBoardAssetsTests(unittest.TestCase):
                 {"PortTypeBackWide": 1.0, "PortTypeBackTelephoto": 2.0},
             )
             for key, value in donor_dual.items():
+                if key == "synchronizedStreamsSwitchOverParameters":
+                    continue
                 self.assertEqual(dual[key], value)
+            self.assertEqual(
+                dual["synchronizedStreamsSwitchOverParameters"],
+                {
+                    "minFocusDistanceChange": 15,
+                    "teleExposureLimitsDisabled": True,
+                },
+            )
             self.assertEqual(dual["stillImageDepthDataType"], 1)
             self.assertEqual((out / f"{_CAPTURE_REL}/D331p/CameraSetup.plist").read_bytes(), donor_setup)
 
@@ -404,7 +413,7 @@ class HybridBoardAssetsTests(unittest.TestCase):
             self.assertEqual(rerun, staged)
             self.assertEqual((out / rel_session).read_bytes(), staged_session)
 
-    def test_stage_never_overwrites_existing_d331p_sync_base_zoom(self) -> None:
+    def test_stage_preserves_existing_d331p_sync_base_zoom_and_adds_tele_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             donor = base / "donor"
@@ -422,12 +431,67 @@ class HybridBoardAssetsTests(unittest.TestCase):
             rel_session = f"{_CAPTURE_REL}/D331p/AVCaptureSession.plist"
 
             staged = hba.stage_board_assets(donor, target, out, "D331p")
+            staged_session = (out / rel_session).read_bytes()
+            parsed = plistlib.loads(staged_session)
+            dual = next(
+                d for d in parsed["AVCaptureDevices"] if d.get("uniqueName") == "Back Dual Camera"
+            )
+            self.assertEqual(dual["synchronizedStreamsBaseZoomFactorOverrides"], existing)
+            self.assertEqual(
+                dual["synchronizedStreamsSwitchOverParameters"],
+                {"minFocusDistanceChange": 15, "teleExposureLimitsDisabled": True},
+            )
+            manifest_entry = next(
+                e for e in staged["files"] if e["path"] == rel_session  # type: ignore[index]
+            )
+            self.assertEqual(manifest_entry["sha256"], hashlib.sha256(staged_session).hexdigest())
+            self.assertEqual(manifest_entry["bootSHA256"], hashlib.sha256(donor_session).hexdigest())
+
+    def test_stage_skips_when_both_d331p_capture_overrides_present(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            out = base / "staged"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+            session = _minimal_d331p_capture_session(
+                overrides={"PortTypeBackWide": 1.0, "PortTypeBackTelephoto": 1.5}
+            )
+            session["AVCaptureDevices"][2]["synchronizedStreamsSwitchOverParameters"][
+                "teleExposureLimitsDisabled"
+            ] = False
+            donor_session, _ = _install_capture_fixtures(
+                donor, target, session=session
+            )
+            rel_session = f"{_CAPTURE_REL}/D331p/AVCaptureSession.plist"
+
+            staged = hba.stage_board_assets(donor, target, out, "D331p")
             self.assertEqual((out / rel_session).read_bytes(), donor_session)
             manifest_entry = next(
                 e for e in staged["files"] if e["path"] == rel_session  # type: ignore[index]
             )
             self.assertEqual(manifest_entry["sha256"], hashlib.sha256(donor_session).hexdigest())
             self.assertNotIn("bootSHA256", manifest_entry)
+
+    def test_stage_rejects_non_boolean_tele_exposure_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            donor = base / "donor"
+            target = base / "target"
+            out = base / "staged"
+            donor.mkdir()
+            target.mkdir()
+            _populate_synthetic_donor(donor, "D331p")
+            session = _minimal_d331p_capture_session()
+            session["AVCaptureDevices"][2]["synchronizedStreamsSwitchOverParameters"][
+                "teleExposureLimitsDisabled"
+            ] = "yes"
+            _install_capture_fixtures(donor, target, session=session)
+            with self.assertRaises(hba.BoardAssetError):
+                hba.stage_board_assets(donor, target, out, "D331p")
+            self.assertFalse(out.exists())
 
     def test_stage_skips_sync_base_zoom_when_24b156_schema_lacks_key(self) -> None:
         with tempfile.TemporaryDirectory() as td:
