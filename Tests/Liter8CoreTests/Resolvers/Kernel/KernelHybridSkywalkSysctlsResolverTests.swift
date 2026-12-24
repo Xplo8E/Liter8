@@ -174,8 +174,8 @@ final class KernelHybridSkywalkSysctlsResolverTests: XCTestCase {
         // 2115 prior to Round 12 wake-gesture bridge, plus 64 records from
         // KernelHybridWakeGestureResolver (63-word cave shim + 1 dispatch hook).
         let hybrid = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(hybrid.count, 2186)
-        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2186)
+        XCTAssertEqual(hybrid.count, 2201)
+        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2201)
     }
 
     func testFailsClosedOnReal24B156Kernelcache() throws {
