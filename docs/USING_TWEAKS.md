@@ -170,7 +170,7 @@ When provisioned with `--jb-mode roothide`:
   `get-task-allow` stripped), and held via `apt-mark hold` inside
   `<jbroot>/Applications/`.
 - **Debugger:** `fw setup-debugger --jb-mode roothide` installs and re-signs
-  `debugserver-16` from RootHide APT into `<jbroot>/usr/bin/debugserver-16` and
+  `debugserver-14` from RootHide APT into `<jbroot>/usr/bin/debugserver-14` and
   skips TrollStore Lite.
 - **Markers & emergency SSH recovery:** `.lhook_autoenable`,
   `.liter8-roothide-hooks`, `.liter8-cfprefsd-hook`, `.liter8-localauth`,

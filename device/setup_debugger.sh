@@ -263,8 +263,8 @@ fi
 if [[ "$JB_MODE" == "roothide" ]]; then
     JBROOT=$(print -r -- "$PROBE_RAW" | validate_roothide_probe roothide) || exit 1
     RPATH="export PATH=${JBROOT}/usr/bin:${JBROOT}/usr/sbin:${JBROOT}/bin:${JBROOT}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
-    DS_PATH="${JBROOT}/usr/lib/llvm-16/bin/debugserver"
-    DS_BIN="${JBROOT}/usr/bin/debugserver-16"
+    DS_PATH="${JBROOT}/usr/lib/llvm-14/bin/debugserver"
+    DS_BIN="${JBROOT}/usr/bin/debugserver-14"
     WORK_DIR="payload-roothide/.work"
     ok "RootHide jbroot: $JBROOT"
 
@@ -364,7 +364,7 @@ if [[ "$JB_MODE" == "roothide" ]]; then
     if (( CHECK_ONLY )); then
         say "check only, nothing changed"
         sh_dev "$RPATH; dpkg-query -W -f='    \${Package} \${Version} \${db:Status-Status}\n' \
-            debugserver-16 libllvm16 libclang-cpp16 2>&1" || true
+            debugserver-14 libllvm14 libclang-cpp14 2>&1" || true
         if (( INSTALLED )); then
             ok "debugserver at $DS_PATH is ad-hoc signed with all 3 debugger entitlements"
         else
@@ -375,19 +375,19 @@ if [[ "$JB_MODE" == "roothide" ]]; then
     fi
 
     if (( ! INSTALLED )); then
-        say "installing debugserver-16 from RootHide APT"
+        say "installing debugserver-14 from RootHide APT"
         sh_dev "$RPATH
-            DEBIAN_FRONTEND=noninteractive '${JBROOT}/usr/bin/apt-get' install -y debugserver-16 > /tmp/.liter8-apt.log 2>&1
+            DEBIAN_FRONTEND=noninteractive '${JBROOT}/usr/bin/apt-get' install -y debugserver-14 > /tmp/.liter8-apt.log 2>&1
             rc=\$?
             tail -8 /tmp/.liter8-apt.log
             rm -f /tmp/.liter8-apt.log
-            exit \$rc" || die "apt-get install -y debugserver-16 failed"
-        ok "debugserver-16 and its RootHide dependencies installed"
+            exit \$rc" || die "apt-get install -y debugserver-14 failed"
+        ok "debugserver-14 and its RootHide dependencies installed"
 
         sh_dev "$RPATH; [ -x '${JBROOT}/usr/libexec/liter8/roothide-fixlinks' ]" \
             || die "${JBROOT}/usr/libexec/liter8/roothide-fixlinks missing; run fw finalize --jb-mode roothide first"
         sh_dev "$RPATH; '${JBROOT}/usr/libexec/liter8/roothide-fixlinks'" \
-            || die "roothide-fixlinks failed after installing debugserver-16"
+            || die "roothide-fixlinks failed after installing debugserver-14"
         ok "roothide-fixlinks normalized debugserver symlinks and .jbroot links"
 
         say "re-signing debugserver with debugger entitlements"
@@ -395,7 +395,7 @@ if [[ "$JB_MODE" == "roothide" ]]; then
         ENT_PLIST="$WORK_DIR/debugserver.entitlements.plist"
         rm -f "$STOCK_BIN" "$ENT_PLIST"
         sh_dev "$RPATH; [ -f '$DS_PATH' ] && cat '$DS_PATH'" > "$STOCK_BIN" 2>/dev/null || true
-        [[ -s "$STOCK_BIN" ]] || die "$DS_PATH missing after installing debugserver-16"
+        [[ -s "$STOCK_BIN" ]] || die "$DS_PATH missing after installing debugserver-14"
 
         codesign -d --entitlements "$ENT_PLIST" --xml "$STOCK_BIN" 2>/dev/null \
             || die "cannot read stock debugserver entitlements"
@@ -430,7 +430,7 @@ if [[ "$JB_MODE" == "roothide" ]]; then
         [[ "$GOT" == "$RESIGNED_SHA" ]] \
             || die "on-device debugserver hash is ${GOT:-unreadable}, expected $RESIGNED_SHA"
 
-        # Ensure debugserver-16 resolves cleanly to the re-signed debugserver.
+        # Ensure debugserver-14 resolves cleanly to the re-signed debugserver.
         if sh_dev "$RPATH; [ -L '$DS_BIN' ]" >/dev/null 2>&1; then
             sh_dev "$RPATH; '${JBROOT}/usr/libexec/liter8/roothide-fixlinks'" \
                 || die "roothide-fixlinks failed"
@@ -444,14 +444,14 @@ if [[ "$JB_MODE" == "roothide" ]]; then
             [[ "$GOT_BIN" == "$RESIGNED_SHA" ]] \
                 || die "on-device $DS_BIN hash is ${GOT_BIN:-unreadable}, expected $RESIGNED_SHA"
         else
-            sh_dev "$RPATH; ln -s ../lib/llvm-16/bin/debugserver '$DS_BIN'" \
-                || die "could not link $DS_BIN -> ../lib/llvm-16/bin/debugserver"
+            sh_dev "$RPATH; ln -s ../lib/llvm-14/bin/debugserver '$DS_BIN'" \
+                || die "could not link $DS_BIN -> ../lib/llvm-14/bin/debugserver"
         fi
         ok "re-signed debugserver in place ($RESIGNED_SHA)"
     fi
 
     say "holding the packages"
-    sh_dev "$RPATH; '${JBROOT}/usr/bin/apt-mark' hold debugserver-16 libllvm16 libclang-cpp16 2>&1 | sed 's/^/    /'" || true
+    sh_dev "$RPATH; '${JBROOT}/usr/bin/apt-mark' hold debugserver-14 libllvm14 libclang-cpp14 2>&1 | sed 's/^/    /'" || true
 
     if sh_dev "$RPATH; [ -x '${JBROOT}/usr/libexec/liter8/roothide-fixlinks' ]" >/dev/null 2>&1; then
         sh_dev "$RPATH; '${JBROOT}/usr/libexec/liter8/roothide-fixlinks'" \

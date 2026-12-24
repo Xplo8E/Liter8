@@ -363,8 +363,8 @@ Key behavioral differences from rootless mode:
   re-signs `usr/lib/ellekit`, `usr/lib/libellekit.dylib`, and
   `Library/PreferenceBundles` (`flags=0x0 -> 0x2`) in addition to `TweakInject`.
 - **Debugger & A12 `22H390` hook limit:** `fw setup-debugger --jb-mode roothide`
-  installs `debugserver-16` from RootHide APT and explicitly skips TrollStore
-  Lite. On A12 `22H390` (PPL without `kernel-codesign-invalid`), only ObjC
+  installs `debugserver-14` from RootHide APT (the RootHide repository ships the
+  LLVM 14 package) and explicitly skips TrollStore Lite. On A12 `22H390` (PPL without `kernel-codesign-invalid`), only ObjC
   hooks (`%hook`, `MSHookMessageEx`, `method_setImplementation`) and
   `__DATA,__interpose` are safe (`MSHookFunction` faults).
 - **Emergency SSH recovery:** Root SSH (`dropbear` / `sshd`) remains in
