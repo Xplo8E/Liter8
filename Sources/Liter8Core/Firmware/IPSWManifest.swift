@@ -214,6 +214,11 @@ public struct DeviceWorkflowProfile: Equatable, Sendable {
     /// Keeping this in the exact workflow profile prevents Python from
     /// silently applying an n104 workaround to every future device.
     public let bootPlan: DeviceBootPlan
+    /// Whether the board's navigation needs AssistiveTouch. The d79ap Home
+    /// button is a haptic sensor behind the SEP, which this boot does not run,
+    /// and a Touch ID board has no gesture navigation: without AssistiveTouch
+    /// Setup cannot be dismissed. Provisioning enables it for such boards.
+    public var enableAssistiveTouch: Bool = false
 
     public func supports(_ identity: IPSWIdentity) -> Bool {
         guard identity.productVersion == productVersion,
@@ -835,6 +840,235 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: []
             )
         ),
+        // iOS 27.3 public release. Host-side only, no device run: `fw
+        // prepare`, `survey` (29 resolved, 0 failed), the userland plans
+        // against this build's own restore ramdisk and mounted rootfs (asr
+        // 1, restored-fdr 1, coreauthd 1, ctkd 2, mobileactivationd 5,
+        // commcenter 3, the same counts as 24C5037i), and the four oracles
+        // below, measured with commands that first reproduced 24B156's
+        // recorded values. 738 launchd daemons, one over 24C5037i; 64 Setup
+        // methods. Nothing has booted this build, and tfp0 has resolver
+        // evidence only, so `supportsTFP0KernelTaskPort` stays off.
+        DeviceWorkflowProfile(
+            id: "iphone12,1-n104ap-24C69",
+            productVersion: "27.3",
+            build: "24C69",
+            productType: "iPhone12,1",
+            deviceClass: "n104ap",
+            chipID: 0x8030,
+            boardID: 0x04,
+            extractedDirectoryName: "iPhone12,1_27.3_24C69_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "9a4df8911dc31978c94f261e8d9621c263e65f0d0d9510689a6be78af166ca54",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [.skipDisplayInitialization],
+                restoreIBSSAdditionalPlans: [.skipDisplayInitialization]
+            )
+        ),
+        // 27.3 Pro boards, one shared OS volume (RaveC24C69.D421D431OS, a
+        // different image from n104's RaveC24C69.N104OS, which is why the
+        // service-cache digest differs while the launchd digest does not:
+        // /sbin/launchd is byte-identical across all three boards). Both
+        // kernelcaches were measured and resolve every applicable plan with
+        // n104's record counts; userland counts match too (coreauthd 1,
+        // ctkd 2, mobileactivationd 5, commcenter 3). No device run on
+        // either board. The Pro iBEC carries no pinot-panel-id, so
+        // ibec-ignore-pinot-failure is correctly skipped, and Pinot is the
+        // iPhone 11 LCD driver, so no display or tfp0 additions here.
+        DeviceWorkflowProfile(
+            id: "iphone12,3-d421ap-24C69",
+            productVersion: "27.3",
+            build: "24C69",
+            productType: "iPhone12,3",
+            deviceClass: "d421ap",
+            chipID: 0x8030,
+            boardID: 0x06,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.3_24C69_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "a3d903ebba43975cb71d4a37e058d655d61d0895ce7cc99664970cb853598f74",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
+        DeviceWorkflowProfile(
+            id: "iphone12,5-d431ap-24C69",
+            productVersion: "27.3",
+            build: "24C69",
+            productType: "iPhone12,5",
+            deviceClass: "d431ap",
+            chipID: 0x8030,
+            boardID: 0x02,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.3_24C69_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "a3d903ebba43975cb71d4a37e058d655d61d0895ce7cc99664970cb853598f74",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
+        // iOS 27.3.1 (24C101), the 24C69 point release. Host-side only, no
+        // device run: `fw prepare`, `survey` (29 resolved, 0 failed, every
+        // plan count matching 24C69 on a kernelcache byte-identical apart
+        // from UUID and build strings), the userland plans against this
+        // build's own restore ramdisk and mounted rootfs (asr 1, restored-fdr
+        // 1, coreauthd 1, ctkd 2, mobileactivationd 5, commcenter 3, the
+        // same counts as 24C69), and the four oracles below, measured with
+        // commands that first reproduced 24B156's recorded values. launchd
+        // shares 24C69's digest (byte-identical rootfs binaries) while the
+        // service-cache digest is this volume's own; 738 daemons and 64
+        // Setup methods, matching 24C69. Nothing has booted this build, so
+        // `supportsTFP0KernelTaskPort` stays off.
+        DeviceWorkflowProfile(
+            id: "iphone12,1-n104ap-24C101",
+            productVersion: "27.3.1",
+            build: "24C101",
+            productType: "iPhone12,1",
+            deviceClass: "n104ap",
+            chipID: 0x8030,
+            boardID: 0x04,
+            extractedDirectoryName: "iPhone12,1_27.3.1_24C101_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "c61441f98d264f596bdfce3cf569d9d6670f178dace4a05886b94954d71164a1",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [.skipDisplayInitialization],
+                restoreIBSSAdditionalPlans: [.skipDisplayInitialization]
+            )
+        ),
+        // 27.3.1 Pro boards, one shared OS volume (RaveC24C101.D421D431OS, a
+        // different image from n104's RaveC24C101.N104OS, which is why the
+        // service-cache digest differs while the launchd digest does not:
+        // /sbin/launchd is byte-identical across all three boards). The Pro
+        // kernelcache resolves every applicable plan with 24C69's record
+        // counts on this build too; userland counts match (coreauthd 1,
+        // ctkd 2, mobileactivationd 5, commcenter 3). No device run on
+        // either board, no display or tfp0 additions, and the Pro iBEC
+        // carries no pinot-panel-id.
+        DeviceWorkflowProfile(
+            id: "iphone12,3-d421ap-24C101",
+            productVersion: "27.3.1",
+            build: "24C101",
+            productType: "iPhone12,3",
+            deviceClass: "d421ap",
+            chipID: 0x8030,
+            boardID: 0x06,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.3.1_24C101_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "f17cb95a7c453672299f5a87c42e7903d5929289edd13c410951ae50dee02d42",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
+        DeviceWorkflowProfile(
+            id: "iphone12,5-d431ap-24C101",
+            productVersion: "27.3.1",
+            build: "24C101",
+            productType: "iPhone12,5",
+            deviceClass: "d431ap",
+            chipID: 0x8030,
+            boardID: 0x02,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.3.1_24C101_Restore",
+            validationState: .experimental,
+            launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
+            launchdCacheSHA256: "f17cb95a7c453672299f5a87c42e7903d5929289edd13c410951ae50dee02d42",
+            launchdCacheDaemonCount: 738,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
+        // iOS 27.4 beta 1 (24D5036h). Host-side only, no device run: `fw
+        // prepare`, `survey` (29 resolved, 0 failed), the userland plans
+        // against this build's own restore ramdisk and mounted rootfs (asr
+        // 1, restored-fdr 1, coreauthd 1, ctkd 2, mobileactivationd 5,
+        // commcenter 3, the same counts as 24C69), and the four oracles
+        // below, measured with commands that first reproduced 24B156's
+        // recorded values. 739 launchd daemons, one over 24C69; 64 Setup
+        // methods. The tfp0 kernel-map signature matches its site on this
+        // kernelcache without a resolver change. Nothing has booted this
+        // build, so `supportsTFP0KernelTaskPort` stays off.
+        DeviceWorkflowProfile(
+            id: "iphone12,1-n104ap-24D5036h",
+            productVersion: "27.4",
+            build: "24D5036h",
+            productType: "iPhone12,1",
+            deviceClass: "n104ap",
+            chipID: 0x8030,
+            boardID: 0x04,
+            extractedDirectoryName: "iPhone12,1_27.4_24D5036h_Restore",
+            validationState: .experimental,
+            launchdSHA256: "4fafb8931dbbd35b8c7eab2bdf3d31ab6b6a4d992473893eecb626c9b8af2841",
+            launchdCacheSHA256: "3cbfd6e11071a45fdd60b5b97d2ab71fcd885fb6d4c1c3b6cfc7e5bca7c9d4da",
+            launchdCacheDaemonCount: 739,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [.skipDisplayInitialization],
+                restoreIBSSAdditionalPlans: [.skipDisplayInitialization]
+            )
+        ),
+        // 27.4 Pro boards, one shared OS volume (RaveDSeed24D5036h
+        // .D421D431DeveloperOS, a different image from n104's
+        // .N104DeveloperOS, which is why the service-cache digest differs
+        // while the launchd digest does not: /sbin/launchd is byte-identical
+        // across all three boards). Both kernelcaches were measured and
+        // resolve every applicable plan with n104's record counts; userland
+        // counts match too. No device run on either board, no display or
+        // tfp0 additions, and the Pro iBEC carries no pinot-panel-id.
+        DeviceWorkflowProfile(
+            id: "iphone12,3-d421ap-24D5036h",
+            productVersion: "27.4",
+            build: "24D5036h",
+            productType: "iPhone12,3",
+            deviceClass: "d421ap",
+            chipID: 0x8030,
+            boardID: 0x06,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.4_24D5036h_Restore",
+            validationState: .experimental,
+            launchdSHA256: "4fafb8931dbbd35b8c7eab2bdf3d31ab6b6a4d992473893eecb626c9b8af2841",
+            launchdCacheSHA256: "9bef781dbecba1658fc365690d8e05f20f3b3e1b9f611b20abdeded1796de092",
+            launchdCacheDaemonCount: 739,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
+        DeviceWorkflowProfile(
+            id: "iphone12,5-d431ap-24D5036h",
+            productVersion: "27.4",
+            build: "24D5036h",
+            productType: "iPhone12,5",
+            deviceClass: "d431ap",
+            chipID: 0x8030,
+            boardID: 0x02,
+            extractedDirectoryName: "iPhone12,3,iPhone12,5_27.4_24D5036h_Restore",
+            validationState: .experimental,
+            launchdSHA256: "4fafb8931dbbd35b8c7eab2bdf3d31ab6b6a4d992473893eecb626c9b8af2841",
+            launchdCacheSHA256: "9bef781dbecba1658fc365690d8e05f20f3b3e1b9f611b20abdeded1796de092",
+            launchdCacheDaemonCount: 739,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            )
+        ),
         // iOS 27.2.1, device-validated on an iPhone 11 (2026-11-14): erase
         // restore, SSHRD provisioning, normal boot, repeat boot, finalize and
         // setup-debugger all passed, 268 apps registered and visible on both
@@ -970,6 +1204,34 @@ public enum DeviceWorkflowRegistry {
                 supportsTFP0KernelTaskPort: true,
                 optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
             )
+        ),
+        // iPhone SE 2nd generation, measured with `survey --guards` on the
+        // single-board iPhone12,8 24B156 IPSW, not copied from the entries
+        // above: the launchd digest matches the shared 24B156 rootfs, while
+        // the cache digest is this board's own. Device-tested on one iPhone12,8:
+        // erase restore, SSHRD, provisioning, normal boot, finalization and
+        // repeat boot passed with an empty bootPlan. The profile remains
+        // experimental pending maintainer review and broader or second-operator
+        // validation.
+        DeviceWorkflowProfile(
+            id: "iphone12,8-d79ap-24B156",
+            productVersion: "27.2.1",
+            build: "24B156",
+            productType: "iPhone12,8",
+            deviceClass: "d79ap",
+            chipID: 0x8030,
+            boardID: 0x10,
+            extractedDirectoryName: "iPhone12,8_27.2.1_24B156_Restore",
+            validationState: .experimental,
+            launchdSHA256: "0776cff26027264644dbf7a36049e8bc9c10fa296a787d1c62f174ccccaf40d3",
+            launchdCacheSHA256: "a9d365ef5bc8628df1a27317535af539fde39db25cf1a2024b8e3873684c9910",
+            launchdCacheDaemonCount: 732,
+            setupControllerMethodCount: 64,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: []
+            ),
+            enableAssistiveTouch: true
         ),
     ]
 

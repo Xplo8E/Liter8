@@ -1421,6 +1421,21 @@ patch_daemon_weak_dylib() {
             "could not publish the verified $D_NAME backup"
         ok "$D_NAME backup created and verified ($D_LIVE_WANT)"
     fi
+    if [ -z "$(sh_dev "[ -f '$T_DEVICE.orig' ] && echo present" | tr -d '\r')" ]; then
+        must_dev "cp '$T_DEVICE' '$T_DEVICE.orig.part' || exit 1; echo DONE_OK" \
+            "could not stage the trustd backup"
+        sh_dev "/bin/cat '$T_DEVICE'" > "$T_DIR/trustd.live.readback" \
+            || die "could not read the live trustd for the backup check"
+        sh_dev "/bin/cat '$T_DEVICE.orig.part'" > "$T_DIR/trustd.orig.readback" \
+            || die "could not read back the staged trustd backup"
+        T_LIVE_WANT=$(shasum -a 256 "$T_DIR/trustd.live.readback" | awk '{print $1}')
+        T_BACKUP_GOT=$(shasum -a 256 "$T_DIR/trustd.orig.readback" | awk '{print $1}')
+        [ "$T_BACKUP_GOT" = "$T_LIVE_WANT" ] \
+            || die "trustd backup does not match the live binary ($T_BACKUP_GOT vs $T_LIVE_WANT); nothing was replaced"
+        must_dev "mv '$T_DEVICE.orig.part' '$T_DEVICE.orig' || exit 1; echo DONE_OK" \
+            "could not publish the verified trustd backup"
+        ok "trustd backup created and verified ($T_LIVE_WANT)"
+    fi
     must_dev "
 [ -f '$D_DEVICE.orig' ] || exit 1
 chmod 0755 '$D_STAGED'
@@ -1463,8 +1478,11 @@ retire_stale_usermanager_tweak() {
     case "$r_state" in
         CLEAN) ;;
         STALE)
-            must_dev "b='$R_JBROOT'; p=\"\$b/usr/lib/TweakInject\"; if [ -L \"\$b\" ] || [ -L \"\$b/usr\" ] || [ -L \"\$b/usr/lib\" ] || [ -L \"\$p\" ] || [ ! -d \"\$p\" ]; then exit 1; fi; rm -f \"\$p/l8usermanager.dylib\" \"\$p/l8usermanager.plist\" && echo DONE_OK" \
-                "could not remove stale TweakInject/l8usermanager payloads"
+            must_dev "
+b='$R_JBROOT'; p=\"\$b/usr/lib/TweakInject\"
+if [ -L \"\$b\" ] || [ -L \"\$b/usr\" ] || [ -L \"\$b/usr/lib\" ] || [ -L \"\$p\" ] || [ ! -d \"\$p\" ]; then exit 1; fi
+rm -f \"\$p/l8usermanager.dylib\" \"\$p/l8usermanager.plist\" && echo DONE_OK
+" "could not remove stale TweakInject/l8usermanager payloads"
             ok "removed stale TweakInject/l8usermanager payloads (System weak-load remains the only delivery mode)"
             ;;
         UNSAFE)

@@ -35,19 +35,28 @@ struct MaskedInstructionPattern: Sendable {
     /// load/store instructions. Kernel C++ objects move fields between builds,
     /// while the base register, destination register, width and operation stay
     /// stable. No other arithmetic or register fields are relaxed.
+    ///
+    /// `relaxations` replaces the computed mask at specific indices, for words
+    /// whose constant is neither a relocation field nor covered by a rule:
+    /// debug panic codes Apple bumps between builds are the one case so far.
+    /// Each entry must be no looser than the word's opcode and register
+    /// fields demand.
     init(
         name: String,
         referenceWords: [UInt32],
         allowDataLayoutDrift: Bool = false,
-        ignoring ignored: Set<Int> = []
+        ignoring ignored: Set<Int> = [],
+        relaxations: [Int: UInt32] = [:]
     ) {
         precondition(ignored.allSatisfy(referenceWords.indices.contains))
-        let masks = referenceWords.indices.map {
+        precondition(relaxations.keys.allSatisfy(referenceWords.indices.contains))
+        var masks = referenceWords.indices.map {
             ignored.contains($0) ? 0 : Self.mask(
                 for: referenceWords[$0],
                 allowDataLayoutDrift: allowDataLayoutDrift
             )
         }
+        for (index, mask) in relaxations { masks[index] = mask }
         self.init(
             name: name,
             values: zip(referenceWords, masks).map { $0 & $1 },

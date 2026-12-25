@@ -4,8 +4,7 @@
 
 Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 
-![iOS](https://img.shields.io/badge/iOS-18.7.12%20%7C%2027.0%20to%2027.3%20beta%201-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/devices-iPhone%2011%20%28n104ap%29%20%7C%20iPhone%20XS%20Max%20%28d331pap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-semi--tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
-
+![iOS](https://img.shields.io/badge/iOS-18.7.12%20%7C%2027.0%20to%2027.4-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/devices-iPhone%2011%20%28n104ap%29%20%7C%20iPhone%20XS%20Max%20%28d331pap%29%20%7C%20iPhone%20SE%202nd%20gen%20%28d79ap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-semi--tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/images/hero-dark.png">
   <img src="./docs/images/hero-light.png" alt="iPhone 11 on iOS 27.2.1: fastfetch over root SSH, Sileo, and the home screen with Sileo and TrollStore Lite">
@@ -39,6 +38,8 @@ Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone 
 
 - **Hardware SEP device passcode**: domestic software passcode works opt-in via `/private/var/jb/.liter8-localauth` (see [using the tweak loader](docs/USING_TWEAKS.md)), but hardware SEP passcode enrollment, APFS Content Protection encryption, and hardware Apple Pay remain unsupported because `/private/var` runs unencrypted, including on `--with-sep` boots
 - **Live SEP & Apple services on A13 / iOS 27**: `--with-sep` is only hardware-validated on iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`). Default SEP-less iOS 27 boots remain without SEP, APNs push, or iCloud (the App Store is the exception, see above)
+- **SEP**, and passcode with it
+- **Home button on the SE 2nd generation** (d79ap), and navigation with it. The haptic button reports through the SEP, which this boot does not run, and a Touch ID board has no gesture navigation, so Setup cannot be dismissed without AssistiveTouch. Finalize enables it for this board; measured on the [port run](docs/runs/IOS_27_2_24B156_D79AP_SE2020.md)
 - **Cellular data**, and VoLTE with it. The bearer comes up with a real carrier address and the modem acknowledges every instruction, but nothing ever comes back. Narrowed to inside the baseband, with everything above it ruled out: [the blocker, and what was eliminated](docs/CELLULAR_DATA_BLOCKER.md)
 - **MobileBackup2**. Both clients reach the service and negotiate, then the backup fails because the boot has no normal persona state
 
@@ -46,24 +47,27 @@ PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27,
 
 ## Supported firmware
 
-| Firmware        | Build      | iPhone 11 (`n104ap`) | 11 Pro (`d421ap`) | 11 Pro Max (`d431ap`) | XS Max (`d331pap`) | XS Max (`d331ap`) |
-| --------------- | ---------- | -------------------- | ----------------- | --------------------- | ------------------ | ----------------- |
-| iOS 18.7.12     | `22H390`   | -                    | -                 | -                     | run                | experimental |
-| iOS 27.0 beta 4 | `24A5390f` | run                  | -                 | -                     | -                  | -                 |
-| iOS 27.0 RC     | `24A435`   | run                  | -                 | -                     | -                  | -                 |
-| iOS 27.0        | `24A437`   | -                    | experimental      | experimental          | -                  | -                 |
-| iOS 27.0.1      | `24A446`   | run                  | experimental      | experimental          | -                  | -                 |
-| iOS 27.2 beta 1 | `24B5084k` | run                  | -                 | -                     | -                  | -                 |
-| iOS 27.2 beta 2 | `24B5089g` | run                  | -                 | -                     | -                  | -                 |
-| iOS 27.2 beta 3 | `24B5099f` | run                  | -                 | -                     | -                  | -                 |
-| iOS 27.2 beta 4 | `24B5110a` | run                  | -                 | -                     | -                  | -                 |
-| iOS 27.2        | `24B119`   | run                  | experimental      | experimental          | -                  | -                 |
-| iOS 27.2.1      | `24B156`   | run                  | experimental      | experimental          | -                  | -                 |
-| iOS 27.3 beta 1 | `24C5037i` | run                  | experimental      | experimental          | -                  | -                 |
+| Firmware        | Build      | iPhone 11 (`n104ap`) | 11 Pro (`d421ap`) | 11 Pro Max (`d431ap`) | SE 2nd gen (`d79ap`) | XS Max (`d331pap`) | XS Max (`d331ap`) |
+| --------------- | ---------- | -------------------- | ----------------- | --------------------- | -------------------- | ------------------ | ----------------- |
+| iOS 18.7.12     | `22H390`   | -                    | -                 | -                     | -                    | run                | experimental      |
+| iOS 27.0 beta 4 | `24A5390f` | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.0 RC     | `24A435`   | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.0        | `24A437`   | -                    | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.0.1      | `24A446`   | run                  | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.2 beta 1 | `24B5084k` | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.2 beta 2 | `24B5089g` | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.2 beta 3 | `24B5099f` | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.2 beta 4 | `24B5110a` | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.2        | `24B119`   | run                  | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.2.1      | `24B156`   | run                  | experimental      | experimental          | experimental         | -                  | -                 |
+| iOS 27.3 beta 1 | `24C5037i` | run                  | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.3        | `24C69`    | experimental         | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.3.1      | `24C101`   | experimental         | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.4 beta 1 | `24D5036h` | experimental         | experimental      | experimental          | -                    | -                  | -                 |
 
 **run**: erase-restored, booted normally, and rebooted back up on real hardware. iPhone XS Max (`iPhone11,6` / `d331pap`) on iOS `18.7.12` (`22H390`) is `.reviewed` and hardware-tested including `--with-sep` live SEPOS, real Apple activation, APNs push, iCloud sign-in/Keychain sync, the opt-in domestic software passcode, and RootHide mode; because `22H390` is a multi-board IPSW, pass `--board d331pap` (no `--experimental` required).
 
-**experimental**: resolves, and you can use it with `--experimental` (and `--board` for multi-board IPSWs), but nobody has confirmed it on that phone/board yet. If you own one and try it, report back and the tag can be updated.
+**experimental**: resolves and requires `--experimental` (and `--board` for multi-board IPSWs). The 11 Pro and Pro Max entries have not been run on those devices. The iPhone SE 2nd generation `24B156` entry has completed one contributor device run, including erase restore, finalization and repeat boot, but remains experimental pending maintainer review and broader validation. If you own one and try it, report back and the tag can be updated.
 
 > [!WARNING]
 > `fw restore-cfw` pulls a fresh APTicket from Apple during the restore, so once Apple stops signing a build you can't install it anymore. A row stays in the table because I tested it, not because you can still use it today. Check signing first.
@@ -77,7 +81,7 @@ You need macOS 14 or newer, Xcode command line tools with Swift 6, and Homebrew.
 ```sh
 brew install \
   sevenzip blacktop/tap/ipsw gnu-tar coreutils zstd ldid-procursus sshpass autoconf automake libtool pkg-config \
-  libimobiledevice libimobiledevice-glue libirecovery libusbmuxd libplist libtatsu libzip curl
+  libimobiledevice libimobiledevice-glue libirecovery libusbmuxd libplist libtatsu libzip curl libusb
 ```
 
 ```sh
@@ -280,6 +284,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 - [Userspace reboot runbook (iPhone XS Max d331pap 22H390)](docs/runs/UNTETHERED_RUNBOOK.md) (operator-only; userspace-reboot path hardware-unverified)
 - [iOS 27 `24A435` resolver and device evidence](docs/plans/IOS_27_24A435_RC_PATCHES.md)
 - [iPhone 11 beta 4 device run](docs/runs/IOS_27_BETA4_IPHONE11.md)
+- [iPhone SE 2nd generation `24B156` port run](docs/runs/IOS_27_2_24B156_D79AP_SE2020.md)
 - [iPhone 11 `24A446` pairing and watchdog research](docs/runs/IOS_27_24A446_PAIRING_AND_WATCHDOG.md)
 - tfp0 kernel read/write on [`24A446`](docs/runs/IOS_27_24A446_TFP0.md) and [`24C5037i`](docs/runs/IOS_273_24C5037i_TFP0.md)
 
@@ -300,6 +305,7 @@ None of this starts without these people.
 - [tihmstar](https://github.com/tihmstar): `img4`, `img4tool`, APTicket signing
 - [m1stadev](https://github.com/m1stadev), [doronz88](https://github.com/doronz88): `pyimg4`, `pymobiledevice3`
 - [Lakr233](https://github.com/Lakr233): [vphone-cli](https://github.com/Lakr233/vphone-cli), `trollvnc`, USB device control
+- [sayaome](https://github.com/sayaome): the iPhone SE 2nd generation (d79ap) port, iOS 27.2.1 device run
 
 ## License
 

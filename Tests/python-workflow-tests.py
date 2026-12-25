@@ -2003,6 +2003,198 @@ class ContextTests(unittest.TestCase):
         self.assertIn("/var/jb/usr/bin/uicache -a", finalizer)
         self.assertIn('action == "finalize"', runner)
 
+    def test_finalize_assistive_touch_transport_fails_closed_and_is_atomic(self):
+        """A transport fault must not replace the live Accessibility preferences."""
+        finalizer = (DEVICE / "finalize.sh").read_text()
+        assistive = finalizer.split('say "AssistiveTouch"', 1)[1].split(
+            'say "SpringBoard restart"', 1
+        )[0]
+        self.assertNotIn(" scp ", assistive)
+
+        helpers = []
+        for name in (
+            "assistive_probe_remote_plist",
+            "assistive_push_plist_atomically",
+        ):
+            match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", finalizer, re.M | re.S)
+            self.assertIsNotNone(match, f"{name}() is no longer defined in finalize.sh")
+            helpers.append(match.group(0))
+        helper_source = "\n".join(helpers)
+
+        probe_driver = helper_source + r'''
+die() { print -r -- "$1" >&2; return 1; }
+SSHPASS=$1
+PW=alpine
+SSHOPT=()
+DEV=root@localhost
+sh_dev() {
+    "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@"
+}
+if assistive_probe_remote_plist /remote/accessibility.plist; then
+    print -r -- "$assistive_present"
+else
+    exit $?
+fi
+'''
+        with tempfile.TemporaryDirectory(prefix="liter8-assistive-ssh-") as directory:
+            fake_bin = Path(directory)
+            fake_ssh = fake_bin / "ssh"
+            fake_ssh.write_text(
+                "#!/bin/sh\n"
+                "[ \"${PROBE_RESULT:-}\" != error ] || exit 1\n"
+                "printf %s \"${PROBE_RESULT:-}\"\n"
+            )
+            fake_ssh.chmod(0o755)
+            environment = {
+                **os.environ,
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+            }
+            wrapper = DEVICE / "askpass-sshpass"
+            for response, expected in (("file", "yes"), ("absent", "no")):
+                result = subprocess.run(
+                    ["/bin/zsh", "-c", probe_driver, "probe-test", str(wrapper)],
+                    capture_output=True,
+                    text=True,
+                    env={**environment, "PROBE_RESULT": response},
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+            for response, message in (
+                ("error", "could not inspect"),
+                ("symlink", "refusing symlink"),
+                ("other", "refusing non-regular file"),
+                ("maybe", "unexpected response"),
+            ):
+                result = subprocess.run(
+                    ["/bin/zsh", "-c", probe_driver, "probe-test", str(wrapper)],
+                    capture_output=True,
+                    text=True,
+                    env={**environment, "PROBE_RESULT": response},
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+        with tempfile.TemporaryDirectory(prefix="liter8-assistive-") as directory:
+            root = Path(directory)
+            local = root / "accessibility.plist"
+            local.write_bytes(b"plist payload")
+            log = root / "ssh.log"
+            remote_root = root / "remote-root"
+            remote_root.mkdir()
+            preferences = root / "preferences"
+            preferences.mkdir()
+            remote = preferences / "accessibility.plist"
+            victim = root / "victim"
+            victim.write_bytes(b"victim sentinel")
+            planted = preferences / "accessibility.plist.liter8.planted"
+            planted.symlink_to(victim)
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_chown = fake_bin / "chown"
+            fake_chown.write_text("#!/bin/sh\nexit 0\n")
+            fake_chown.chmod(0o755)
+
+            push_driver = helper_source + r'''
+die() { print -r -- "$1" >&2; return 1; }
+RPATH=:
+ASSISTIVE_STAGING_DIR=$REMOTE_STAGING
+sh_dev() {
+    print -r -- "$*" >> "$CALL_LOG"
+    if [[ "$PUSH_MODE" == upload-error && "$*" == *"cat >"* ]]; then
+        cat >/dev/null
+        return 1
+    fi
+    if [[ "$PUSH_MODE" == install-error && "$*" == *"chown mobile:mobile"* ]]; then
+        cat >/dev/null
+        return 1
+    fi
+    /bin/sh -c "$*"
+}
+assistive_push_plist_atomically "$LOCAL_PLIST" "$REMOTE_PLIST"
+'''
+            for mode, expected_status in (("ok", 0), ("upload-error", 1), ("install-error", 1)):
+                log.write_text("")
+                remote.write_bytes(b"live original")
+                result = subprocess.run(
+                    ["/bin/zsh", "-c", push_driver],
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "PATH": f"{fake_bin}:/usr/bin:/bin",
+                        "CALL_LOG": str(log),
+                        "LOCAL_PLIST": str(local),
+                        "PUSH_MODE": mode,
+                        "REMOTE_PLIST": str(remote),
+                        "REMOTE_STAGING": str(remote_root),
+                    },
+                    check=False,
+                )
+                self.assertEqual(result.returncode, expected_status, result.stderr)
+                calls = log.read_text()
+                self.assertIn(
+                    f"mktemp {remote_root}/.liter8-accessibility.XXXXXX",
+                    calls,
+                )
+                # Dropbear's PATH has no /usr/sbin, so the remote calls
+                # must carry RPATH or chown fails whenever l8boot's /tmp
+                # links are absent. The driver's RPATH is ":", so the
+                # expanded prefix shows up as ":; " in the log.
+                self.assertNotIn(f"cat > {remote}\n", calls)
+                self.assertEqual(victim.read_bytes(), b"victim sentinel")
+                self.assertTrue(planted.is_symlink())
+                self.assertEqual(list(remote_root.iterdir()), [])
+                if mode == "ok":
+                    self.assertEqual(remote.read_bytes(), b"plist payload")
+                    self.assertIn(f"cat > {remote_root}/.liter8-accessibility.", calls)
+                    self.assertIn(":; chown mobile:mobile", calls)
+                    self.assertIn(f"mv -f {remote_root}/.liter8-accessibility.", calls)
+                else:
+                    self.assertEqual(remote.read_bytes(), b"live original")
+                    self.assertIn(f"rm -f {remote_root}/.liter8-accessibility.", calls)
+                    # The failure-path cleanup carries the same RPATH prefix.
+                    self.assertIn(":; rm -f", calls)
+
+    def test_finalize_surfaces_assistive_touch_before_incomplete_exit(self):
+        """An unhealthy boot job must not leave d79ap without navigation."""
+        finalizer = (DEVICE / "finalize.sh").read_text()
+        restart = re.search(
+            r"^restart_springboard\(\) \{\n.*?^\}\n",
+            finalizer,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(restart)
+        marker = "if (( ${FINALIZE_INCOMPLETE:-0} )); then\n"
+        self.assertIn(marker, finalizer)
+        incomplete_tail = marker + finalizer.rsplit(marker, 1)[1]
+        driver = restart.group(0) + r'''
+say() { :; }
+ok() { :; }
+die() { print -r -- "$1" >&2; exit 1; }
+sh_dev() { print -r -- "$*" >> "$CALL_LOG"; }
+RPATH=:
+FINALIZE_INCOMPLETE=1
+ASSISTIVE_TOUCH_NEEDS_RESTART=1
+''' + incomplete_tail
+
+        with tempfile.TemporaryDirectory(prefix="liter8-assistive-incomplete-") as directory:
+            log = Path(directory) / "ssh.log"
+            result = subprocess.run(
+                ["/bin/zsh", "-c", driver],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "CALL_LOG": str(log)},
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("automatic boot job is unhealthy", result.stderr)
+            calls = log.read_text().splitlines()
+            self.assertEqual(len(calls), 1)
+            self.assertIn("killall -9 SpringBoard", calls[0])
+
     def test_screentime_override_preserves_unrelated_launchd_state(self):
         path = self.root / "disabled.plist"
         with path.open("wb") as stream:
@@ -2178,6 +2370,94 @@ class ContextTests(unittest.TestCase):
         self.assertIn("length >= kRatchetStateBytes", coreauth_source)
         self.assertIn("method_setImplementation", coreauth_source)
         self.assertIn('"coreauthd": ("/usr/lib/l8coreauth.dylib"', fixups)
+
+    def test_every_must_dev_command_prints_its_marker(self):
+        """must_dev succeeds only when the device output contains DONE_OK.
+
+        A command that never echoes the marker fails even when it worked,
+        which is how the trustd backup stopped every fresh provision.
+        """
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        calls = []
+        for match in re.finditer(r"(?<![A-Za-z0-9_])must_dev\s+", provisioner):
+            line_start = provisioner.rfind("\n", 0, match.start()) + 1
+            if provisioner[line_start : match.start()].lstrip().startswith("#"):
+                continue
+            index = match.end()
+            word = []
+            quote = None
+            while index < len(provisioner):
+                char = provisioner[index]
+                if quote:
+                    if char == "\\" and quote == '"':
+                        word.append(provisioner[index : index + 2])
+                        index += 2
+                        continue
+                    if char == quote:
+                        quote = None
+                    word.append(char)
+                    index += 1
+                elif char in "\"'":
+                    quote = char
+                    word.append(char)
+                    index += 1
+                elif char.isspace():
+                    break
+                else:
+                    word.append(char)
+                    index += 1
+            calls.append("".join(word))
+        self.assertTrue(calls, "no must_dev calls found")
+        for command in calls:
+            self.assertIn("DONE_OK", command, f"must_dev command never prints DONE_OK: {command}")
+
+    def test_trustd_backup_transaction_passes_on_success_and_fails_closed(self):
+        """Run the real trustd backup must_dev calls against a scratch file.
+
+        sh_dev is stubbed to run locally. A fresh device (no trustd.orig)
+        must stage and publish the backup; a missing source binary must still
+        abort before anything is published.
+        """
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        must_dev = re.search(r"^must_dev\(\) {\n.*?^}\n", provisioner, re.M | re.S)
+        die = re.search(r"^die\(\) .*\n", provisioner, re.M)
+        self.assertIsNotNone(must_dev, "must_dev() is no longer defined in sshrd_provision.sh")
+        self.assertIsNotNone(die, "die() is no longer defined in sshrd_provision.sh")
+        stage = re.search(
+            r"must_dev \"cp '\$T_DEVICE' '\$T_DEVICE\.orig\.part'[^\n]*\\\n[^\n]*\n", provisioner
+        )
+        publish = re.search(
+            r"must_dev \"mv '\$T_DEVICE\.orig\.part' '\$T_DEVICE\.orig'[^\n]*\\\n[^\n]*\n", provisioner
+        )
+        self.assertIsNotNone(stage, "trustd backup staging call not found")
+        self.assertIsNotNone(publish, "trustd backup publish call not found")
+        helpers = 'sh_dev() { sh -c "$1"; }\n' + die.group(0) + must_dev.group(0)
+
+        def transaction(device_file):
+            script = (
+                helpers
+                + f"T_DEVICE='{device_file}'\n"
+                + stage.group(0)
+                + publish.group(0)
+                + "echo TRANSACTION_OK\n"
+            )
+            return subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trustd = Path(tmp) / "trustd"
+            trustd.write_bytes(b"stock trustd")
+            result = transaction(trustd)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("TRANSACTION_OK", result.stdout)
+            self.assertEqual((Path(tmp) / "trustd.orig").read_bytes(), b"stock trustd")
+            self.assertFalse((Path(tmp) / "trustd.orig.part").exists())
+
+            missing = Path(tmp) / "absent"
+            result = transaction(missing)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("could not stage the trustd backup", result.stdout)
+            self.assertNotIn("TRANSACTION_OK", result.stdout)
+            self.assertFalse((Path(tmp) / "absent.orig").exists())
 
     def test_keychain_master_is_owned_by_the_securityd_account(self):
         """A root-owned master is unreadable to securityd, which runs as _securityd.
@@ -5280,6 +5560,7 @@ exec /bin/sh -c "$translated"
             "HOME": str(self.root),
             "TMPDIR": str(self.root),
             "LITER8_WITH_SEP": "1" if with_sep else "0",
+            "LITER8_ENABLE_ASSISTIVE_TOUCH": "0",
         }
         return subprocess.run(
             ["/bin/zsh", str(work_dev / "finalize.sh"), *args],
@@ -5924,6 +6205,8 @@ exit 0
             "ellekit.pin",
         ):
             shutil.copy2(DEVICE / name, work_dir / name)
+        (work_dir / "common").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(DEVICE / "common/jbroot.sh", work_dir / "common/jbroot.sh")
         (work_dir / "sshrd_provision.sh").chmod(0o755)
         self._write_exec(work_dir / "askpass-sshpass", '#!/bin/sh\nshift 2\nexec "$@"\n')
         self._write_exec(work_dir / "patch_setup.py", "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
