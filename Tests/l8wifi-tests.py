@@ -111,45 +111,57 @@ static bool data_equals(CFTypeRef result, const char *expected) {
     return memcmp(CFDataGetBytePtr(data), expected, length) == 0;
 }
 
+/* Reads one credential back and checks its password. A missing record and a
+ * wrong password are different regressions, so each has its own message. */
+static void expect_password(CFDictionaryRef query, const char *password,
+                            const char *missing_message, const char *wrong_message) {
+    CFTypeRef result = NULL;
+    OSStatus status = l8_SecItemCopyMatching(query, &result);
+    if (status != errSecSuccess || result == NULL) {
+        fail(missing_message);
+        return;
+    }
+    if (!data_equals(result, password)) {
+        fail(wrong_message);
+    }
+    CFRelease(result);
+}
+
+/* A copy of the dictionary with one more attribute. A null base starts from
+ * an empty dictionary. */
+static CFDictionaryRef with(CFDictionaryRef base, const void *key, const void *value) {
+    CFMutableDictionaryRef copy = base != NULL
+        ? CFDictionaryCreateMutableCopy(NULL, 0, base)
+        : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                    &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(copy, key, value);
+    return copy;
+}
+
+/* The bytes of a string as CFData: a password, or a value of the wrong type
+ * for an attribute that must be a string or a boolean. */
+static CFDataRef cfdata(const char *text) {
+    return CFDataCreate(NULL, (const UInt8 *)text, (CFIndex)strlen(text));
+}
+
 /* A query that asks for the attributes as well as the data. The keychain
  * answers that shape with a dictionary carrying the password inside it. */
 static CFDictionaryRef query_with_attributes(const char *svc, const char *acct,
                                              const char *cls) {
-    const void *keys[5];
-    const void *values[5];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr(svc); count++;
-    keys[count] = kSecAttrAccount; values[count] = cfstr(acct); count++;
-    if (cls) { keys[count] = kSecClass; values[count] = cfstr(cls); count++; }
-    keys[count] = kSecReturnAttributes; values[count] = kCFBooleanTrue; count++;
-    keys[count] = kSecReturnData; values[count] = kCFBooleanTrue; count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(query_with(svc, acct, cls, 1), kSecReturnAttributes, kCFBooleanTrue);
 }
 
 /* An add carries the same identifying attributes the item has, so the
  * service is present exactly as it is on the device. */
 static CFDictionaryRef add_with(const char *acct, const char *password) {
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
-    const void *keys[3] = {kSecValueData, kSecAttrAccount, kSecAttrService};
-    const void *values[3] = {data, cfstr(acct), cfstr("AirPort")};
-    return CFDictionaryCreate(NULL, keys, values, 3,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(query_with("AirPort", acct, NULL, 0), kSecValueData, cfdata(password));
 }
 
 /* The known-networks sweep: every AirPort record at once, with no account. */
 static CFDictionaryRef enumerate_query(void) {
-    const void *keys[4];
-    const void *values[4];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecReturnAttributes; values[count] = kCFBooleanTrue; count++;
-    keys[count] = kSecMatchLimit; values[count] = kSecMatchLimitAll; count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef query = query_with("AirPort", NULL, NULL, 0);
+    return with(with(query, kSecReturnAttributes, kCFBooleanTrue),
+                kSecMatchLimit, kSecMatchLimitAll);
 }
 
 /* The same sweep against the system keychain. The constant is private, so it
@@ -160,188 +172,84 @@ static CFTypeRef system_keychain_constant(void) {
 }
 
 static CFDictionaryRef enumerate_query_system(void) {
-    const void *keys[5];
-    const void *values[5];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecReturnAttributes; values[count] = kCFBooleanTrue; count++;
-    keys[count] = kSecMatchLimit; values[count] = kSecMatchLimitAll; count++;
-    keys[count] = system_keychain_constant(); values[count] = kCFBooleanTrue; count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(enumerate_query(), system_keychain_constant(), kCFBooleanTrue);
 }
 
 /* An add that names the system keychain. */
 static CFDictionaryRef add_with_system(const char *acct, const char *password) {
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
-    const void *keys[4] = {kSecValueData, kSecAttrAccount, kSecAttrService,
-                           system_keychain_constant()};
-    const void *values[4] = {data, cfstr(acct), cfstr("AirPort"), kCFBooleanTrue};
-    return CFDictionaryCreate(NULL, keys, values, 4,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(add_with(acct, password), system_keychain_constant(), kCFBooleanTrue);
 }
 
 /* A query whose account selector is present but is not a string. The real
  * keychain rejects it, and the shim must not treat it as an absent selector,
  * which would make a malformed single-record request into a bulk one. */
 static CFDictionaryRef query_with_data_account(const char *svc) {
-    CFDataRef account = CFDataCreate(NULL, (const UInt8 *)"not-an-account", 13);
-    const void *keys[3];
-    const void *values[3];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr(svc); count++;
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    keys[count] = kSecAttrAccount; values[count] = account; count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(query_with(svc, NULL, "genp", 0), kSecAttrAccount, cfdata("not-an-account"));
 }
 
 /* An add that names the synchronizable attribute. */
 static CFDictionaryRef add_with_sync(const char *acct, const char *password,
                                      int synchronizable) {
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
-    const void *keys[4] = {kSecValueData, kSecAttrAccount, kSecAttrService,
-                           kSecAttrSynchronizable};
-    const void *values[4] = {data, cfstr(acct), cfstr("AirPort"),
-                             synchronizable ? kCFBooleanTrue : kCFBooleanFalse};
-    return CFDictionaryCreate(NULL, keys, values, 4,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(add_with(acct, password), kSecAttrSynchronizable,
+                synchronizable ? kCFBooleanTrue : kCFBooleanFalse);
 }
 
 /* An add that names a label. */
 static CFDictionaryRef add_with_label(const char *acct, const char *password,
                                       const char *label) {
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
-    const void *keys[4] = {kSecValueData, kSecAttrAccount, kSecAttrService,
-                           kSecAttrLabel};
-    const void *values[4] = {data, cfstr(acct), cfstr("AirPort"), cfstr(label)};
-    return CFDictionaryCreate(NULL, keys, values, 4,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(add_with(acct, password), kSecAttrLabel, cfstr(label));
 }
 
 /* A query that names a label. */
 static CFDictionaryRef query_with_label(const char *svc, const char *acct,
                                         int want_data, const char *label) {
-    const void *keys[5];
-    const void *values[5];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr(svc); count++;
-    if (acct) { keys[count] = kSecAttrAccount; values[count] = cfstr(acct); count++; }
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    if (want_data) { keys[count] = kSecReturnData; values[count] = kCFBooleanTrue; count++; }
-    if (label) { keys[count] = kSecAttrLabel; values[count] = cfstr(label); count++; }
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
-}
-
-/* An update whose query names a label. */
-static CFDictionaryRef update_query_with_label(const char *acct, const char *label) {
-    const void *keys[4];
-    const void *values[4];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecAttrAccount; values[count] = cfstr(acct); count++;
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    keys[count] = kSecAttrLabel; values[count] = cfstr(label); count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef query = query_with(svc, acct, "genp", want_data);
+    return label ? with(query, kSecAttrLabel, cfstr(label)) : query;
 }
 
 /* An account-filtered enumeration. The keychain answers a search for every
  * match with an array, even when the selectors leave one record standing. */
 static CFDictionaryRef enumerate_account_query(const char *acct) {
-    const void *keys[4];
-    const void *values[4];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecAttrAccount; values[count] = cfstr(acct); count++;
-    keys[count] = kSecReturnAttributes; values[count] = kCFBooleanTrue; count++;
-    keys[count] = kSecMatchLimit; values[count] = kSecMatchLimitAll; count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(enumerate_query(), kSecAttrAccount, cfstr(acct));
+}
+
+/* A query with no account. As a delete it names every AirPort record of one
+ * keychain. As an update it is a broader search the shim does not
+ * implement. */
+static CFDictionaryRef delete_all_query(void) {
+    return query_with("AirPort", NULL, "genp", 0);
 }
 
 /* A delete whose label selector is present but is not a string. */
 static CFDictionaryRef delete_with_data_label(void) {
-    CFDataRef label = CFDataCreate(NULL, (const UInt8 *)"not-a-label", 10);
-    const void *keys[3];
-    const void *values[3];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    keys[count] = kSecAttrLabel; values[count] = label; count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(delete_all_query(), kSecAttrLabel, cfdata("not-a-label"));
 }
 
 /* A delete whose system-keychain selector is present but is not a boolean. */
 static CFDictionaryRef delete_with_data_system(void) {
-    CFDataRef system = CFDataCreate(NULL, (const UInt8 *)"not-a-boolean", 14);
-    const void *keys[3];
-    const void *values[3];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    keys[count] = system_keychain_constant(); values[count] = system; count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(delete_all_query(), system_keychain_constant(), cfdata("not-a-boolean"));
+}
+
+/* An update whose attributes name a new password and nothing else. */
+static CFDictionaryRef update_attributes(const char *password) {
+    return with(NULL, kSecValueData, cfdata(password));
 }
 
 /* An update whose attributes name a new account and a new password. */
 static CFDictionaryRef update_attributes_with_account(const char *acct,
                                                        const char *password) {
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
-    const void *keys[2] = {kSecValueData, kSecAttrAccount};
-    const void *values[2] = {data, cfstr(acct)};
-    return CFDictionaryCreate(NULL, keys, values, 2,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(update_attributes(password), kSecAttrAccount, cfstr(acct));
 }
 
 /* An update whose replacement account is present but is not a string. */
 static CFDictionaryRef update_attributes_with_data_account(const char *password) {
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
-    CFDataRef account = CFDataCreate(NULL, (const UInt8 *)"not-an-account", 13);
-    const void *keys[2] = {kSecValueData, kSecAttrAccount};
-    const void *values[2] = {data, account};
-    return CFDictionaryCreate(NULL, keys, values, 2,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(update_attributes(password), kSecAttrAccount, cfdata("not-an-account"));
 }
 
 /* An update whose replacement synchronizable value is present but is not a
  * boolean. */
 static CFDictionaryRef update_attributes_with_data_sync(const char *password) {
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
-    CFDataRef synchronizable = CFDataCreate(NULL, (const UInt8 *)"not-a-boolean", 14);
-    const void *keys[2] = {kSecValueData, kSecAttrSynchronizable};
-    const void *values[2] = {data, synchronizable};
-    return CFDictionaryCreate(NULL, keys, values, 2,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
-}
-
-/* An update with no account at all: a broader search the shim does not
- * implement. */
-static CFDictionaryRef update_query_without_account(void) {
-    const void *keys[2];
-    const void *values[2];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(update_attributes(password), kSecAttrSynchronizable, cfdata("not-a-boolean"));
 }
 
 /* The store file as it is on disk, for checking that a refused write left
@@ -369,58 +277,18 @@ static uint8_t *read_file(const char *path, size_t *length) {
 static CFDictionaryRef query_with_sync(const char *svc, const char *acct,
                                        const char *cls, int want_data,
                                        int synchronizable) {
-    const void *keys[5];
-    const void *values[5];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr(svc); count++;
-    keys[count] = kSecAttrAccount; values[count] = cfstr(acct); count++;
-    if (cls) { keys[count] = kSecClass; values[count] = cfstr(cls); count++; }
-    if (want_data) { keys[count] = kSecReturnData; values[count] = kCFBooleanTrue; count++; }
-    keys[count] = kSecAttrSynchronizable;
-    values[count] = synchronizable ? kCFBooleanTrue : kCFBooleanFalse;
-    count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(query_with(svc, acct, cls, want_data), kSecAttrSynchronizable,
+                synchronizable ? kCFBooleanTrue : kCFBooleanFalse);
 }
 
 /* A delete that names the synchronizable attribute. */
 static CFDictionaryRef delete_all_sync_query(int synchronizable) {
-    const void *keys[3];
-    const void *values[3];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    keys[count] = kSecAttrSynchronizable;
-    values[count] = synchronizable ? kCFBooleanTrue : kCFBooleanFalse;
-    count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
-}
-
-/* A delete with no account: every AirPort record of one keychain. */
-static CFDictionaryRef delete_all_query(void) {
-    const void *keys[2];
-    const void *values[2];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(delete_all_query(), kSecAttrSynchronizable,
+                synchronizable ? kCFBooleanTrue : kCFBooleanFalse);
 }
 
 static CFDictionaryRef delete_all_system_query(void) {
-    const void *keys[3];
-    const void *values[3];
-    int count = 0;
-    keys[count] = kSecAttrService; values[count] = cfstr("AirPort"); count++;
-    keys[count] = kSecClass; values[count] = cfstr("genp"); count++;
-    keys[count] = system_keychain_constant(); values[count] = kCFBooleanTrue; count++;
-    return CFDictionaryCreate(NULL, keys, values, count,
-                              &kCFTypeDictionaryKeyCallBacks,
-                              &kCFTypeDictionaryValueCallBacks);
+    return with(delete_all_query(), system_keychain_constant(), kCFBooleanTrue);
 }
 
 /* The store is read into a buffer whose size the shim chooses. If that
@@ -512,15 +380,8 @@ static void matched_hook(void) {
  * password. */
 static void *stale_update(void *argument) {
     (void)argument;
-    const char *replacement = "updatepassword";
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)replacement,
-                                  (CFIndex)strlen(replacement));
-    const void *keys[1] = {kSecValueData};
-    const void *values[1] = {data};
-    CFDictionaryRef update = CFDictionaryCreate(NULL, keys, values, 1,
-                                               &kCFTypeDictionaryKeyCallBacks,
-                                               &kCFTypeDictionaryValueCallBacks);
-    CFDictionaryRef query = update_query_with_label("raceaccount", "Home");
+    CFDictionaryRef update = update_attributes("updatepassword");
+    CFDictionaryRef query = query_with_label("AirPort", "raceaccount", 0, "Home");
     l8_SecItemUpdate(query, update);
     return NULL;
 }
@@ -547,15 +408,9 @@ static void *relabelling_update(void *argument) {
         return NULL;
     }
 
-    const char *replacement = "changepassword";
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)replacement,
-                                  (CFIndex)strlen(replacement));
-    const void *keys[2] = {kSecValueData, kSecAttrLabel};
-    const void *values[2] = {data, cfstr("Work")};
-    CFDictionaryRef update = CFDictionaryCreate(NULL, keys, values, 2,
-                                               &kCFTypeDictionaryKeyCallBacks,
-                                               &kCFTypeDictionaryValueCallBacks);
-    CFDictionaryRef query = update_query_with_label("raceaccount", "Home");
+    CFDictionaryRef update = with(update_attributes("changepassword"),
+                                  kSecAttrLabel, cfstr("Work"));
+    CFDictionaryRef query = query_with_label("AirPort", "raceaccount", 0, "Home");
     l8_SecItemUpdate(query, update);
 
     pthread_mutex_lock(&hook_lock);
@@ -602,17 +457,9 @@ int main(int argc, char **argv) {
 
         /* The user-keychain credential is untouched. */
         CFDictionaryRef kept = query_with("AirPort", "bulkuser", "genp", 1);
-        result = NULL;
-        status = l8_SecItemCopyMatching(kept, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("a bulk delete must leave the user-keychain credential alone");
-        } else {
-            if (CFGetTypeID(result) == CFDataGetTypeID() &&
-                CFDataGetLength((CFDataRef)result) != (CFIndex)strlen("userpassword")) {
-                fail("the user-keychain credential must keep its password");
-            }
-            CFRelease(result);
-        }
+        expect_password(kept, "userpassword",
+                        "a bulk delete must leave the user-keychain credential alone",
+                        "the user-keychain credential must keep its password");
 
         /* And the other direction: a user-keychain bulk delete clears the
          * user-keychain records. */
@@ -698,14 +545,7 @@ int main(int argc, char **argv) {
         /* An update that does not name the synchronizable attribute must not
          * change it, so the record stays reachable through a query that names
          * it, and stays unreachable through one that names the other value. */
-        const char *replacement = "changedpassword";
-        CFDataRef new_password = CFDataCreate(NULL, (const UInt8 *)replacement,
-                                              (CFIndex)strlen(replacement));
-        const void *update_keys[1] = {kSecValueData};
-        const void *update_values[1] = {new_password};
-        CFDictionaryRef update = CFDictionaryCreate(NULL, update_keys, update_values, 1,
-                                                   &kCFTypeDictionaryKeyCallBacks,
-                                                   &kCFTypeDictionaryValueCallBacks);
+        CFDictionaryRef update = update_attributes("changedpassword");
         CFDictionaryRef update_query = query_with("AirPort", "synctwo", "genp", 0);
         status = l8_SecItemUpdate(update_query, update);
         if (status != errSecSuccess) {
@@ -713,17 +553,9 @@ int main(int argc, char **argv) {
         }
         CFDictionaryRef still_plain =
             query_with_sync("AirPort", "synctwo", "genp", 1, 0);
-        result = NULL;
-        status = l8_SecItemCopyMatching(still_plain, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("an update must not clear the stored synchronizable attribute");
-        } else {
-            if (CFGetTypeID(result) == CFDataGetTypeID() &&
-                CFDataGetLength((CFDataRef)result) != (CFIndex)strlen(replacement)) {
-                fail("the update must replace the stored password");
-            }
-            CFRelease(result);
-        }
+        expect_password(still_plain, "changedpassword",
+                        "an update must not clear the stored synchronizable attribute",
+                        "the update must replace the stored password");
         CFDictionaryRef would_be_sync =
             query_with_sync("AirPort", "synctwo", "genp", 1, 1);
         result = NULL;
@@ -851,15 +683,8 @@ int main(int argc, char **argv) {
         status = l8_SecItemAdd(labelled, &added);
         if (added) { CFRelease(added); }
 
-        const char *replacement = "replacementpassword";
-        CFDataRef new_password = CFDataCreate(NULL, (const UInt8 *)replacement,
-                                              (CFIndex)strlen(replacement));
-        const void *update_keys[1] = {kSecValueData};
-        const void *update_values[1] = {new_password};
-        CFDictionaryRef update = CFDictionaryCreate(NULL, update_keys, update_values, 1,
-                                                   &kCFTypeDictionaryKeyCallBacks,
-                                                   &kCFTypeDictionaryValueCallBacks);
-        CFDictionaryRef update_query = update_query_with_label("updatelabel", "Work");
+        CFDictionaryRef update = update_attributes("replacementpassword");
+        CFDictionaryRef update_query = query_with_label("AirPort", "updatelabel", 0, "Work");
         probe_called_count = 0;
         status = l8_SecItemUpdate(update_query, update);
         if (probe_called_count != 1) {
@@ -868,18 +693,9 @@ int main(int argc, char **argv) {
 
         /* The password and the label are both unchanged. */
         CFDictionaryRef read = query_with_label("AirPort", "updatelabel", 1, NULL);
-        CFTypeRef result = NULL;
-        status = l8_SecItemCopyMatching(read, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("the record must still be readable");
-        } else {
-            if (CFGetTypeID(result) == CFDataGetTypeID() &&
-                CFDataGetLength((CFDataRef)result) !=
-                    (CFIndex)strlen("originalpassword")) {
-                fail("a nonmatching update must not rewrite the password");
-            }
-            CFRelease(result);
-        }
+        expect_password(read, "originalpassword",
+                        "the record must still be readable",
+                        "a nonmatching update must not rewrite the password");
         CFDictionaryRef by_label = query_with_label("AirPort", "updatelabel", 1, "Home");
         result = NULL;
         status = l8_SecItemCopyMatching(by_label, &result);
@@ -998,18 +814,9 @@ int main(int argc, char **argv) {
 
         /* Only the new account finds it, with the new password. */
         CFDictionaryRef renamed = query_with("AirPort", "renamenew", "genp", 1);
-        CFTypeRef result = NULL;
-        status = l8_SecItemCopyMatching(renamed, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("the renamed account must hold the new password");
-        } else {
-            if (CFGetTypeID(result) == CFDataGetTypeID() &&
-                CFDataGetLength((CFDataRef)result) !=
-                    (CFIndex)strlen("renamedpassword")) {
-                fail("the renamed account must hold the new password");
-            }
-            CFRelease(result);
-        }
+        expect_password(renamed, "renamedpassword",
+                        "the renamed account must hold the new password",
+                        "the renamed account must hold the new password");
         CFDictionaryRef old = query_with("AirPort", "renameold", "genp", 1);
         result = NULL;
         status = l8_SecItemCopyMatching(old, &result);
@@ -1020,7 +827,7 @@ int main(int argc, char **argv) {
         /* An update with no account is a broader search the shim does not
          * implement, so it goes to the real keychain. */
         probe_called_count = 0;
-        status = l8_SecItemUpdate(update_query_without_account(), update);
+        status = l8_SecItemUpdate(delete_all_query(), update);
         if (probe_called_count != 1) {
             fail("an account-less update must go to the real keychain");
         }
@@ -1051,29 +858,15 @@ int main(int argc, char **argv) {
 
         /* The occupied account still holds its own password. */
         CFDictionaryRef target = query_with("AirPort", "collisiontarget", "genp", 1);
-        CFTypeRef result = NULL;
-        status = l8_SecItemCopyMatching(target, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("a refused rename must leave the occupied credential in place");
-        } else {
-            if (!data_equals(result, "targetpassword")) {
-                fail("a refused rename must leave the occupied password alone");
-            }
-            CFRelease(result);
-        }
+        expect_password(target, "targetpassword",
+                        "a refused rename must leave the occupied credential in place",
+                        "a refused rename must leave the occupied password alone");
 
         /* The source still holds its own password. */
         CFDictionaryRef source_read = query_with("AirPort", "collisionsource", "genp", 1);
-        result = NULL;
-        status = l8_SecItemCopyMatching(source_read, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("a refused rename must leave the source credential in place");
-        } else {
-            if (!data_equals(result, "sourcepassword")) {
-                fail("a refused rename must leave the source password alone");
-            }
-            CFRelease(result);
-        }
+        expect_password(source_read, "sourcepassword",
+                        "a refused rename must leave the source credential in place",
+                        "a refused rename must leave the source password alone");
     } else if (strcmp(mode, "renamelabel") == 0) {
         /* A rename inherits the label of the record it moves. The label
          * belongs to the record that goes, so the new record has to hold it
@@ -1097,16 +890,9 @@ int main(int argc, char **argv) {
         /* The label came along with the record. */
         CFDictionaryRef by_label = query_with_label("AirPort", "labelrenamed", 1,
                                                     "HomeNetwork");
-        CFTypeRef result = NULL;
-        status = l8_SecItemCopyMatching(by_label, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("a renamed record must keep the label it had");
-        } else {
-            if (!data_equals(result, "renamedpassword")) {
-                fail("a renamed record must keep the password it was given");
-            }
-            CFRelease(result);
-        }
+        expect_password(by_label, "renamedpassword",
+                        "a renamed record must keep the label it had",
+                        "a renamed record must keep the password it was given");
     } else if (strcmp(mode, "malformedaccount") == 0) {
         /* A replacement account that is present but is not a string is a
          * malformed request. It must not read as an absent account, which
@@ -1128,16 +914,9 @@ int main(int argc, char **argv) {
 
         /* The stored password is unchanged. */
         CFDictionaryRef read = query_with("AirPort", "malformedaccount", "genp", 1);
-        CFTypeRef result = NULL;
-        status = l8_SecItemCopyMatching(read, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("a malformed replacement account must leave the record readable");
-        } else {
-            if (!data_equals(result, "originalpassword")) {
-                fail("a malformed replacement account must not rewrite the password");
-            }
-            CFRelease(result);
-        }
+        expect_password(read, "originalpassword",
+                        "a malformed replacement account must leave the record readable",
+                        "a malformed replacement account must not rewrite the password");
     } else if (strcmp(mode, "malformedsync") == 0) {
         /* A replacement synchronizable value that is present but is not a
          * boolean is malformed. It must not read as false, which would make
@@ -1159,16 +938,9 @@ int main(int argc, char **argv) {
         /* The record is still synchronizable, and still holds its password. */
         CFDictionaryRef still_sync =
             query_with_sync("AirPort", "malformedsync", "genp", 1, 1);
-        CFTypeRef result = NULL;
-        status = l8_SecItemCopyMatching(still_sync, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("a malformed replacement synchronizable value must leave the record alone");
-        } else {
-            if (!data_equals(result, "originalpassword")) {
-                fail("a malformed replacement synchronizable value must not rewrite the password");
-            }
-            CFRelease(result);
-        }
+        expect_password(still_sync, "originalpassword",
+                        "a malformed replacement synchronizable value must leave the record alone",
+                        "a malformed replacement synchronizable value must not rewrite the password");
 
         /* And it is not reachable as a nonsynchronizable record. */
         CFDictionaryRef now_plain =
@@ -1212,16 +984,9 @@ int main(int argc, char **argv) {
         /* The change's label and its password are the record's. */
         CFDictionaryRef by_label = query_with_label("AirPort", "raceaccount", 1,
                                                     "Work");
-        CFTypeRef result = NULL;
-        status = l8_SecItemCopyMatching(by_label, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("a stale update must not take the record from the change that followed it");
-        } else {
-            if (!data_equals(result, "changepassword")) {
-                fail("a stale update must not write over the changed password");
-            }
-            CFRelease(result);
-        }
+        expect_password(by_label, "changepassword",
+                        "a stale update must not take the record from the change that followed it",
+                        "a stale update must not write over the changed password");
     } else if (strcmp(mode, "malformedsystem") == 0) {
         /* A system-keychain selector that is present but is not a boolean is
          * malformed. It must not read as false, which would make the delete
@@ -1239,16 +1004,9 @@ int main(int argc, char **argv) {
 
         /* The saved password is still there. */
         CFDictionaryRef kept = query_with("AirPort", "systemmalformed", "genp", 1);
-        CFTypeRef result = NULL;
-        status = l8_SecItemCopyMatching(kept, &result);
-        if (status != errSecSuccess || result == NULL) {
-            fail("a malformed system-keychain selector must not delete a stored credential");
-        } else {
-            if (!data_equals(result, "userpassword")) {
-                fail("a malformed system-keychain selector must not delete a stored credential");
-            }
-            CFRelease(result);
-        }
+        expect_password(kept, "userpassword",
+                        "a malformed system-keychain selector must not delete a stored credential",
+                        "a malformed system-keychain selector must not delete a stored credential");
     } else if (strcmp(mode, "check") == 0) {
         /* A different service must pass through to the real keychain. */
         probe_called_count = 0;
@@ -1417,13 +1175,7 @@ int main(int argc, char **argv) {
 
         /* An update must replace the stored password. */
         const char *replacement = "correcthorse";
-        CFDataRef new_password = CFDataCreate(NULL, (const UInt8 *)replacement,
-                                              (CFIndex)strlen(replacement));
-        const void *update_keys[1] = {kSecValueData};
-        const void *update_values[1] = {new_password};
-        CFDictionaryRef update = CFDictionaryCreate(NULL, update_keys, update_values, 1,
-                                                   &kCFTypeDictionaryKeyCallBacks,
-                                                   &kCFTypeDictionaryValueCallBacks);
+        CFDictionaryRef update = update_attributes(replacement);
         CFDictionaryRef update_query = query_with("AirPort", "acct", "genp", 0);
         probe_called_count = 0;
         status = l8_SecItemUpdate(update_query, update);
@@ -1577,63 +1329,29 @@ with tempfile.TemporaryDirectory(prefix="l8-wifi-") as work:
     if not any(bytes(value) == b"correcthorse" for value in stored):
         raise SystemExit("FAIL: the credential store does not hold the password")
 
-    # A bulk delete must clear one keychain and not the other. Run last, so
-    # it cannot disturb the store the checks above read.
-    result = subprocess.run([str(binary), "bulkdelete"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: bulk delete\n{result.stdout}{result.stderr}")
-
-    # A malformed account selector must be rejected, not turned into a bulk
-    # request. Run after the bulk delete, which empties the store.
-    result = subprocess.run([str(binary), "malformed"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: malformed selector\n{result.stdout}{result.stderr}")
-
-    # The synchronizable attribute is part of the selection, so a delete that
-    # names it must not take the records it excludes.
-    result = subprocess.run([str(binary), "syncselect"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: synchronizable selection\n{result.stdout}{result.stderr}")
-
-    # An unreadable store must not be replaced by the next write.
-    result = subprocess.run([str(binary), "unreadable"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: unreadable store\n{result.stdout}{result.stderr}")
-
-    # A label narrows a match, and the add's result has the shape asked for.
-    result = subprocess.run([str(binary), "label"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: label selection\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "addresult"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: add result shape\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "updatelabel"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: update label\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "malformedlabel"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: malformed label\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "rename"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: account rename\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "renamecollision"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: rename onto an occupied account\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "renamelabel"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: rename inherits the label\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "malformedaccount"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: malformed replacement account\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "malformedsync"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: malformed replacement synchronizable\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "malformedsystem"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: malformed system-keychain selector\n{result.stdout}{result.stderr}")
-    result = subprocess.run([str(binary), "staleupdate"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"FAIL: stale update\n{result.stdout}{result.stderr}")
+    # These modes share the store, so the order matters. They run after the
+    # checks above, which read the store, and the bulk delete comes first
+    # because it empties the store for the modes that follow.
+    for store_mode, label in (
+        ("bulkdelete", "bulk delete"),
+        ("malformed", "malformed selector"),
+        ("syncselect", "synchronizable selection"),
+        ("unreadable", "unreadable store"),
+        ("label", "label selection"),
+        ("addresult", "add result shape"),
+        ("updatelabel", "update label"),
+        ("malformedlabel", "malformed label"),
+        ("rename", "account rename"),
+        ("renamecollision", "rename onto an occupied account"),
+        ("renamelabel", "rename inherits the label"),
+        ("malformedaccount", "malformed replacement account"),
+        ("malformedsync", "malformed replacement synchronizable"),
+        ("malformedsystem", "malformed system-keychain selector"),
+        ("staleupdate", "stale update"),
+    ):
+        result = subprocess.run([str(binary), store_mode], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise SystemExit(f"FAIL: {label}\n{result.stdout}{result.stderr}")
 
     # The store limit is read from the same constant the write path uses, so
     # a second build with a small limit reaches it without writing a
