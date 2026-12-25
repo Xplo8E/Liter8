@@ -70,7 +70,10 @@ public struct Liter8Resources: Sendable {
         )
     }
 
-    private static func runningExecutable() -> URL {
+    /// The running executable itself, rather than trusting argv[0] to remain
+    /// relative after Python changes or inspects its working directory. Callers
+    /// resolve symlinks.
+    package static func runningExecutable() -> URL {
         if let executable = Bundle.main.executableURL { return executable }
         return URL(fileURLWithPath: CommandLine.arguments[0])
     }

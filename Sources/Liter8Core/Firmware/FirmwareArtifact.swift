@@ -272,21 +272,8 @@ public struct FirmwareArtifact: Sendable {
             throw PatchfinderError.invalidFirmwareContainer("rebuilt IM4P has no DER sequence")
         }
 
-        let firstLengthByte = data[1]
-        let lengthRange: Range<Int>
-        let oldLength: Int
-        if firstLengthByte & 0x80 == 0 {
-            lengthRange = 1..<2
-            oldLength = Int(firstLengthByte)
-        } else {
-            let byteCount = Int(firstLengthByte & 0x7f)
-            guard byteCount > 0, 2 + byteCount <= data.count else {
-                throw PatchfinderError.invalidFirmwareContainer("malformed outer DER length")
-            }
-            lengthRange = 1..<(2 + byteCount)
-            oldLength = data[2..<(2 + byteCount)].reduce(0) { ($0 << 8) | Int($1) }
-        }
-        data.replaceSubrange(lengthRange, with: derLength(oldLength + extraBytes))
+        let body = try derValueRange(in: data, at: 0)
+        data.replaceSubrange(1..<body.lowerBound, with: derLength(body.count + extraBytes))
     }
 
     private static func derLength(_ length: Int) -> Data {

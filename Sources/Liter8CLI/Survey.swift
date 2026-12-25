@@ -293,21 +293,14 @@ extension Survey {
         // The helper shells out to ipsw, aea and hdiutil, so it needs the
         // bundled tools on PATH exactly as the firmware workflow gives them.
         var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = [
-            interpreter.deletingLastPathComponent().path,
-            resources.toolsDirectory.path,
-            environment["PATH"] ?? "",
-        ].joined(separator: ":")
+        environment["PATH"] = FirmwareScriptRunner.searchPath(
+            interpreter: interpreter, resources: resources, inherited: environment["PATH"]
+        )
         process.environment = environment
         // Swift buffers stdout, the child writes to the same fd unbuffered.
         // Without this the child's report appears above the survey table that
         // was printed before it.
         fflush(stdout)
-        try InterruptibleProcess.run(process)
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            throw PatchfinderError.invalidFixture(
-                "measure_guards.py exited with status \(process.terminationStatus)"
-            )
-        }
+        try FirmwareScriptRunner.runChecked(process, script: "measure_guards.py")
     }
 }
