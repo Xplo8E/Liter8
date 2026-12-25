@@ -1,0 +1,67 @@
+# iPhone XS Max hybrid iOS 27.2.1 run (`22H390` base + `24B156` userland)
+
+First recorded normal-boot run of the `iphone11,6-d331pap-22H390+24B156` hybrid
+pairing on an iPhone XS Max (`iPhone11,6`, `d331pap`, board ID `0x1A`, chip ID
+`0x8020`, ECID withheld). The host ran the release build of the tree at
+`8b3526f` with the `boot-hybrid-sep` kernel plan.
+
+The phone booted into the iOS 27.2.1 (`24B156`) userland and the operator
+confirmed it was in use. The host did not see the iPhone enumerate on USB
+during the checks that followed the boot command, so the host-side live checks
+in the runbook remain unrecorded for this boot.
+
+## Artifacts
+
+`boot-hybrid-sep` produced 2,115 kernel patch records. The signed boot set in
+the work directory has these identities:
+
+| Artifact | Bytes | SHA-256 |
+| --- | --- | --- |
+| `Kernelcache.im4p` | 18,962,766 | `ffb0a1f969f433b1bf92c8712581eb66518cf06f922f09e413fdbb93a8252bdf` |
+| `DeviceTree.im4p` | 36,356 | `f0ab59df0f014f1c63868e59c2a5ea1976debd30b53509dfc74992e69b67ecb1` |
+| `iBSS.raw` | 2,192,904 | `78b921092373fc795bd63c2e135a49f970be8ce962ea14078be3a506b69ead9d` |
+| `iBEC.im4p` | 1,513,573 | `f08429125afc96e123da65d5de405f9bd34ab563666c6696c233f6dae6dca0c2` |
+| `LLB.raw` | 2,192,904 | `53f5171fa86a0953065ec16b971bd0e861497cf042e071801d55d83ef275c22c` |
+
+The boot record uses the normal boot arguments
+`-v debug=0x2014e launchd_unsecure_cache=1 wdt=-1` and fresh-ticket signing.
+The profile identity recorded in `Ramdisk/liter8-boot.json` is
+`iphone11,6-d331pap-22H390` with `kernelPlan: boot-hybrid-sep` and
+`hybridIos27: true`.
+
+## Host build and SSHRD deployment
+
+1. Built the `boot-hybrid-sep` normal-boot set and staged it under
+   `Ramdisk/`. Earlier working sets were kept for rollback
+   (`Ramdisk-r9-2105-bak`).
+2. Booted SSHRD from pwn DFU and mounted the System (`/mnt1`), Data (`/mnt2`)
+   and Preboot (`/mnt6`) volumes.
+3. Saved pre-deployment copies to `/mnt2/tmp/liter8-r11-sshrd-bak/` for the
+   System binaries and `/tmp/l8-r11-pre13.bak` for the shared cache subcache.
+4. Deployed and verified by full SHA-256 readback:
+   - `/mnt1/usr/lib/lhook` (`304,720` bytes, `3e364ff1...`)
+   - `/mnt1/usr/lib/l8usermanager.dylib` (`204,240` bytes, `e8e0eeeb...`)
+   - `/mnt1/usr/local/bin/lhookctl` (`219,360` bytes, `74ea69d4...`)
+   - `/mnt1/usr/local/bin/pfwatch` (`204,112` bytes, `2e579b66...`)
+   - Preboot shared cache subcache `dyld_shared_cache_arm64e.13` (`131,530,752` bytes, `40f32110...`)
+5. Unmounted the SSHRD volumes cleanly (`UMOUNT_RC=0`).
+
+## Normal boot
+
+The phone was reset to pwn DFU and `fw boot --fresh-ticket` sent the
+`2,115`-record `boot-hybrid-sep` set. `bootx` exited with status 0. The
+device was slow to enumerate on the host USB bus after that, and the host's
+`ioreg`/`idevice_id` checks at that time showed no iPhone. The operator
+confirmed the phone had booted normally and was using it.
+
+## State after this run
+
+The pairing remains experimental. This record covers one successful normal
+boot of this artifact set; repeat boot, host-side post-boot checks and the
+remaining unverified subsystems are not established by this run.
+
+## Known limits
+
+- Apple Music lossless fails with `-42650`.
+- Photos profile avatars render incorrectly.
+- Camera 2x can fall back to the wide lens.

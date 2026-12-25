@@ -11,13 +11,14 @@
 > USB/SSHRD/SSH transport without explicit operator approval for the exact
 > device, build, work directory, action, and expected data loss.
 
-This is an **operator-only bring-up runbook, NOT a run record**. Every hardware
-step below—boot chain, PID 1 `/sbin/launchd`, Preboot Cryptex mapping,
-`AGXMetalG11` / `IOMFB` graphics, live `--with-sep`, and Procursus/Irisin/Sileo/ElleKit
-runtime (in both rootless and `--jb-mode roothide` layouts)—is **UNVERIFIED on device**,
-and nothing here is claimed as observed
-on hardware. [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md) is the form
-a completed run record takes, and
+This is an **operator-only bring-up runbook, NOT the run record**. The first
+recorded normal boot of the hybrid pairing is in
+[`IOS_27_2_24B156_D331PAP_HYBRID_XS_MAX.md`](IOS_27_2_24B156_D331PAP_HYBRID_XS_MAX.md).
+That record covers the boot, not every hardware step below (PID 1 `/sbin/launchd`,
+Preboot Cryptex mapping, `AGXMetalG11` / `IOMFB` graphics, live `--with-sep`,
+and Procursus/Irisin/Sileo/ElleKit runtime in both rootless and
+`--jb-mode roothide` layouts). [`IOS_27_BETA4_IPHONE11.md`](IOS_27_BETA4_IPHONE11.md)
+is an example of a completed run record, and
 [`IPHONE11_6_22H390_RUNBOOK.md`](IPHONE11_6_22H390_RUNBOOK.md) is the base
 homogeneous `22H390` runbook.
 
