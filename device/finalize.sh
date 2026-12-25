@@ -15,22 +15,10 @@
 set -e
 cd "${0:A:h}"
 
-# Allow the device's ECDSA key and AES-CTR cipher without dropping SSH defaults.
-SSHOPT=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-        -o LogLevel=ERROR -o ConnectTimeout=25
-        -o HostKeyAlgorithms=+ecdsa-sha2-nistp521 -o Ciphers=+aes128-ctr
-        -p "${LITER8_SSH_PORT:-2222}")
-DEV="root@${LITER8_SSH_HOST:-localhost}"
-PW=alpine
-# ssh's own askpass hook rather than sshpass, which races this dropbear's
-# password prompt and intermittently sends the wrong secret. The shim keeps the
-# `-p <password> ssh|scp ...` call shape, so the call sites below are unchanged.
-# Its header has the measurements.
-SSHPASS=${0:A:h}/askpass-sshpass
+. ./normal_boot_ssh.zsh
 CHECK_ONLY=0
 [[ "${1:-}" == "--check" ]] && CHECK_ONLY=1
 
-RPATH='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin'
 REGISTRATION_MARKER=/var/jb/.liter8-system-apps-registered
 ASSISTIVE_STAGING_DIR=/var/root
 
@@ -39,13 +27,6 @@ cleanup() {
     [[ -z "${ASSISTIVE_TMP:-}" ]] || rm -rf -- "$ASSISTIVE_TMP"
 }
 trap cleanup EXIT
-
-say()  { printf '\n\033[1m==> %s\033[0m\n' "$1" }
-ok()   { printf '    [+] %s\n' "$1" }
-skip() { printf '    [=] %s\n' "$1" }
-die()  { printf '    [!] %s\n' "$1"; exit 1 }
-
-sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
 
 assistive_probe_remote_plist() {
     # `path` is a special zsh array tied to PATH. A local named `path` would
@@ -143,17 +124,7 @@ ENABLE_ASSISTIVE_TOUCH=${LITER8_ENABLE_ASSISTIVE_TOUCH:-}
 
 say "normal-boot connection"
 
-# Reuse an operator-owned forward when one exists. Otherwise Liter8 owns this
-# temporary process and reliably stops it on every exit path.
-if ! sh_dev 'exit 0' >/dev/null 2>&1; then
-    [[ "$DEV" == root@localhost && "${LITER8_SSH_PORT:-2222}" == 2222 ]] \
-        || die "cannot reach $DEV on port ${LITER8_SSH_PORT:-2222}"
-    command -v iproxy >/dev/null 2>&1 \
-        || die "iproxy not found (brew install libimobiledevice)"
-    iproxy 2222:22 >/dev/null 2>&1 &
-    IPROXY_PID=$!
-    sleep 2
-fi
+connect_normal_boot
 
 if ! MOUNTS=$(sh_dev '/sbin/mount' 2>/dev/null); then
     die "SSH handshake with $DEV failed; if Dropbear sends a banner but closes during key exchange, rerun fw provision from SSHRD to generate its host keys"

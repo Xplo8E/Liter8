@@ -41,22 +41,13 @@ LAUNCHCTL=launchctl/launchctl
 LAUNCHCTL_SHA=c46e143151f4d56fd9e3c088d74e231f4b6f4ff7477aad080359454821ec0125
 STAGE=${TMPDIR:-/tmp}/bootstrap-stage-$$
 TGZ=$STAGE/bootstrap.tar.gz
-# ssh's own askpass hook rather than sshpass, which races this dropbear's
-# password prompt and intermittently sends the wrong secret. The shim keeps the
-# `-p <password> ssh|scp ...` call shape, so the call sites below are unchanged.
-# Its header has the measurements.
-SSHPASS=${0:A:h}/askpass-sshpass
 
 DEV_TGZ=/mnt2/_bootstrap.tar.gz     # transferred archive, removed on success
 DEV_STAGE=/mnt2/_bsstage            # unpack target, removed on success
 DEV_JB=/mnt2/jb                     # final location == /var/jb on the device
 
-# Allow the device's ECDSA key and AES-CTR cipher without dropping SSH defaults.
-COMMON=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-        -o LogLevel=ERROR -o ConnectTimeout=10
-        -o HostKeyAlgorithms=+ecdsa-sha2-nistp521 -o Ciphers=+aes128-ctr)
-SSH_OPTS=("${COMMON[@]}" -p 2222)
-SCP_OPTS=("${COMMON[@]}" -P 2222)
+SSHRD_CONNECT_TIMEOUT=10
+. ./sshrd_ssh.zsh || exit 1
 
 CHECK_ONLY=0
 [[ "${1:-}" == "--check" ]] && CHECK_ONLY=1
@@ -70,39 +61,6 @@ APT_TRUST_CONFIG='// Jailbreak repos are unsigned. Trust is declared here rather
 Acquire::AllowInsecureRepositories "true";
 Acquire::AllowDowngradeToInsecureRepositories "true";
 APT::Get::AllowUnauthenticated "true";'
-
-# Insurance on a physical link, not a workaround for a known fault: the
-# password-prompt race that used to make this look flaky was sshpass, and
-# askpass-sshpass fixed it (measured 0 failures in 70 connections, and a full
-# bootstrap and provision with no retries). iproxy over USB can still drop a
-# connection under load, and restarting provisioning is expensive, so one
-# transport failure is not treated as the device being unreachable. 255 is ssh's
-# own transport/auth failure; every other status is the remote command's result
-# and must be passed through untouched, because callers use this for boolean
-# tests.
-sshdev() {
-    # Not named `status`: zsh reserves that as a read-only alias for $?.
-    local -i attempt rc
-    for attempt in 1 2 3 4; do
-        # SSHRD's shell has umask 0000; see sh_dev in sshrd_provision.sh.
-        "$SSHPASS" -p alpine ssh "${SSH_OPTS[@]}" root@localhost "umask 022;" "$@"
-        rc=$?
-        (( rc == 255 )) || return $rc
-        sleep 1
-    done
-    return 255
-}
-
-# Same reasoning. scp has no status that means "the file legitimately
-# did not copy", so retrying any failure is safe.
-scpdev() {
-    local -i attempt
-    for attempt in 1 2 3 4; do
-        "$SSHPASS" -p alpine scp "${SCP_OPTS[@]}" "$@" && return 0
-        sleep 1
-    done
-    return 1
-}
 
 # Streams a local file into a remote command's stdin. The source is a file
 # rather than a pipe because a consumed pipe cannot be replayed, and the retry
@@ -139,22 +97,8 @@ GOT_LAUNCHCTL_SHA=$(shasum -a 256 "$LAUNCHCTL" | awk '{print $1}')
 [[ -x "$SSHPASS" ]] || { print -u2 "[!] missing $SSHPASS"; exit 1; }
 command -v zstd >/dev/null || { print -u2 "[!] zstd not installed on the Mac (brew install zstd)"; exit 1; }
 
-if ! sshdev true 2>/dev/null; then
-    command -v iproxy >/dev/null || { print -u2 "[!] iproxy not installed (brew install libimobiledevice)"; exit 1; }
-    iproxy 2222:22 >/dev/null 2>&1 &
-    IPROXY_PID=$!
-    trap 'kill $IPROXY_PID 2>/dev/null' EXIT
-    sleep 2
-fi
-
-sshdev true 2>/dev/null || { print -u2 "[!] no SSH on port 2222. Is the device booted into SSHRD?"; exit 1; }
-
-WHERE=$(sshdev "/sbin/mount | grep -q 'md0 on /' && echo SSHRD || echo NORMAL" 2>/dev/null)
-[[ "$WHERE" == "SSHRD" ]] || {
-    print -u2 "[!] device reports '${WHERE:-unknown}', not SSHRD. Refusing."
-    exit 1
-}
-print "[*] device is in SSHRD"
+trap '[[ -z "$IPROXY_PID" ]] || kill "$IPROXY_PID" 2>/dev/null' EXIT
+connect_sshrd " Refusing."
 
 sshdev "/sbin/mount | grep -q ' /mnt2 ' || /sbin/mount_apfs /dev/disk1s2 /mnt2" >/dev/null 2>&1
 sshdev "/sbin/mount | grep -q ' /mnt2 '" || { print -u2 "[!] /mnt2 (Data volume) not mounted"; exit 1; }

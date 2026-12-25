@@ -986,11 +986,12 @@ class ContextTests(unittest.TestCase):
         # Every loop over the optional set has to be non-fatal: no `exit 1`, and the
         # report status discarded rather than folded into check_failed or fail.
         standalone = installer.split('for e in "${OPTIONAL_FILES[@]}"')[1:]
-        self.assertEqual(len(standalone), 3, "install, --check and verify loops")
+        self.assertEqual(len(standalone), 2, "install and report_all loops")
+        self.assertEqual(installer.count("report_all || "), 2, "--check and verify calls")
         for block in standalone:
             loop = block.split("done", 1)[0]
             self.assertNotIn("exit 1", loop)
-            self.assertNotIn("check_failed=1", loop)
+            self.assertNotIn("failed=1", loop)
             self.assertNotIn("fail=1", loop)
         # The digest-pinned archive is a local resource, so a missing member there
         # stays fail-closed in the staging preflight.
@@ -1001,7 +1002,10 @@ class ContextTests(unittest.TestCase):
     def test_setup_shell_owns_its_usb_forward_and_reports_transport_failure(self):
         """A refused SSH connection must not be mislabeled as missing zsh."""
         setup = (SCRIPTS.parent / "device/setup_shell.sh").read_text()
-        self.assertIn("iproxy 2222 22", setup)
+        connection = (SCRIPTS.parent / "device/normal_boot_ssh.zsh").read_text()
+        self.assertIn(". ./normal_boot_ssh.zsh", setup)
+        self.assertIn("connect_normal_boot", setup)
+        self.assertIn("iproxy 2222 22", connection)
         self.assertIn("cannot reach normal-boot SSH on port 2222", setup)
         self.assertIn("normal-boot SSH disconnected", setup)
         self.assertIn("exit 1", setup)

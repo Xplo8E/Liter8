@@ -30,50 +30,17 @@
 set -e
 cd "${0:A:h}"
 
-# Allow the device's ECDSA key and AES-CTR cipher without dropping SSH defaults.
-SSHOPT=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-        -o LogLevel=ERROR -o ConnectTimeout=25
-        -o HostKeyAlgorithms=+ecdsa-sha2-nistp521 -o Ciphers=+aes128-ctr
-        -p "${LITER8_SSH_PORT:-2222}")
-DEV="root@${LITER8_SSH_HOST:-localhost}"
-PW=alpine
-# ssh's own askpass hook rather than sshpass, which races this dropbear's
-# password prompt and intermittently sends the wrong secret. The shim keeps the
-# `-p <password> ssh|scp ...` call shape, so the call sites below are unchanged.
-# Its header has the measurements.
-SSHPASS=${0:A:h}/askpass-sshpass
+. ./normal_boot_ssh.zsh
 
 CHECK_ONLY=0
 [[ "$1" == "--check" ]] && CHECK_ONLY=1
-
-say()  { printf '\n\033[1m==> %s\033[0m\n' "$1" }
-ok()   { printf '    [+] %s\n' "$1" }
-skip() { printf '    [=] %s\n' "$1" }
-die()  { printf '    [!] %s\n' "$1"; exit 1 }
-
-sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
-put()    { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "cat > $2" < "$1" }
-
-# Remote PATH. The System volume ships about five commands, so anything beyond
-# the shell builtins has to come from the bootstrap.
-RPATH='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin'
 
 [[ -f shell/profile && -f shell/zshrc ]] || die "shell/profile and shell/zshrc must be next to this script"
 
 say "checking the device"
 
-# Try an existing forward first, then create a temporary one when Liter8 owns
-# the session. The trap closes only the process started here.
-if ! sh_dev 'exit 0' >/dev/null 2>&1; then
-    [[ "$DEV" == root@localhost && "${LITER8_SSH_PORT:-2222}" == 2222 ]] \
-        || die "cannot reach $DEV on port ${LITER8_SSH_PORT:-2222}"
-    command -v iproxy >/dev/null 2>&1 || die "iproxy not found (brew install libimobiledevice)"
-    # Older iproxy 2222 22 syntax fails with the installed version; use 2222:22.
-    iproxy 2222:22 >/dev/null 2>&1 &
-    IPROXY_PID=$!
-    trap 'kill "$IPROXY_PID" 2>/dev/null' EXIT
-    sleep 2
-fi
+trap '[[ -z "$IPROXY_PID" ]] || kill "$IPROXY_PID" 2>/dev/null' EXIT
+connect_normal_boot
 
 # Refuse SSHRD. There /var/root is the ramdisk's own root, not the device's, so
 # the files would be written somewhere that vanishes on reboot. This is the
