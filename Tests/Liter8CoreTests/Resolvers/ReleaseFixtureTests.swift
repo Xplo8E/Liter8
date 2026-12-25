@@ -608,9 +608,9 @@ final class Release22H390FixtureTests: XCTestCase {
         // (63-word cave shim + 1 dispatch hook), 7 from the
         // KernelHybridIOSurfaceTransactionResolver signaled-only eviction check,
         // and 15 inlined developer_mode_state byte checks from
-        // KernelHybridDeveloperModeResolver. 2186 + 15 = 2201, re-verified
+        // KernelHybridDeveloperModeResolver and KernelHybridFairPlayCreateResolver. 2186 + 15 + 22 = 2223, re-verified
         // against the 22H390 kernelcache.
-        XCTAssertEqual(records.count, 2201)
+        XCTAssertEqual(records.count, 2223)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -641,7 +641,7 @@ final class Release22H390FixtureTests: XCTestCase {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2201)
+        XCTAssertEqual(applied.dispositions.count, 2223)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

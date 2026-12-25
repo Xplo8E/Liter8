@@ -188,7 +188,7 @@ final class KernelHybridWakeGestureResolverTests: XCTestCase {
         let hybridRecords = try KernelBootHybridSEPResolver().resolve(in: image)
         // 2115 before Round 12 + 64 wake-gesture + 7 IOSurface signaled-only eviction
         // + 15 inlined developer_mode_state byte checks.
-        XCTAssertEqual(hybridRecords.count, 2201)
+        XCTAssertEqual(hybridRecords.count, 2223)
         let ownIDs = Set(wgRecords.map(\.id))
         let hybridByID = Dictionary(uniqueKeysWithValues: hybridRecords.map { ($0.id, $0) })
         for rec in wgRecords {

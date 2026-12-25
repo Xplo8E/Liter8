@@ -31,16 +31,16 @@ final class KernelHybridDeveloperModeResolverTests: XCTestCase {
 
         // Must be wired into boot-hybrid-sep and disjoint from that plan.
         let full = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(full.count, 2201)
+        XCTAssertEqual(full.count, 2223)
         let fullOffsets = Set(full.map(\.offset))
-        XCTAssertEqual(fullOffsets.count, 2201)
+        XCTAssertEqual(fullOffsets.count, 2223)
         for record in records {
             XCTAssertTrue(full.contains(record), record.id)
         }
 
         // Apply the whole plan and confirm each inline load is now `mov #1`.
         let applied = try GuardedPatchApplier.apply(full, to: image)
-        XCTAssertEqual(applied.dispositions.count, 2201)
+        XCTAssertEqual(applied.dispositions.count, 2223)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
         let patched = BinaryImage(data: applied.data)
         for record in records {
