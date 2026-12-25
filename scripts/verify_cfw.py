@@ -1,15 +1,8 @@
 #!/usr/bin/env python3
 """Verify that the CFW still contains the artifacts produced by Liter8."""
 
-import hashlib
-from pathlib import Path
-
 from boot_artifacts import has_txm
-from liter8_workflow import Context, WorkflowError, main_guard
-
-
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+from liter8_workflow import Context, WorkflowError, main_guard, sha256_file
 
 
 def verify() -> None:
@@ -36,7 +29,7 @@ def verify() -> None:
             failures.append(f"{name}: build record is missing")
             continue
         expected = marker.read_text().strip()
-        actual = sha256(artifact)
+        actual = sha256_file(artifact)
         if actual != expected:
             failures.append(f"{name}: SHA-256 changed ({actual}, expected {expected})")
             continue

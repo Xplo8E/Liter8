@@ -16,7 +16,7 @@ import tempfile
 import unittest
 import urllib.request
 from urllib.parse import quote_from_bytes
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +36,12 @@ from boot_artifacts import (  # noqa: E402
 )
 # What the j171aap profile will declare: A12/PPL, no SPTM and so no PMP or WCH.
 J171AAP_OPTIONAL = frozenset({"Ap,SecurePageTableMonitor", "PMP", "WCHFirmwareUpdater"})
+J171AAP_COMPONENTS = {
+    name: f"Firmware/{name}.im4p" for name in (
+        "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
+        "RestoreTrustCache", "SIO", "SEP",
+    )
+}
 
 from device_boot import (  # noqa: E402
     _warn_if_host_tool_failed,
@@ -329,12 +335,33 @@ class ContextTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def test_loads_manifest_component_without_build_specific_names(self):
+    def make_context(self, **overrides) -> Context:
+        """Build a Context over this fixture's directories, with any fields overridden."""
+        fields = {
+            "profile_id": "fixture-profile",
+            "work": self.work,
+            "source": self.source,
+            "cfw": self.work / "CFW",
+            "components": {},
+            "liter8": self.liter8,
+            "resources": self.resources,
+        }
+        return Context(**(fields | overrides))
+
+    @contextmanager
+    def workspace(self):
+        """Run in the work directory with only the fixture environment, then restore both."""
         previous = Path.cwd()
         try:
             os.chdir(self.work)
             with patch.dict(os.environ, self.environment, clear=True):
-                context = Context.load()
+                yield
+        finally:
+            os.chdir(previous)
+
+    def test_loads_manifest_component_without_build_specific_names(self):
+        with self.workspace():
+            context = Context.load()
             self.assertEqual(
                 context.component("iBSS"),
                 (self.source / "Firmware/dfu/iBSS.im4p").resolve(),
@@ -347,44 +374,29 @@ class ContextTests(unittest.TestCase):
                 context.restore_ibss_additional_plans,
                 ("ibss-skip-display-init",),
             )
-        finally:
-            os.chdir(previous)
 
     def test_rejects_context_without_reviewed_boot_plan(self):
         document = json.loads(self.context_file.read_text())
         del document["bootPlan"]
         self.context_file.write_text(json.dumps(document))
-        previous = Path.cwd()
-        try:
-            os.chdir(self.work)
-            with patch.dict(os.environ, self.environment, clear=True):
-                with self.assertRaisesRegex(WorkflowError, "no reviewed boot plan"):
-                    Context.load()
-        finally:
-            os.chdir(previous)
+        with self.workspace():
+            with self.assertRaisesRegex(WorkflowError, "no reviewed boot plan"):
+                Context.load()
 
     def test_rejects_boot_plan_without_compression_policy(self):
         document = json.loads(self.context_file.read_text())
         del document["bootPlan"]["preservesIM4PCompression"]
         self.context_file.write_text(json.dumps(document))
-        previous = Path.cwd()
-        try:
-            os.chdir(self.work)
-            with patch.dict(os.environ, self.environment, clear=True):
-                with self.assertRaisesRegex(WorkflowError, "no IM4P compression policy"):
-                    Context.load()
-        finally:
-            os.chdir(previous)
+        with self.workspace():
+            with self.assertRaisesRegex(WorkflowError, "no IM4P compression policy"):
+                Context.load()
 
     def test_compression_policy_reaches_apply_and_repack(self):
         document = json.loads(self.context_file.read_text())
         document["bootPlan"]["preservesIM4PCompression"] = True
         self.context_file.write_text(json.dumps(document))
-        previous = Path.cwd()
-        try:
-            os.chdir(self.work)
-            with patch.dict(os.environ, self.environment, clear=True):
-                context = Context.load()
+        with self.workspace():
+            context = Context.load()
             self.assertTrue(context.preserve_im4p_compression)
             target = self.work / "kernel.im4p"
             target.write_bytes(b"pristine")
@@ -404,45 +416,30 @@ class ContextTests(unittest.TestCase):
                 context.repack_im4p(target, self.work / "raw", self.work / "out.im4p")
             self.assertEqual([command[-1] for command in commands],
                              ["--preserve-compression"] * 2)
-        finally:
-            os.chdir(previous)
 
     def test_rejects_unknown_hardware_boot_plan(self):
         document = json.loads(self.context_file.read_text())
         document["bootPlan"]["normalIBSSAdditionalPlans"] = ["unknown-board-patch"]
         self.context_file.write_text(json.dumps(document))
-        previous = Path.cwd()
-        try:
-            os.chdir(self.work)
-            with patch.dict(os.environ, self.environment, clear=True):
-                with self.assertRaisesRegex(WorkflowError, "unsupported normal iBSS plans"):
-                    Context.load()
-        finally:
-            os.chdir(previous)
+        with self.workspace():
+            with self.assertRaisesRegex(WorkflowError, "unsupported normal iBSS plans"):
+                Context.load()
 
     def test_rejects_context_path_that_escapes_firmware_tree(self):
         document = json.loads(self.context_file.read_text())
         document["components"]["iBSS"] = "../outside.im4p"
         self.context_file.write_text(json.dumps(document))
-        previous = Path.cwd()
-        try:
-            os.chdir(self.work)
-            with patch.dict(os.environ, self.environment, clear=True):
-                context = Context.load()
+        with self.workspace():
+            context = Context.load()
             with self.assertRaises(WorkflowError):
                 context.component("iBSS")
-        finally:
-            os.chdir(previous)
 
     def test_records_exact_artifact_hash(self):
         artifact = self.work / "patched.im4p"
         artifact.write_bytes(b"patched firmware")
-        previous = Path.cwd()
-        try:
-            os.chdir(self.work)
-            with patch.dict(os.environ, self.environment, clear=True):
-                context = Context.load()
-                context.record_hash(artifact, "kernel-restore")
+        with self.workspace():
+            context = Context.load()
+            context.record_hash(artifact, "kernel-restore")
             digest = (self.work / "artifact-hashes/kernel-restore.sha256")
             self.assertEqual(
                 digest.read_text().strip(),
@@ -452,23 +449,13 @@ class ContextTests(unittest.TestCase):
                 (self.work / ".liter8").exists(),
                 "an explicit work directory must not gain a nested .liter8",
             )
-        finally:
-            os.chdir(previous)
 
     def test_cfw_uses_an_atomic_writable_clone(self):
         """A CFW tree must not require a second physical 10-GB copy."""
         source_file = self.source / "large-firmware-image"
         source_file.write_bytes(b"firmware" * 1024)
         source_file.chmod(0o444)
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=self.resources,
-        )
+        context = self.make_context()
 
         with redirect_stdout(io.StringIO()):
             context.prepare_cfw()
@@ -487,15 +474,7 @@ class ContextTests(unittest.TestCase):
     def test_atomic_patch_does_not_double_dot_hidden_intermediate(self):
         target = self.work / ".DeviceTree.im4p"
         target.write_bytes(b"input")
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=self.resources,
-        )
+        context = self.make_context()
         applied_output = None
 
         def fake_run(arguments, *, capture=False, environment=None):
@@ -517,15 +496,7 @@ class ContextTests(unittest.TestCase):
     def test_apply_patches_and_records_in_one_liter8_process(self):
         target = self.work / "kernelcache"
         target.write_bytes(b"clean")
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=self.resources,
-        )
+        context = self.make_context()
         commands = []
 
         def fake_run(arguments, *, capture=False, environment=None):
@@ -550,15 +521,7 @@ class ContextTests(unittest.TestCase):
     def test_failed_apply_keeps_target_and_does_not_publish_records(self):
         target = self.work / "kernelcache"
         target.write_bytes(b"previous output")
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=self.resources,
-        )
+        context = self.make_context()
 
         with patch(
             "liter8_workflow.run",
@@ -587,16 +550,8 @@ class ContextTests(unittest.TestCase):
         launchd_cache.write_bytes(plistlib.dumps({"LaunchDaemons": {"fixture": {}}}))
         expected = rootfs_workflow.sha256_file(launchd)
         expected_cache = rootfs_workflow.sha256_file(launchd_cache)
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={"OS": "OS.dmg.aea"},
-            liter8=self.liter8,
-            resources=self.resources,
-            product_version="27.0",
-            build="24A5390f",
+        context = self.make_context(
+            components={"OS": "OS.dmg.aea"}, product_version="27.0", build="24A5390f"
         )
 
         with patch.dict(os.environ, {
@@ -625,17 +580,7 @@ class ContextTests(unittest.TestCase):
         }))
         launchd.write_bytes(b"launchd")
         launchd_cache.write_bytes(plistlib.dumps({"LaunchDaemons": {}}))
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=self.resources,
-            product_version="27.0",
-            build="24A5390f",
-        )
+        context = self.make_context(product_version="27.0", build="24A5390f")
 
         with self.assertRaisesRegex(WorkflowError, "expected 27.0.*24A5390f"):
             rootfs_workflow.validate_rootfs(context, mount)
@@ -683,17 +628,7 @@ class ContextTests(unittest.TestCase):
             "image": str(image),
             "mountpoint": str(mountpoint),
         }))
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=self.resources,
-            product_version="27.0",
-            build="24A5390f",
-        )
+        context = self.make_context(product_version="27.0", build="24A5390f")
 
         rootfs = prepared_rootfs(context, {
             "LITER8_LAUNCHD_SHA": "reviewed-launchd",
@@ -720,15 +655,7 @@ class ContextTests(unittest.TestCase):
 
     def test_restore_owns_tss_proxy_lifecycle(self):
         """The restore command must not leave an external proxy running."""
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=SCRIPTS.parent,
-        )
+        context = self.make_context(resources=SCRIPTS.parent)
 
         with self.assertRaisesRegex(RuntimeError, "simulated restore failure"):
             with redirect_stdout(io.StringIO()):
@@ -743,15 +670,7 @@ class ContextTests(unittest.TestCase):
             os.kill(pid, 0)
 
     def test_restore_log_paths_are_durable_and_stage_output_is_visible(self):
-        context = Context(
-            profile_id="fixture-profile",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=SCRIPTS.parent,
-        )
+        context = self.make_context(resources=SCRIPTS.parent)
         first = restore_log_path(context)
         first.touch()
         second = restore_log_path(context)
@@ -832,15 +751,10 @@ class ContextTests(unittest.TestCase):
         payloads.mkdir()
         (payloads / "ssh.tar.gz").write_bytes(b"not the reviewed payload")
         (payloads / "sftp_server_ents.plist").write_text("<plist/>")
-        previous = Path.cwd()
-        try:
-            os.chdir(self.work)
-            with patch.dict(os.environ, self.environment, clear=True):
-                context = Context.load()
-                with self.assertRaisesRegex(WorkflowError, "SHA-256"):
-                    build_sshrd(context, self.work / "ticket", self.work / "rd.img4")
-        finally:
-            os.chdir(previous)
+        with self.workspace():
+            context = Context.load()
+            with self.assertRaisesRegex(WorkflowError, "SHA-256"):
+                build_sshrd(context, self.work / "ticket", self.work / "rd.img4")
 
     def test_bundled_sshrd_payload_is_the_reviewed_archive(self):
         """Keep the checked-in runtime payload tied to its reviewed provenance."""
@@ -982,14 +896,8 @@ class ContextTests(unittest.TestCase):
 
     def test_device_runtime_materializes_reviewed_inputs_and_keeps_outputs(self):
         """Provisioning gets mutable state without editing installed resources."""
-        context = Context(
-            profile_id="iphone12,1-n104ap-24A5390f",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=SCRIPTS.parent,
+        context = self.make_context(
+            profile_id="iphone12,1-n104ap-24A5390f", resources=SCRIPTS.parent
         )
 
         runtime = prepare_runtime(context)
@@ -1677,14 +1585,8 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
 
         # It reaches the device as a symlink into the immutable resources, so
         # the mutable work directory can never supply a different binary.
-        context = Context(
-            profile_id="iphone12,1-n104ap-24A5390f",
-            work=self.work,
-            source=self.source,
-            cfw=self.work / "CFW",
-            components={},
-            liter8=self.liter8,
-            resources=SCRIPTS.parent,
+        context = self.make_context(
+            profile_id="iphone12,1-n104ap-24A5390f", resources=SCRIPTS.parent
         )
         runtime = prepare_runtime(context)
         staged = runtime / "oslog"
@@ -1704,14 +1606,8 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
                 SCRIPTS.parent / "payloads/ssh.tar.gz"
             )
             (resources / "payloads/oslog").write_bytes(b"not the reader")
-            broken = Context(
-                profile_id="iphone12,1-n104ap-24A5390f",
-                work=self.work,
-                source=self.source,
-                cfw=self.work / "CFW",
-                components={},
-                liter8=self.liter8,
-                resources=resources,
+            broken = self.make_context(
+                profile_id="iphone12,1-n104ap-24A5390f", resources=resources
             )
             with self.assertRaises(WorkflowError):
                 prepare_runtime(broken)
@@ -1849,12 +1745,7 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
     def test_boot_sequence_uses_only_firmware_in_the_identity(self):
         # The j171aap 23H30 erase identity has no SPTM/TXM, PMP or WCH, and its
         # profile says so. The absence alone is not enough any more.
-        components = {
-            name: f"Firmware/{name}.im4p" for name in (
-                "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
-                "RestoreTrustCache", "SIO", "SEP",
-            )
-        }
+        components = J171AAP_COMPONENTS
         fixture_context = self.make_boot_set(
             "restore", components=components, optional_firmware=J171AAP_OPTIONAL)
         self.assertEqual(
@@ -1877,15 +1768,9 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
         # SPTM and TXM travel together or has_txm rejects the pair first.
         n104 = {name: name for name, _, _ in PASSTHROUGH_IMG4}
         n104["Ap,RestoreTrustedExecutionMonitor"] = "txm.im4p"
-        j171aap = {
-            name: f"Firmware/{name}.im4p" for name in (
-                "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
-                "RestoreTrustCache", "SIO", "SEP",
-            )
-        }
         for board, components, optional in (
             ("n104", n104, frozenset()),
-            ("j171aap", j171aap, J171AAP_OPTIONAL),
+            ("j171aap", J171AAP_COMPONENTS, J171AAP_OPTIONAL),
         ):
             for dropped in ("ANE", "AOP", "AVE", "GFX", "ISP", "SIO", "SEP", "RestoreLogo"):
                 partial = {k: v for k, v in components.items() if k != dropped}
@@ -1951,10 +1836,8 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
 
     def test_static_trust_cache_is_profile_selected_for_normal_boot_only(self):
         components = {
-            name: f"Firmware/{name}.im4p" for name in (
-                "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
-                "StaticTrustCache", "RestoreTrustCache", "SIO", "SEP",
-            )
+            **J171AAP_COMPONENTS,
+            "StaticTrustCache": "Firmware/StaticTrustCache.im4p",
         }
 
         def names(mode, static):

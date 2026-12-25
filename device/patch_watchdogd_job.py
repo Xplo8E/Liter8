@@ -25,7 +25,6 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import copy
 import hashlib
 import os
@@ -33,6 +32,8 @@ import plistlib
 import shutil
 import sys
 from pathlib import Path
+
+from add_ddi_services import JobShapeError, load, parse_arguments, validate_daemon_count
 
 
 CACHE_KEY = "/System/Library/LaunchDaemons/com.apple.watchdogd.plist"
@@ -64,21 +65,6 @@ REMOVED_POLICY = {
         },
     },
 }
-
-LITER8_ADDED_JOBS = {
-    "/System/Library/LaunchDaemons/com.dropbear.plist",
-    "/System/Library/LaunchDaemons/com.jbboot.plist",
-    "/System/Library/LaunchDaemons/com.liter8.ddi-services.plist",
-}
-
-
-class JobShapeError(ValueError):
-    """The cache does not contain the reviewed watchdogd job shape."""
-
-
-def load(path: Path) -> dict:
-    with path.open("rb") as stream:
-        return plistlib.load(stream)
 
 
 def watchdogd_job(document: dict) -> dict:
@@ -158,21 +144,6 @@ def remove_mitigation(document: dict) -> bool:
     return True
 
 
-def validate_daemon_count(document: dict, expected_pristine: int | None) -> None:
-    if expected_pristine is None:
-        return
-    launch_daemons = document.get("LaunchDaemons")
-    if not isinstance(launch_daemons, dict):
-        raise JobShapeError("cache has no usable LaunchDaemons dictionary")
-    additions = sum(key in launch_daemons for key in LITER8_ADDED_JOBS)
-    expected = expected_pristine + additions
-    if len(launch_daemons) != expected:
-        raise JobShapeError(
-            f"cache has {len(launch_daemons)} daemons, expected {expected} "
-            f"({expected_pristine} pristine plus {additions} Liter8 jobs)"
-        )
-
-
 def write_verified(path: Path, document: dict) -> Path:
     source_digest = hashlib.sha256(path.read_bytes()).hexdigest()
     backup = path.with_name(f"{path.name}.watchdogd.{source_digest[:16]}.bak")
@@ -194,23 +165,11 @@ def write_verified(path: Path, document: dict) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    arguments, path = parse_arguments(
+        __doc__,
+        apply_help="apply the mitigation",
+        remove_help="restore the reviewed policy",
     )
-    parser.add_argument("cache", help="path to launchd.plist (the service cache)")
-    action = parser.add_mutually_exclusive_group()
-    action.add_argument("--apply", action="store_true", help="apply the mitigation")
-    action.add_argument("--remove", action="store_true", help="restore the reviewed policy")
-    parser.add_argument(
-        "--expected-pristine-daemons",
-        type=int,
-        help="profile-owned daemon count before Liter8 adds its jobs",
-    )
-    arguments = parser.parse_args()
-
-    path = Path(arguments.cache)
-    if not path.is_file():
-        sys.exit(f"[!] not a file: {path}")
 
     try:
         document = load(path)

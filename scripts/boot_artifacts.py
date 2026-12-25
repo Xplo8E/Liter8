@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import os
-import hashlib
 import json
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
-from liter8_workflow import Context, WorkflowError, run
+from liter8_workflow import Context, WorkflowError, run, sha256_file
 
 
 # Output names are the stable interface consumed by the device boot command.
@@ -166,13 +166,9 @@ def write_boot_manifest(
     for path in sorted(staging.iterdir()):
         if not path.is_file() or path.name.startswith("."):
             continue
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
         artifacts[path.name] = {
             "bytes": path.stat().st_size,
-            "sha256": digest.hexdigest(),
+            "sha256": sha256_file(path),
         }
     document = {
         "schema": 1,
@@ -190,6 +186,99 @@ def write_boot_manifest(
     (staging / "liter8-boot.json").write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n"
     )
+
+
+@dataclass(frozen=True)
+class BootChain:
+    """What differs between the normal and SSHRD builds of the shared stages."""
+
+    label: str
+    record_prefix: str
+    ibec_plan: str
+    txm_component: str
+    devicetree_component: str
+    devicetree_plan: str
+    kernel_component: str
+
+
+NORMAL_CHAIN = BootChain(
+    label="normal boot",
+    record_prefix="boot",
+    ibec_plan="ibss-normal",
+    txm_component="Ap,TrustedExecutionMonitor",
+    devicetree_component="DeviceTree",
+    devicetree_plan="normal",
+    kernel_component="KernelCache",
+)
+RESTORE_CHAIN = BootChain(
+    label="SSHRD",
+    record_prefix="rd",
+    ibec_plan="ibss-ramdisk",
+    txm_component="Ap,RestoreTrustedExecutionMonitor",
+    devicetree_component="RestoreDeviceTree",
+    devicetree_plan="restore",
+    kernel_component="RestoreKernelCache",
+)
+
+
+def sign_ibec(context: Context, chain: BootChain, ticket: Path, staging: Path) -> None:
+    """Patch iBEC and publish it as a ticketed IMG4."""
+    # iBEC needs a patched IM4P before the device ticket is attached.
+    print(f"[*] {chain.label}: patching and signing iBEC", flush=True)
+    raw = staging / ".iBEC.raw"
+    im4p = staging / ".iBEC.im4p"
+    source = context.component("iBEC")
+    context.extract_im4p(source, raw)
+    context.apply("iboot", chain.ibec_plan, raw, record_name=f"{chain.record_prefix}-ibec")
+    context.repack_im4p(source, raw, im4p)
+    create_img4(context, im4p, ticket, staging / "iBEC.img4")
+
+
+def sign_firmware_and_kernel(
+    context: Context,
+    chain: BootChain,
+    ticket: Path,
+    staging: Path,
+    firmware: list[tuple[str, str, str]],
+    *,
+    kernel_plan: str,
+    txm_plan: str | None,
+) -> None:
+    """Sign passthrough firmware, then patch and sign TXM, DeviceTree and kernel.
+
+    No txm_plan means the identity has no TXM, so none is built.
+    """
+    print(f"[*] {chain.label}: signing firmware payloads", flush=True)
+    for component, output_name, fourcc in firmware:
+        create_img4(
+            context,
+            context.component(component),
+            ticket,
+            staging / output_name,
+            fourcc=fourcc,
+        )
+
+    if txm_plan is not None:
+        print(f"[*] {chain.label}: patching TXM", flush=True)
+        txm = staging / ".TXM.im4p"
+        shutil.copy2(context.component(chain.txm_component), txm)
+        context.apply("txm", txm_plan, txm, record_name=f"{chain.record_prefix}-txm")
+        create_img4(context, txm, ticket, staging / "TXM.img4")
+
+    print(f"[*] {chain.label}: patching DeviceTree", flush=True)
+    devicetree = staging / ".DeviceTree.im4p"
+    shutil.copy2(context.component(chain.devicetree_component), devicetree)
+    context.apply(
+        "devicetree", chain.devicetree_plan, devicetree,
+        record_name=f"{chain.record_prefix}-devicetree", capture_records=False,
+    )
+    create_img4(context, devicetree, ticket, staging / "DeviceTree.img4", fourcc="rdtr")
+
+    print(f"[*] {chain.label}: patching kernelcache", flush=True)
+    kernel = staging / ".Kernelcache.im4p"
+    shutil.copy2(context.component(chain.kernel_component), kernel)
+    context.apply("kernel", kernel_plan, kernel, record_name=f"{chain.record_prefix}-kernel")
+    create_img4(context, kernel, ticket, staging / "Kernelcache.img4", fourcc="rkrn")
 
 
 def build_normal_boot() -> None:
@@ -218,15 +307,7 @@ def build_normal_boot() -> None:
         for plan in context.normal_ibss_additional_plans:
             context.apply("iboot", plan, ibss, record_name=f"boot-{plan}")
 
-        # iBEC needs a patched IM4P before the device ticket is attached.
-        print("[*] normal boot: patching and signing iBEC", flush=True)
-        ibec_raw = staging / ".iBEC.raw"
-        ibec_im4p = staging / ".iBEC.im4p"
-        ibec_source = context.component("iBEC")
-        context.extract_im4p(ibec_source, ibec_raw)
-        context.apply("iboot", "ibss-normal", ibec_raw, record_name="boot-ibec")
-        context.repack_im4p(ibec_source, ibec_raw, ibec_im4p)
-        create_img4(context, ibec_im4p, ticket, staging / "iBEC.img4")
+        sign_ibec(context, NORMAL_CHAIN, ticket, staging)
 
         # LLB and iBoot remain raw because the downstream USB boot sequence
         # sends these payloads in that representation.
@@ -234,40 +315,9 @@ def build_normal_boot() -> None:
         context.extract_im4p(context.component("LLB"), staging / "LLB.raw")
         context.extract_im4p(context.component("iBoot"), staging / "iBoot.raw")
 
-        print("[*] normal boot: signing firmware payloads", flush=True)
-        for component, output_name, fourcc in firmware:
-            create_img4(
-                context,
-                context.component(component),
-                ticket,
-                staging / output_name,
-                fourcc=fourcc,
-            )
-
-        if patch_txm:
-            print("[*] normal boot: patching TXM", flush=True)
-            txm = staging / ".TXM.im4p"
-            shutil.copy2(context.component("Ap,TrustedExecutionMonitor"), txm)
-            context.apply("txm", txm_plan, txm, record_name="boot-txm")
-            create_img4(context, txm, ticket, staging / "TXM.img4")
-
-        print("[*] normal boot: patching DeviceTree", flush=True)
-        devicetree = staging / ".DeviceTree.im4p"
-        shutil.copy2(context.component("DeviceTree"), devicetree)
-        context.apply(
-            "devicetree", "normal", devicetree,
-            record_name="boot-devicetree", capture_records=False,
-        )
-        create_img4(
-            context, devicetree, ticket, staging / "DeviceTree.img4", fourcc="rdtr"
-        )
-
-        print("[*] normal boot: patching kernelcache", flush=True)
-        kernel = staging / ".Kernelcache.im4p"
-        shutil.copy2(context.component("KernelCache"), kernel)
-        context.apply("kernel", kernel_plan, kernel, record_name="boot-kernel")
-        create_img4(
-            context, kernel, ticket, staging / "Kernelcache.img4", fourcc="rkrn"
+        sign_firmware_and_kernel(
+            context, NORMAL_CHAIN, ticket, staging, firmware,
+            kernel_plan=kernel_plan, txm_plan=txm_plan,
         )
 
         # Dot-prefixed intermediates are not part of the public boot artifact set.
@@ -304,49 +354,10 @@ def build_restore_boot() -> None:
         for plan in context.restore_ibss_additional_plans:
             context.apply("iboot", plan, ibss, record_name=f"rd-{plan}")
 
-        print("[*] SSHRD: patching and signing iBEC", flush=True)
-        ibec_raw = staging / ".iBEC.raw"
-        ibec_im4p = staging / ".iBEC.im4p"
-        ibec_source = context.component("iBEC")
-        context.extract_im4p(ibec_source, ibec_raw)
-        context.apply("iboot", "ibss-ramdisk", ibec_raw, record_name="rd-ibec")
-        context.repack_im4p(ibec_source, ibec_raw, ibec_im4p)
-        create_img4(context, ibec_im4p, ticket, staging / "iBEC.img4")
-
-        print("[*] SSHRD: signing firmware payloads", flush=True)
-        for component, output_name, fourcc in firmware:
-            create_img4(
-                context,
-                context.component(component),
-                ticket,
-                staging / output_name,
-                fourcc=fourcc,
-            )
-
-        if patch_txm:
-            print("[*] SSHRD: patching TXM", flush=True)
-            txm = staging / ".TXM.im4p"
-            shutil.copy2(context.component("Ap,RestoreTrustedExecutionMonitor"), txm)
-            context.apply("txm", "restore", txm, record_name="rd-txm")
-            create_img4(context, txm, ticket, staging / "TXM.img4")
-
-        print("[*] SSHRD: patching DeviceTree", flush=True)
-        devicetree = staging / ".DeviceTree.im4p"
-        shutil.copy2(context.component("RestoreDeviceTree"), devicetree)
-        context.apply(
-            "devicetree", "restore", devicetree,
-            record_name="rd-devicetree", capture_records=False,
-        )
-        create_img4(
-            context, devicetree, ticket, staging / "DeviceTree.img4", fourcc="rdtr"
-        )
-
-        print("[*] SSHRD: patching kernelcache", flush=True)
-        kernel = staging / ".Kernelcache.im4p"
-        shutil.copy2(context.component("RestoreKernelCache"), kernel)
-        context.apply("kernel", "restore", kernel, record_name="rd-kernel")
-        create_img4(
-            context, kernel, ticket, staging / "Kernelcache.img4", fourcc="rkrn"
+        sign_ibec(context, RESTORE_CHAIN, ticket, staging)
+        sign_firmware_and_kernel(
+            context, RESTORE_CHAIN, ticket, staging, firmware,
+            kernel_plan="restore", txm_plan="restore" if patch_txm else None,
         )
 
         print("[*] SSHRD: building and signing restore ramdisk", flush=True)

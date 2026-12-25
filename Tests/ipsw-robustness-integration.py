@@ -49,7 +49,7 @@ def make_archive(root: Path, name: str, entries=()) -> Path:
 
 
 def prepare(archive: Path, work: Path) -> subprocess.CompletedProcess[str]:
-    work.mkdir()
+    work.mkdir(exist_ok=True)
     return subprocess.run(
         [str(CLI), "fw", "prepare", "--file", str(archive), "--work-dir", str(work)],
         text=True,
@@ -97,20 +97,14 @@ def main() -> None:
 
         payload.unlink()
         payload.symlink_to(root / "outside-target")
-        result = subprocess.run(
-            [str(CLI), "fw", "prepare", "--file", str(valid), "--work-dir", str(valid_work)],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
-        )
+        result = prepare(valid, valid_work)
         assert result.returncode != 0, result.stdout
         payload.unlink()
         print("[pass] cached symlink replacement")
 
         # A completion marker is only a cache hint. The current archive inventory
         # must still expose a deleted or truncated firmware member.
-        result = subprocess.run(
-            [str(CLI), "fw", "prepare", "--file", str(valid), "--work-dir", str(valid_work)],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
-        )
+        result = prepare(valid, valid_work)
         assert result.returncode != 0, result.stdout
         print("[pass] stale completion marker")
 
@@ -175,10 +169,7 @@ def main() -> None:
         interrupted_work = root / "work-interrupted"
         interrupted_work.mkdir()
         (interrupted_work / ".liter8-extract-old").mkdir()
-        result = subprocess.run(
-            [str(CLI), "fw", "prepare", "--file", str(valid), "--work-dir", str(interrupted_work)],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
-        )
+        result = prepare(valid, interrupted_work)
         assert result.returncode != 0 and "stale Liter8 extraction" in result.stdout
         print("[pass] interrupted staging detection")
 
