@@ -40,6 +40,7 @@ Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone 
 - **Live SEP & Apple services on A13 / iOS 27**: `--with-sep` is only hardware-validated on iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`). Default SEP-less iOS 27 boots remain without SEP, APNs push, or iCloud (the App Store is the exception, see above)
 - **SEP**, and passcode with it
 - **Home button on the SE 2nd generation** (d79ap), and navigation with it. The haptic button reports through the SEP, which this boot does not run, and a Touch ID board has no gesture navigation, so Setup cannot be dismissed without AssistiveTouch. Finalize enables it for this board; measured on the [port run](docs/runs/IOS_27_2_24B156_D79AP_SE2020.md)
+- **Hybrid iOS 27.2.1 on iPhone XS Max (`iPhone11,6` / `d331pap`)**: Apple Music lossless fails (`-42650`), Photos profile avatars render incorrectly, and Camera 2x can fall back to the wide lens. See the [hybrid XS Max run](docs/runs/IOS_27_2_24B156_D331PAP_HYBRID_XS_MAX.md).
 - **Cellular data**, and VoLTE with it. The bearer comes up with a real carrier address and the modem acknowledges every instruction, but nothing ever comes back. Narrowed to inside the baseband, with everything above it ruled out: [the blocker, and what was eliminated](docs/CELLULAR_DATA_BLOCKER.md)
 - **MobileBackup2**. Both clients reach the service and negotiate, then the backup fails because the boot has no normal persona state
 
@@ -47,27 +48,28 @@ PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27,
 
 ## Supported firmware
 
-| Firmware        | Build      | iPhone 11 (`n104ap`) | 11 Pro (`d421ap`) | 11 Pro Max (`d431ap`) | SE 2nd gen (`d79ap`) | XS Max (`d331pap`) | XS Max (`d331ap`) |
-| --------------- | ---------- | -------------------- | ----------------- | --------------------- | -------------------- | ------------------ | ----------------- |
-| iOS 18.7.12     | `22H390`   | -                    | -                 | -                     | -                    | run                | experimental      |
-| iOS 27.0 beta 4 | `24A5390f` | run                  | -                 | -                     | -                    | -                  | -                 |
-| iOS 27.0 RC     | `24A435`   | run                  | -                 | -                     | -                    | -                  | -                 |
-| iOS 27.0        | `24A437`   | -                    | experimental      | experimental          | -                    | -                  | -                 |
-| iOS 27.0.1      | `24A446`   | run                  | experimental      | experimental          | -                    | -                  | -                 |
-| iOS 27.2 beta 1 | `24B5084k` | run                  | -                 | -                     | -                    | -                  | -                 |
-| iOS 27.2 beta 2 | `24B5089g` | run                  | -                 | -                     | -                    | -                  | -                 |
-| iOS 27.2 beta 3 | `24B5099f` | run                  | -                 | -                     | -                    | -                  | -                 |
-| iOS 27.2 beta 4 | `24B5110a` | run                  | -                 | -                     | -                    | -                  | -                 |
-| iOS 27.2        | `24B119`   | run                  | experimental      | experimental          | -                    | -                  | -                 |
-| iOS 27.2.1      | `24B156`   | run                  | experimental      | experimental          | experimental         | -                  | -                 |
-| iOS 27.3 beta 1 | `24C5037i` | run                  | experimental      | experimental          | -                    | -                  | -                 |
-| iOS 27.3        | `24C69`    | experimental         | experimental      | experimental          | -                    | -                  | -                 |
-| iOS 27.3.1      | `24C101`   | experimental         | experimental      | experimental          | -                    | -                  | -                 |
-| iOS 27.4 beta 1 | `24D5036h` | experimental         | experimental      | experimental          | -                    | -                  | -                 |
+| Firmware          | Build               | iPhone 11 (`n104ap`) | 11 Pro (`d421ap`) | 11 Pro Max (`d431ap`) | SE 2nd gen (`d79ap`) | XS Max (`d331pap`) | XS Max (`d331ap`) |
+| ----------------- | ------------------- | -------------------- | ----------------- | --------------------- | -------------------- | ------------------ | ----------------- |
+| iOS 18.7.12       | `22H390`            | -                    | -                 | -                     | -                    | run                | experimental      |
+| iOS 27.0 beta 4   | `24A5390f`          | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.0 RC       | `24A435`            | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.0          | `24A437`            | -                    | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.0.1        | `24A446`            | run                  | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.2 beta 1   | `24B5084k`          | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.2 beta 2   | `24B5089g`          | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.2 beta 3   | `24B5099f`          | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.2 beta 4   | `24B5110a`          | run                  | -                 | -                     | -                    | -                  | -                 |
+| iOS 27.2          | `24B119`            | run                  | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.2.1        | `24B156`            | run                  | experimental      | experimental          | experimental         | -                  | -                 |
+| iOS 27.2.1 hybrid | `22H390` + `24B156` | -                    | -                 | -                     | -                    | experimental       | -                 |
+| iOS 27.3 beta 1   | `24C5037i`          | run                  | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.3          | `24C69`             | experimental         | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.3.1        | `24C101`            | experimental         | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.4 beta 1   | `24D5036h`          | experimental         | experimental      | experimental          | -                    | -                  | -                 |
 
 **run**: erase-restored, booted normally, and rebooted back up on real hardware. iPhone XS Max (`iPhone11,6` / `d331pap`) on iOS `18.7.12` (`22H390`) is `.reviewed` and hardware-tested including `--with-sep` live SEPOS, real Apple activation, APNs push, iCloud sign-in/Keychain sync, the opt-in domestic software passcode, and RootHide mode; because `22H390` is a multi-board IPSW, pass `--board d331pap` (no `--experimental` required).
 
-**experimental**: resolves and requires `--experimental` (and `--board` for multi-board IPSWs). The 11 Pro and Pro Max entries have not been run on those devices. The iPhone SE 2nd generation `24B156` entry has completed one contributor device run, including erase restore, finalization and repeat boot, but remains experimental pending maintainer review and broader validation. If you own one and try it, report back and the tag can be updated.
+**experimental**: resolves and requires `--experimental` (and `--board` for multi-board IPSWs). The 11 Pro and Pro Max entries have not been run on those devices. The iPhone SE 2nd generation `24B156` entry has completed one contributor device run, including erase restore, finalization and repeat boot, but remains experimental pending maintainer review and broader validation. The iPhone XS Max hybrid entry pairs the reviewed `22H390` boot chain with the `24B156` userland, has completed one recorded normal boot, and remains experimental pending broader validation. If you own one and try it, report back and the tag can be updated.
 
 > [!WARNING]
 > `fw restore-cfw` pulls a fresh APTicket from Apple during the restore, so once Apple stops signing a build you can't install it anymore. A row stays in the table because I tested it, not because you can still use it today. Check signing first.
@@ -242,7 +244,7 @@ lldb -o 'platform select remote-ios' -o 'process connect connect://127.0.0.1:123
 
 **Package manager (`--pkg-manager <sileo|irisin|both>`)**. Accepted on `fw bootstrap`, `fw provision`, `fw hybrid-provision`, and `fw finalize`. Defaults to `irisin` (`Lakr233/Irisin` `v5.1.11`, **hardware-unverified**) on **iOS 27** and **hybrid iOS 27** (`24B156` on `22H390`), and `sileo` on **homogeneous iOS 18** (`22H390`). Pass `--pkg-manager sileo` for Sileo only or `--pkg-manager both` to install both. On-device Irisin `v5.1.11` execution (`Applications/irisin.app`, Mach XPC `wiki.qaq.irisind`, and `irisin-install`) remains **hardware-unverified**; see [Irisin research](docs/research/IRISIN_PACKAGE_MANAGER.md).
 
-**RootHide mode (`--jb-mode roothide`, opt-in, device-tested)**. Rootless (`/var/jb`) remains the default, and opt-in RootHide mode is **device-tested** with full feature parity with rootless mode. Passing `--jb-mode roothide` to `fw bootstrap`, `fw provision`, `fw hybrid-provision` (requires `--experimental`), `fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot` (alongside `fw roothide`) places the jailbreak inside a randomized dual-container `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>` + AppGroup `/var` split with no `/var/jb`, `/Applications/Sileo.app`, or `/tmp/bin` symlinks; preloads canonical `roothideinit.dylib` and mints `read`/`executable`/`read-write` Seatbelt grants in PID 1 `lhook`; dynamically resolves `<jbroot>/.liter8-hybrid27` in `l8hybrid27.dylib` and `lhook` with zero `/var/jb` leaks (`fw hybrid-provision --rollback` disarms both System and `<jbroot>` markers); adds pure-C `RootHideConfig.plist` + whitelist mode (`lhookctl blacklist`), pure-ObjC PPL-safe `SpringBoard`/`lsd` hiding hooks (`l8roothidehooks.dylib`), marker-gated `cfprefsd` preference redirection (`l8cfprefshook.dylib`), a `jbserver`-free `libroot.dylib` shim, optional sanitized `RootHide.app` & `Patcher.app`, `/usr/local/bin/l8roothide` (`status`, `varclean`, `rerandomize`), and host `liter8 fw roothide` management commands. (Hybrid iOS 27 and Irisin `v5.1.11` execution remain separately **hardware-unverified**.) See [RootHide mode](docs/ROOTHIDE_MODE.md) and [the hybrid iOS 27 runbook](docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md).
+**RootHide mode (`--jb-mode roothide`, opt-in, device-tested)**. Rootless (`/var/jb`) remains the default, and opt-in RootHide mode is **device-tested** with full feature parity with rootless mode. Passing `--jb-mode roothide` to `fw bootstrap`, `fw provision`, `fw hybrid-provision` (requires `--experimental`), `fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot` (alongside `fw roothide`) places the jailbreak inside a randomized dual-container `/private/var/containers/Bundle/Application/.jbroot-<16-UPPERCASE-HEX>` + AppGroup `/var` split with no `/var/jb`, `/Applications/Sileo.app`, or `/tmp/bin` symlinks; preloads canonical `roothideinit.dylib` and mints `read`/`executable`/`read-write` Seatbelt grants in PID 1 `lhook`; dynamically resolves `<jbroot>/.liter8-hybrid27` in `l8hybrid27.dylib` and `lhook` with zero `/var/jb` leaks (`fw hybrid-provision --rollback` disarms both System and `<jbroot>` markers); adds pure-C `RootHideConfig.plist` + whitelist mode (`lhookctl blacklist`), pure-ObjC PPL-safe `SpringBoard`/`lsd` hiding hooks (`l8roothidehooks.dylib`), marker-gated `cfprefsd` preference redirection (`l8cfprefshook.dylib`), a `jbserver`-free `libroot.dylib` shim, optional sanitized `RootHide.app` & `Patcher.app`, `/usr/local/bin/l8roothide` (`status`, `varclean`, `rerandomize`), and host `liter8 fw roothide` management commands. (Hybrid iOS 27 has one recorded normal boot on iPhone XS Max and remains experimental; Irisin `v5.1.11` execution remains **hardware-unverified**.) See [RootHide mode](docs/ROOTHIDE_MODE.md) and [the hybrid iOS 27 runbook](docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md).
 
 </details>
 
@@ -280,7 +282,8 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 - [Cellular data blocker](docs/CELLULAR_DATA_BLOCKER.md): why data still doesn't flow, what's been ruled out, and what's worth researching next
 - [Baseband and cellular](docs/design/BASEBAND_AND_CELLULAR.md): how each problem was found, and what failed
 - [iPhone XS Max / XS iOS 18.7.12 (`22H390`) runbook](docs/runs/IPHONE11_6_22H390_RUNBOOK.md)
-- [iPhone XS Max hybrid iOS 27.2.1 (`22H390` + `24B156`) runbook](docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md) (operator-only; experimental, hardware-unverified)
+- [iPhone XS Max hybrid iOS 27.2.1 (`22H390` + `24B156`) run](docs/runs/IOS_27_2_24B156_D331PAP_HYBRID_XS_MAX.md) (experimental, first normal boot)
+- [iPhone XS Max hybrid iOS 27.2.1 (`22H390` + `24B156`) runbook](docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md) (operator-only; experimental)
 - [Userspace reboot runbook (iPhone XS Max d331pap 22H390)](docs/runs/UNTETHERED_RUNBOOK.md) (operator-only; userspace-reboot path hardware-unverified)
 - [iOS 27 `24A435` resolver and device evidence](docs/plans/IOS_27_24A435_RC_PATCHES.md)
 - [iPhone 11 beta 4 device run](docs/runs/IOS_27_BETA4_IPHONE11.md)
@@ -306,6 +309,7 @@ None of this starts without these people.
 - [m1stadev](https://github.com/m1stadev), [doronz88](https://github.com/doronz88): `pyimg4`, `pymobiledevice3`
 - [Lakr233](https://github.com/Lakr233): [vphone-cli](https://github.com/Lakr233/vphone-cli), `trollvnc`, USB device control
 - [sayaome](https://github.com/sayaome): the iPhone SE 2nd generation (d79ap) port, iOS 27.2.1 device run
+- [tretrauit](https://github.com/tretrauit): iPhone XS Max (`d331pap`) 22H390 port, iOS 27.2.1 hybrid bring-up and device runs
 
 ## License
 
