@@ -10,13 +10,10 @@ public struct CTKDResolver: Sendable {
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let metadata = try ObjCMetadata(image: image)
         let methods = try metadata.methods(named: "serverAttributesOfKey:error:")
-        guard let method = methods.only else {
-            if methods.isEmpty { throw PatchfinderError.noCandidate(Self.name) }
-            throw PatchfinderError.ambiguousCandidate(
-                Self.name,
-                offsets: methods.map(\.implementationOffset)
-            )
-        }
+        let method = try methods.uniqueCandidate(
+            Self.name,
+            offsets: { $0.map(\.implementationOffset) }
+        )
 
         let entry = method.implementationOffset
         let landingPad = try image.readUInt32(at: entry)
@@ -62,8 +59,4 @@ public struct CTKDResolver: Sendable {
             ),
         ]
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

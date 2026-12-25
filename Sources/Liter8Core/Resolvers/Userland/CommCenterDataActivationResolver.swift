@@ -212,53 +212,25 @@ public struct CommCenterDataActivationResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> PatchRecord {
-        let anchorOffset = try uniqueLiteral(Self.basebandStateAnchor, in: image)
-        let reference = try uniqueReference(
+        let anchorOffset = try layout.uniqueLiteral(Self.basebandStateAnchor)
+        let reference = try layout.uniqueReference(
             toFileOffset: anchorOffset,
-            layout: layout,
             describedAs: "\(Self.name) baseband-state message xref"
         )
         guard let referenceAddress = layout.virtualAddress(forFileOffset: reference.adrpOffset) else {
             throw PatchfinderError.noCandidate("\(Self.name) baseband-state reference address")
         }
 
-        var candidates: [UInt64] = []
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                defer { offset += 4 }
-                let branch = try image.readUInt32(at: offset)
-                guard branch & Self.testBranchMask == Self.testBranchW0Bit0, offset >= 4 else {
-                    continue
-                }
-                guard let address = layout.virtualAddress(forFileOffset: offset),
-                      let target = ARM64.testBranchTarget(instruction: branch, at: address)
-                else { continue }
-
-                // The refusal block is behind the branch and contains the
-                // string reference, so the jump is backwards and short.
-                guard target <= referenceAddress,
-                      referenceAddress - target <= UInt64(Self.refusalBlockSearchWords * 4)
-                else { continue }
-
-                guard try image.readUInt32(at: offset - 4) & Self.blraaMask == Self.blraaOpcode
-                else { continue }
-
-                guard try Self.materialisesActivationSlot(before: offset - 4, in: image) else {
-                    continue
-                }
-                candidates.append(offset)
-            }
-        }
-
-        guard let patchOffset = candidates.only else {
-            if candidates.isEmpty {
-                throw PatchfinderError.noCandidate("\(Self.name) baseband-state gate")
-            }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) baseband-state gate",
-                offsets: candidates
-            )
+        let patchOffset = try uniqueResultBranch(
+            named: "\(Self.name) baseband-state gate",
+            layout: layout
+        ) { offset, target in
+            // The refusal block is behind the branch and contains the
+            // string reference, so the jump is backwards and short.
+            guard target <= referenceAddress,
+                  referenceAddress - target <= UInt64(Self.refusalBlockSearchWords * 4)
+            else { return false }
+            return try Self.materialisesActivationSlot(before: offset - 4, in: image)
         }
 
         return PatchRecord(
@@ -275,6 +247,28 @@ public struct CommCenterDataActivationResolver: Sendable {
                 "MOV X17,#0x4C0 pins it to vtable slot 1216, the same virtual as gate two",
             ]
         )
+    }
+
+    /// The only `TBZ W0, #0` on the result of an authenticated indirect call
+    /// that `accepts` its file offset and its target's virtual address.
+    ///
+    /// Both gates branch on a virtual call's result, so the instruction before
+    /// the branch must be a `BLRAA`.
+    private func uniqueResultBranch(
+        named name: String,
+        layout: MachOLayout,
+        where accepts: (_ offset: UInt64, _ target: UInt64) throws -> Bool
+    ) throws -> UInt64 {
+        try layout.executableOffsets(window: 4).filter { offset in
+            // TBZ W0, #0, <target>: 32-bit form, bit 0, Rt = W0.
+            let branch = try layout.image.readUInt32(at: offset)
+            guard branch & Self.testBranchMask == Self.testBranchW0Bit0, offset >= 4,
+                  let address = layout.virtualAddress(forFileOffset: offset),
+                  let target = ARM64.testBranchTarget(instruction: branch, at: address),
+                  try layout.image.readUInt32(at: offset - 4) & Self.blraaMask == Self.blraaOpcode
+            else { return false }
+            return try accepts(offset, target)
+        }.uniqueCandidate(name)
     }
 
     /// Whether `MOV X17, #0x4C0` sits within the search window ending at
@@ -297,10 +291,9 @@ public struct CommCenterDataActivationResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> PatchRecord {
-        let anchorOffset = try uniqueLiteral(Self.contextAnchor, in: image)
-        let reference = try uniqueReference(
+        let anchorOffset = try layout.uniqueLiteral(Self.contextAnchor)
+        let reference = try layout.uniqueReference(
             toFileOffset: anchorOffset,
-            layout: layout,
             describedAs: "\(Self.name) context message xref"
         )
 
@@ -365,10 +358,9 @@ public struct CommCenterDataActivationResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> PatchRecord {
-        let anchorOffset = try uniqueLiteral(Self.anchor, in: image)
-        let reference = try uniqueReference(
+        let anchorOffset = try layout.uniqueLiteral(Self.anchor)
+        let reference = try layout.uniqueReference(
             toFileOffset: anchorOffset,
-            layout: layout,
             describedAs: "\(Self.name) message xref"
         )
 
@@ -392,32 +384,8 @@ public struct CommCenterDataActivationResolver: Sendable {
             throw PatchfinderError.noCandidate("\(Self.name) failure block address")
         }
 
-        var candidates: [UInt64] = []
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                defer { offset += 4 }
-                let branch = try image.readUInt32(at: offset)
-
-                // TBZ W0, #0, <target>: 32-bit form, bit 0, Rt = W0.
-                guard branch & Self.testBranchMask == Self.testBranchW0Bit0, offset >= 4
-                else { continue }
-                guard let address = layout.virtualAddress(forFileOffset: offset),
-                      ARM64.testBranchTarget(instruction: branch, at: address) == failureAddress
-                else { continue }
-
-                // The gate is the branch on the virtual call's result, so the
-                // preceding instruction must be an authenticated indirect call.
-                let previous = try image.readUInt32(at: offset - 4)
-                guard previous & Self.blraaMask == Self.blraaOpcode else { continue }
-
-                candidates.append(offset)
-            }
-        }
-
-        guard let patchOffset = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate(Self.name) }
-            throw PatchfinderError.ambiguousCandidate(Self.name, offsets: candidates)
+        let patchOffset = try uniqueResultBranch(named: Self.name, layout: layout) { _, target in
+            target == failureAddress
         }
 
         return PatchRecord(
@@ -435,33 +403,4 @@ public struct CommCenterDataActivationResolver: Sendable {
             ]
         )
     }
-
-    private func uniqueLiteral(_ literal: String, in image: BinaryImage) throws -> UInt64 {
-        let anchors = image.findAll(utf8: literal, nulTerminated: true)
-        guard let anchorOffset = anchors.only else {
-            if anchors.isEmpty { throw PatchfinderError.missingAnchor(literal) }
-            throw PatchfinderError.ambiguousAnchor(literal, count: anchors.count)
-        }
-        return anchorOffset
-    }
-
-    private func uniqueReference(
-        toFileOffset offset: UInt64,
-        layout: MachOLayout,
-        describedAs description: String
-    ) throws -> ADRPAddReference {
-        let references = try layout.adrpAddReferences(toFileOffset: offset)
-        guard let reference = references.only else {
-            if references.isEmpty { throw PatchfinderError.noCandidate(description) }
-            throw PatchfinderError.ambiguousCandidate(
-                description,
-                offsets: references.map(\.adrpOffset)
-            )
-        }
-        return reference
-    }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

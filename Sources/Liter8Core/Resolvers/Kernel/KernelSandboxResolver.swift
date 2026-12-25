@@ -50,7 +50,7 @@ public struct KernelSandboxResolver: Sendable {
                 vnodeCheckOpen: vnodeCheckOpen
             )
 
-            patches.append(try sandboxPatch(
+            patches.append(try wordPatch(
                 id: "kernel.sandbox.vnode-check-open.target",
                 offset: vnodeCheckOpenSlot,
                 replacement: UInt32(cave),
@@ -61,7 +61,7 @@ public struct KernelSandboxResolver: Sendable {
             // This no-op record is intentional. It makes the fixture assert
             // that the authenticated-pointer discriminator belongs to slot
             // 267 while leaving those metadata bits byte-for-byte unchanged.
-            patches.append(try sandboxPatch(
+            patches.append(try wordPatch(
                 id: "kernel.sandbox.vnode-check-open.metadata",
                 offset: vnodeCheckOpenSlot + 4,
                 replacement: try image.readUInt32(at: vnodeCheckOpenSlot + 4),
@@ -71,7 +71,7 @@ public struct KernelSandboxResolver: Sendable {
             ))
 
             for (index, item) in shim.enumerated() {
-                patches.append(try sandboxPatch(
+                patches.append(try wordPatch(
                     id: "kernel.sandbox.vnode-check-open.shim.\(index)",
                     offset: cave + UInt64(index * 4),
                     replacement: item.word,
@@ -85,7 +85,7 @@ public struct KernelSandboxResolver: Sendable {
         // vnode_check_exec is redirected to ops[36], which is converted to an
         // allow stub below. Only the low target word changes; its own PAC
         // metadata remains in the untouched high word.
-        patches.append(try sandboxPatch(
+        patches.append(try wordPatch(
             id: "kernel.sandbox.vnode-check-exec.target",
             offset: vnodeCheckExecSlot,
             replacement: UInt32(fileCheckMmap),
@@ -110,7 +110,7 @@ public struct KernelSandboxResolver: Sendable {
             guard try image.readUInt32(at: start) == ARM64.pacibsp else {
                 throw PatchfinderError.noCandidate("\(stub.name) PACIBSP entry")
             }
-            patches.append(try sandboxPatch(
+            patches.append(try wordPatch(
                 id: "kernel.sandbox.\(stub.id).result",
                 offset: start,
                 replacement: ARM64.movX0Zero,
@@ -118,7 +118,7 @@ public struct KernelSandboxResolver: Sendable {
                 evidence: ["native target read from its mpc_ops slot"],
                 image: image
             ))
-            patches.append(try sandboxPatch(
+            patches.append(try wordPatch(
                 id: "kernel.sandbox.\(stub.id).return",
                 offset: start + 4,
                 replacement: ARM64.ret,
@@ -158,10 +158,7 @@ public struct KernelSandboxResolver: Sendable {
             }
             offset += 8
         }
-        guard let policy = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate("Sandbox mac_policy_conf") }
-            throw PatchfinderError.ambiguousCandidate("Sandbox mac_policy_conf", offsets: candidates)
-        }
+        let policy = try candidates.uniqueCandidate("Sandbox mac_policy_conf")
 
         let operations = UInt64(try image.readUInt32(at: policy + 0x20))
         guard operations.isMultiple(of: 8), operations + UInt64(268 * 8) <= UInt64(image.count) else {
@@ -185,19 +182,11 @@ public struct KernelSandboxResolver: Sendable {
     /// name fallback into x0.
     private func resolveProcBestName(in image: BinaryImage, layout: MachOLayout) throws -> UInt64 {
         var hits: [UInt64] = []
-        for range in layout.executableFileRanges where range.upperBound - range.lowerBound >= 24 {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 24 <= range.upperBound {
-                let words = try (0..<6).map { try image.readUInt32(at: offset + UInt64($0 * 4)) }
-                if isProcBestName(words) { hits.append(offset) }
-                offset += 4
-            }
+        for offset in layout.executableOffsets(window: 24) {
+            let words = try (0..<6).map { try image.readUInt32(at: offset + UInt64($0 * 4)) }
+            if isProcBestName(words) { hits.append(offset) }
         }
-        guard let hit = hits.only else {
-            if hits.isEmpty { throw PatchfinderError.noCandidate("proc_best_name data flow") }
-            throw PatchfinderError.ambiguousCandidate("proc_best_name data flow", offsets: hits)
-        }
-        return hit
+        return try hits.uniqueCandidate("proc_best_name data flow")
     }
 
     private func isProcBestName(_ words: [UInt32]) -> Bool {
@@ -252,8 +241,12 @@ public struct KernelSandboxResolver: Sendable {
     /// checks below additionally reject any direct branch or chained pointer
     /// into the 132 bytes we will occupy.
     private func resolveExecutableCave(in image: BinaryImage, layout: MachOLayout) throws -> UInt64 {
-        let tail = try Self.cavePredecessor.uniqueMatch(in: image, layout: layout)
-        let cave = tail + UInt64(Self.cavePredecessor.values.count * 4)
+        // Named after this resolver so a missing tail is reported as its own.
+        let predecessor = Self.cavePredecessor(
+            named: "completed function immediately before Sandbox executable cave"
+        )
+        let tail = try predecessor.uniqueMatch(in: image, layout: layout)
+        let cave = tail + UInt64(predecessor.values.count * 4)
         let caveRange = cave..<(cave + UInt64(Self.shimTemplate.count * 4))
         guard layout.executableFileRanges.contains(where: {
             $0.lowerBound <= caveRange.lowerBound && $0.upperBound >= caveRange.upperBound
@@ -264,32 +257,8 @@ public struct KernelSandboxResolver: Sendable {
             throw PatchfinderError.noCandidate("zero-filled Sandbox cave")
         }
 
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                let word = try image.readUInt32(at: offset)
-                if let target = ARM64.directBranchTarget(instruction: word, at: offset),
-                   caveRange.contains(target)
-                {
-                    throw PatchfinderError.invalidFixture(
-                        "direct branch at \(offset.hex) targets the proposed Sandbox cave"
-                    )
-                }
-                offset += 4
-            }
-        }
-
-        var pointerOffset: UInt64 = 0
-        while pointerOffset + 8 <= UInt64(image.count) {
-            let pointer = try image.readUInt64(at: pointerOffset)
-            let target = UInt64(UInt32(truncatingIfNeeded: pointer))
-            if pointer >> 32 != 0, caveRange.contains(target) {
-                throw PatchfinderError.invalidFixture(
-                    "chained pointer at \(pointerOffset.hex) targets the proposed Sandbox cave"
-                )
-            }
-            pointerOffset += 8
-        }
+        try rejectDirectBranches(into: caveRange, named: "Sandbox", layout: layout)
+        try rejectChainedPointers(into: caveRange, named: "Sandbox", image: image)
         return cave
     }
 
@@ -334,13 +303,81 @@ public struct KernelSandboxCompatibilityResolver: Sendable {
     }
 }
 
+// MARK: - Shared executable cave
+
+/// Refuse a cave that any direct B or BL in executable code already targets:
+/// such a branch means the padding is not actually unclaimed.
+///
+/// Branches are decoded in virtual-address space because a fileset kext calls
+/// into padding owned by the kernel Mach-O. `patchedSite` is the one word a
+/// resolver may skip, for an already-patched image whose own branch enters the
+/// cave.
+func rejectDirectBranches(
+    into cave: Range<UInt64>,
+    named name: String,
+    layout: MachOLayout,
+    excluding patchedSite: UInt64? = nil
+) throws {
+    for offset in layout.executableOffsets(window: 4) where offset != patchedSite {
+        let instruction = try layout.image.readUInt32(at: offset)
+        if let sourceAddress = layout.virtualAddress(forFileOffset: offset),
+           let targetAddress = ARM64.directBranchTarget(instruction: instruction, at: sourceAddress),
+           let target = layout.fileOffset(forVirtualAddress: targetAddress),
+           cave.contains(target)
+        {
+            throw PatchfinderError.invalidFixture(
+                "direct branch at \(offset.hex) targets the proposed \(name) cave"
+            )
+        }
+    }
+}
+
+/// Refuse a cave that a pre-existing chained pointer already targets. Kernel
+/// collections encode authenticated pointer targets in the low word as file
+/// offsets.
+func rejectChainedPointers(
+    into cave: Range<UInt64>,
+    named name: String,
+    image: BinaryImage
+) throws {
+    var pointerOffset: UInt64 = 0
+    while pointerOffset + 8 <= UInt64(image.count) {
+        let pointer = try image.readUInt64(at: pointerOffset)
+        let target = UInt64(UInt32(truncatingIfNeeded: pointer))
+        if pointer >> 32 != 0, cave.contains(target) {
+            throw PatchfinderError.invalidFixture(
+                "chained pointer at \(pointerOffset.hex) targets the proposed \(name) cave"
+            )
+        }
+        pointerOffset += 8
+    }
+}
+
+extension KernelSandboxResolver {
+    /// The reviewed function tail before the executable padding that the
+    /// Sandbox, Valeria and tfp0 shims share, in that order. `name` is what a
+    /// failed match reports.
+    ///
+    /// LDR X15,[SP,#8]; STR X15,[X12,X13,LSL#3]; B <target>;
+    /// ADD SP,SP,#0x10; RET. The branch destination is masked out.
+    static func cavePredecessor(
+        named name: String = "completed function before shared kernel executable padding"
+    ) -> MaskedInstructionPattern {
+        MaskedInstructionPattern(
+            name: name,
+            values: [0xF940_07EF, 0xF82D_798F, 0x1400_0000, 0x9100_43FF, 0xD65F_03C0],
+            masks:  [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF]
+        )
+    }
+}
+
 // MARK: - Stable instruction shapes and position-independent shim body
 
-private extension KernelSandboxResolver {
+extension KernelSandboxResolver {
     // PACIBSP; save FP/LR; establish FP; MRS X0,TPIDR_EL1;
     // LDR X1,[X0,#0x408]; ADRP X8,<page>; ADD X8,X8,#0x1f0;
     // LDP X9,X8,[X8]. The ADRP page is intentionally allowed to drift.
-    static let currentThreadRO = MaskedInstructionPattern(
+    private static let currentThreadRO = MaskedInstructionPattern(
         name: "current_thread_ro",
         referenceWords: [
             0xD503_237F, 0xA9BF_7BFD, 0x9100_03FD, 0xD538_D080,
@@ -349,18 +386,11 @@ private extension KernelSandboxResolver {
         allowDataLayoutDrift: true
     )
 
-    // LDR X15,[SP,#8]; STR X15,[X12,X13,LSL#3]; B <target>;
-    // ADD SP,SP,#0x10; RET. The branch destination is masked out.
-    static let cavePredecessor = MaskedInstructionPattern(
-        name: "completed function immediately before Sandbox executable cave",
-        values: [0xF940_07EF, 0xF82D_798F, 0x1400_0000, 0x9100_43FF, 0xD65F_03C0],
-        masks:  [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF]
-    )
-
     /// Every nonzero word below is an ARM64 instruction; its summary starts
     /// with the human-readable mnemonic. The three zero-valued external branch
     /// placeholders are rewritten by `buildOpenShim`. Internal branches remain
     /// valid because their source and destination move with the whole shim.
+    /// The Valeria and tfp0 shims start after this template's word count.
     static let shimTemplate: [(word: UInt32, summary: String)] = [
         (0xD503237F, "PACIBSP - sign LR with the B key and SP"),
         (0xA9BD7BFD, "STP FP,LR,[SP,#-0x30]! - save frame and signed LR"),
@@ -396,27 +426,4 @@ private extension KernelSandboxResolver {
         (0xD4388E20, "BRK #0xc471 - trap if LR authentication failed"),
         (0, "B vnode_check_open - encoded after resolving the target"),
     ]
-}
-
-private func sandboxPatch(
-    id: String,
-    offset: UInt64,
-    replacement: UInt32,
-    summary: String,
-    evidence: [String],
-    image: BinaryImage
-) throws -> PatchRecord {
-    PatchRecord(
-        id: id,
-        component: "kernelcache",
-        offset: offset,
-        original: try image.readUInt32(at: offset),
-        replacement: replacement,
-        summary: summary,
-        evidence: evidence
-    )
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

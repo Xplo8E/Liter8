@@ -48,10 +48,7 @@ public struct IBSSBootArgsResolver: Sendable {
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let argumentBytes = try encodedArguments()
         let sites = try findCallSites(in: image)
-        guard let site = sites.only else {
-            if sites.isEmpty { throw PatchfinderError.noCandidate(Self.name) }
-            throw PatchfinderError.ambiguousCandidate(Self.name, offsets: sites.map(\.adrpOffset))
-        }
+        let site = try sites.uniqueCandidate(Self.name, offsets: { $0.map(\.adrpOffset) })
 
         let slots = findPageTailSlots(in: image, requiredLength: argumentBytes.count)
         guard let slot = slots.only else {
@@ -358,8 +355,4 @@ struct PageTailSlot {
     let writeOffset: UInt64
     let runEnd: UInt64
     let capacity: Int
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

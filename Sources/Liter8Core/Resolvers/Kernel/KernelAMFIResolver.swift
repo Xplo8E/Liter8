@@ -26,57 +26,44 @@ struct KernelAMFIResolver: Sendable {
     private func trustCacheStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         var hits: [(start: UInt64, outRegister: UInt32)] = []
 
-        for range in layout.executableFileRanges {
-            var start = alignedStart(of: range)
-            while start + 0x40 <= range.upperBound {
-                guard try image.readUInt32(at: start) == 0xD503_237F else { // PACIBSP
-                    start += 4
-                    continue
-                }
+        for start in layout.executableOffsets(window: 0x40) {
+            guard try image.readUInt32(at: start) == 0xD503_237F else { continue } // PACIBSP
 
-                let words = try (0..<24).map { try image.readUInt32(at: start + UInt64($0 * 4)) }
-                for outRegister in UInt32(0)..<31 {
-                    let saveOutParameter = 0xAA00_03F3 | (outRegister << 16) // mov x19, xN
-                    let passStackSlot = 0x9100_03E0 | outRegister           // mov xN, sp
-                    guard let saveIndex = words.firstIndex(of: saveOutParameter),
-                          // Do not let a short wrapper borrow the body of the
-                          // next function merely because our lookahead spans it.
-                          !words[1..<saveIndex].contains(0xD503_237F), // no nested PACIBSP/function start
-                          let zeroIndex = words.indices.dropFirst(saveIndex + 1).first(where: {
-                              words[$0] & 0xFFC0_7FFF == 0xA900_7FFF
-                          }),
-                          let stackIndex = words.indices.dropFirst(zeroIndex + 1).first(where: {
-                              words[$0] == passStackSlot
-                          }),
-                          let callIndex = words.indices.dropFirst(stackIndex + 1).first(where: {
-                              words[$0] & 0xFC00_0000 == 0x9400_0000
-                          }),
-                          let resultIndex = words.indices.dropFirst(callIndex + 1).first(where: {
-                              words[$0] == 0xAA00_03F4 // mov x20, x0
-                          }),
-                          words.indices.dropFirst(resultIndex + 1).contains(where: {
-                              $0 < min(words.count, resultIndex + 8)
-                                  && words[$0] & 0x7F00_001F == 0x3500_0000 // cbnz w0
-                          }),
-                          words.indices.dropFirst(resultIndex + 1).contains(where: {
-                              $0 < min(words.count, resultIndex + 8)
-                                  && words[$0] & 0xFF00_001F == 0xB400_0013 // cbz x19
-                          })
-                    else { continue }
+            let words = try (0..<24).map { try image.readUInt32(at: start + UInt64($0 * 4)) }
+            for outRegister in UInt32(0)..<31 {
+                let saveOutParameter = 0xAA00_03F3 | (outRegister << 16) // mov x19, xN
+                let passStackSlot = 0x9100_03E0 | outRegister           // mov xN, sp
+                guard let saveIndex = words.firstIndex(of: saveOutParameter),
+                      // Do not let a short wrapper borrow the body of the
+                      // next function merely because our lookahead spans it.
+                      !words[1..<saveIndex].contains(0xD503_237F), // no nested PACIBSP/function start
+                      let zeroIndex = words.indices.dropFirst(saveIndex + 1).first(where: {
+                          words[$0] & 0xFFC0_7FFF == 0xA900_7FFF
+                      }),
+                      let stackIndex = words.indices.dropFirst(zeroIndex + 1).first(where: {
+                          words[$0] == passStackSlot
+                      }),
+                      let callIndex = words.indices.dropFirst(stackIndex + 1).first(where: {
+                          words[$0] & 0xFC00_0000 == 0x9400_0000
+                      }),
+                      let resultIndex = words.indices.dropFirst(callIndex + 1).first(where: {
+                          words[$0] == 0xAA00_03F4 // mov x20, x0
+                      }),
+                      words.indices.dropFirst(resultIndex + 1).contains(where: {
+                          $0 < min(words.count, resultIndex + 8)
+                              && words[$0] & 0x7F00_001F == 0x3500_0000 // cbnz w0
+                      }),
+                      words.indices.dropFirst(resultIndex + 1).contains(where: {
+                          $0 < min(words.count, resultIndex + 8)
+                              && words[$0] & 0xFF00_001F == 0xB400_0013 // cbz x19
+                      })
+                else { continue }
 
-                    hits.append((start, outRegister))
-                }
-                start += 4
+                hits.append((start, outRegister))
             }
         }
 
-        guard let hit = hits.only else {
-            if hits.isEmpty { throw PatchfinderError.noCandidate("AMFI trust-cache function") }
-            throw PatchfinderError.ambiguousCandidate(
-                "AMFI trust-cache function",
-                offsets: hits.map(\.start)
-            )
-        }
+        let hit = try hits.uniqueCandidate("AMFI trust-cache function", offsets: { $0.map(\.start) })
 
         let replacements: [UInt32] = [
             0xD503_245F,                         // bti c
@@ -139,7 +126,7 @@ struct KernelAMFIResolver: Sendable {
     /// return it. Direct-call counts rank structurally valid leaves; they are
     /// not used as a build-specific numeric threshold.
     private func debuggerStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
-        let callCounts = try directCallCounts(in: image, layout: layout)
+        let callCounts = try directCallCounts(in: layout)
         var candidates: [(offset: UInt64, callers: Int)] = []
 
         for range in layout.executableFileRanges {
@@ -208,26 +195,19 @@ struct KernelAMFIResolver: Sendable {
     /// is what identifies the accessor.
     private func developerModeStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         var hits: [UInt64] = []
-        for range in layout.executableFileRanges {
-            var offset = alignedStart(of: range)
-            while offset + 24 <= range.upperBound {
-                let words = try (0..<6).map { try image.readUInt32(at: offset + UInt64($0 * 4)) }
-                let isAdrpX8 = words[0] & 0x9F00_001F == 0x9000_0008 // ADRP X8,<page>
-                let isLdrX8FromX8 = words[1] & 0xFFC0_03FF == 0xF940_0108 // LDR X8,[X8,#imm]
-                let isCbzX8 = words[2] & 0xFF00_001F == 0xB400_0008 // CBZ X8,<target>
-                let isLdrbW8FromX8 = words[3] & 0xFFC0_03FF == 0x3940_0108 // LDRB W8,[X8,#imm]
-                let isAndW0W8One = words[4] == 0x1200_0100 // AND W0,W8,#1
-                if isAdrpX8, isLdrX8FromX8, isCbzX8,
-                   isLdrbW8FromX8, isAndW0W8One, ARM64.isReturn(words[5]) {
-                    hits.append(offset)
-                }
-                offset += 4
+        for offset in layout.executableOffsets(window: 24) {
+            let words = try (0..<6).map { try image.readUInt32(at: offset + UInt64($0 * 4)) }
+            let isAdrpX8 = words[0] & 0x9F00_001F == 0x9000_0008 // ADRP X8,<page>
+            let isLdrX8FromX8 = words[1] & 0xFFC0_03FF == 0xF940_0108 // LDR X8,[X8,#imm]
+            let isCbzX8 = words[2] & 0xFF00_001F == 0xB400_0008 // CBZ X8,<target>
+            let isLdrbW8FromX8 = words[3] & 0xFFC0_03FF == 0x3940_0108 // LDRB W8,[X8,#imm]
+            let isAndW0W8One = words[4] == 0x1200_0100 // AND W0,W8,#1
+            if isAdrpX8, isLdrX8FromX8, isCbzX8,
+               isLdrbW8FromX8, isAndW0W8One, ARM64.isReturn(words[5]) {
+                hits.append(offset)
             }
         }
-        guard let start = hits.only else {
-            if hits.isEmpty { throw PatchfinderError.noCandidate("developer_mode_state") }
-            throw PatchfinderError.ambiguousCandidate("developer_mode_state", offsets: hits)
-        }
+        let start = try hits.uniqueCandidate("developer_mode_state")
         return try [
             wordPatch(
                 id: "kernel.amfi.developer-mode.result",
@@ -273,7 +253,7 @@ struct KernelAMFIResolver: Sendable {
             )
             var offset = callerStart
             while offset < callerEnd {
-                if let target = try directCallTarget(at: offset, in: image, layout: layout) {
+                if let target = try layout.directCallTarget(at: offset) {
                     callees.insert(target)
                 }
                 offset += 4
@@ -291,17 +271,14 @@ struct KernelAMFIResolver: Sendable {
                 let comparesW0Immediate = compare & 0x7F00_03FF == 0x7100_001F // CMP W0,#imm
                 let isBNE = branch & 0xFF00_001F == 0x5400_0001 // B.NE <target>
                 let hasNearbyCall = try [cursor - 4, cursor - 8].contains {
-                    try directCallTarget(at: $0, in: image, layout: layout) != nil
+                    try layout.directCallTarget(at: $0) != nil
                 }
                 if comparesW0Immediate, isBNE, hasNearbyCall { hits.append(cursor) }
                 cursor += 4
             }
         }
         let uniqueHits = Array(Set(hits)).sorted()
-        guard let site = uniqueHits.only else {
-            if uniqueHits.isEmpty { throw PatchfinderError.noCandidate("AMFI postValidation compare") }
-            throw PatchfinderError.ambiguousCandidate("AMFI postValidation compare", offsets: uniqueHits)
-        }
+        let site = try uniqueHits.uniqueCandidate("AMFI postValidation compare")
         // Which way the B.NE has to fall is a property of the build, not a
         // constant. Beta 4 24A5390f compares the hash type against SHA256 and
         // branches away to reject, so forcing the comparison equal keeps the
@@ -391,7 +368,7 @@ struct KernelAMFIResolver: Sendable {
             var cursor = reference.adrpOffset
             while cursor >= lower + 4 {
                 cursor -= 4
-                guard let target = try directCallTarget(at: cursor, in: image, layout: layout) else { continue }
+                guard let target = try layout.directCallTarget(at: cursor) else { continue }
                 let next = try image.readUInt32(at: cursor + 4)
                 let isCompareBranch = next & 0x7E00_0000 == 0x3400_0000 // CBZ/CBNZ
                 let isTestBranch = next & 0x7E00_0000 == 0x3600_0000 // TBZ/TBNZ
@@ -403,13 +380,10 @@ struct KernelAMFIResolver: Sendable {
             let sites = [pairs[1].site, pairs[0].site].sorted()
             if !candidates.contains(sites) { candidates.append(sites) }
         }
-        guard let selected = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate("dyld policy helper-call pair") }
-            throw PatchfinderError.ambiguousCandidate(
-                "dyld policy helper-call pair",
-                offsets: candidates.flatMap { $0 }
-            )
-        }
+        let selected = try candidates.uniqueCandidate(
+            "dyld policy helper-call pair",
+            offsets: { $0.flatMap { $0 } }
+        )
         return try selected.enumerated().map { index, site in
             try wordPatch(
                 id: "kernel.amfi.dyld-policy.\(index)",
@@ -432,14 +406,8 @@ struct KernelAMFIResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> ADRPAddReference {
-        let references = try stringReferences(phrase, in: image, layout: layout)
-        guard let reference = references.only else {
-            throw PatchfinderError.ambiguousCandidate(
-                "kernel xref: \(phrase)",
-                offsets: references.map(\.adrpOffset)
-            )
-        }
-        return reference
+        try stringReferences(phrase, in: image, layout: layout)
+            .uniqueCandidate("kernel xref: \(phrase)", offsets: { $0.map(\.adrpOffset) })
     }
 
     /// A string can be used by several error sites. Callers decide whether
@@ -450,12 +418,8 @@ struct KernelAMFIResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> [ADRPAddReference] {
-        let occurrences = image.findAll(utf8: phrase)
-        guard let occurrence = occurrences.only else {
-            if occurrences.isEmpty { throw PatchfinderError.missingAnchor(phrase) }
-            throw PatchfinderError.ambiguousAnchor(phrase, count: occurrences.count)
-        }
-        let stringStart = containingCStringStart(beforeOrAt: occurrence, in: image)
+        let occurrence = try image.findAll(utf8: phrase).uniqueAnchor(phrase)
+        let stringStart = image.containingCStringStart(beforeOrAt: occurrence)
         let references = try layout.adrpAddReferences(toFileOffset: stringStart)
         guard !references.isEmpty else {
             throw PatchfinderError.noCandidate("kernel xref: \(phrase)")
@@ -473,7 +437,7 @@ struct KernelAMFIResolver: Sendable {
     ) throws -> [ADRPAddReference] {
         let occurrences = image.findAll(utf8: phrase)
         guard !occurrences.isEmpty else { throw PatchfinderError.missingAnchor(phrase) }
-        let starts = Set(occurrences.map { containingCStringStart(beforeOrAt: $0, in: image) })
+        let starts = Set(occurrences.map { image.containingCStringStart(beforeOrAt: $0) })
         var references: [ADRPAddReference] = []
         for start in starts {
             references.append(contentsOf: try layout.adrpAddReferences(toFileOffset: start))
@@ -482,12 +446,6 @@ struct KernelAMFIResolver: Sendable {
             throw PatchfinderError.noCandidate("kernel xref: \(phrase)")
         }
         return references
-    }
-
-    private func containingCStringStart(beforeOrAt offset: UInt64, in image: BinaryImage) -> UInt64 {
-        var cursor = Int(offset)
-        while cursor > 0, image.data[cursor - 1] != 0 { cursor -= 1 }
-        return UInt64(cursor)
     }
 
     private func functionStart(
@@ -513,29 +471,11 @@ struct KernelAMFIResolver: Sendable {
         ARM64.nextFunctionStart(after: start, in: image, layout: layout, limit: maximumDistance)
     }
 
-    private func directCallTarget(
-        at offset: UInt64,
-        in image: BinaryImage,
-        layout: MachOLayout
-    ) throws -> UInt64? {
-        guard let sourceAddress = layout.virtualAddress(forFileOffset: offset),
-              let targetAddress = ARM64.branchLinkTarget(
-                instruction: try image.readUInt32(at: offset),
-                at: sourceAddress
-              )
-        else { return nil }
-        return layout.fileOffset(forVirtualAddress: targetAddress)
-    }
-
-    private func directCallCounts(in image: BinaryImage, layout: MachOLayout) throws -> [UInt64: Int] {
+    private func directCallCounts(in layout: MachOLayout) throws -> [UInt64: Int] {
         var counts: [UInt64: Int] = [:]
-        for range in layout.executableFileRanges {
-            var offset = alignedStart(of: range)
-            while offset + 4 <= range.upperBound {
-                if let target = try directCallTarget(at: offset, in: image, layout: layout) {
-                    counts[target, default: 0] += 1
-                }
-                offset += 4
+        for offset in layout.executableOffsets(window: 4) {
+            if let target = try layout.directCallTarget(at: offset) {
+                counts[target, default: 0] += 1
             }
         }
         return counts
@@ -544,27 +484,4 @@ struct KernelAMFIResolver: Sendable {
     private func alignedStart(of range: Range<UInt64>) -> UInt64 {
         (range.lowerBound + 3) & ~UInt64(3)
     }
-
-    private func wordPatch(
-        id: String,
-        offset: UInt64,
-        replacement: UInt32,
-        summary: String,
-        evidence: [String],
-        image: BinaryImage
-    ) throws -> PatchRecord {
-        PatchRecord(
-            id: id,
-            component: "kernelcache",
-            offset: offset,
-            original: try image.readUInt32(at: offset),
-            replacement: replacement,
-            summary: summary,
-            evidence: evidence
-        )
-    }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }
