@@ -1,4 +1,43 @@
-export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+_l8_jbroot=""
+if [[ -d /var/jb && ! -L /var/jb ]]; then
+    _l8_jbroot=/var/jb
+else
+    _l8_count=0
+    _l8_cand=""
+    for _l8_d in /var/containers/Bundle/Application/.jbroot-*(N); do
+        [[ -d "$_l8_d" && ! -L "$_l8_d" ]] || continue
+        _l8_name=${_l8_d##*/}
+        case "$_l8_name" in
+            .jbroot-[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F])
+                _l8_hex=${_l8_name#.jbroot-}
+                [[ "$_l8_hex" == "0000000000000000" ]] && continue
+                _l8_b7=${_l8_hex%??????????????}; _l8_rest=${_l8_hex#??}
+                _l8_b6=${_l8_rest%????????????}; _l8_rest=${_l8_rest#??}
+                _l8_b5=${_l8_rest%??????????}; _l8_rest=${_l8_rest#??}
+                _l8_b4=${_l8_rest%????????}; _l8_rest=${_l8_rest#??}
+                _l8_b3=${_l8_rest%??????}; _l8_rest=${_l8_rest#??}
+                _l8_b2=${_l8_rest%????}; _l8_rest=${_l8_rest#??}
+                _l8_b1=${_l8_rest%??}
+                _l8_b0=${_l8_rest#??}
+                _l8_xor=$(( (0x$_l8_b7 ^ 0x$_l8_b6 ^ 0x$_l8_b5 ^ 0x$_l8_b4 ^ 0x$_l8_b3 ^ 0x$_l8_b2 ^ 0x$_l8_b1) & 0xFF ))
+                if (( _l8_xor == 16#$_l8_b0 )); then
+                    _l8_cand=$_l8_d
+                    (( _l8_count++ ))
+                fi
+                ;;
+        esac
+    done
+    if (( _l8_count == 1 )); then
+        _l8_jbroot=$_l8_cand
+    fi
+    unset _l8_count _l8_cand _l8_d _l8_name _l8_hex _l8_rest _l8_b0 _l8_b1 _l8_b2 _l8_b3 _l8_b4 _l8_b5 _l8_b6 _l8_b7 _l8_xor
+fi
+if [[ -n "$_l8_jbroot" ]]; then
+    export PATH="$_l8_jbroot/usr/bin:$_l8_jbroot/usr/sbin:$_l8_jbroot/bin:$_l8_jbroot/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+else
+    export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+fi
+unset _l8_jbroot
 export TERM=${TERM:-xterm-256color}
 export LANG=en_US.UTF-8
 

@@ -1,0 +1,146 @@
+{
+  "expectedOutputSHA256" : "5833993a216b84b2166d9ddf6b906df90fb778dc7a2e97cf11c99a2c30bb6e37",
+  "expectedPatches" : [
+    {
+      "id" : "kernel.identity.0",
+      "offset" : 257199,
+      "originalBytes" : "2f52454c454153455f41524d36345f5438303230",
+      "replacementBytes" : "2f504154434845445f41524d36345f5438303230"
+    },
+    {
+      "id" : "kernel.identity.1",
+      "offset" : 257310,
+      "originalBytes" : "2f52454c454153455f41524d36345f5438303230",
+      "replacementBytes" : "2f504154434845445f41524d36345f5438303230"
+    },
+    {
+      "id" : "kernel.panic.root-snapshot",
+      "offset" : 50595936,
+      "originalBytes" : "c80c2837",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.panic.seal-broken",
+      "offset" : 49963928,
+      "originalBytes" : "60017037",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.panic.rootvp-authentication",
+      "offset" : 19773252,
+      "originalBytes" : "40130035",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.panic.unencrypted-data-volume",
+      "offset" : 50598012,
+      "originalBytes" : "a8000037",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.0",
+      "offset" : 35155072,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "5f2403d5"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.1",
+      "offset" : 35155076,
+      "originalBytes" : "ffc300d1",
+      "replacementBytes" : "200080d2"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.2",
+      "offset" : 35155080,
+      "originalBytes" : "f44f01a9",
+      "replacementBytes" : "420000b4"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.3",
+      "offset" : 35155084,
+      "originalBytes" : "fd7b02a9",
+      "replacementBytes" : "400000f9"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.4",
+      "offset" : 35155088,
+      "originalBytes" : "fd830091",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.amfi.launch-constraints.landing",
+      "offset" : 35173768,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "5f2403d5"
+    },
+    {
+      "id" : "kernel.amfi.launch-constraints.result",
+      "offset" : 35173772,
+      "originalBytes" : "fc6fbaa9",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.amfi.launch-constraints.return",
+      "offset" : 35173776,
+      "originalBytes" : "fa6701a9",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.debugger.result",
+      "offset" : 23007432,
+      "originalBytes" : "08a4ff90",
+      "replacementBytes" : "200080d2"
+    },
+    {
+      "id" : "kernel.debugger.return",
+      "offset" : 23007436,
+      "originalBytes" : "e00000b4",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.amfi.developer-mode.result",
+      "offset" : 20314780,
+      "originalBytes" : "08b6ffb0",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.amfi.developer-mode.return",
+      "offset" : 20314784,
+      "originalBytes" : "08b142f9",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.amfi.post-validation.compare",
+      "offset" : 35205456,
+      "originalBytes" : "1f080071",
+      "replacementBytes" : "1f00006b"
+    },
+    {
+      "id" : "kernel.amfi.dyld-policy.0",
+      "offset" : 35208276,
+      "originalBytes" : "922fc797",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.amfi.dyld-policy.1",
+      "offset" : 35208288,
+      "originalBytes" : "9dddff97",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.ppl.loaded-trust-cache-result",
+      "offset" : 23281648,
+      "originalBytes" : "e0179f1a",
+      "replacementBytes" : "20008052"
+    }
+  ],
+  "expectedSize" : 58114048,
+  "resolver" : "kernel-restore",
+  "sha256" : "181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "kernelcache.release.iphone11",
+    "device" : "iPhone XS"
+  }
+}

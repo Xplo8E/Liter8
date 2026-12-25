@@ -115,8 +115,8 @@ struct IM4P: ParsableCommand {
 struct IMG4: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "img4",
-        abstract: "Create ticket-bearing IMG4 containers and extract their manifests.",
-        subcommands: [Create.self, ExtractManifest.self]
+        abstract: "Create ticket-bearing IMG4 containers, extract their manifests, and check their nonces.",
+        subcommands: [Create.self, ExtractManifest.self, AssertNonce.self]
     )
 
     struct Create: ParsableCommand {
@@ -170,6 +170,37 @@ struct IMG4: ParsableCommand {
             )
             try im4m.write(to: outputURL, options: .atomic)
             print("extracted IM4M (\(im4m.count) bytes): \(outputURL.path)")
+        }
+    }
+
+    /// Fails closed before an upload: a ticket minted for a different APNonce
+    /// is only detected by the device, after the boot chain has been sent.
+    struct AssertNonce: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "assert-nonce",
+            abstract: "Fail unless an IMG4's APTicket was minted for this APNonce.",
+            discussion: """
+            Neither the nonce nor the ticket is printed, only whether they \
+            match: both are device-specific material.
+            """
+        )
+
+        @Argument(help: ArgumentHelp("IMG4 to check.", valueName: "input.img4"))
+        var input: String
+
+        @Argument(help: ArgumentHelp("APNonce to require, as hex.", valueName: "nonce-hex"))
+        var nonceHex: String
+
+        func run() throws {
+            let data = try Data(
+                contentsOf: URL(fileURLWithPath: input).standardizedFileURL,
+                options: [.mappedIfSafe]
+            )
+            try IMG4Signing.assertNonce(
+                try IMG4Signing.decodeNonceHex(nonceHex),
+                in: data
+            )
+            print("nonce: match")
         }
     }
 }

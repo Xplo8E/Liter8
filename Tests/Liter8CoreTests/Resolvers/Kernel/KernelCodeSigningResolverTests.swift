@@ -430,6 +430,10 @@ final class KernelCodeSigningResolverTests: XCTestCase {
     func testOptInKeysMatchTheComposedPlanGates() {
         XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: KernelPPLTrustCacheResolver.name),
                        KernelPPLTrustCacheResolver.name)
+        XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: KernelMountSuidResolver.name),
+                       KernelMountSuidResolver.name)
+        XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: KernelExecSetuidResolver.name),
+                       KernelExecSetuidResolver.name)
         for name in [KernelPPLAllowInvalidResolver.name, KernelVMFaultCSBypassResolver.name,
                      KernelVMMapProtectResolver.name] {
             XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: name), KernelCodeSigningResolver.variantKey)
@@ -456,6 +460,17 @@ final class KernelCodeSigningResolverTests: XCTestCase {
             $0.variants(for: KernelCodeSigningResolver.variantKey) == nil
         })
         XCTAssertTrue(KernelOptInResolvers.isUnused(resolver: name, by: notOptedIn))
+        XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelMountSuidResolver.name, by: nil))
+        let mountSuidNotOptedIn = try XCTUnwrap(KernelResolverProfileRegistry.profiles.first {
+            $0.variants(for: KernelMountSuidResolver.name) == nil
+        })
+        let mountSuidOptedIn = try XCTUnwrap(KernelResolverProfileRegistry.profiles.first {
+            $0.variants(for: KernelMountSuidResolver.name) != nil
+        })
+        XCTAssertTrue(KernelOptInResolvers.isUnused(resolver: KernelMountSuidResolver.name, by: mountSuidNotOptedIn))
+        XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelMountSuidResolver.name, by: mountSuidOptedIn))
+        XCTAssertTrue(KernelOptInResolvers.isUnused(resolver: KernelExecSetuidResolver.name, by: mountSuidNotOptedIn))
+        XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelExecSetuidResolver.name, by: mountSuidOptedIn))
         XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelExceptionPortResolver.name, by: notOptedIn))
     }
 

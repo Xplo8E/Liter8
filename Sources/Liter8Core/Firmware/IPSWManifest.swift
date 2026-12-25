@@ -128,7 +128,20 @@ public struct DeviceBootPlan: Codable, Equatable, Sendable {
     /// Re-encode patched IM4P payloads in their shipped compression instead
     /// of uncompressed. n104 boots uncompressed images; the j171aap iBoot
     /// rejects them and only accepts restricted LZFSE (see FirmwareArtifact).
+    /// d331 iBoot refuses a re-encoded uncompressed iBEC too (measured on
+    /// hardware, 2026-12-16: patched iBSS booted, uncompressed iBEC refused).
     public let preservesIM4PCompression: Bool
+    /// Whether `fw make-cfw` patches the restore iBEC at all.
+    ///
+    /// iBSS is handed to the device as a raw payload with no host-set
+    /// arguments, so its boot-argument record has to be baked in. iBEC never
+    /// needs one: the host sends `setenv boot-args ...` immediately before
+    /// bootx. d331 refuses any modified iBEC at load (measured on hardware,
+    /// 2026-12-16: Apple's unmodified iBEC reaches restore mode, while a repack
+    /// carrying only the boot-argument record, only the ASN.1 and nonce
+    /// records, or the complete plan all halt before re-enumeration), so its
+    /// CFW keeps the shipped container byte for byte.
+    public let patchesRestoreIBEC: Bool
     /// Send StaticTrustCache instead of RestoreTrustCache on normal boot.
     /// n104 boots both modes with the restore cache; j171aap's normal boot
     /// needs the System-volume cache. SSHRD always uses the restore cache.
@@ -150,6 +163,7 @@ public struct DeviceBootPlan: Codable, Equatable, Sendable {
         normalIBSSAdditionalPlans: [DeviceIBSSAdditionalPlan],
         restoreIBSSAdditionalPlans: [DeviceIBSSAdditionalPlan],
         preservesIM4PCompression: Bool = false,
+        patchesRestoreIBEC: Bool = true,
         normalBootUsesStaticTrustCache: Bool = false,
         supportsTFP0KernelTaskPort: Bool = false,
         optionalPassthroughFirmware: [String] = []
@@ -157,6 +171,7 @@ public struct DeviceBootPlan: Codable, Equatable, Sendable {
         self.normalIBSSAdditionalPlans = normalIBSSAdditionalPlans
         self.restoreIBSSAdditionalPlans = restoreIBSSAdditionalPlans
         self.preservesIM4PCompression = preservesIM4PCompression
+        self.patchesRestoreIBEC = patchesRestoreIBEC
         self.normalBootUsesStaticTrustCache = normalBootUsesStaticTrustCache
         self.supportsTFP0KernelTaskPort = supportsTFP0KernelTaskPort
         self.optionalPassthroughFirmware = optionalPassthroughFirmware
@@ -1124,6 +1139,72 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: []
             )
         ),
+        // iPhone XS Max on 18.7.12 (22H390), reviewed after full hardware runs
+        // (erase restore, SSHRD provisioning, normal boot, repeat boot,
+        // --with-sep live SEPOS/activation/APNs/iCloud, opt-in domestic
+        // software passcode, and RootHide mode). Shares a multi-board IPSW with
+        // d331ap and d321ap, so `--board d331pap` is still required, while
+        // `--experimental` is no longer needed.
+        // One row per board: supports() compares boardID and CFW preparation
+        // refuses another profile's build. One kernelcache, one rootfs and one
+        // restore ramdisk are shared, so the four guards are shared and were
+        // measured here (XNU 11417: its own launchd, its own launchd.plist, 58
+        // Setup controllers where n104 has 64+). The boot plan is empty because
+        // neither display plan has a target in iBoot 11881.140.96.
+        // optionalPassthroughFirmware is exact: no SPTM and no PMP, so an empty
+        // list is refused by selected_passthrough, while WCHFirmwareUpdater
+        // ships and stays mandatory - do not generalise the j171aap note above
+        // to "A12".
+        DeviceWorkflowProfile(
+            id: "iphone11,6-d331pap-22H390",
+            productVersion: "18.7.12",
+            build: "22H390",
+            productType: "iPhone11,6",
+            deviceClass: "d331pap",
+            chipID: 0x8020,
+            boardID: 0x1A,
+            extractedDirectoryName: "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore",
+            validationState: .reviewed,
+            launchdSHA256: "e2323c09df447b6d57bc3d9132be82f7186af167a656921212ca9880e29dea06",
+            launchdCacheSHA256: "e1a888384a0f465b033634022eb98de76a735bf268c001a7dc2fd2c7557871ae",
+            launchdCacheDaemonCount: 628,
+            setupControllerMethodCount: 58,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: [],
+                preservesIM4PCompression: true,
+                normalBootUsesStaticTrustCache: true,
+                supportsTFP0KernelTaskPort: true,
+                optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
+            )
+        ),
+        // iPhone XS (iPhone11,4), same IPSW: identical guards, own iBoot payload.
+        // Shares the 22H390 kernelcache and its resolver-verified tfp0 variant;
+        // no device runtime run yet, so it stays experimental and hardware boot
+        // is unverified.
+        DeviceWorkflowProfile(
+            id: "iphone11,4-d331ap-22H390",
+            productVersion: "18.7.12",
+            build: "22H390",
+            productType: "iPhone11,4",
+            deviceClass: "d331ap",
+            chipID: 0x8020,
+            boardID: 0x0A,
+            extractedDirectoryName: "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore",
+            validationState: .experimental,
+            launchdSHA256: "e2323c09df447b6d57bc3d9132be82f7186af167a656921212ca9880e29dea06",
+            launchdCacheSHA256: "e1a888384a0f465b033634022eb98de76a735bf268c001a7dc2fd2c7557871ae",
+            launchdCacheDaemonCount: 628,
+            setupControllerMethodCount: 58,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: [],
+                preservesIM4PCompression: true,
+                normalBootUsesStaticTrustCache: true,
+                supportsTFP0KernelTaskPort: true,
+                optionalPassthroughFirmware: ["Ap,SecurePageTableMonitor", "PMP"]
+            )
+        ),
         // iPhone SE 2nd generation, measured with `survey --guards` on the
         // single-board iPhone12,8 24B156 IPSW, not copied from the entries
         // above: the launchd digest matches the shared 24B156 rootfs, while
@@ -1173,11 +1254,19 @@ public enum DeviceWorkflowRegistry {
 
     /// The single profile for this IPSW, or nil when none or several match.
     /// Use `matchingProfiles` to tell those two cases apart.
+    ///
+    /// A multi-board IPSW with `board == nil` always returns `nil` even when
+    /// only one of its registered boards is `.reviewed`, so callers never
+    /// silently pick one board out of a shared IPSW.
     public static func profile(
         for identity: IPSWIdentity,
         includeExperimental: Bool = false,
         board: String? = nil
     ) -> DeviceWorkflowProfile? {
+        if board == nil,
+           matchingProfiles(for: identity, includeExperimental: true).count > 1 {
+            return nil
+        }
         let matches = matchingProfiles(
             for: identity,
             includeExperimental: includeExperimental,

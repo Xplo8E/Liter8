@@ -137,6 +137,11 @@ public struct FixtureManifest: Codable, Sendable {
         switch resolver {
         case IBSSValidateResolver.name:
             return try IBSSValidateResolver().resolve(in: image)
+        case IBSSBootArgsResolver.name:
+            // The literal is a resolver argument, not part of the plan. The
+            // pinned form is the reviewed normal-boot literal, which is what
+            // every workflow path passes when it does not override it.
+            return try IBSSBootArgsResolver().resolve(in: image)
         case IBSSNormalResolver.name:
             return try IBSSNormalResolver().resolve(in: image)
         case IBSSRestoreResolver.name:
@@ -191,6 +196,14 @@ public struct FixtureManifest: Codable, Sendable {
             return try KernelSandboxResolver().resolve(in: image)
         case KernelSandboxCompatibilityResolver.name:
             return try KernelSandboxCompatibilityResolver().resolve(in: image)
+        case KernelHybridSandboxResolver.name:
+            return try KernelHybridSandboxResolver().resolve(in: image)
+        case KernelHybridSharedRegionResolver.name:
+            return try KernelHybridSharedRegionResolver().resolve(in: image)
+        case KernelHybridMachMsgResolver.name:
+            return try KernelHybridMachMsgResolver().resolve(in: image)
+        case KernelHybridSysctlResolver.name:
+            return try KernelHybridSysctlResolver().resolve(in: image)
         case KernelPPLAllowInvalidResolver.name:
             return try KernelPPLAllowInvalidResolver().resolve(in: image)
         case KernelVMFaultCSBypassResolver.name:
@@ -201,6 +214,10 @@ public struct FixtureManifest: Codable, Sendable {
             return try KernelValeriaResolver().resolve(in: image)
         case KernelExceptionPortResolver.name:
             return try KernelExceptionPortResolver().resolve(in: image)
+        case KernelMountSuidResolver.name:
+            return try KernelMountSuidResolver().resolve(in: image)
+        case KernelExecSetuidResolver.name:
+            return try KernelExecSetuidResolver().resolve(in: image)
         case KernelTFP0Resolver.variantKey:
             return try KernelTFP0Resolver().resolve(in: image)
         case KernelBootResolver.name:
@@ -209,6 +226,8 @@ public struct FixtureManifest: Codable, Sendable {
             return try KernelBootCompatibilityResolver().resolve(in: image)
         case KernelBootJITResolver.name:
             return try KernelBootJITResolver().resolve(in: image)
+        case KernelBootHybridSEPResolver.name:
+            return try KernelBootHybridSEPResolver().resolve(in: image)
         case KernelDiagnosticResolver.name:
             return try KernelDiagnosticResolver().resolve(in: image)
         default:

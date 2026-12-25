@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  ElleKit/Substrate filter. Scoped to processes that construct and send
+	  CDPContext over XPC to cdpd during Apple ID / iCloud sign-in. Stays
+	  dormant unless /private/var/jb/.liter8-icloud or /usr/lib/.liter8-icloud
+	  exists as a root-owned, non-writable regular file.
+	-->
+	<key>Filter</key>
+	<dict>
+		<key>Executables</key>
+		<array>
+			<string>Preferences</string>
+			<string>Setup</string>
+			<string>akd</string>
+			<string>accountsd</string>
+		</array>
+	</dict>
+</dict>
+</plist>

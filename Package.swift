@@ -43,5 +43,9 @@ let package = Package(
             name: "Liter8CoreTests",
             dependencies: ["Liter8Core"]
         ),
+        .testTarget(
+            name: "Liter8CLITests",
+            dependencies: ["Liter8CLI", "Liter8Core"]
+        ),
     ]
 )

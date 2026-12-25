@@ -4,16 +4,10 @@
 set -eu
 BASE="$(cd "$(dirname "$0")" && pwd)"
 TOOLS="$BASE/../../tools"
-LDID="$TOOLS/ldid_macosx_arm64"
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
-# Command Line Tools have no iPhoneOS SDK. Point LITER8_IOS_SDK at an
-# unpacked one (for example Theos's) to build without Xcode.
-SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
-[ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
+. "$BASE/../build-common.sh"
+l8_resolve_ldid "$TOOLS"
+l8_resolve_ios_sdk
 OUT="$BASE/l8pair.dylib"
-
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" \
-    || { echo "[!] ldid at $LDID cannot run here; brew install ldid-procursus" >&2; exit 1; }
 
 for arch in arm64 arm64e; do
     xcrun clang -arch "$arch" -miphoneos-version-min=15.0 \
@@ -28,9 +22,7 @@ lipo -create "$BASE/l8pair_arm64.dylib" "$BASE/l8pair_arm64e.dylib" -output "$OU
 rm -f "$BASE/l8pair_arm64.dylib" "$BASE/l8pair_arm64e.dylib"
 "$LDID" -S -Cadhoc "$OUT"
 
-archs=$(lipo -archs "$OUT")
-case " $archs " in *" arm64 "*) ;; *) echo "[!] missing arm64 slice" >&2; exit 1 ;; esac
-case " $archs " in *" arm64e "*) ;; *) echo "[!] missing arm64e slice" >&2; exit 1 ;; esac
+l8_verify_fat_slices "$OUT"
 for arch in arm64 arm64e; do
     interpose_size=$(otool -arch "$arch" -l "$OUT" \
         | awk '/sectname __interpose/{found=1} found && /size/{print $2; exit}')

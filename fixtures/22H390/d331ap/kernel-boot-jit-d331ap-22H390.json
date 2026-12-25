@@ -1,0 +1,1298 @@
+{
+  "expectedOutputSHA256" : "e6d40ffabe404a84f464395f5b945b39a31d7cc6331e79dfea4ce7efbabf7af4",
+  "expectedPatches" : [
+    {
+      "id" : "kernel.identity.0",
+      "offset" : 257199,
+      "originalBytes" : "2f52454c454153455f41524d36345f5438303230",
+      "replacementBytes" : "2f504154434845445f41524d36345f5438303230"
+    },
+    {
+      "id" : "kernel.identity.1",
+      "offset" : 257310,
+      "originalBytes" : "2f52454c454153455f41524d36345f5438303230",
+      "replacementBytes" : "2f504154434845445f41524d36345f5438303230"
+    },
+    {
+      "id" : "kernel.panic.root-snapshot",
+      "offset" : 50595936,
+      "originalBytes" : "c80c2837",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.panic.seal-broken",
+      "offset" : 49963928,
+      "originalBytes" : "60017037",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.panic.rootvp-authentication",
+      "offset" : 19773252,
+      "originalBytes" : "40130035",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.panic.unencrypted-data-volume",
+      "offset" : 50598012,
+      "originalBytes" : "a8000037",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.0",
+      "offset" : 35155072,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "5f2403d5"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.1",
+      "offset" : 35155076,
+      "originalBytes" : "ffc300d1",
+      "replacementBytes" : "200080d2"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.2",
+      "offset" : 35155080,
+      "originalBytes" : "f44f01a9",
+      "replacementBytes" : "420000b4"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.3",
+      "offset" : 35155084,
+      "originalBytes" : "fd7b02a9",
+      "replacementBytes" : "400000f9"
+    },
+    {
+      "id" : "kernel.amfi.trust-cache.4",
+      "offset" : 35155088,
+      "originalBytes" : "fd830091",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.amfi.launch-constraints.landing",
+      "offset" : 35173768,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "5f2403d5"
+    },
+    {
+      "id" : "kernel.amfi.launch-constraints.result",
+      "offset" : 35173772,
+      "originalBytes" : "fc6fbaa9",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.amfi.launch-constraints.return",
+      "offset" : 35173776,
+      "originalBytes" : "fa6701a9",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.debugger.result",
+      "offset" : 23007432,
+      "originalBytes" : "08a4ff90",
+      "replacementBytes" : "200080d2"
+    },
+    {
+      "id" : "kernel.debugger.return",
+      "offset" : 23007436,
+      "originalBytes" : "e00000b4",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.amfi.developer-mode.result",
+      "offset" : 20314780,
+      "originalBytes" : "08b6ffb0",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.amfi.developer-mode.return",
+      "offset" : 20314784,
+      "originalBytes" : "08b142f9",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.amfi.post-validation.compare",
+      "offset" : 35205456,
+      "originalBytes" : "1f080071",
+      "replacementBytes" : "1f00006b"
+    },
+    {
+      "id" : "kernel.amfi.dyld-policy.0",
+      "offset" : 35208276,
+      "originalBytes" : "922fc797",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.amfi.dyld-policy.1",
+      "offset" : 35208288,
+      "originalBytes" : "9dddff97",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.ppl.loaded-trust-cache-result",
+      "offset" : 23281648,
+      "originalBytes" : "e0179f1a",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.persona.uid-zero",
+      "offset" : 19992812,
+      "originalBytes" : "a8fdff34",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.persona.gid-zero",
+      "offset" : 19992820,
+      "originalBytes" : "68fdff34",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.usb.restore-mode-result",
+      "offset" : 43584672,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "200080d2"
+    },
+    {
+      "id" : "kernel.usb.restore-mode-return",
+      "offset" : 43584676,
+      "originalBytes" : "ff4301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.aks.start.sep-call",
+      "offset" : 37049900,
+      "originalBytes" : "31093fd7",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.0",
+      "offset" : 37091720,
+      "originalBytes" : "ff4306d1",
+      "replacementBytes" : "3f1c0071"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.1",
+      "offset" : 37091724,
+      "originalBytes" : "fc6f13a9",
+      "replacementBytes" : "c1010054"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.2",
+      "offset" : 37091728,
+      "originalBytes" : "fa6714a9",
+      "replacementBytes" : "e20100b4"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.3",
+      "offset" : 37091732,
+      "originalBytes" : "f85f15a9",
+      "replacementBytes" : "481040f9"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.4",
+      "offset" : 37091736,
+      "originalBytes" : "f65716a9",
+      "replacementBytes" : "a80100b4"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.5",
+      "offset" : 37091740,
+      "originalBytes" : "f44f17a9",
+      "replacementBytes" : "482840b9"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.6",
+      "offset" : 37091744,
+      "originalBytes" : "fd7b18a9",
+      "replacementBytes" : "1f050071"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.7",
+      "offset" : 37091748,
+      "originalBytes" : "fd030691",
+      "replacementBytes" : "41010054"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.8",
+      "offset" : 37091752,
+      "originalBytes" : "f50302aa",
+      "replacementBytes" : "492440f9"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.9",
+      "offset" : 37091756,
+      "originalBytes" : "f40301aa",
+      "replacementBytes" : "090100b4"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.10",
+      "offset" : 37091760,
+      "originalBytes" : "f60300aa",
+      "replacementBytes" : "485040b9"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.11",
+      "offset" : 37091764,
+      "originalBytes" : "b70302d1",
+      "replacementBytes" : "1f050071"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.12",
+      "offset" : 37091768,
+      "originalBytes" : "a847fff0",
+      "replacementBytes" : "a1000054"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.13",
+      "offset" : 37091772,
+      "originalBytes" : "084140f9",
+      "replacementBytes" : "c80080d2"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.14",
+      "offset" : 37091776,
+      "originalBytes" : "080140f9",
+      "replacementBytes" : "280100f9"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.15",
+      "offset" : 37091780,
+      "originalBytes" : "a88319f8",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.16",
+      "offset" : 37091784,
+      "originalBytes" : "b8168052",
+      "replacementBytes" : "ff0f5fd6"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.17",
+      "offset" : 37091788,
+      "originalBytes" : "1845b072",
+      "replacementBytes" : "40588052"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.18",
+      "offset" : 37091792,
+      "originalBytes" : "ffff0139",
+      "replacementBytes" : "0000bc72"
+    },
+    {
+      "id" : "kernel.aks.external-method.selector7.19",
+      "offset" : 37091796,
+      "originalBytes" : "b947fff0",
+      "replacementBytes" : "ff0f5fd6"
+    },
+    {
+      "id" : "kernel.aks.external-method.log-call",
+      "offset" : 37092300,
+      "originalBytes" : "12c6c597",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.sep.panic-check.result",
+      "offset" : 37389120,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "kernel.sep.panic-check.return",
+      "offset" : 37389124,
+      "originalBytes" : "f44fbea9",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.sep.power-notification.result",
+      "offset" : 37377612,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "kernel.sep.power-notification.return",
+      "offset" : 37377616,
+      "originalBytes" : "ff0305d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.sep.set-power-a",
+      "offset" : 37391640,
+      "originalBytes" : "c01900b4",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.sep.notify-active",
+      "offset" : 37388496,
+      "originalBytes" : "201300b4",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.sep.set-power-b",
+      "offset" : 37391696,
+      "originalBytes" : "201800b4",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.credential-manager.sepmanagermatchedthreadcallhandler.result",
+      "offset" : 36904116,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.sepmanagermatchedthreadcallhandler.return",
+      "offset" : 36904120,
+      "originalBytes" : "ff0301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.callplatformfunction.result",
+      "offset" : 36905408,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.callplatformfunction.return",
+      "offset" : 36905412,
+      "originalBytes" : "ff8301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.cmdcontextv2.result",
+      "offset" : 36905912,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.cmdcontextv2.return",
+      "offset" : 36905916,
+      "originalBytes" : "ffc301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.cmdcontextv3.result",
+      "offset" : 36906164,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.cmdcontextv3.return",
+      "offset" : 36906168,
+      "originalBytes" : "ffc301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.performcommandgated.result",
+      "offset" : 36906708,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.performcommandgated.return",
+      "offset" : 36906712,
+      "originalBytes" : "ff4303d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.performkernelcontrol.result",
+      "offset" : 36909476,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.performkernelcontrol.return",
+      "offset" : 36909480,
+      "originalBytes" : "ff4302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.performcommand.result",
+      "offset" : 36910456,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.performcommand.return",
+      "offset" : 36910460,
+      "originalBytes" : "ffc302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.processscrdresponsepayload.result",
+      "offset" : 36911032,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.processscrdresponsepayload.return",
+      "offset" : 36911036,
+      "originalBytes" : "ff8301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.scheduledblclickdeferredack.result",
+      "offset" : 36911724,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.scheduledblclickdeferredack.return",
+      "offset" : 36911728,
+      "originalBytes" : "ff4301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.performscrdinitialization.result",
+      "offset" : 36912060,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.performscrdinitialization.return",
+      "offset" : 36912064,
+      "originalBytes" : "ff8301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.sendsepcommand.result",
+      "offset" : 36912600,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.sendsepcommand.return",
+      "offset" : 36912604,
+      "originalBytes" : "ff8304d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.setpropertiesgated.result",
+      "offset" : 36915152,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.setpropertiesgated.return",
+      "offset" : 36915156,
+      "originalBytes" : "ff0302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.performdoubleclickquerygated.result",
+      "offset" : 36916360,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.performdoubleclickquerygated.return",
+      "offset" : 36916364,
+      "originalBytes" : "ff4301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.performlogginglevelquerygated.result",
+      "offset" : 36916600,
+      "originalBytes" : "5f2403d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.performlogginglevelquerygated.return",
+      "offset" : 36916604,
+      "originalBytes" : "c10000b4",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.lockitem.result",
+      "offset" : 36917084,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.lockitem.return",
+      "offset" : 36917088,
+      "originalBytes" : "ffc301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.unlockitem.result",
+      "offset" : 36917680,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.unlockitem.return",
+      "offset" : 36917684,
+      "originalBytes" : "ff8301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.handlesepmessage.result",
+      "offset" : 36918988,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.handlesepmessage.return",
+      "offset" : 36918992,
+      "originalBytes" : "ff0302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.readfromsepbuffer.result",
+      "offset" : 36919784,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.readfromsepbuffer.return",
+      "offset" : 36919788,
+      "originalBytes" : "ff8301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.writetosepbuffer.result",
+      "offset" : 36920160,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.writetosepbuffer.return",
+      "offset" : 36920164,
+      "originalBytes" : "ff4302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.sendsepmessage.result",
+      "offset" : 36921128,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.sendsepmessage.return",
+      "offset" : 36921132,
+      "originalBytes" : "ff0302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.clearsepbuffer.result",
+      "offset" : 36921740,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.clearsepbuffer.return",
+      "offset" : 36921744,
+      "originalBytes" : "ff4301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.getsependpoint.result",
+      "offset" : 36922212,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.getsependpoint.return",
+      "offset" : 36922216,
+      "originalBytes" : "ff4302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.poweroffactiongated.result",
+      "offset" : 36925748,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.poweroffactiongated.return",
+      "offset" : 36925752,
+      "originalBytes" : "ff0302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.sepmanagermatchedgated.result",
+      "offset" : 36926504,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.sepmanagermatchedgated.return",
+      "offset" : 36926508,
+      "originalBytes" : "ff0302d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.credential-manager.setpowerstategated.result",
+      "offset" : 36974544,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.credential-manager.setpowerstategated.return",
+      "offset" : 36974548,
+      "originalBytes" : "ffc301d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.sandbox.vnode-check-exec.target",
+      "offset" : 14786296,
+      "originalBytes" : "68e4f802",
+      "replacementBytes" : "bc3df802"
+    },
+    {
+      "id" : "kernel.sandbox.file-check-mmap.result",
+      "offset" : 49823164,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "kernel.sandbox.file-check-mmap.return",
+      "offset" : 49823168,
+      "originalBytes" : "ffc307d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.sandbox.mount-check-mount.result",
+      "offset" : 49820044,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "kernel.sandbox.mount-check-mount.return",
+      "offset" : 49820048,
+      "originalBytes" : "ff8307d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.sandbox.mount-check-remount.result",
+      "offset" : 49819784,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "kernel.sandbox.mount-check-remount.return",
+      "offset" : 49819788,
+      "originalBytes" : "ffc307d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.sandbox.mount-check-unmount.result",
+      "offset" : 49819556,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "kernel.sandbox.mount-check-unmount.return",
+      "offset" : 49819560,
+      "originalBytes" : "ffc307d1",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.sandbox.vnode-check-rename.result",
+      "offset" : 49799832,
+      "originalBytes" : "7f2303d5",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "kernel.sandbox.vnode-check-rename.return",
+      "offset" : 49799836,
+      "originalBytes" : "e923b96d",
+      "replacementBytes" : "c0035fd6"
+    },
+    {
+      "id" : "kernel.valeria.class-command-registration.inactive-owner-check",
+      "offset" : 47386768,
+      "originalBytes" : "686a40f9",
+      "replacementBytes" : "ec518497"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.0",
+      "offset" : 14964800,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "5f2403d5"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.1",
+      "offset" : 14964804,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "7f2303d5"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.2",
+      "offset" : 14964808,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f57bbfa9"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.3",
+      "offset" : 14964812,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f50301aa"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.4",
+      "offset" : 14964816,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "686a40f9"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.5",
+      "offset" : 14964820,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "c80000b4"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.6",
+      "offset" : 14964824,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "094940b9"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.7",
+      "offset" : 14964828,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "89000036"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.8",
+      "offset" : 14964832,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e00313aa"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.9",
+      "offset" : 14964836,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "71ae7b94"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.10",
+      "offset" : 14964840,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e8031faa"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.11",
+      "offset" : 14964844,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e10315aa"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.12",
+      "offset" : 14964848,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f57bc1a8"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.13",
+      "offset" : 14964852,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "ff0f5fd6"
+    },
+    {
+      "id" : "kernel.ppl.restricted-entitlements",
+      "offset" : 23284836,
+      "originalBytes" : "e8010036",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.ppl.task-for-pid-hardened",
+      "offset" : 15311620,
+      "originalBytes" : "68020034",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.mount-common.cmdflags-nosuid",
+      "offset" : 16934888,
+      "originalBytes" : "c99e8052",
+      "replacementBytes" : "c99f8052"
+    },
+    {
+      "id" : "kernel.mount-common.force-nosuid",
+      "offset" : 16934904,
+      "originalBytes" : "09011d32",
+      "replacementBytes" : "e903082a"
+    },
+    {
+      "id" : "kernel.mount-common.multilabel-nosuid",
+      "offset" : 16934928,
+      "originalBytes" : "09018052",
+      "replacementBytes" : "09008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.0",
+      "offset" : 14991060,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "fd7bbba9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.1",
+      "offset" : 14991064,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e01300b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.2",
+      "offset" : 14991068,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "ff7f02a9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.3",
+      "offset" : 14991072,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "891a40f9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.4",
+      "offset" : 14991076,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "b0010010"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.5",
+      "offset" : 14991080,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "efc30091"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.6",
+      "offset" : 14991084,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f001c1da"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.7",
+      "offset" : 14991088,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f02703a9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.8",
+      "offset" : 14991092,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e00313aa"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.9",
+      "offset" : 14991096,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "01008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.10",
+      "offset" : 14991100,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e2830091"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.11",
+      "offset" : 14991104,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "8b751294"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.12",
+      "offset" : 14991108,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e01340b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.13",
+      "offset" : 14991112,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "fd7bc5a8"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.14",
+      "offset" : 14991116,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "40000035"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.15",
+      "offset" : 14991120,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e6031314"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.16",
+      "offset" : 14991124,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "b1031314"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.17",
+      "offset" : 14991128,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "7f2303d5"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.18",
+      "offset" : 14991132,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "090c40f9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.19",
+      "offset" : 14991136,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "2a994079"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.20",
+      "offset" : 14991140,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "00008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.21",
+      "offset" : 14991144,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "aa025836"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.22",
+      "offset" : 14991148,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "2b4540b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.23",
+      "offset" : 14991152,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4c1840b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.24",
+      "offset" : 14991156,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "9f010b6b"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.25",
+      "offset" : 14991160,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "60000054"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.26",
+      "offset" : 14991164,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4b1800b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.27",
+      "offset" : 14991168,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.28",
+      "offset" : 14991172,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4c2040b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.29",
+      "offset" : 14991176,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "9f010b6b"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.30",
+      "offset" : 14991180,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "60000054"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.31",
+      "offset" : 14991184,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4b2000b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.32",
+      "offset" : 14991188,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.33",
+      "offset" : 14991192,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4c7040b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.34",
+      "offset" : 14991196,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "9f050031"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.35",
+      "offset" : 14991200,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e0000054"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.36",
+      "offset" : 14991204,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "0c008012"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.37",
+      "offset" : 14991208,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4c7000b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.38",
+      "offset" : 14991212,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4d7440b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.39",
+      "offset" : 14991216,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "ad010032"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.40",
+      "offset" : 14991220,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4d7400b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.41",
+      "offset" : 14991224,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.42",
+      "offset" : 14991228,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "0a045036"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.43",
+      "offset" : 14991232,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "2b4940b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.44",
+      "offset" : 14991236,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4c2840b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.45",
+      "offset" : 14991240,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "9f010b6b"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.46",
+      "offset" : 14991244,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e0020054"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.47",
+      "offset" : 14991248,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4d484079"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.48",
+      "offset" : 14991252,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "2e008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.49",
+      "offset" : 14991256,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "2f008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.50",
+      "offset" : 14991260,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "48a00091"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.51",
+      "offset" : 14991264,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "df010d6b"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.52",
+      "offset" : 14991268,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "2a010054"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.53",
+      "offset" : 14991272,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "07796eb8"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.54",
+      "offset" : 14991276,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "ff000b6b"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.55",
+      "offset" : 14991280,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "81000054"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.56",
+      "offset" : 14991284,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "0c792eb8"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.57",
+      "offset" : 14991288,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "0f008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.58",
+      "offset" : 14991292,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "03000014"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.59",
+      "offset" : 14991296,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "ce050011"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.60",
+      "offset" : 14991300,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f7ffff17"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.61",
+      "offset" : 14991304,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4b2800b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.62",
+      "offset" : 14991308,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.63",
+      "offset" : 14991312,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "cf000034"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.64",
+      "offset" : 14991316,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4d7440b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.65",
+      "offset" : 14991320,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "ad010032"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.66",
+      "offset" : 14991324,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4d7400b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.67",
+      "offset" : 14991328,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "0c008012"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.68",
+      "offset" : 14991332,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4c7000b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.69",
+      "offset" : 14991336,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4c6c40b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.70",
+      "offset" : 14991340,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "9f010b6b"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.71",
+      "offset" : 14991344,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "60000054"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.72",
+      "offset" : 14991348,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "4b6c00b9"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.73",
+      "offset" : 14991352,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.setuid-shim.74",
+      "offset" : 14991356,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "ff0f5fd6"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.sugid-entry",
+      "offset" : 19975636,
+      "originalBytes" : "a0060034",
+      "replacementBytes" : "40fcec17"
+    },
+    {
+      "id" : "kernel.exec-handle-sugid.member-vsgid-entry",
+      "offset" : 19976884,
+      "originalBytes" : "20d9ff35",
+      "replacementBytes" : "08fbec17"
+    },
+    {
+      "id" : "kernel.exception-port.behavior-enforcement",
+      "offset" : 10300192,
+      "originalBytes" : "01",
+      "replacementBytes" : "00"
+    }
+  ],
+  "expectedSize" : 58114048,
+  "resolver" : "kernel-boot-jit",
+  "sha256" : "181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "kernelcache.release.iphone11",
+    "device" : "iPhone XS"
+  }
+}

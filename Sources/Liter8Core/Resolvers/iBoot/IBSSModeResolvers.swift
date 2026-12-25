@@ -117,7 +117,17 @@ public struct IBECRestoreResolver: Sendable {
                 "uncached path calls the generator and stores both nonce halves",
             ]
         )
-        return try IBSSRestoreResolver().resolve(in: image) + [nonceRecord]
+        // Deliberately no boot-argument record on iBEC. iBSS is handed to the
+        // device as a raw payload with no host-set arguments, so its format
+        // string must be baked in. iBEC is always followed by the host's own
+        // `setenv boot-args ...` immediately before bootx (idevicerestore does
+        // this in recovery_send_kernelcache), so a baked copy is redundant, and
+        // redirecting iBEC's format pointer was measured fatal on d331: the
+        // device never re-enumerates after the upload while Apple's unmodified
+        // iBEC proceeds into restore mode normally.
+        var records = try IBSSValidateResolver().resolve(in: image)
+        records.append(nonceRecord)
+        return records
     }
 }
 
@@ -130,7 +140,16 @@ public struct IBSSRamdiskResolver: Sendable {
     /// `SerialConsole`. The backlight request stays unconditional: an SSHRD
     /// with a dark screen and no serial cable shows nothing at all.
     public static var bootArguments: String {
-        SerialConsole.applied(to: "rd=md0 -v wdt=-1 debug=0x2014e backlight-level=1024")
+        bootArguments(serial: SerialConsole.isRequested)
+    }
+
+    /// The same literal for a caller that knows `--serial` explicitly, such as
+    /// the Swift workflow context built before the child process inherits it.
+    public static func bootArguments(serial: Bool) -> String {
+        SerialConsole.applied(
+            to: "rd=md0 -v wdt=-1 debug=0x2014e backlight-level=1024",
+            requested: serial
+        )
     }
 
     public init() {}

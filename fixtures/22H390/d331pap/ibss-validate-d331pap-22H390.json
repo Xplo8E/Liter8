@@ -1,0 +1,26 @@
+{
+  "expectedOutputSHA256" : "12c76597465a87a9eea38af2c741d5f74f00116cd492da0b9748c92ce5cc7198",
+  "expectedPatches" : [
+    {
+      "id" : "ibss.validate-asn1.branch",
+      "offset" : 182360,
+      "originalBytes" : "21090054",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "ibss.validate-asn1.result",
+      "offset" : 182364,
+      "originalBytes" : "e00314aa",
+      "replacementBytes" : "000080d2"
+    }
+  ],
+  "expectedSize" : 2192904,
+  "resolver" : "ibss-validate-asn1",
+  "sha256" : "53f5171fa86a0953065ec16b971bd0e861497cf042e071801d55d83ef275c22c",
+  "target" : {
+    "board" : "d331pap",
+    "build" : "22H390",
+    "component" : "iBSS.d331p.RELEASE.im4p",
+    "device" : "iPhone XS Max"
+  }
+}

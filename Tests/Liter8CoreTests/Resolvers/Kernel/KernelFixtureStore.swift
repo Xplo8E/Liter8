@@ -20,11 +20,21 @@ struct KernelFixtureIdentity: Hashable, Sendable {
 enum KernelFixturePlan: Hashable, Sendable {
     case restore
     case bootPolicy
+    case exceptionPort
+    case aks
     case sep
+    case sepSilence
     case credentialManager
     case sandbox
     case valeria
+    case vmFaultCSBypass
     case compatibilitySandbox
+    case diagnostic
+    case bootJIT
+    case pplTrustCache
+    case mountSuid
+    case execSetuid
+    case tfp0
 
     func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         switch self {
@@ -32,16 +42,36 @@ enum KernelFixturePlan: Hashable, Sendable {
             return try KernelRestoreResolver().resolve(in: image)
         case .bootPolicy:
             return try KernelBootPolicyResolver().resolve(in: image)
+        case .exceptionPort:
+            return try KernelExceptionPortResolver().resolve(in: image)
+        case .aks:
+            return try KernelAKSResolver().resolve(in: image)
         case .sep:
             return try KernelSEPResolver().resolve(in: image)
+        case .sepSilence:
+            return try KernelSEPSilenceResolver().resolve(in: image)
         case .credentialManager:
             return try KernelCredentialManagerResolver().resolve(in: image)
         case .sandbox:
             return try KernelSandboxResolver().resolve(in: image)
         case .valeria:
             return try KernelValeriaResolver().resolve(in: image)
+        case .vmFaultCSBypass:
+            return try KernelVMFaultCSBypassResolver().resolve(in: image)
         case .compatibilitySandbox:
             return try KernelSandboxResolver(includeScopedVnodeOpen: false).resolve(in: image)
+        case .diagnostic:
+            return try KernelDiagnosticResolver().resolve(in: image)
+        case .bootJIT:
+            return try KernelBootJITResolver().resolve(in: image)
+        case .pplTrustCache:
+            return try KernelPPLTrustCacheResolver().resolve(in: image)
+        case .mountSuid:
+            return try KernelMountSuidResolver().resolve(in: image)
+        case .execSetuid:
+            return try KernelExecSetuidResolver().resolve(in: image)
+        case .tfp0:
+            return try KernelTFP0Resolver().resolve(in: image)
         }
     }
 }

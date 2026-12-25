@@ -1,0 +1,44 @@
+{
+  "expectedOutputSHA256" : "b41a80292155f5791c62240ab7ad289e8f04415529c85fa322248416aa814016",
+  "expectedPatches" : [
+    {
+      "id" : "ibss.validate-asn1.branch",
+      "offset" : 182348,
+      "originalBytes" : "21090054",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "ibss.validate-asn1.result",
+      "offset" : 182352,
+      "originalBytes" : "e00314aa",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "ibss.boot-args.adrp",
+      "offset" : 196660,
+      "originalBytes" : "620600f0",
+      "replacementBytes" : "e2080090"
+    },
+    {
+      "id" : "ibss.boot-args.add",
+      "offset" : 196664,
+      "originalBytes" : "422c0f91",
+      "replacementBytes" : "42403191"
+    },
+    {
+      "id" : "ibss.boot-args.string",
+      "offset" : 1363024,
+      "originalBytes" : "0000000000000000000000000000000000000000000000000000",
+      "replacementBytes" : "2d76207764743d2d312072643d6d6430202d726573746f726500"
+    }
+  ],
+  "expectedSize" : 2192912,
+  "resolver" : "ibss-restore",
+  "sha256" : "7d989b879cbcc25336b97320115f1c66da36669a19636058b54343f931ca6639",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "iBSS.d331.RELEASE.im4p",
+    "device" : "iPhone XS"
+  }
+}

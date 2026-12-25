@@ -89,7 +89,7 @@ RADIO="$BASE/l8radio"
 xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 \
     -isysroot "$SDK" -O2 -Wall -Wextra -Werror -fobjc-arc \
     -framework Foundation -o "$RADIO" "$BASE/l8radio.m"
-"$LDID" -S "$RADIO"
+"$LDID" -Cadhoc -S "$RADIO"
 strings -a "$RADIO" | grep -q '^RadiosPreferences$' \
     || { echo "[!] l8radio does not reference RadiosPreferences" >&2; exit 1; }
 echo "[+] $RADIO (arm64e, airplane-mode toggle for forcing a baseband reset)"

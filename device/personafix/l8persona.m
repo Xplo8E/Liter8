@@ -27,8 +27,9 @@
  * together. None of that combination is verified on iPhone 11.
  *
  * Scope and safety:
- *   - Dormant unless the root-owned marker /var/jb/.liter8-persona exists, so
- *     it is a runtime kill switch (rm it to restore stock behaviour).
+ *   - Dormant unless the root-owned marker <jbroot>/.liter8-persona exists
+ *     (resolved via l8_jbroot_from_dso(), fallback /private/var/jb/.liter8-persona),
+ *     so it is a runtime kill switch (rm it to restore stock behaviour).
  *   - Only a failed resolution is touched; every success passes through.
  *   - A method swizzle in installd / installcoordinationd (see the plist), so
  *     it needs no code-signing patch.
@@ -53,16 +54,18 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach-o/loader.h>
 #include <os/log.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 
-#ifndef L8_PERSONA_MARKER
-#define L8_PERSONA_MARKER "/private/var/jb/.liter8-persona"
-#endif
+#include "../common/l8_jbroot.h"
+
+#define L8_PERSONA_DEFAULT_MARKER "/private/var/jb/.liter8-persona"
 #ifndef L8_PERSONA_OWNER
 #define L8_PERSONA_OWNER 0 /* root */
 #endif
@@ -77,6 +80,17 @@
 #ifndef L8_PRIMARY_SYMBOL
 #define L8_PRIMARY_SYMBOL "CONTAINER_PERSONA_PRIMARY"
 #endif
+#ifdef LITER8_PERSONA_TEST
+/* Overrides what L8_IDENTITY_CLASS resolves to. */
+static const char *gTestIdentityClass = NULL;
+static Class l8persona_lookup(const char *name) {
+    if (gTestIdentityClass != NULL && strcmp(name, L8_IDENTITY_CLASS) == 0) {
+        return objc_lookUpClass(gTestIdentityClass);
+    }
+    return objc_lookUpClass(name);
+}
+#define objc_lookUpClass(name) l8persona_lookup(name)
+#endif
 /* The value MobileInstallation puts in an identity that named no persona of its
  * own. Its name is a string in InstalledContentLibrary but not an exported
  * symbol, so it cannot be looked up the way CONTAINER_PERSONA_PRIMARY is; this
@@ -88,9 +102,29 @@
 typedef BOOL (*ResolveIMP)(id, SEL, NSError **);
 static ResolveIMP gOriginalResolve;
 
+static const char *l8persona_marker_path(void) {
+#ifdef L8_PERSONA_MARKER
+    return L8_PERSONA_MARKER;
+#else
+    static char s_marker[L8_JBROOT_SCRATCH_MAX];
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        char jbroot[L8_JBROOT_SCRATCH_MAX];
+        if (l8_jbroot_from_dso((const void *)&l8persona_marker_path, jbroot,
+                               sizeof(jbroot), NULL) != 0 ||
+            l8_jbroot_join(s_marker, sizeof(s_marker), jbroot,
+                           ".liter8-persona") != 0) {
+            snprintf(s_marker, sizeof(s_marker), "%s",
+                     L8_PERSONA_DEFAULT_MARKER);
+        }
+    });
+    return s_marker;
+#endif
+}
+
 static BOOL marker_enabled(void) {
     struct stat st;
-    if (lstat(L8_PERSONA_MARKER, &st) != 0) return NO;
+    if (lstat(l8persona_marker_path(), &st) != 0) return NO;
     return S_ISREG(st.st_mode) && st.st_uid == (uid_t)(L8_PERSONA_OWNER) &&
            (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
@@ -247,14 +281,15 @@ static BOOL l8_resolve(id self, SEL sel, NSError **error) {
     return YES;
 }
 
+/* Set only after the swizzle is in place. A class that exists while its
+ * method does not must not latch the one-shot install, or the later image is
+ * never retried. */
 static atomic_bool gInstalled;
 
 static void install_if_ready(void) {
     if (atomic_load(&gInstalled)) return;
     Class cls = objc_lookUpClass(L8_IDENTITY_CLASS);
     if (cls == Nil) return;
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&gInstalled, &expected, true)) return;
 
     Method method = class_getInstanceMethod(cls, sel_registerName("resolvePersonaWithError:"));
     if (method == NULL || method_getNumberOfArguments(method) != 3) {
@@ -277,6 +312,7 @@ static void install_if_ready(void) {
     }
     gOriginalResolve = (ResolveIMP)method_getImplementation(method);
     method_setImplementation(method, (IMP)l8_resolve);
+    atomic_store(&gInstalled, true);
     os_log_error(OS_LOG_DEFAULT, "l8persona: installed in pid %d", getpid());
 }
 
@@ -297,9 +333,14 @@ static BOOL is_library_image(const struct mach_header *header) {
     return NO;
 }
 
+static void deferred_install(void *context);
+static void image_loaded(const struct mach_header *header);
+
 static void deferred_install(void *context) {
     (void)context;
-    @autoreleasepool { install_if_ready(); }
+    @autoreleasepool {
+        install_if_ready();
+    }
 }
 
 static void image_loaded(const struct mach_header *header) {
@@ -348,10 +389,9 @@ static BOOL gSawNullErrorPointer;
 
 int main(void) {
     @autoreleasepool {
-        (void)image_loaded;
         install_if_ready();
         if (gOriginalResolve == NULL) return 1;
-        NSString *marker = @L8_PERSONA_MARKER;
+        NSString *marker = [NSString stringWithUTF8String:l8persona_marker_path()];
         [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
 
         L8TestAppIdentity *identity = [L8TestAppIdentity new];
@@ -421,6 +461,28 @@ int main(void) {
         if (string_property(unnamed, "personaUniqueString") != nil) return 10;
 
         [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+        /* A class that exists while its method does not must not latch the
+         * install: the swizzle only counts once it is in place. */
+        {
+            const char *saved = gTestIdentityClass;
+            Class late = objc_allocateClassPair([NSObject class], "L8LateIdentity", 0);
+            objc_registerClassPair(late);
+            gTestIdentityClass = "L8LateIdentity";
+            gOriginalResolve = NULL;
+            atomic_store(&gInstalled, false);
+            install_if_ready();
+            if (atomic_load(&gInstalled) || gOriginalResolve != NULL) return 20;
+            // A failed retry must stay unhooked without latching the install.
+            deferred_install(NULL);
+            if (atomic_load(&gInstalled) || gOriginalResolve != NULL) return 21;
+            class_addMethod(late, sel_registerName("resolvePersonaWithError:"),
+                            (IMP)l8_resolve, "B@:^@");
+            deferred_install(NULL);
+            if (!atomic_load(&gInstalled) || gOriginalResolve == NULL) return 22;
+            deferred_install(NULL);
+            if (!atomic_load(&gInstalled) || gOriginalResolve == NULL) return 23;
+            gTestIdentityClass = saved;
+        }
         puts("PASS: stock result kept with marker off, with a personal persona, "
              "or when the client named a persona of its own; both measured "
              "shapes fall back to CONTAINER_PERSONA_PRIMARY");

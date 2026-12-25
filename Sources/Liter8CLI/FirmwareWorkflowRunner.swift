@@ -194,6 +194,9 @@ enum FirmwareWorkflowRunner {
         sshrdPayload: URL?,
         includeExperimental: Bool,
         board: String?,
+        withSEP: Bool = false,
+        jbMode: JailbreakMode = .rootless,
+        pkgManager: PackageManager? = nil,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         // Scan the work directory once, then narrow. Keeping the unnarrowed
@@ -208,6 +211,15 @@ enum FirmwareWorkflowRunner {
             return profile.supports(identity) ? profile : nil
         }
         let allMatches = board == nil ? onDisk : onDisk.filter { $0.deviceClass == board }
+        // Refuse multi-board ambiguity before checking `.experimental` (matching
+        // `fw prepare`), so a shared IPSW mixing `.reviewed` (e.g. d331pap) and
+        // `.experimental` (e.g. d331ap) directs the operator to pass `--board`
+        // rather than silently selecting a board or asking for `--experimental`.
+        if allMatches.count > 1 {
+            throw PatchfinderError.invalidFixture(
+                DeviceWorkflowRegistry.ambiguityMessage(allMatches)
+            )
+        }
         if !includeExperimental,
            let candidate = allMatches.first(where: { $0.validationState == .experimental }) {
             throw PatchfinderError.invalidFixture(
@@ -256,10 +268,52 @@ enum FirmwareWorkflowRunner {
                 "tfp0 is not supported for firmware profile \(profile.id)"
             )
         }
+        if workflowEnvironment["LITER8_HYBRID_IOS27"] == "1" {
+            guard action == "get-boot" || action == "hybrid-provision" else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 is only valid for fw get-boot or fw hybrid-provision"
+                )
+            }
+            guard includeExperimental else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 requires --experimental"
+                )
+            }
+            if action == "get-boot" {
+                guard withSEP else {
+                    throw PatchfinderError.invalidFixture(
+                        "--hybrid-ios27 requires --with-sep"
+                    )
+                }
+                guard workflowEnvironment["LITER8_TFP0"] != "1" else {
+                    throw PatchfinderError.invalidFixture(
+                        "--hybrid-ios27 cannot be combined with --tfp0"
+                    )
+                }
+            }
+            guard let hybridProfile = HybridWorkflowRegistry.profiles.first(where: {
+                $0.bootProfileID == profile.id
+            }) else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 is not supported for firmware profile \(profile.id)"
+                )
+            }
+            _ = try HybridWorkflowRegistry.resolveProfiles(for: hybridProfile)
+        }
         let sourceRoot = workDirectory.appendingPathComponent(profile.extractedDirectoryName)
-        let context = try FirmwareWorkflowContext.load(
+        let serialConsole = workflowEnvironment[SerialConsole.environmentKey] == "1"
+        let hybridPair = includeExperimental
+            ? try matchingHybridProfiles(forBootProfile: profile)
+            : nil
+        // `--serial` is carried as a child-process variable, so the literal in
+        // the context has to be built from the flag the caller passed rather
+        // than from this process's environment.
+        let context = try buildWorkflowContext(
             profile: profile,
-            sourceRoot: sourceRoot
+            sourceRoot: sourceRoot,
+            workDirectory: workDirectory,
+            hybridPair: hybridPair,
+            serialConsole: serialConsole
         )
         // `--work-dir` already names Liter8's mutable workspace. Do not append
         // another `.liter8` here: callers commonly pass `--work-dir .liter8`,
@@ -267,6 +321,9 @@ enum FirmwareWorkflowRunner {
         let contextFile = workDirectory.appendingPathComponent("context.json")
         try context.write(to: contextFile)
         var selectedEnvironment = workflowEnvironment
+        for key in hybridUserlandEnvironmentKeys {
+            selectedEnvironment.removeValue(forKey: key)
+        }
         if action == "provision" || action == "prepare-rootfs" {
             guard let launchdSHA256 = profile.launchdSHA256 else {
                 throw PatchfinderError.invalidFixture(
@@ -292,6 +349,29 @@ enum FirmwareWorkflowRunner {
         if profile.validationState == .experimental {
             selectedEnvironment["LITER8_EXPERIMENTAL_WORKFLOW"] = "1"
         }
+        let isHybridIOS27 = action == "hybrid-provision"
+            || workflowEnvironment["LITER8_HYBRID_IOS27"] == "1"
+            || context.hybridUserland != nil
+            || bootManifestUsesHybridKernelPlan(in: workDirectory)
+        if isHybridIOS27, let (_, _, userlandProfile) = hybridPair {
+            selectedEnvironment["LITER8_HYBRID_USERLAND_PROFILE"] = userlandProfile.id
+            selectedEnvironment["LITER8_HYBRID_USERLAND_VERSION"] = userlandProfile.productVersion
+            selectedEnvironment["LITER8_HYBRID_USERLAND_BUILD"] = userlandProfile.build
+            if let userlandLaunchd = userlandProfile.launchdSHA256 {
+                selectedEnvironment["LITER8_HYBRID_USERLAND_LAUNCHD_SHA"] = userlandLaunchd
+            }
+            selectedEnvironment["LITER8_HYBRID_USERLAND_CACHE_SHA"] = userlandProfile.launchdCacheSHA256
+            selectedEnvironment["LITER8_HYBRID_USERLAND_CACHE_DAEMONS"] = String(
+                userlandProfile.launchdCacheDaemonCount
+            )
+            selectedEnvironment["LITER8_HYBRID_USERLAND_SETUP_METHODS"] = String(
+                userlandProfile.setupControllerMethodCount
+            )
+        }
+        let resolvedPkgManager = pkgManager ?? PackageManager.defaultFor(
+            productVersion: profile.productVersion,
+            isHybridIOS27: isHybridIOS27
+        )
         try FirmwareScriptRunner.run(
             action: action,
             workDirectory: workDirectory,
@@ -301,7 +381,130 @@ enum FirmwareWorkflowRunner {
             contextFile: contextFile,
             ticket: ticket,
             sshrdPayload: sshrdPayload,
+            withSEP: withSEP,
+            jbMode: jbMode,
+            pkgManager: resolvedPkgManager,
             workflowEnvironment: selectedEnvironment
+        )
+    }
+
+    /// Returns `true` when `workDirectory` holds a hybrid iOS 27 boot manifest
+    /// (`Ramdisk/liter8-boot.json` or `boot/liter8-boot.json` with
+    /// `"kernelPlan": "boot-hybrid-sep"`) or a prepared hybrid userland manifest
+    /// (`prepare-bundle.json`, `hybrid-bundle.json`,
+    /// `hybrid-overlay-manifest.json`, `preboot-stage/hybrid-cryptex-manifest.json`,
+    /// or their counterparts under `hybrid-bundle/`).
+    /// Checking the prepared hybrid manifests and `boot/liter8-boot.json` in
+    /// addition to `Ramdisk/liter8-boot.json` keeps the hybrid default stable
+    /// even after `fw get-rd` overwrites `Ramdisk/liter8-boot.json` with a
+    /// restore-mode manifest.
+    static func bootManifestUsesHybridKernelPlan(in workDirectory: URL) -> Bool {
+        let bootManifestPaths = [
+            ["Ramdisk", "liter8-boot.json"],
+            ["boot", "liter8-boot.json"],
+        ]
+        for components in bootManifestPaths {
+            if let manifestURL = regularNonSymlinkFile(at: components, under: workDirectory),
+               let data = try? Data(contentsOf: manifestURL),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (object["kernelPlan"] as? String) == "boot-hybrid-sep" {
+                return true
+            }
+        }
+        let hybridManifestPaths = [
+            ["prepare-bundle.json"],
+            ["hybrid-bundle.json"],
+            ["hybrid-overlay-manifest.json"],
+            ["preboot-stage", "hybrid-cryptex-manifest.json"],
+            ["hybrid-bundle", "hybrid-bundle.json"],
+            ["hybrid-bundle", "hybrid-overlay-manifest.json"],
+            ["hybrid-bundle", "preboot-stage", "hybrid-cryptex-manifest.json"],
+        ]
+        for components in hybridManifestPaths {
+            if regularNonSymlinkFile(at: components, under: workDirectory) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func regularNonSymlinkFile(
+        at relativeComponents: [String],
+        under root: URL
+    ) -> URL? {
+        var current = root
+        for component in relativeComponents.dropLast() {
+            current = current.appendingPathComponent(component, isDirectory: true)
+            guard let values = try? current.resourceValues(
+                forKeys: [.isSymbolicLinkKey, .isDirectoryKey]
+            ),
+                  values.isSymbolicLink != true,
+                  values.isDirectory == true else {
+                return nil
+            }
+        }
+        guard let fileName = relativeComponents.last else { return nil }
+        let fileURL = current.appendingPathComponent(fileName, isDirectory: false)
+        guard let values = try? fileURL.resourceValues(
+            forKeys: [.isSymbolicLinkKey, .isRegularFileKey]
+        ),
+              values.isSymbolicLink != true,
+              values.isRegularFile == true else {
+            return nil
+        }
+        return fileURL
+    }
+
+    private static let hybridUserlandEnvironmentKeys = [
+        "LITER8_HYBRID_USERLAND_PROFILE",
+        "LITER8_HYBRID_USERLAND_VERSION",
+        "LITER8_HYBRID_USERLAND_BUILD",
+        "LITER8_HYBRID_USERLAND_LAUNCHD_SHA",
+        "LITER8_HYBRID_USERLAND_CACHE_SHA",
+        "LITER8_HYBRID_USERLAND_CACHE_DAEMONS",
+        "LITER8_HYBRID_USERLAND_SETUP_METHODS",
+    ]
+
+    static func matchingHybridProfiles(
+        forBootProfile profile: DeviceWorkflowProfile
+    ) throws -> (hybrid: HybridWorkflowProfile, boot: DeviceWorkflowProfile, userland: DeviceWorkflowProfile)? {
+        let matches = HybridWorkflowRegistry.profiles.filter { $0.bootProfileID == profile.id }
+        guard matches.count == 1, let hybridProfile = matches.first else {
+            return nil
+        }
+        let resolved = try HybridWorkflowRegistry.resolveProfiles(for: hybridProfile)
+        return (hybrid: hybridProfile, boot: resolved.boot, userland: resolved.userland)
+    }
+
+    static func buildWorkflowContext(
+        profile: DeviceWorkflowProfile,
+        sourceRoot: URL,
+        workDirectory: URL,
+        hybridPair: (hybrid: HybridWorkflowProfile, boot: DeviceWorkflowProfile, userland: DeviceWorkflowProfile)?,
+        serialConsole: Bool
+    ) throws -> FirmwareWorkflowContext {
+        if let hybridPair {
+            let userlandDirName = hybridPair.userland.extractedDirectoryName
+            if let manifestURL = regularNonSymlinkFile(
+                at: [userlandDirName, "BuildManifest.plist"],
+                under: workDirectory
+            ),
+               let data = try? Data(contentsOf: manifestURL),
+               let identity = try? IPSWManifestInspector.parse(data),
+               hybridPair.userland.supports(identity) {
+                let userlandSourceRoot = workDirectory.appendingPathComponent(userlandDirName)
+                return try FirmwareWorkflowContext.loadHybrid(
+                    hybridProfile: hybridPair.hybrid,
+                    bootSourceRoot: sourceRoot,
+                    userlandSourceRoot: userlandSourceRoot,
+                    serialConsole: serialConsole
+                )
+            }
+        }
+        return try FirmwareWorkflowContext.load(
+            profile: profile,
+            sourceRoot: sourceRoot,
+            serialConsole: serialConsole
         )
     }
 }

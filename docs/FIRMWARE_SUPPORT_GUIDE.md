@@ -126,7 +126,7 @@ Agreement on an offset is weak evidence when both passes started from the same e
 
 ### Phase D: fixture generation
 
-After semantic review passes, generate fixtures for every required target plan from the reviewed clean binaries. Reload and verify every manifest. Compare its patch-ID set with the reference build and explain each difference. Do not modify resolver code during fixture generation or add a workflow profile yet.
+After semantic review passes, generate fixtures for every required target plan from the reviewed clean binaries. Reload and verify every manifest. Compare its patch-ID set with the reference build and explain each difference. A method the new build's class does not have at all is one such difference, and it belongs in the family's `absent` list rather than in an unexplained missing patch. Do not modify resolver code during fixture generation or add a workflow profile yet.
 
 If fixture generation exposes a resolver problem, return to Phase B. Do not edit the JSON until it agrees with the code.
 
@@ -134,7 +134,9 @@ If fixture generation exposes a resolver problem, return to Phase B. Do not edit
 
 Add an experimental `DeviceWorkflowProfile` using the BuildManifest identity, measured launchd, service-cache and Setup guards, and reviewed hardware boot policy. Add profile and context tests. Keep `validationState` set to `.experimental`.
 
-`liter8 survey <extracted-dir> --guards` prints that profile with the identity and the four guards already filled in. It leaves `bootPlan` empty and `validationState` experimental on purpose: neither is measurable from the firmware files.
+`liter8 survey <extracted-dir> --guards [--board <device-class>]` prints that profile with the identity and the four guards already filled in. It leaves `bootPlan` empty and `validationState` experimental on purpose: neither is measurable from the firmware files.
+
+`--board <device-class>` is required when the tree holds more than one board. `survey` identifies components by fourcc, so an IPSW that ships one iBSS/iBEC per board (22H390 ships three) reports each of those ambiguous until a board is named; the kernelcache is shared and unaffected.
 
 The device operator controls DFU transitions, destructive restore, sudo authorization and recovery. Record the exact command and output for each step.
 
@@ -249,6 +251,8 @@ payload: "acm-return-success-v1"
 ```
 
 The signature changed. The patch behavior did not. Copying the replacement bytes into a new build-specific resolver would duplicate the wrong layer.
+
+A family may also record a method the build's class does not contain, with `absent: ["…"]` instead of a shorter table. That is a measured property of the binary, and the resolver re-proves it before emitting records: the recorded iOS 27 body for that method must match nowhere in the image, or the whole plan is refused. `18.7.12`'s `AppleSEPCredentialManager` is the first such case (`updateAnalytics` was added later), so its family resolves 50 records rather than 52.
 
 #### A data-location rule that needed stronger evidence
 
@@ -393,9 +397,22 @@ The current schema selects additional iBSS operations only. If the new device ne
 
 Measure the new board's stock launchd hash, service-cache hash and daemon count, Setup method count, component paths and any hardware-specific pre-boot input. Do not reuse values merely because the iOS build is the same.
 
-`liter8 survey <extracted-dir> --guards` reads the four pre-boot guards off the root filesystem and prints a profile per board. That is measurement, not reuse: a dual-device IPSW ships one root filesystem, so its boards share these values by construction rather than by assumption.
+`liter8 survey <extracted-dir> --guards [--board <device-class>]` reads the four pre-boot guards off the root filesystem and prints a profile per board. On a multi-board tree, pass `--board` to scope component resolution to one board. That is measurement, not reuse: a dual-device IPSW ships one root filesystem, so its boards share these values by construction rather than by assumption.
 
 Then follow the fixture, test and exact-device sequence from Case 1.
+
+## Case 3: a hybrid pairing (two IPSWs)
+
+A hybrid profile pairs a boot IPSW with a newer userland IPSW. The first entry is `iphone11,6-d331pap-22H390+24B156`: `22H390` (`iPhone11,6` / `d331pap`) supplies the boot chain, kernel and SEP, and `24B156` (`iPhone12,5` / `d431ap`) supplies the userland. The two IPSW identities are stored in one `HybridWorkflowProfile` in `Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift`:
+
+- `bootProfileID` and `userlandProfileID` must name existing `DeviceWorkflowProfile` entries. Both `BuildManifest.plist` files are checked, and a multi-board IPSW still requires an explicit board.
+- `kernelPlanName` selects the hybrid kernel plan. The first pairing uses `boot-hybrid-sep` (`KernelBootHybridSEPResolver` and its `KernelHybrid*Resolver` entries in `Sources/Liter8Core/Resolvers/Kernel/`). Every added patch must be a semantic resolver that derives its site from the input; the plan rejects duplicate offsets.
+- The DeviceTree plan is `normal-hybrid-sep` (`DeviceTreePatchKind.normalHybridSEP` in `Sources/Liter8Core/Resolvers/DeviceTree/DeviceTreePatcher.swift`). It adds `/product/unique-model` and AMFI trust-cache loads. Shared-cache changes are separate userland plans named `dsc-a12-*` and `dsc-unencrypted-splashboard-protclass`.
+- `requiresCryptexPrebootStaging`, `requiresDonorGraphicsOverlay` and `unverifiedSubsystems` record what the pairing still needs. Keep the profile `.experimental` and the pairing visible to the explicit `--experimental` gate until the device run is recorded.
+
+The host build is in `scripts/hybrid_rootfs.py` (`validate-userland`, `stage-cryptex`, `donor-overlay`, `prepare-bundle`, `pack-root-tar`, `verify-bundle`), with `hybrid_board_assets.py`, `hybrid_macho_fix.py`, `hybrid_virtualaudio_fix.py` and `hybrid_wireless_overlay.py` for the overlay pieces. `scripts/device_hybrid_provision.py` validates the bundle and invokes `device/sshrd_hybrid_transplant.sh` over SSHRD. Stage new bundles only through these helpers so path containment, SHA-256 readback and canary checks stay in one place.
+
+Exact-build fixtures and tests belong with the resolvers they exercise. Device evidence goes in `docs/runs/`; use [the hybrid runbook](runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md) for the operator sequence. When a pairing passes its device run, record the commands, the build and board identities, and the unverified subsystems still listed on the profile.
 
 ## Failure conditions
 
@@ -423,5 +440,8 @@ Stop the port and keep it experimental when any of these remains true:
 | Exact-build oracles | `fixtures/<build>/<board>/` |
 | Focused tests | `Tests/Liter8CoreTests/` |
 | Device evidence | `docs/runs/` |
+| Hybrid pairing | `Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift` |
+| Hybrid kernel and DeviceTree plans | `Sources/Liter8Core/Resolvers/Kernel/`, `Sources/Liter8Core/Resolvers/DeviceTree/` |
+| Hybrid bundle and overlay | `scripts/hybrid_*.py`, `device/sshrd_hybrid_transplant.sh`, `device/hybrid27fix/` |
 
 Python should change only when the generic workflow itself changes. A new firmware offset, signature family, board name or component filename is not a reason to edit Python.

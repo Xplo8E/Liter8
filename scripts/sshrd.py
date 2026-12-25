@@ -42,8 +42,14 @@ def attach(image: Path, *, readonly: bool) -> tuple[str, Path]:
     result = hdiutil(arguments, capture=True)
     device = next((line.split()[0] for line in result.stdout.splitlines()
                    if line.startswith("/dev/")), None)
-    mount = next((re.search(r"(/Volumes/\S.*)$", line).group(1)
-                  for line in result.stdout.splitlines() if "/Volumes/" in line), None)
+    mount = None
+    for line in result.stdout.splitlines():
+        if "/Volumes/" not in line:
+            continue
+        match = re.search(r"(/Volumes/\S.*)$", line)
+        if match:
+            mount = match.group(1)
+            break
     if not device or not mount:
         raise WorkflowError("could not parse hdiutil attach output")
     mounted = Path(mount.strip())
@@ -63,7 +69,7 @@ def detach(device: str) -> None:
 
 def privileged(arguments: list[object]) -> None:
     """Run a filesystem operation as root, prompting in the operator's terminal."""
-    command = [str(argument) for argument in arguments]
+    command: list[object] = [str(argument) for argument in arguments]
     if os.geteuid() == 0:
         run(command)
         return
@@ -77,10 +83,20 @@ def privileged(arguments: list[object]) -> None:
     # env carries the hdiutil setting across sudo's env_reset. A `VAR=value`
     # argument to sudo itself needs a sudoers setenv grant; env needs none.
     quiet = f"{HDIUTIL_QUIET_VARIABLE}={os.environ.get(HDIUTIL_QUIET_VARIABLE, '1')}"
-    run(["/usr/bin/sudo", "/usr/bin/env", quiet, *command])
+    # A caller with no terminal (an agent harness, CI) can configure an
+    # askpass helper; sudo only consults it with -A. Unset is the interactive
+    # case above, so the normal terminal prompt is unchanged.
+    askpass = ["-A"] if os.environ.get("SUDO_ASKPASS") else []
+    run(["/usr/bin/sudo", *askpass, "/usr/bin/env", quiet, *command])
 
 
-def build_sshrd(context: Context, ticket: Path, output: Path) -> None:
+def build_sshrd(context: Context, output: Path) -> None:
+    """Repack the SSH ramdisk and stop at the unsigned IM4P.
+
+    `fw get-rd` publishes tagged, un-ticketed intermediates; `fw boot-rd`
+    mints a ticket for the nonce the device presents and signs this container
+    right before it is uploaded, so a ticket must not be attached here.
+    """
     payload = Path(os.environ.get(
         "LITER8_SSHRD_PAYLOAD",
         context.resources / "payloads" / "ssh.tar.gz",
@@ -115,7 +131,6 @@ def build_sshrd(context: Context, ticket: Path, output: Path) -> None:
         scratch = Path(directory)
         original_dmg = scratch / "restore.dmg"
         expanded_dmg = scratch / "sshrd.dmg"
-        expanded_im4p = scratch / "sshrd.im4p"
         context.extract_im4p(source, original_dmg)
 
         source_device, source_mount = attach(original_dmg, readonly=True)
@@ -153,6 +168,4 @@ def build_sshrd(context: Context, ticket: Path, output: Path) -> None:
             detach(device)
 
         privileged(["/usr/bin/hdiutil", "resize", "-sectors", "min", expanded_dmg])
-        context.repack_im4p(source, expanded_dmg, expanded_im4p)
-        from boot_artifacts import create_img4
-        create_img4(context, expanded_im4p, ticket, output)
+        context.repack_im4p(source, expanded_dmg, output)

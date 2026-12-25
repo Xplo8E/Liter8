@@ -20,12 +20,33 @@ enum FirmwareScriptRunner {
         "prepare-rootfs": "rootfs.py",
         "get-boot": "get_boot.py",
         "get-rd": "get_rd.py",
+        "hybrid-provision": "device_hybrid_provision.py",
         "restore-cfw": "restore_cfw.py",
+        "roothide": "device_roothide.py",
         "provision": "device_provision.py",
         "setup-shell": "device_provision.py",
         "setup-debugger": "device_provision.py",
         "unmount-rootfs": "rootfs.py",
+        "userspace-reboot": "device_userspace_reboot.py",
         "verify-cfw": "verify_cfw.py",
+    ]
+
+    private static let jailbreakModeActions: Set<String> = [
+        "bootstrap",
+        "provision",
+        "finalize",
+        "hybrid-provision",
+        "setup-shell",
+        "setup-debugger",
+        "userspace-reboot",
+        "roothide",
+    ]
+
+    private static let packageManagerActions: Set<String> = [
+        "bootstrap",
+        "provision",
+        "finalize",
+        "hybrid-provision",
     ]
 
     static var actionNames: [String] { scripts.keys.sorted() }
@@ -39,6 +60,9 @@ enum FirmwareScriptRunner {
         contextFile: URL? = nil,
         ticket: URL? = nil,
         sshrdPayload: URL? = nil,
+        withSEP: Bool = false,
+        jbMode: JailbreakMode = .rootless,
+        pkgManager: PackageManager? = nil,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         guard let scriptName = scripts[action] else {
@@ -103,6 +127,9 @@ enum FirmwareScriptRunner {
                 throw PatchfinderError.invalidFixture("AP ticket does not exist: \(ticket.path)")
             }
             environment["LITER8_AP_TICKET"] = ticket.path
+        } else {
+            // Scrub any inherited ticket path when this command runs without one.
+            environment.removeValue(forKey: "LITER8_AP_TICKET")
         }
         if let sshrdPayload {
             guard FileManager.default.fileExists(atPath: sshrdPayload.path) else {
@@ -112,11 +139,50 @@ enum FirmwareScriptRunner {
             }
             environment["LITER8_SSHRD_PAYLOAD"] = sshrdPayload.path
         }
+        // Scrub inherited fresh-ticket opt-in before applying workflowEnvironment so
+        // only commands declaring --fresh-ticket can enable it.
+        environment[FreshTicketOption.environmentKey] = "0"
+        // Scrub inherited LITER8_TFP0 before merging workflowEnvironment; only
+        // `fw get-boot` sets it from --tfp0 after this point.
+        environment["LITER8_TFP0"] = "0"
+        // Scrub inherited LITER8_HYBRID_IOS27 and hybrid-provision variables before
+        // merging workflowEnvironment; only `fw get-boot --hybrid-ios27` and
+        // `fw hybrid-provision` may set them.
+        environment["LITER8_HYBRID_IOS27"] = "0"
+        environment.removeValue(forKey: "LITER8_HYBRID_BUNDLE")
+        environment.removeValue(forKey: "LITER8_HYBRID_ROLLBACK")
+        environment.removeValue(forKey: "LITER8_HYBRID_SYNC_CRYPTEX")
+        environment.removeValue(forKey: "LITER8_HYBRID_RUNTIME_DIR")
         // Device actions have a few transport-specific settings. Keep them in
         // the child environment so the generic Python helpers remain callable
         // from the same Swift-owned workflow boundary as artifact builders.
         for (name, value) in workflowEnvironment {
             environment[name] = value
+        }
+        if action != "get-boot" && action != "hybrid-provision" {
+            environment["LITER8_HYBRID_IOS27"] = "0"
+            environment.removeValue(forKey: "LITER8_HYBRID_BUNDLE")
+            environment.removeValue(forKey: "LITER8_HYBRID_ROLLBACK")
+            environment.removeValue(forKey: "LITER8_HYBRID_SYNC_CRYPTEX")
+            environment.removeValue(forKey: "LITER8_HYBRID_RUNTIME_DIR")
+        }
+        // Always write LITER8_WITH_SEP ("1" or "0") after merging workflowEnvironment
+        // so an inherited LITER8_WITH_SEP=1 can never silently switch normal boot
+        // artifacts to --with-sep.
+        environment["LITER8_WITH_SEP"] = withSEP ? "1" : "0"
+        // Always scrub inherited LITER8_JB_MODE so an ancestor environment
+        // variable can never promote a default rootless run to roothide, and
+        // only forward it explicitly for actions in jailbreakModeActions.
+        environment.removeValue(forKey: JailbreakMode.environmentKey)
+        if jailbreakModeActions.contains(action) {
+            environment[JailbreakMode.environmentKey] = jbMode.rawValue
+        }
+        // Always scrub inherited LITER8_PKG_MANAGER so an ancestor environment
+        // variable cannot leak into unrelated stages or override the resolved
+        // default; only forward it for actions in packageManagerActions.
+        environment.removeValue(forKey: PackageManager.environmentKey)
+        if packageManagerActions.contains(action) {
+            environment[PackageManager.environmentKey] = (pkgManager ?? .sileo).rawValue
         }
         process.environment = environment
 

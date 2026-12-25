@@ -49,14 +49,47 @@ let resolverGroups: [String: [String: String]] = [
         "credential-manager": KernelCredentialManagerResolver.name,
         "sandbox": KernelSandboxResolver.name,
         "sandbox-public": KernelSandboxCompatibilityResolver.name,
+        "hybrid-sandbox": KernelHybridSandboxResolver.name,
+        "hybrid-shared-region": KernelHybridSharedRegionResolver.name,
+        "hybrid-mach-msg": KernelHybridMachMsgResolver.name,
+        "hybrid-mach-port-guard": KernelHybridMachPortGuardResolver.name,
+        "hybrid-sysctl": KernelHybridSysctlResolver.name,
+        "hybrid-aks-passthrough": KernelHybridAKSPassthroughResolver.name,
+        "hybrid-iomfb": KernelHybridIOMFBResolver.name,
+        "hybrid-corecapture": KernelHybridCoreCaptureResolver.name,
+        "hybrid-hid-event": KernelHybridHIDEventResolver.name,
+        "hybrid-iogpu": KernelHybridIOGPUResolver.name,
+        "hybrid-posix-spawn": KernelHybridPosixSpawnResolver.name,
+        "hybrid-skywalk-schema": KernelHybridSkywalkSchemaResolver.name,
+        "hybrid-skywalk-metadata": KernelHybridSkywalkMetadataResolver.name,
+        "hybrid-skywalk-sysctls": KernelHybridSkywalkSysctlsResolver.name,
+        "hybrid-skywalk-pbufpool": KernelHybridSkywalkPbufpoolResolver.name,
+        "hybrid-priv-grant": KernelHybridPrivGrantResolver.name,
+        "hybrid-iosurface": KernelHybridIOSurfaceResolver.name,
+        "hybrid-iosurface-shared": KernelHybridIOSurfaceSharedResolver.name,
+        "hybrid-iosurface-transaction": KernelHybridIOSurfaceTransactionResolver.name,
+        "hybrid-battery-pack": KernelHybridBatteryPackResolver.name,
+        "hybrid-haptics": KernelHybridHapticsResolver.name,
+        "hybrid-workloop-flag": KernelHybridWorkloopFlagResolver.name,
+        "hybrid-devmotion": KernelHybridDevMotionResolver.name,
+        "hybrid-wake-gesture": KernelHybridWakeGestureResolver.name,
+        "hybrid-vm-flags": KernelHybridVMFlagsResolver.name,
+        "hybrid-gpu-role": KernelHybridGPURoleResolver.name,
+        "hybrid-sandbox-builtin-profile": KernelHybridSandboxBuiltinProfileResolver.name,
         "ppl-allow-invalid": KernelPPLAllowInvalidResolver.name,
         "vm-fault-cs-bypass": KernelVMFaultCSBypassResolver.name,
         "vm-map-protect": KernelVMMapProtectResolver.name,
         "valeria": KernelValeriaResolver.name,
         "exception-port": KernelExceptionPortResolver.name,
+        "mount-suid": KernelMountSuidResolver.name,
+        "exec-setuid": KernelExecSetuidResolver.name,
+        "tfp0": KernelTFP0Resolver.variantKey,
         "boot": KernelBootResolver.name,
         "boot-jit": KernelBootJITResolver.name,
         "boot-tfp0": KernelBootTFP0Resolver.name,
+        "boot-sep": KernelBootWithSEPResolver.name,
+        "boot-sep-tfp0": KernelBootWithSEPTFP0Resolver.name,
+        "boot-hybrid-sep": KernelBootHybridSEPResolver.name,
         // Keep the public CLI spelling stable while the Swift type describes
         // the plan's real cross-build compatibility contract.
         "boot-public": KernelBootCompatibilityResolver.name,
@@ -77,10 +110,20 @@ let resolverGroups: [String: [String: String]] = [
         "ctkd": CTKDResolver.name,
         "mobileactivationd": MobileActivationDResolver.name,
         "commcenter": CommCenterDataActivationResolver.name,
+        "dsc-a12-va-mask": DyldSharedCacheA12VAMaskResolver.name,
+        "dsc-a12-baseband-boot-strategy": DyldSharedCacheA12BasebandBootStrategyResolver.name,
+        "dsc-a12-telephony-capabilities": DyldSharedCacheA12TelephonyCapabilitiesResolver.name,
+        "dsc-a12-camera-caps-data": DyldSharedCacheA12CameraCapsResolver.dataPlanName,
+        "dsc-a12-camera-caps-avf": DyldSharedCacheA12CameraCapsResolver.avfPlanName,
+        "dsc-a12-camera-caps-cm": DyldSharedCacheA12CameraCapsResolver.cmPlanName,
+        "dsc-a12-camera-cva-cm": DyldSharedCacheA12CMCapturePipelineResolver.planName,
+        "dsc-unencrypted-splashboard-protclass": DyldSharedCacheSplashBoardProtClassResolver.name,
     ],
     "devicetree": [
         "restore": DeviceTreePatchPlan.restore.rawValue,
         "normal": DeviceTreePatchPlan.normal.rawValue,
+        "normal-sep": DeviceTreePatchPlan.normalWithSEP.rawValue,
+        "normal-hybrid-sep": DeviceTreePatchPlan.normalHybridSEP.rawValue,
     ],
 ]
 
@@ -142,6 +185,7 @@ struct ResolverTuningOptions: ParsableArguments {
 func resolveRecords(
     named name: String,
     in image: BinaryImage,
+    inputURL: URL? = nil,
     options: ResolverOptions
 ) throws -> [PatchRecord] {
     switch name {
@@ -203,6 +247,56 @@ func resolveRecords(
     case CommCenterDataActivationResolver.name:
         try options.requireNoTuning(resolver: name)
         return try CommCenterDataActivationResolver().resolve(in: image)
+    case DyldSharedCacheA12VAMaskResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try DyldSharedCacheA12VAMaskResolver().resolve(in: image)
+    case DyldSharedCacheA12BasebandBootStrategyResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try DyldSharedCacheA12BasebandBootStrategyResolver().resolve(in: image)
+    case DyldSharedCacheA12TelephonyCapabilitiesResolver.name:
+        try options.requireNoTuning(resolver: name)
+        if let inputURL {
+            return try DyldSharedCacheA12TelephonyCapabilitiesResolver().resolve(
+                in: image,
+                subcacheURL: inputURL
+            )
+        }
+        return try DyldSharedCacheA12TelephonyCapabilitiesResolver().resolve(in: image)
+    case DyldSharedCacheA12CameraCapsResolver.dataPlanName:
+        try options.requireNoTuning(resolver: name)
+        return try DyldSharedCacheA12CameraCapsResolver().resolveData(in: image).records
+    case DyldSharedCacheA12CameraCapsResolver.avfPlanName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CameraCapsResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CameraCapsResolver.resolveCode(
+            in: image,
+            siblingOf: inputURL,
+            target: .avf
+        )
+    case DyldSharedCacheA12CameraCapsResolver.cmPlanName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CameraCapsResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CameraCapsResolver.resolveCode(
+            in: image,
+            siblingOf: inputURL,
+            target: .cm
+        )
+    case DyldSharedCacheA12CMCapturePipelineResolver.planName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CMCapturePipelineResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CMCapturePipelineResolver.resolveSibling(
+            in: image,
+            siblingOf: inputURL
+        )
+    case DyldSharedCacheSplashBoardProtClassResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try DyldSharedCacheSplashBoardProtClassResolver().resolve(in: image)
     case IBSSSkipDisplayInitResolver.name:
         try options.requireNoTuning(resolver: name)
         return try IBSSSkipDisplayInitResolver().resolve(in: image)
@@ -244,6 +338,87 @@ func resolveRecords(
     case KernelSandboxCompatibilityResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelSandboxCompatibilityResolver().resolve(in: image)
+    case KernelHybridSandboxResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSandboxResolver().resolve(in: image)
+    case KernelHybridSharedRegionResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSharedRegionResolver().resolve(in: image)
+    case KernelHybridMachMsgResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridMachMsgResolver().resolve(in: image)
+    case KernelHybridMachPortGuardResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridMachPortGuardResolver().resolve(in: image)
+    case KernelHybridSysctlResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSysctlResolver().resolve(in: image)
+    case KernelHybridAKSPassthroughResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridAKSPassthroughResolver().resolve(in: image)
+    case KernelHybridIOMFBResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridIOMFBResolver().resolve(in: image)
+    case KernelHybridCoreCaptureResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridCoreCaptureResolver().resolve(in: image)
+    case KernelHybridHIDEventResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridHIDEventResolver().resolve(in: image)
+    case KernelHybridIOGPUResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridIOGPUResolver().resolve(in: image)
+    case KernelHybridPosixSpawnResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridPosixSpawnResolver().resolve(in: image)
+    case KernelHybridSkywalkSchemaResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSkywalkSchemaResolver().resolve(in: image)
+    case KernelHybridSkywalkMetadataResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSkywalkMetadataResolver().resolve(in: image)
+    case KernelHybridSkywalkSysctlsResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSkywalkSysctlsResolver().resolve(in: image)
+    case KernelHybridSkywalkPbufpoolResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSkywalkPbufpoolResolver().resolve(in: image)
+    case KernelHybridPrivGrantResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridPrivGrantResolver().resolve(in: image)
+    case KernelHybridIOSurfaceResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridIOSurfaceResolver().resolve(in: image)
+    case KernelHybridIOSurfaceSharedResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridIOSurfaceSharedResolver().resolve(in: image)
+    case KernelHybridIOSurfaceTransactionResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridIOSurfaceTransactionResolver().resolve(in: image)
+    case KernelHybridBatteryPackResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridBatteryPackResolver().resolve(in: image)
+    case KernelHybridHapticsResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridHapticsResolver().resolve(in: image)
+    case KernelHybridWorkloopFlagResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridWorkloopFlagResolver().resolve(in: image)
+    case KernelHybridDevMotionResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridDevMotionResolver().resolve(in: image)
+    case KernelHybridWakeGestureResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridWakeGestureResolver().resolve(in: image)
+    case KernelHybridVMFlagsResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridVMFlagsResolver().resolve(in: image)
+    case KernelHybridGPURoleResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridGPURoleResolver().resolve(in: image)
+    case KernelHybridSandboxBuiltinProfileResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelHybridSandboxBuiltinProfileResolver().resolve(in: image)
     case KernelPPLAllowInvalidResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelPPLAllowInvalidResolver().resolve(in: image)
@@ -259,6 +434,15 @@ func resolveRecords(
     case KernelExceptionPortResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelExceptionPortResolver().resolve(in: image)
+    case KernelMountSuidResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelMountSuidResolver().resolve(in: image)
+    case KernelExecSetuidResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelExecSetuidResolver().resolve(in: image)
+    case KernelTFP0Resolver.variantKey:
+        try options.requireNoTuning(resolver: name)
+        return try KernelTFP0Resolver().resolve(in: image)
     case KernelBootResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelBootResolver().resolve(in: image)
@@ -271,6 +455,15 @@ func resolveRecords(
     case KernelBootTFP0Resolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelBootTFP0Resolver().resolve(in: image)
+    case KernelBootWithSEPResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelBootWithSEPResolver().resolve(in: image)
+    case KernelBootWithSEPTFP0Resolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelBootWithSEPTFP0Resolver().resolve(in: image)
+    case KernelBootHybridSEPResolver.name:
+        try options.requireNoTuning(resolver: name)
+        return try KernelBootHybridSEPResolver().resolve(in: image)
     case KernelDiagnosticResolver.name:
         try options.requireNoTuning(resolver: name)
         return try KernelDiagnosticResolver().resolve(in: image)
@@ -394,4 +587,18 @@ func printProfile(_ profile: KernelResolverProfile) {
         guard let variants = profile.resolverVariants[resolver] else { continue }
         print("  \(resolver): signatures=\(variants.signature), payload=\(variants.payload), status=\(variants.support.rawValue)")
     }
+}
+
+func printHybridProfile(_ profile: HybridWorkflowProfile) {
+    print("\(profile.id):")
+    print("  bootProfileID: \(profile.bootProfileID)")
+    print("  userlandProfileID: \(profile.userlandProfileID)")
+    print("  validationState: \(profile.validationState.rawValue)")
+    print("  kernelPlanName: \(profile.kernelPlanName)")
+    print("  requiresCryptexPrebootStaging: \(profile.requiresCryptexPrebootStaging)")
+    print("  requiresDonorGraphicsOverlay: \(profile.requiresDonorGraphicsOverlay)")
+    let unverified = profile.unverifiedSubsystems.isEmpty
+        ? "none"
+        : profile.unverifiedSubsystems.joined(separator: ", ")
+    print("  unverifiedSubsystems: \(unverified)")
 }

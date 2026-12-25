@@ -65,8 +65,9 @@ struct FirmwarePreparedOptions: ParsableArguments {
     }
 }
 
-/// `--serial`, for the three actions that bake a boot-argument literal into an
-/// artifact. Accepting it elsewhere would look like it had an effect.
+/// `--serial`, for actions that bake a boot-argument literal into an artifact
+/// or check that literal at boot time. Accepting it elsewhere would look like
+/// it had an effect.
 struct SerialConsoleOption: ParsableArguments {
     @Flag(
         name: .customLong("serial"),
@@ -113,6 +114,56 @@ struct APDemotionOption: ParsableArguments {
     }
 }
 
+struct FreshTicketOption: ParsableArguments {
+    static let environmentKey = "LITER8_FRESH_TICKET"
+
+    @Flag(
+        name: .customLong("fresh-ticket"),
+        help: """
+        Build unsigned intermediates in get-boot and mint a live TSS APTicket \
+        for the device's APNonce at boot time, instead of signing up front \
+        with a saved ticket. Offline saved-ticket signing remains the default.
+        """
+    )
+    var freshTicket = false
+
+    /// Always written, never merely omitted. The child environment is seeded
+    /// from this process's own, so an inherited `LITER8_FRESH_TICKET=1` would
+    /// otherwise switch a default saved-ticket run into live signing.
+    var environment: [String: String] {
+        [Self.environmentKey: freshTicket ? "1" : "0"]
+    }
+}
+
+extension JailbreakMode: ExpressibleByArgument {}
+
+/// `--jb-mode` selects the jailbreak root layout for device/bootstrap stages.
+struct JailbreakModeOption: ParsableArguments {
+    @Option(
+        name: .customLong("jb-mode"),
+        help: ArgumentHelp(
+            "Jailbreak root layout: 'rootless' (/var/jb, default) or 'roothide' (randomized .jbroot-<16HEX>).",
+            valueName: "rootless|roothide"
+        )
+    )
+    var jbMode: JailbreakMode = .rootless
+}
+
+extension PackageManager: ExpressibleByArgument {}
+
+/// `--pkg-manager` selects the package manager(s) installed for device
+/// bootstrap, provision, finalize, and hybrid-provision stages.
+struct PackageManagerOption: ParsableArguments {
+    @Option(
+        name: .customLong("pkg-manager"),
+        help: ArgumentHelp(
+            "Package manager to install: 'sileo', 'irisin', or 'both'. Defaults to 'irisin' on iOS 27 / hybrid iOS 27, and 'sileo' on iOS 18.",
+            valueName: "sileo|irisin|both"
+        )
+    )
+    var pkgManager: PackageManager?
+}
+
 /// Shared execution path for the prepared actions.
 func runPreparedFirmwareAction(
     _ action: String,
@@ -120,6 +171,9 @@ func runPreparedFirmwareAction(
     prepared: FirmwarePreparedOptions,
     ticket: URL? = nil,
     sshrdPayload: String? = nil,
+    withSEP: Bool = false,
+    jbMode: JailbreakMode = .rootless,
+    pkgManager: PackageManager? = nil,
     environment: [String: String] = [:]
 ) throws {
     try FirmwareWorkflowRunner.runPreparedAction(
@@ -133,15 +187,21 @@ func runPreparedFirmwareAction(
         },
         includeExperimental: common.experimental,
         board: common.board,
+        withSEP: withSEP,
+        jbMode: jbMode,
+        pkgManager: pkgManager,
         workflowEnvironment: environment
     )
 }
 
-/// Resolve the APTicket for the two actions that need one.
+/// Resolve the APTicket for the action that takes a pre-signed one by default.
 ///
-/// Deliberately never names `fw restore-cfw`: an erase restore is one way to
-/// obtain a ticket, not a prerequisite for either action, and `get-rd` in
-/// particular runs over an already installed OS.
+/// That is `fw get-boot` (without `--fresh-ticket`): normal boot signs its
+/// artifacts up front by default, while `fw get-boot --fresh-ticket` /
+/// `fw boot --fresh-ticket` and `fw boot-rd` mint a ticket at boot time for
+/// the nonce the device presents. Deliberately never names `fw restore-cfw`:
+/// an erase restore is one way to obtain a ticket, not a prerequisite for any
+/// action.
 func resolveAPTicket(
     explicit: String?,
     action: String,
@@ -185,9 +245,12 @@ struct Firmware: ParsableCommand {
             Boot.self,
             Bootstrap.self,
             Provision.self,
+            HybridProvision.self,
             Finalize.self,
             SetupShell.self,
             SetupDebugger.self,
+            UserspaceReboot.self,
+            RootHide.self,
         ]
     )
 
@@ -296,17 +359,13 @@ struct Firmware: ParsableCommand {
     struct GetRD: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "get-rd",
-            abstract: "Build the signed SSH ramdisk boot set."
+            abstract: "Build the patched, unsigned SSH ramdisk boot set.",
+            discussion: """
+            Produces patched IM4P intermediates and the boot manifest, never a \
+            signed IMG4: a ticket is only valid for the APNonce the device \
+            presents, so `boot-rd` mints one at boot time from that nonce.
+            """
         )
-
-        @Option(
-            name: .customLong("ticket"),
-            help: ArgumentHelp(
-                "APTicket to sign with. Defaults to apticket.im4m in the work directory.",
-                valueName: "apticket.im4m"
-            )
-        )
-        var ticket: String?
 
         @Option(
             name: .customLong("sshrd-payload"),
@@ -319,12 +378,9 @@ struct Firmware: ParsableCommand {
         @OptionGroup var serial: SerialConsoleOption
 
         func run() throws {
-            let resolved = try resolveAPTicket(
-                explicit: ticket, action: "get-rd", workDirectory: common.workDirectoryURL
-            )
             try runPreparedFirmwareAction(
                 "get-rd", common: common, prepared: prepared,
-                ticket: resolved, sshrdPayload: sshrdPayload,
+                sshrdPayload: sshrdPayload,
                 environment: serial.environment
             )
         }
@@ -333,7 +389,15 @@ struct Firmware: ParsableCommand {
     struct GetBoot: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "get-boot",
-            abstract: "Build the signed normal-boot artifact set."
+            abstract: "Build the normal-boot artifact set.",
+            discussion: """
+            Offline signing with a saved APTicket (`--ticket` or \
+            `apticket.im4m` in the work directory) is the default. Pass \
+            --fresh-ticket to build patched, unsigned intermediates instead so \
+            `fw boot --fresh-ticket` can mint a live TSS ticket for the \
+            device's APNonce at boot time; --fresh-ticket cannot be combined \
+            with --ticket.
+            """
         )
 
         @Option(
@@ -347,27 +411,83 @@ struct Firmware: ParsableCommand {
 
         @Flag(
             name: .customLong("tfp0"),
-            help: "Add the iPhone 11 task_for_pid(0) patches for libkrw0-tfp0."
+            help: """
+            Add the task_for_pid(0) kernel patches for libkrw0-tfp0 on \
+            profiles whose boot plan supports them (iPhone 11 on iOS 27, \
+            iPhone XS Max/XS on 22H390). Refused on any other profile. \
+            Off by default.
+            """
         )
         var tfp0 = false
+
+        @Flag(
+            name: .customLong("with-sep"),
+            help: """
+            Keep hardware SEPOS active in normal boot using the handle-0 AKS \
+            passthrough kernel plan (boot-sep, or boot-sep-tfp0 when combined \
+            with --tfp0 on a tfp0-supported profile) and normal-sep DeviceTree \
+            (omitting boot-ios-diagnostics). Off by default.
+            """
+        )
+        var withSEP = false
+
+        @Flag(
+            name: .customLong("hybrid-ios27"),
+            help: """
+            EXPERIMENTAL: Build normal-boot artifacts using the boot-hybrid-sep \
+            kernel plan (requires --experimental and --with-sep on a registered \
+            hybrid boot profile; cannot be combined with --tfp0). Off by default.
+            """
+        )
+        var hybridIOS27 = false
 
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var serial: SerialConsoleOption
         @OptionGroup var demotion: APDemotionOption
+        @OptionGroup var freshTicket: FreshTicketOption
+
+        func validate() throws {
+            if hybridIOS27 {
+                guard common.experimental else {
+                    throw ValidationError("fw get-boot --hybrid-ios27 requires --experimental")
+                }
+                guard withSEP else {
+                    throw ValidationError("fw get-boot --hybrid-ios27 requires --with-sep")
+                }
+                guard !tfp0 else {
+                    throw ValidationError(
+                        "fw get-boot --hybrid-ios27 cannot be combined with --tfp0"
+                    )
+                }
+            }
+        }
 
         func run() throws {
-            let resolved = try resolveAPTicket(
-                explicit: ticket, action: "get-boot", workDirectory: common.workDirectoryURL
-            )
+            let resolved: URL?
+            if freshTicket.freshTicket {
+                guard ticket == nil else {
+                    throw PatchfinderError.invalidFixture(
+                        "fw get-boot --fresh-ticket cannot be combined with --ticket"
+                    )
+                }
+                resolved = nil
+            } else {
+                resolved = try resolveAPTicket(
+                    explicit: ticket, action: "get-boot", workDirectory: common.workDirectoryURL
+                )
+            }
             // get-boot builds the normal-boot iBoot and DeviceTree, which is
             // where both halves of the demotion claim live.
             try runPreparedFirmwareAction(
                 "get-boot", common: common, prepared: prepared,
                 ticket: resolved,
+                withSEP: withSEP,
                 environment: serial.environment
                     .merging(demotion.environment) { _, new in new }
+                    .merging(freshTicket.environment) { _, new in new }
                     .merging(["LITER8_TFP0": tfp0 ? "1" : "0"]) { _, new in new }
+                    .merging(["LITER8_HYBRID_IOS27": hybridIOS27 ? "1" : "0"]) { _, new in new }
             )
         }
     }
@@ -414,7 +534,15 @@ struct Firmware: ParsableCommand {
     struct BootRD: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "boot-rd",
-            abstract: "Boot the SSH ramdisk over the tethered transport."
+            abstract: "Boot the SSH ramdisk over the tethered transport.",
+            discussion: """
+            Needs network access to Apple's TSS server: the APTicket is minted \
+            for the APNonce the device presents in iBEC recovery, exactly like \
+            `fw restore-cfw`, so there is no ticket argument and no cached \
+            ticket is reused. `--serial` must match the flag `fw get-rd` built \
+            the set with, because the boot set is checked against the context's \
+            boot-argument literal before anything is sent.
+            """
         )
 
         @Option(
@@ -425,9 +553,10 @@ struct Firmware: ParsableCommand {
 
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var serial: SerialConsoleOption
 
         func run() throws {
-            var environment: [String: String] = [:]
+            var environment = serial.environment
             if let irecovery { environment["LITER8_IRECOVERY"] = irecovery }
             try runPreparedFirmwareAction(
                 "boot-rd", common: common, prepared: prepared, environment: environment
@@ -437,7 +566,16 @@ struct Firmware: ParsableCommand {
 
     struct Boot: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Boot the device normally with the patched firmware."
+            abstract: "Boot the device normally with the patched firmware.",
+            discussion: """
+            Offline saved-ticket booting is the default, consuming the signed \
+            set built by `fw get-boot`. Pass --fresh-ticket when booting an \
+            unsigned set built by `fw get-boot --fresh-ticket`: needs network \
+            access to Apple's TSS server to mint a live ticket for the \
+            APNonce the device presents at boot time. With --fresh-ticket, \
+            --serial must match the flag `fw get-boot --fresh-ticket` built \
+            the set with; without --fresh-ticket, --serial is rejected.
+            """
         )
 
         @Option(
@@ -448,9 +586,17 @@ struct Firmware: ParsableCommand {
 
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var serial: SerialConsoleOption
+        @OptionGroup var freshTicket: FreshTicketOption
 
         func run() throws {
-            var environment: [String: String] = [:]
+            if serial.serialConsole && !freshTicket.freshTicket {
+                throw PatchfinderError.invalidFixture(
+                    "fw boot --serial is only valid with --fresh-ticket"
+                )
+            }
+            var environment = serial.environment
+                .merging(freshTicket.environment) { _, new in new }
             if let irecovery { environment["LITER8_IRECOVERY"] = irecovery }
             try runPreparedFirmwareAction(
                 "boot", common: common, prepared: prepared, environment: environment
@@ -473,15 +619,20 @@ struct Firmware: ParsableCommand {
 
     struct Bootstrap: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Extract the rootless Procursus bootstrap."
+            abstract: "Extract the Procursus bootstrap."
         )
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
+        @OptionGroup var packageManager: PackageManagerOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "bootstrap", common: common, prepared: prepared, environment: check.environment
+                "bootstrap", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                pkgManager: packageManager.pkgManager,
+                environment: check.environment
             )
         }
     }
@@ -500,15 +651,111 @@ struct Firmware: ParsableCommand {
         )
         var rootfs: String?
 
+        @Flag(
+            name: .customLong("with-sep"),
+            help: """
+            Keep/restore stock ctkd so live hardware SEPOS and l8ctkd can serve \
+            native SEP keys and SIK attestation on --with-sep boots. Off by default.
+            """
+        )
+        var withSEP = false
+
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
+        @OptionGroup var packageManager: PackageManagerOption
 
         func run() throws {
             var environment = check.environment
             if let rootfs { environment["IPSW_ROOT"] = rootfs }
             try runPreparedFirmwareAction(
-                "provision", common: common, prepared: prepared, environment: environment
+                "provision", common: common, prepared: prepared,
+                withSEP: withSEP,
+                jbMode: jailbreakMode.jbMode,
+                pkgManager: packageManager.pkgManager,
+                environment: environment
+            )
+        }
+    }
+
+    struct HybridProvision: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "hybrid-provision",
+            abstract: "Verify or apply an experimental hybrid iOS 27 userland bundle in SSHRD."
+        )
+
+        @Option(
+            name: .customLong("hybrid-bundle"),
+            help: ArgumentHelp(
+                "Directory containing hybrid-bundle.json produced by scripts/hybrid_rootfs.py prepare-bundle.",
+                valueName: "directory"
+            )
+        )
+        var hybridBundle: String?
+
+        @Option(
+            name: .customLong("runtime-dir"),
+            help: ArgumentHelp(
+                "Optional host payload or runtime-overlay directory to deploy alongside the hybrid bundle.",
+                valueName: "directory"
+            )
+        )
+        var runtimeDir: String?
+
+        @Flag(
+            name: .customLong("sync-cryptex"),
+            help: "Force syncing staged Preboot Cryptexes to /mnt6/Cryptexes even if headers already match."
+        )
+        var syncCryptex = false
+
+        @Flag(
+            name: .customLong("rollback"),
+            help: "Disarm both System and Data hybrid27 markers in SSHRD without modifying rootfs."
+        )
+        var rollback = false
+
+        @OptionGroup var common: FirmwareCommonOptions
+        @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
+        @OptionGroup var packageManager: PackageManagerOption
+
+        func validate() throws {
+            if !common.experimental {
+                throw ValidationError("fw hybrid-provision requires --experimental")
+            }
+            if !rollback && (hybridBundle == nil || hybridBundle!.isEmpty) {
+                throw ValidationError("fw hybrid-provision requires --hybrid-bundle <dir> (or --rollback)")
+            }
+            if rollback && check.checkOnly {
+                throw ValidationError("fw hybrid-provision --rollback cannot be combined with --check")
+            }
+            if rollback && (syncCryptex || (runtimeDir != nil && !runtimeDir!.isEmpty)) {
+                throw ValidationError("fw hybrid-provision --rollback cannot be combined with --sync-cryptex or --runtime-dir")
+            }
+        }
+
+        func run() throws {
+            var environment = check.environment
+            environment["LITER8_HYBRID_IOS27"] = "1"
+            if let hybridBundle {
+                environment["LITER8_HYBRID_BUNDLE"] = hybridBundle
+            }
+            if let runtimeDir, !runtimeDir.isEmpty {
+                environment["LITER8_HYBRID_RUNTIME_DIR"] = runtimeDir
+            }
+            if syncCryptex {
+                environment["LITER8_HYBRID_SYNC_CRYPTEX"] = "1"
+            }
+            if rollback {
+                environment["LITER8_HYBRID_ROLLBACK"] = "1"
+            }
+            try runPreparedFirmwareAction(
+                "hybrid-provision", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                pkgManager: packageManager.pkgManager,
+                environment: environment
             )
         }
     }
@@ -517,13 +764,30 @@ struct Firmware: ParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Finish the bootstrap after the first normal boot."
         )
+
+        @Flag(
+            name: .customLong("with-sep"),
+            help: """
+            Verify live hardware SEPOS via l8sepbag, create/verify the persistent \
+            SEPOS keybag, arm the live-SEP/activation/iCloud tweak markers, and \
+            restart target daemons under lhook. Off by default.
+            """
+        )
+        var withSEP = false
+
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
+        @OptionGroup var packageManager: PackageManagerOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "finalize", common: common, prepared: prepared, environment: check.environment
+                "finalize", common: common, prepared: prepared,
+                withSEP: withSEP,
+                jbMode: jailbreakMode.jbMode,
+                pkgManager: packageManager.pkgManager,
+                environment: check.environment
             )
         }
     }
@@ -536,10 +800,13 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "setup-shell", common: common, prepared: prepared, environment: check.environment
+                "setup-shell", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                environment: check.environment
             )
         }
     }
@@ -558,11 +825,181 @@ struct Firmware: ParsableCommand {
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
 
         func run() throws {
             try runPreparedFirmwareAction(
-                "setup-debugger", common: common, prepared: prepared, environment: check.environment
+                "setup-debugger", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                environment: check.environment
             )
+        }
+    }
+
+    struct UserspaceReboot: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "userspace-reboot",
+            abstract: "Semi-tethered userspace reboot over normal-boot SSH (hardware-unverified).",
+            discussion: """
+            Triggers an on-device userspace reboot (`l8reboot`) over normal-boot \
+            SSH, keeping the patched kernel without the Mac or RP2350 \
+            (hardware-unverified). A full reboot (power-off, battery drain, \
+            panic, or DFU) drops the patched kernel and requires `fw boot` \
+            from pwn DFU (stock cold-boot behavior is unverified).
+            """
+        )
+        @OptionGroup var common: FirmwareCommonOptions
+        @OptionGroup var prepared: FirmwarePreparedOptions
+        @OptionGroup var check: CheckOnlyOption
+        @OptionGroup var jailbreakMode: JailbreakModeOption
+
+        func run() throws {
+            try runPreparedFirmwareAction(
+                "userspace-reboot", common: common, prepared: prepared,
+                jbMode: jailbreakMode.jbMode,
+                environment: check.environment
+            )
+        }
+    }
+
+    struct RootHide: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "roothide",
+            abstract: "Inspect and manage an active RootHide installation over normal-boot SSH.",
+            discussion: """
+            Manages an active RootHide device over normal-boot SSH (refuses SSHRD). \
+            Use `status` to inspect dual-container and leak state, `blacklist` to \
+            manage per-app hiding and RootHideConfig.plist policy, `varclean` to \
+            scan or clean stock-/var traces, and `rerandomize` to rotate \
+            .jbroot-<16HEX> without DFU.
+            """,
+            subcommands: [
+                Status.self,
+                Blacklist.self,
+                VarClean.self,
+                Rerandomize.self,
+            ]
+        )
+
+        struct Status: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Report active RootHide root, AppGroup layout, hooks, blacklist mode, and leaks."
+            )
+            @OptionGroup var common: FirmwareCommonOptions
+            @OptionGroup var prepared: FirmwarePreparedOptions
+
+            func run() throws {
+                try runPreparedFirmwareAction(
+                    "roothide", common: common, prepared: prepared,
+                    jbMode: .roothide,
+                    environment: ["LITER8_ROOTHIDE_SUBCMD": "status"]
+                )
+            }
+        }
+
+        struct Blacklist: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Manage RootHide blacklist entries and mode (list|add|remove|check|mode)."
+            )
+            @Argument(help: "Action: list, add, remove, check, or mode.")
+            var action: String
+
+            @Argument(help: "Bundle ID, .app name, path, or mode value (blacklist|whitelist|off).")
+            var value: String?
+
+            @OptionGroup var common: FirmwareCommonOptions
+            @OptionGroup var prepared: FirmwarePreparedOptions
+
+            func validate() throws {
+                let valid = Set(["list", "add", "remove", "check", "mode"])
+                guard valid.contains(action) else {
+                    throw ValidationError(
+                        "unsupported blacklist action '\(action)'; expected list, add, remove, check, or mode"
+                    )
+                }
+                if action == "list", value != nil {
+                    throw ValidationError("fw roothide blacklist list takes no value argument")
+                }
+                if Set(["add", "remove", "check"]).contains(action),
+                   (value == nil || value!.isEmpty) {
+                    throw ValidationError("fw roothide blacklist \(action) requires an entry argument")
+                }
+                if action == "mode", let mode = value,
+                   !Set(["blacklist", "whitelist", "off"]).contains(mode) {
+                    throw ValidationError(
+                        "unsupported blacklist mode '\(mode)'; expected blacklist, whitelist, or off"
+                    )
+                }
+            }
+
+            func run() throws {
+                var env = [
+                    "LITER8_ROOTHIDE_SUBCMD": "blacklist",
+                    "LITER8_ROOTHIDE_ARG1": action,
+                ]
+                if let value {
+                    env["LITER8_ROOTHIDE_ARG2"] = value
+                }
+                try runPreparedFirmwareAction(
+                    "roothide", common: common, prepared: prepared,
+                    jbMode: .roothide,
+                    environment: env
+                )
+            }
+        }
+
+        struct VarClean: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                commandName: "varclean",
+                abstract: "Scan (--check) or clean known jailbreak trace paths on /var."
+            )
+            @OptionGroup var common: FirmwareCommonOptions
+            @OptionGroup var prepared: FirmwarePreparedOptions
+            @OptionGroup var check: CheckOnlyOption
+
+            func run() throws {
+                var env = check.environment
+                env["LITER8_ROOTHIDE_SUBCMD"] = "varclean"
+                try runPreparedFirmwareAction(
+                    "roothide", common: common, prepared: prepared,
+                    jbMode: .roothide,
+                    environment: env
+                )
+            }
+        }
+
+        struct Rerandomize: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Rotate .jbroot-<16HEX> (primary + AppGroup) without DFU."
+            )
+            @Flag(
+                name: .customLong("reboot"),
+                help: "Trigger an on-device userspace reboot (l8reboot) immediately after rotating."
+            )
+            var reboot = false
+
+            @OptionGroup var common: FirmwareCommonOptions
+            @OptionGroup var prepared: FirmwarePreparedOptions
+            @OptionGroup var check: CheckOnlyOption
+
+            func validate() throws {
+                if check.checkOnly && reboot {
+                    throw ValidationError(
+                        "fw roothide rerandomize --check cannot be combined with --reboot"
+                    )
+                }
+            }
+
+            func run() throws {
+                var env = check.environment
+                env["LITER8_ROOTHIDE_SUBCMD"] = "rerandomize"
+                env["LITER8_ROOTHIDE_REBOOT"] = reboot ? "1" : "0"
+                try runPreparedFirmwareAction(
+                    "roothide", common: common, prepared: prepared,
+                    jbMode: .roothide,
+                    environment: env
+                )
+            }
         }
     }
 }

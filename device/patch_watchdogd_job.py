@@ -44,8 +44,12 @@ EXPECTED_IDENTITY = {
 }
 
 EXPECTED_MACH_SERVICES = {
-    "com.apple.unblock": True,
     "com.apple.watchdogd.optin.registration": True,
+}
+
+# Present on iOS 27 (24A446/24B5099f) and absent on iOS 18 (22H390).
+OPTIONAL_MACH_SERVICES = {
+    "com.apple.unblock": True,
 }
 
 REMOVED_POLICY = {
@@ -105,6 +109,12 @@ def validate_identity(job: dict) -> None:
         if services.get(name) != expected:
             raise JobShapeError(
                 f"watchdogd MachServices[{name!r}] is {services.get(name)!r}, "
+                f"expected {expected!r}"
+            )
+    for name, expected in OPTIONAL_MACH_SERVICES.items():
+        if name in services and services[name] != expected:
+            raise JobShapeError(
+                f"watchdogd MachServices[{name!r}] is {services[name]!r}, "
                 f"expected {expected!r}"
             )
 

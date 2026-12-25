@@ -75,25 +75,38 @@ final class FirmwareProfileTests: XCTestCase {
 
     /// Every registered ACM signature variant must name 26 methods, in one order.
     ///
-    /// The resolver scores four bodies against the entries either side of them,
-    /// so a family that dropped or reordered an entry would still resolve and
-    /// would silently patch the wrong function.
+    /// A family may record a method as absent, but never silently.
+    ///
+    /// The resolver scores bodies against the entries either side of them, so a
+    /// family that dropped or reordered an entry would still resolve and would
+    /// silently patch the wrong function. Twenty-six names is the class's method
+    /// set; 18.7.12 has no `updateAnalytics`, so its 25 functions plus that one
+    /// recorded absence have to account for the same set in the same order.
     func testEveryACMVariantDescribesTheSameTwentySixMethods() throws {
         let ids = KernelResolverProfileRegistry.profiles.compactMap {
             $0.variants(for: KernelCredentialManagerResolver.name)?.signature
         }
         XCTAssertFalse(ids.isEmpty)
 
-        var reference: [String]?
+        let reference = KernelCredentialManagerSignatures.release24A435V1.functions.map(\.name)
+        XCTAssertEqual(reference.count, 26)
         for id in ids {
             let variant = try XCTUnwrap(KernelCredentialManagerSignatures.variant(named: id))
             let names = variant.functions.map(\.name)
-            XCTAssertEqual(names.count, 26, "\(id) must describe 26 methods")
-            if let reference {
-                XCTAssertEqual(names, reference, "\(id) must keep the shared method order")
-            } else {
-                reference = names
-            }
+            XCTAssertEqual(
+                names.count + variant.absent.count,
+                26,
+                "\(id) must account for 26 methods"
+            )
+            XCTAssertTrue(
+                Set(names).isDisjoint(with: Set(variant.absent)),
+                "\(id) must not record a method both present and absent"
+            )
+            XCTAssertEqual(
+                names,
+                reference.filter { !variant.absent.contains($0) },
+                "\(id) must keep the shared method order"
+            )
         }
     }
 
@@ -114,6 +127,7 @@ final class FirmwareProfileTests: XCTestCase {
             .flatMap(\.builds)
             .sorted()
         XCTAssertEqual(resolverBuilds, [
+            "22H390",
             "24A435", "24A437", "24A446",
             "24B119", "24B156", "24B5084k", "24B5089g", "24B5099f", "24B5110a",
             "24C101", "24C5037i", "24C69", "24D5036h",
@@ -122,10 +136,14 @@ final class FirmwareProfileTests: XCTestCase {
         let enabledProfiles = DeviceWorkflowRegistry.profiles
             .filter { $0.bootPlan.supportsTFP0KernelTaskPort }
         XCTAssertTrue(enabledProfiles.allSatisfy {
-            $0.productType == "iPhone12,1" && $0.deviceClass == "n104ap"
+            ($0.productType == "iPhone12,1" && $0.deviceClass == "n104ap")
+                || ($0.build == "22H390"
+                    && ($0.deviceClass == "d331pap" || $0.deviceClass == "d331ap"))
         })
 
         XCTAssertEqual(enabledProfiles.map(\.id).sorted(), [
+            "iphone11,4-d331ap-22H390",
+            "iphone11,6-d331pap-22H390",
             "iphone12,1-n104ap-24A435",
             "iphone12,1-n104ap-24A446",
             "iphone12,1-n104ap-24B119",
@@ -136,6 +154,51 @@ final class FirmwareProfileTests: XCTestCase {
             "iphone12,1-n104ap-24B5110a",
             "iphone12,1-n104ap-24C5037i",
         ])
+    }
+
+    /// tfp0 gating is per exact device profile, not per kernel capability.
+    ///
+    /// 22H390's shared kernelcache has a resolver-verified tfp0 variant, so both
+    /// d331 boards enable it (`d331pap` is reviewed after hardware runs; `d331ap`
+    /// stays experimental). The 27.x Pro boards share an n104 kernel profile that
+    /// does name tfp0, yet their flag must stay false: the runtime evidence is
+    /// n104-only.
+    func testTFP0GatingIsLimitedToResolverVerifiedBuilds() throws {
+        let pap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first { $0.id == "iphone11,6-d331pap-22H390" })
+        XCTAssertTrue(pap.bootPlan.supportsTFP0KernelTaskPort)
+        XCTAssertEqual(pap.validationState, .reviewed)
+
+        let ap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first { $0.id == "iphone11,4-d331ap-22H390" })
+        XCTAssertTrue(ap.bootPlan.supportsTFP0KernelTaskPort)
+        XCTAssertEqual(ap.validationState, .experimental)
+
+        let kernel = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.covers(build: "22H390") }
+        )
+        XCTAssertEqual(kernel.id, "ios18_7_12-22H390-d331")
+        let variant = try XCTUnwrap(kernel.variants(for: KernelTFP0Resolver.variantKey))
+        XCTAssertEqual(variant.signature, "ios18_7_12-22H390-tfp0-v1")
+        XCTAssertEqual(variant.payload, "task-for-pid-zero-slide-v3")
+        XCTAssertEqual(variant.support, .supported)
+
+        // Every enabled profile must sit on a kernel profile that names tfp0.
+        for profile in DeviceWorkflowRegistry.profiles
+            where profile.bootPlan.supportsTFP0KernelTaskPort {
+            let covering = try XCTUnwrap(
+                KernelResolverProfileRegistry.profiles.first { $0.covers(build: profile.build) },
+                "no kernel profile covers \(profile.id)"
+            )
+            XCTAssertNotNil(
+                covering.variants(for: KernelTFP0Resolver.variantKey),
+                "\(profile.id) enables tfp0 but \(covering.id) has no tfp0 variant"
+            )
+        }
+
+        let pro27 = DeviceWorkflowRegistry.profiles.filter {
+            $0.build != "22H390" && $0.deviceClass.hasPrefix("d4")
+        }
+        XCTAssertFalse(pro27.isEmpty)
+        XCTAssertTrue(pro27.allSatisfy { !$0.bootPlan.supportsTFP0KernelTaskPort })
     }
 
     /// AssistiveTouch is the navigation aid for boards whose Home button is a
@@ -789,5 +852,292 @@ final class FirmwareProfileTests: XCTestCase {
         )
         XCTAssertEqual(n104.launchdSHA256, previous.launchdSHA256)
         XCTAssertNotEqual(n104.launchdCacheSHA256, previous.launchdCacheSHA256)
+    }
+
+    /// The first A12 (T8020) kernel profile is selected by its own fingerprint
+    /// and by nothing else.
+    ///
+    /// `detect` is a whole-string match, so a same-version string on a
+    /// different SoC (T8103) must not select it: T8020 and T8103 kernels are
+    /// different binaries with different resolvers. Conversely every 27.x
+    /// kernel must keep selecting its own profile, because a fingerprint
+    /// prefix collision here would move ACM/TFP0 variant selection onto a
+    /// kernel that never had those shapes.
+    func testA12KernelProfileIsSelectedByItsOwnFingerprintOnly() throws {
+        let profile = try XCTUnwrap(
+            KernelResolverProfileRegistry.profiles.first { $0.covers(build: "22H390") }
+        )
+        XCTAssertEqual(profile.id, "ios18_7_12-22H390-d331")
+        XCTAssertEqual(profile.productVersion, "18.7.12")
+        XCTAssertEqual(profile.boards.sorted(), ["d331ap", "d331pap"])
+        XCTAssertEqual(profile.component, "kernelcache.release.iphone11")
+        XCTAssertEqual(
+            profile.embeddedFingerprint,
+            "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020"
+        )
+        // The credential-manager family and the PPL trust-cache variant are
+        // recovered for this build and named here. tfp0 names the
+        // resolver-verified 22H390 variant: no device runtime run yet.
+        XCTAssertEqual(
+            Set(profile.resolverVariants.keys),
+            [
+                KernelCredentialManagerResolver.name,
+                KernelPPLTrustCacheResolver.name,
+                KernelPPLRestrictedEntitlementsResolver.name,
+                KernelMountSuidResolver.name,
+                KernelExecSetuidResolver.name,
+                KernelTFP0Resolver.variantKey,
+            ]
+        )
+        let acm = try XCTUnwrap(profile.variants(for: KernelCredentialManagerResolver.name))
+        XCTAssertEqual(acm.signature, "ios18_7_12-22H390-acm-v1")
+        XCTAssertEqual(acm.payload, "acm-return-success-v1")
+        XCTAssertEqual(acm.support, .supported)
+
+        let tfp0 = try XCTUnwrap(profile.variants(for: KernelTFP0Resolver.variantKey))
+        XCTAssertEqual(tfp0.signature, "ios18_7_12-22H390-tfp0-v1")
+        XCTAssertEqual(tfp0.payload, "task-for-pid-zero-slide-v3")
+        XCTAssertEqual(tfp0.support, .supported)
+
+        let pplTrustCache = try XCTUnwrap(profile.variants(for: KernelPPLTrustCacheResolver.name))
+        XCTAssertEqual(pplTrustCache.signature, "t8020-loaded-trust-cache-xnu11417-v1")
+        XCTAssertEqual(pplTrustCache.payload, "loaded-trust-cache-true-v1")
+        XCTAssertEqual(pplTrustCache.support, .supported)
+
+        let pplRestricted = try XCTUnwrap(
+            profile.variants(for: KernelPPLRestrictedEntitlementsResolver.name)
+        )
+        XCTAssertEqual(pplRestricted.signature, "t8020-pmap-cs-devmode-xnu11417-v1")
+        XCTAssertEqual(pplRestricted.payload, "allow-restricted-entitlements-v1")
+        XCTAssertEqual(pplRestricted.support, .supported)
+
+        let mountSuid = try XCTUnwrap(
+            profile.variants(for: KernelMountSuidResolver.name)
+        )
+        XCTAssertEqual(mountSuid.signature, KernelMountSuidResolver.supportedSignatureVariant)
+        XCTAssertEqual(mountSuid.payload, KernelMountSuidResolver.supportedPayloadVariant)
+        XCTAssertEqual(mountSuid.support, .supported)
+
+        let execSetuid = try XCTUnwrap(
+            profile.variants(for: KernelExecSetuidResolver.name)
+        )
+        XCTAssertEqual(execSetuid.signature, KernelExecSetuidResolver.supportedSignatureVariant)
+        XCTAssertEqual(execSetuid.payload, KernelExecSetuidResolver.supportedPayloadVariant)
+        XCTAssertEqual(execSetuid.support, .supported)
+
+        // Selected by the fingerprint alone, surrounded by unrelated bytes as
+        // in a real kernelcache.
+        let matching = Data([0x00, 0x11])
+            + Data(profile.embeddedFingerprint.utf8)
+            + Data([0x22, 0x00])
+        XCTAssertEqual(
+            KernelResolverProfileRegistry.detect(in: BinaryImage(data: matching))?.id,
+            profile.id
+        )
+        // Same XNU version, different SoC: a different kernel, so no profile.
+        let otherSoC = BinaryImage(
+            data: Data("xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8103".utf8)
+        )
+        XCTAssertNil(KernelResolverProfileRegistry.detect(in: otherSoC))
+
+        // Every iOS 27 xnu-13432 fingerprint still selects its own profile.
+        // The registry carries at least the nine xnu-13432 profiles present
+        // when this was written (twelve build IDs, since a point release joins
+        // its base build's entry); the count is a floor, not a census, so a
+        // later 27.x profile does not break this test for the wrong reason.
+        let ios27 = KernelResolverProfileRegistry.profiles.filter {
+            $0.embeddedFingerprint.hasPrefix("xnu-13432")
+        }
+        XCTAssertGreaterThanOrEqual(ios27.count, 9)
+        for expected in ios27 {
+            let detected = KernelResolverProfileRegistry.detect(
+                in: BinaryImage(data: Data(expected.embeddedFingerprint.utf8))
+            )
+            XCTAssertEqual(detected?.id, expected.id)
+            XCTAssertNotEqual(detected?.id, profile.id)
+        }
+
+        // One profile claims the build ID.
+        XCTAssertEqual(
+            KernelResolverProfileRegistry.profiles
+                .filter { $0.covers(build: "22H390") }
+                .map(\.id),
+            [profile.id]
+        )
+    }
+
+    /// 22H390 is one IPSW for three boards, all T8020. Each d331 entry claims
+    /// exactly one of them.
+    ///
+    /// `supports` keys on productVersion + build + productType + (deviceClass,
+    /// chipID, boardID), so the shared 0x8020 chip ID must not let the pap and
+    /// ap rows - or the third d321ap board - answer for each other. An
+    /// identity is built directly rather than parsed from a plist because the
+    /// question here is the profile predicate, not manifest extraction.
+    func testEachD331ProfileClaimsItsOwnBoardOnly() throws {
+        let pap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first {
+            $0.id == "iphone11,6-d331pap-22H390"
+        })
+        let ap = try XCTUnwrap(DeviceWorkflowRegistry.profiles.first {
+            $0.id == "iphone11,4-d331ap-22H390"
+        })
+        XCTAssertEqual(pap.validationState, .reviewed)
+        XCTAssertEqual(ap.validationState, .experimental)
+        XCTAssertEqual(pap.boardID, 0x1A)
+        XCTAssertEqual(ap.boardID, 0x0A)
+        for entry in [pap, ap] {
+            XCTAssertEqual(entry.chipID, 0x8020)
+            XCTAssertEqual(entry.productVersion, "18.7.12")
+            XCTAssertEqual(entry.build, "22H390")
+            // One root filesystem serves all three boards, and the shared
+            // tree is the one an unprofiled `fw prepare` produced.
+            XCTAssertEqual(
+                entry.extractedDirectoryName,
+                "iPhone11,2,iPhone11,4,iPhone11,6_18.7.12_22H390_Restore"
+            )
+            XCTAssertEqual(entry.launchdCacheDaemonCount, 628)
+            XCTAssertEqual(entry.setupControllerMethodCount, 58)
+            // Measured on this build, not carried over: no n104 entry has
+            // either digest.
+            for other in DeviceWorkflowRegistry.profiles where other.build != "22H390" {
+                XCTAssertNotEqual(entry.launchdSHA256, other.launchdSHA256)
+                XCTAssertNotEqual(entry.launchdCacheSHA256, other.launchdCacheSHA256)
+            }
+        }
+
+        // `productTypes` is driven by the parameter rather than fixed to the
+        // IPSW's full three-phone list, so the `productTypes.contains(productType)`
+        // half of `supports()` is actually exercised: with the full list every
+        // row matches on product type alone and only deviceClass/boardID decide.
+        func identity(board: String, chip: UInt64, boardID: UInt64, productType: String)
+            -> IPSWIdentity {
+            IPSWIdentity(
+                productVersion: "18.7.12",
+                build: "22H390",
+                productTypes: [productType],
+                buildIdentities: [
+                    .init(deviceClass: board, chipID: chip, boardID: boardID)
+                ]
+            )
+        }
+        let papIdentity = identity(board: "d331pap", chip: 0x8020, boardID: 0x1A, productType: "iPhone11,6")
+        let apIdentity = identity(board: "d331ap", chip: 0x8020, boardID: 0x0A, productType: "iPhone11,4")
+        let xsIdentity = identity(board: "d321ap", chip: 0x8020, boardID: 0x0E, productType: "iPhone11,2")
+
+        XCTAssertTrue(pap.supports(papIdentity))
+        XCTAssertTrue(ap.supports(apIdentity))
+        XCTAssertFalse(pap.supports(apIdentity))
+        XCTAssertFalse(ap.supports(papIdentity))
+        // The product-type half is load-bearing, not decorative: the same
+        // supported board presented under its sibling's product type must be
+        // refused, which a wrong `productType` on either row would break.
+        XCTAssertFalse(pap.supports(
+            identity(board: "d331pap", chip: 0x8020, boardID: 0x1A, productType: "iPhone11,4")
+        ))
+        XCTAssertFalse(ap.supports(
+            identity(board: "d331ap", chip: 0x8020, boardID: 0x0A, productType: "iPhone11,6")
+        ))
+        // The third board in the same IPSW has no profile in this wave; the
+        // other two must not adopt it on a chip-ID match alone.
+        for entry in [pap, ap] {
+            XCTAssertFalse(entry.supports(xsIdentity))
+        }
+        // A d331 identity cannot be claimed by any n104 entry, and the d331
+        // rows are the only ones this build offers.
+        for other in DeviceWorkflowRegistry.profiles where other.build != "22H390" {
+            XCTAssertFalse(other.supports(papIdentity))
+            XCTAssertFalse(other.supports(apIdentity))
+        }
+        XCTAssertEqual(
+            DeviceWorkflowRegistry.profiles.filter { $0.build == "22H390" }.map(\.deviceClass).sorted(),
+            ["d331ap", "d331pap"]
+        )
+
+        // The IPSW is multi-board: `d331pap` is reviewed and `d331ap` is
+        // experimental, so `profile(for: whole)` without `--board` MUST still
+        // return nil (never silently pick `d331pap`). Naming `--board d331pap`
+        // resolves without `--experimental`; `--board d331ap` still requires
+        // `--experimental`.
+        let whole = IPSWIdentity(
+            productVersion: "18.7.12",
+            build: "22H390",
+            productTypes: ["iPhone11,2", "iPhone11,4", "iPhone11,6"],
+            buildIdentities: [papIdentity, apIdentity, xsIdentity].flatMap(\.buildIdentities)
+        )
+        XCTAssertEqual(DeviceWorkflowRegistry.matchingProfiles(for: whole).map(\.id), [pap.id])
+        XCTAssertNil(DeviceWorkflowRegistry.profile(for: whole))
+        XCTAssertNil(DeviceWorkflowRegistry.profile(for: whole, includeExperimental: true))
+        XCTAssertEqual(
+            DeviceWorkflowRegistry.profile(for: whole, board: "d331pap")?.id,
+            pap.id
+        )
+        XCTAssertNil(DeviceWorkflowRegistry.profile(for: whole, board: "d331ap"))
+        for board in ["d331pap", "d331ap"] {
+            let offered = DeviceWorkflowRegistry.matchingProfiles(
+                for: whole, includeExperimental: true, board: board
+            )
+            XCTAssertEqual(offered.count, 1)
+            XCTAssertEqual(offered.first?.deviceClass, board)
+        }
+        XCTAssertTrue(
+            DeviceWorkflowRegistry.matchingProfiles(
+                for: whole, includeExperimental: true, board: "d321ap"
+            ).isEmpty,
+            "no profile registers the iPhone XS board yet"
+        )
+    }
+
+    /// Every committed `kernel-restore` fixture agrees with the launch-constraint
+    /// stub payload its build's profile selects.
+    ///
+    /// This is the guard for the regression the pad-safe stub can cause: a build
+    /// whose entry is a bare `PACIBSP` gains
+    /// `kernel.amfi.launch-constraints.landing`, which moves `.result` and
+    /// `.return` four bytes later and shifts every subsequent record. A two-record
+    /// fixture then goes stale without anyone noticing, because its binary is not
+    /// on the reviewing host. The payload is therefore not a preference: it is a
+    /// property the fixture and the profile table have to agree on, in both
+    /// directions (`legacy` where the fixture has no pad, `padSafe` where it has
+    /// one).
+    func testCommittedKernelRestoreFixturesAgreeWithTheLaunchConstraintsPayload() throws {
+        let root = liter8PackageRoot(from: #filePath).appendingPathComponent("fixtures")
+        let manifests = try FileManager.default.subpathsOfDirectory(atPath: root.path)
+            .filter { $0.hasPrefix("kernel-restore-") || $0.contains("/kernel-restore-") }
+            .filter { $0.hasSuffix(".json") }
+            .sorted()
+        XCTAssertFalse(manifests.isEmpty, "no committed kernel-restore fixtures found")
+
+        for relative in manifests {
+            let data = try Data(contentsOf: root.appendingPathComponent(relative))
+            let manifest = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: data) as? [String: Any], relative
+            )
+            let target = try XCTUnwrap(manifest["target"] as? [String: Any], relative)
+            let build = try XCTUnwrap(target["build"] as? String, relative)
+            let profile = try XCTUnwrap(
+                KernelResolverProfileRegistry.profiles.first { $0.covers(build: build) },
+                "no kernel profile covers \(build) for \(relative)"
+            )
+            let patches = try XCTUnwrap(manifest["expectedPatches"] as? [[String: Any]], relative)
+            let ids = patches.compactMap { $0["id"] as? String }
+                .filter { $0.hasPrefix("kernel.amfi.launch-constraints.") }
+            XCTAssertTrue(ids.contains("kernel.amfi.launch-constraints.result"), relative)
+
+            // A fixture with no landing record was written by the two-word form,
+            // so its profile must select `legacy`; one that carries the pad was
+            // written by the default, so it must not select anything else.
+            let carriesPad = ids.contains("kernel.amfi.launch-constraints.landing")
+            let selected = profile
+                .variants(for: KernelAMFIResolver.launchConstraintsVariantKey)?.payload
+                ?? KernelAMFIResolver.LaunchConstraintsPayload.padSafe.rawValue
+            XCTAssertEqual(
+                selected,
+                carriesPad
+                    ? KernelAMFIResolver.LaunchConstraintsPayload.padSafe.rawValue
+                    : KernelAMFIResolver.LaunchConstraintsPayload.legacy.rawValue,
+                "\(relative) pins \(carriesPad ? "three" : "two") launch-constraint"
+                    + " records but \(profile.id) selects \(selected)"
+            )
+        }
     }
 }

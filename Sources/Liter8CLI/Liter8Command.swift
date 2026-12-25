@@ -39,6 +39,7 @@ struct Liter8: ParsableCommand {
             IMG4.self,
             Profile.self,
             Profiles.self,
+            HybridProfiles.self,
             ACMProbe.self,
             PreflightCommand.self,
             Setup.self,

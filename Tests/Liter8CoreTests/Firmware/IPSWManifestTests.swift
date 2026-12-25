@@ -300,3 +300,41 @@ struct IPSWManifestTests {
         #expect(profile?.bootPlan.supportsTFP0KernelTaskPort == false)
     }
 }
+
+struct D331BootPlanTests {
+    /// Measured on hardware (2026-12-16): d331 iBoot refused a re-encoded
+    /// uncompressed iBEC while the still-compressed patched iBSS booted. Both
+    /// d331 boards share that iBoot, so both must keep the shipped LZFSE. This
+    /// is asserted explicitly because the type's default is `false`, and the
+    /// default is what produced the refused iBEC.
+    @Test(arguments: [
+        ("d331pap", UInt64(0x1A), "iphone11,6-d331pap-22H390"),
+        ("d331ap", UInt64(0x0A), "iphone11,4-d331ap-22H390"),
+    ])
+    func d331ProfilesPreserveIM4PCompression(deviceClass: String, boardID: UInt64, profileID: String) throws {
+        let manifest: [String: Any] = [
+            "ProductVersion": "18.7.12",
+            "ProductBuildVersion": "22H390",
+            "SupportedProductTypes": ["iPhone11,4", "iPhone11,6"],
+            "BuildIdentities": [[
+                "ApBoardID": String(boardID),
+                "ApChipID": "0x8020",
+                "Info": ["DeviceClass": deviceClass],
+            ]],
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: manifest, format: .binary, options: 0)
+        let identity = try IPSWManifestInspector.parse(data)
+
+        let profile = try #require(DeviceWorkflowRegistry.profile(for: identity, includeExperimental: true))
+        #expect(profile.id == profileID)
+        #expect(profile.bootPlan.preservesIM4PCompression)
+    }
+
+    /// The supported device must not inherit the change: n104 boots
+    /// uncompressed images, and its reviewed profiles keep the default.
+    @Test func n104ProfilesStillBootUncompressed() {
+        for profile in DeviceWorkflowRegistry.profiles where profile.deviceClass == "n104ap" {
+            #expect(!profile.bootPlan.preservesIM4PCompression, "\(profile.id) must not preserve compression")
+        }
+    }
+}

@@ -1,0 +1,25 @@
+# The pinned RootHide ElleKit package (iphoneos-arm64e), named once and read by
+# both the fetcher and the installer.
+#
+# Unlike rootless ellekit 1.2 (device/ellekit.pin), roothide ellekit_1.2-3
+# ships ONLY the three universal arm64+arm64e(USR00) libraries listed below plus
+# six absolute compatibility symlinks (normalized to relative links by
+# roothide_fixlinks.py / roothide-fixlinks.sh); it omits pspawn.dylib,
+# usr/libexec/ellekit/loader, and etc/rc.d/ellekit-loader.
+#
+# Upstream ships all slices at cd_flags=0x0, so fetch_payloads.sh (and on-device
+# tweaksign) re-signs them ad-hoc (flags=0x2) before SpringBoard loads them.
+ELLEKIT_VER="1.2-3"
+ELLEKIT_DEB="ellekit_1.2-3_iphoneos-arm64e.deb"
+ELLEKIT_URL="https://roothide.github.io/debfiles/ellekit_1.2-3_iphoneos-arm64e.deb"
+ELLEKIT_SHA="741d3ffd332290c12b06a28f12e79443132203876d5539c7dd92ad18ab6a14d3"
+ELLEKIT_SHA256="$ELLEKIT_SHA"
+ELLEKIT_SIZE=127496
+ELLEKIT_LICENSE=ELLEKIT-LICENSE
+
+# Regular Mach-O dylibs shipped inside ellekit_1.2-3_iphoneos-arm64e.deb.
+ELLEKIT_FILES=(
+    "usr/lib/ellekit/libinjector.dylib"
+    "usr/lib/ellekit/MobileSafety.dylib"
+    "usr/lib/libellekit.dylib"
+)
