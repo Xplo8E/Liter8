@@ -75,6 +75,7 @@ def build_binary(
     records.parent.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
 
+    # Daemons that need a weak dependency and no instruction patch.
     structural_loads = {
         "lockdownd": ("/usr/lib/l8pair.dylib", "lockdownd.load-l8pair"),
         "remotepairingdeviced": (
@@ -82,6 +83,8 @@ def build_binary(
             "remotepairingdeviced.load-l8remotepairing",
         ),
         "wifid": ("/usr/lib/l8wifi.dylib", "wifid.load-l8wifi"),
+        "securityd": ("/usr/lib/l8keychain.dylib", "securityd.load-l8keychain"),
+        "trustd": ("/usr/lib/l8trustd.dylib", "trustd.load-l8trustd"),
     }
 
     # Daemons that need a semantic instruction patch *and* a weak dependency.
@@ -100,29 +103,10 @@ def build_binary(
         "coreauthd": ("/usr/lib/l8coreauth.dylib", "coreauthd.load-l8coreauth"),
         "CommCenter": ("/usr/lib/l8fdr.dylib", "CommCenter.load-l8fdr"),
     }
-    if plan in structural_loads:
-        # These daemons need no instruction patch. Add one weak dependency in
-        # the reviewed zero-padded Mach-O header so the process-local shim is
-        # present before its target framework binds the interposed call.
-        dylib_path, record_id = structural_loads[plan]
-        patcher = Path(__file__).resolve().parent / "launchdhook/patch_launchd.py"
-        run([
-            sys.executable,
-            patcher,
-            pristine,
-            "-o",
-            output,
-            "--path",
-            dylib_path,
-            "--apply",
-        ], capture=True)
-        records.write_text(json.dumps([{
-            "id": record_id,
-            "component": plan,
-            "operation": "LC_LOAD_WEAK_DYLIB",
-            "path": dylib_path,
-        }], indent=2) + "\n")
-    else:
+    weak_load = structural_loads.get(plan) or instruction_and_load.get(plan)
+    load_source = pristine
+    resolved_records = []
+    if plan not in structural_loads:
         # Save the semantic resolver output beside the built artifact. Besides
         # documenting the selected sites, this makes a future failure answerable
         # without repeating a device session.
@@ -135,33 +119,38 @@ def build_binary(
             capture=True,
         ).stdout
         resolved_records = json.loads(resolved)
-        if plan in instruction_and_load:
-            dylib_path, record_id = instruction_and_load[plan]
-            instruction_patched = output.with_suffix(output.suffix + ".instructions")
-            run([liter8, "apply", "userland", resolver_plan, pristine, instruction_patched])
-            patcher = Path(__file__).resolve().parent / "launchdhook/patch_launchd.py"
-            try:
-                run([
-                    sys.executable,
-                    patcher,
-                    instruction_patched,
-                    "-o",
-                    output,
-                    "--path",
-                    dylib_path,
-                    "--apply",
-                ], capture=True)
-            finally:
-                instruction_patched.unlink(missing_ok=True)
-            resolved_records.append({
-                "id": record_id,
-                "component": plan,
-                "operation": "LC_LOAD_WEAK_DYLIB",
-                "path": dylib_path,
-            })
-        else:
-            run([liter8, "apply", "userland", resolver_plan, pristine, output])
-        records.write_text(json.dumps(resolved_records, indent=2) + "\n")
+        if weak_load:
+            load_source = output.with_suffix(output.suffix + ".instructions")
+        applied = load_source if weak_load else output
+        run([liter8, "apply", "userland", resolver_plan, pristine, applied])
+    if weak_load:
+        # Add one weak dependency in the reviewed zero-padded Mach-O header so
+        # the process-local shim is present before its target framework binds
+        # the interposed call.
+        dylib_path, record_id = weak_load
+        patcher = Path(__file__).resolve().parent / "launchdhook/patch_launchd.py"
+        try:
+            run([
+                sys.executable,
+                patcher,
+                load_source,
+                "-o",
+                output,
+                "--path",
+                dylib_path,
+                "--apply",
+            ], capture=True)
+        finally:
+            # Only the intermediate is ours to remove, never the pristine copy.
+            if load_source != pristine:
+                load_source.unlink(missing_ok=True)
+        resolved_records.append({
+            "id": record_id,
+            "component": plan,
+            "operation": "LC_LOAD_WEAK_DYLIB",
+            "path": dylib_path,
+        })
+    records.write_text(json.dumps(resolved_records, indent=2) + "\n")
 
     original_identifier = signing_identifier(pristine)
     original_entitlements = entitlements(ldid, pristine)
@@ -237,6 +226,8 @@ def main() -> None:
             "lockdownd",
             "remotepairingdeviced",
             "wifid",
+            "securityd",
+            "trustd",
             "CommCenter",
         ),
     )

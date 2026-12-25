@@ -334,7 +334,7 @@ liter8 fw make-cfw
 ./device/sshrd_provision.sh cellular
 ```
 
-The `cellular` step does three things: `deploy_fdr_library`, `deploy_userland_daemon CommCenter`, `enable_fdr_bypass`. The CommCenter binary is rebuilt from the device's own `.orig`, re-signed with its original identifier and entitlements, deployed, and read back and hash-compared. The `verify` step independently re-resolves from the `.orig` and byte-compares against what is live, reporting `CommCenter patch OK` or `MISMATCH`.
+The `cellular` step does three things: `deploy_system_library l8fdr cellular`, `deploy_userland_daemon CommCenter`, `enable_fdr_bypass`. The CommCenter binary is rebuilt from the device's own `.orig`, re-signed with its original identifier and entitlements, deployed, and read back and hash-compared. The `verify` step independently re-resolves from the `.orig` and byte-compares against what is live, reporting `CommCenter patch OK` or `MISMATCH`.
 
 To resolve without applying:
 

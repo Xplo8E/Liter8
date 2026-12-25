@@ -192,7 +192,10 @@ class DeveloperDiskImageJobTests(unittest.TestCase):
         self.assertIn("cd boothelper", builder)
         self.assertIn("put boothelper/l8boot /mnt1/usr/local/bin/l8boot.usbl8r-new", provisioner)
         self.assertIn("l8boot readback hash mismatch", provisioner)
-        self.assertIn('note "l8boot System"', provisioner)
+        self.assertIn(
+            'verify_system_dylib "l8boot System" boothelper/l8boot /mnt1/usr/local/bin/l8boot',
+            provisioner,
+        )
         # The job execs pfwatch and never returns, so l8boot has to come first.
         self.assertLess(jbboot.index('"$L8BOOT" >>'), jbboot.index('exec "$PFWATCH"'))
 
@@ -1233,9 +1236,9 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
         self.assertIn("verify_userland_patch coreauthd", provisioner)
         self.assertIn("verify_userland_patch lockdownd", provisioner)
         self.assertIn("verify_userland_patch remotepairingdeviced", provisioner)
-        self.assertIn("deploy_pairing_library", provisioner)
-        self.assertIn("deploy_remotepairing_library", provisioner)
-        self.assertIn("deploy_coreauth_library", provisioner)
+        self.assertIn("deploy_system_library l8pair pairing", provisioner)
+        self.assertIn("deploy_system_library l8remotepairing pairing", provisioner)
+        self.assertIn("deploy_system_library l8coreauth pairing", provisioner)
         self.assertIn("deploy_userland_daemon coreauthd", provisioner)
         self.assertIn("if ! wants userland", provisioner)
         self.assertIn(".liter8-pairing-fallback", provisioner)
@@ -1460,7 +1463,8 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
         self.assertIn("RAMDISK_CHOWN=/usr/sbin/chown", provisioner)
         self.assertIn("$RAMDISK_CHOWN $K_UID:0 '$K_MASTER' || exit 1", provisioner)
         self.assertIn("$RAMDISK_CHOWN $K_UID:0 /mnt2/Keychains || exit 1", provisioner)
-        self.assertIn("$RAMDISK_CHOWN 0:0 '$K_MARKER' || exit 1", provisioner)
+        self.assertIn("$RAMDISK_CHOWN 0:0 '$1' || exit 1", provisioner)
+        self.assertIn("create_marker /mnt1/usr/lib/.liter8-keychain l8keychain", provisioner)
         self.assertIn("chmod 0755 /mnt2/Keychains", provisioner)
         self.assertNotIn("mkdir -p /mnt2/Keychains", provisioner)
         self.assertNotRegex(provisioner, r"(?m)^\s*chown ", "a bare chown silently fails on the ramdisk")
