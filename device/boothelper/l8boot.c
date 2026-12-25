@@ -181,21 +181,6 @@ static pid_t wait_for_settled_springboard(void) {
     return 0;
 }
 
-/* Publish the session flag the same way lhookctl enable does. */
-static int publish_session_flag(void) {
-    char boot[64] = {0};
-    if (!lhook_boot_id(boot)) return 0;
-    char temporary[1024];
-    if (snprintf(temporary, sizeof temporary, "%s.XXXXXX", LHOOK_ENABLE_PATH) >= (int)sizeof temporary) return 0;
-    int fd = mkstemp(temporary);
-    if (fd < 0) return 0;
-    int ok = fchmod(fd, 0644) == 0 && write(fd, boot, 36) == 36 && fsync(fd) == 0;
-    if (close(fd) != 0) ok = 0;
-    if (ok && rename(temporary, LHOOK_ENABLE_PATH) == 0) return 1;
-    unlink(temporary);
-    return 0;
-}
-
 static void auto_enable(void) {
     pid_t sb = wait_for_settled_springboard();
     if (!sb) {
@@ -209,7 +194,8 @@ static void auto_enable(void) {
         printf("l8boot: injection was already enabled for this boot\n");
         return;
     }
-    if (!publish_session_flag() || !lhook_session_enabled()) {
+    char boot[64] = {0};
+    if (!lhook_boot_id(boot) || lhook_publish_session(boot) != 1 || !lhook_session_enabled()) {
         printf("l8boot: could not enable injection for this boot\n");
         return;
     }
