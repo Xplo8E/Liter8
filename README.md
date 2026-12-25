@@ -2,9 +2,9 @@
 
 # Liter8
 
-Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
+Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 
-![iOS](https://img.shields.io/badge/iOS-18.7.12%20%7C%2027.0%20to%2027.4-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/devices-iPhone%2011%20%28n104ap%29%20%7C%20iPhone%20XS%20Max%20%28d331pap%29%20%7C%20iPhone%20SE%202nd%20gen%20%28d79ap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-semi--tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
+![iOS](https://img.shields.io/badge/iOS-18.7.12%20%7C%2027.0%20to%2027.4-2ea043?style=flat-square) ![Device](https://img.shields.io/badge/devices-iPhone%2011%20%28n104ap%29%20%7C%20iPhone%20XS%20Max%20%28d331pap%29%20%7C%20iPhone%20SE%202nd%20gen%20%28d79ap%29-555?style=flat-square) ![Boot](https://img.shields.io/badge/boot-tethered-orange?style=flat-square) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-yellow?style=flat-square&logo=buymeacoffee)](https://buymeacoffee.com/xplo8e)
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/images/hero-dark.png">
   <img src="./docs/images/hero-light.png" alt="iPhone 11 on iOS 27.2.1: fastfetch over root SSH, Sileo, and the home screen with Sileo and TrollStore Lite">
@@ -13,7 +13,7 @@ Semi-tethered (hardware-unverified) jailbreak for iPhone 11 (iOS 27) and iPhone 
 </div>
 
 > [!IMPORTANT]
-> **Semi-tethered.** Userspace reboots (`l8reboot` on device, or `liter8 fw userspace-reboot`) keep the patched kernel and jailbreak without the Mac or RP2350, and are **hardware-unverified** (the userspace-reboot path is unverified on every device; see [the userspace reboot runbook](docs/runs/UNTETHERED_RUNBOOK.md)). When `lhook` injection is enabled, **Settings > General > Userspace Reboot** (`l8rebootui.dylib` + `pfwatch`) also triggers a userspace reboot on device (hardware-unverified). A **full reboot** (power-off, battery drain, kernel panic, DFU) drops the patched kernel and requires `fw boot` from pwn DFU with the Mac and RP2350 (whether a provisioned device can cold-boot stock iOS is unverified).
+> **Tethered.** Userspace reboots (`l8reboot` on device, or `liter8 fw userspace-reboot`) keep the patched kernel and jailbreak without the Mac or RP2350, and are **hardware-unverified** (the userspace-reboot path is unverified on every device; see [the userspace reboot runbook](docs/runs/UNTETHERED_RUNBOOK.md)). When `lhook` injection is enabled, **Settings > General > Userspace Reboot** (`l8rebootui.dylib` + `pfwatch`) also triggers a userspace reboot on device (hardware-unverified). A **full reboot** (power-off, battery drain, kernel panic, DFU) drops the patched kernel and requires `fw boot` from pwn DFU with the Mac and RP2350 (whether a provisioned device can cold-boot stock iOS is unverified).
 >
 > **Hardware-tested devices:** iPhone 11 (`iPhone12,1`, `n104ap`, A13 on iOS 27) and iPhone XS Max (`iPhone11,6`, `d331pap`, A12 on iOS `18.7.12` / `22H390`, requiring `--board d331pap` for the multi-board IPSW). Other listed boards (`d331ap`, `d421ap`, `d431ap`) are experimental and unconfirmed on hardware.
 
@@ -175,7 +175,7 @@ Wait until you can SSH into the booted OS, then:
 .build/release/liter8 fw finalize --check
 ```
 
-The second `--check` is just so you can see it went through. Once finalized, `liter8 fw userspace-reboot [--check]` (or `sudo /var/jb/usr/bin/l8reboot` on device) triggers a semi-tethered userspace reboot without the Mac or RP2350; this path is **hardware-unverified**, while a full reboot always requires `fw boot` from pwn DFU.
+The second `--check` is just so you can see it went through. Once finalized, `liter8 fw userspace-reboot [--check]` (or `sudo /var/jb/usr/bin/l8reboot` on device) triggers a userspace reboot without the Mac or RP2350; this path is **hardware-unverified**, while a full reboot always requires `fw boot` from pwn DFU.
 
 <details>
 <summary><b>Build options</b>: <code>--serial</code>, <code>--fresh-ticket</code>, <code>--tfp0</code>, <code>--with-sep</code>, and TXM / PPL</summary>
