@@ -8,14 +8,12 @@ final class IBSSValidateResolverTests: XCTestCase {
     }
 
     private var beta4IBSS: URL {
-        liter8PrivateFixtureRoot(from: #filePath)
-            .appendingPathComponent("offsets/ibss/iBSS.raw")
+        get throws {
+            try liter8PrivateFixture("offsets/ibss/iBSS.raw", orSkip: "local beta-4 iBSS fixture is absent")
+        }
     }
 
     func testBeta4ResolverMatchesKnownOracle() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let image = try BinaryImage(contentsOf: beta4IBSS)
         let records = try IBSSValidateResolver().resolve(in: image)
 
@@ -34,9 +32,6 @@ final class IBSSValidateResolverTests: XCTestCase {
     }
 
     func testADRPAddResolvesBeta4AnchorReference() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let image = try BinaryImage(contentsOf: beta4IBSS)
         let anchor = try XCTUnwrap(image.findAll(utf8: IBSSValidateResolver.anchor, nulTerminated: true).first)
         let references = try ARM64.adrpAddReferences(in: image, to: anchor)
@@ -44,20 +39,15 @@ final class IBSSValidateResolverTests: XCTestCase {
     }
 
     func testManifestVerifiesExactBeta4Fixture() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
+        let binary = try beta4IBSS
         let manifestURL = packageRoot.appendingPathComponent(
             "fixtures/24A5390f/n104ap/ibss-n104-24A5390f.json"
         )
         let manifest = try FixtureManifest.load(from: manifestURL)
-        XCTAssertEqual(try manifest.verify(binaryAt: beta4IBSS).count, 2)
+        XCTAssertEqual(try manifest.verify(binaryAt: binary).count, 2)
     }
 
     func testGuardedApplierProducesExpectedWords() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let image = try BinaryImage(contentsOf: beta4IBSS)
         let records = try IBSSValidateResolver().resolve(in: image)
         let result = try GuardedPatchApplier.apply(records, to: image)
@@ -94,9 +84,6 @@ final class IBSSValidateResolverTests: XCTestCase {
     }
 
     func testBeta4BootArgsResolverMatchesKnownOracle() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let image = try BinaryImage(contentsOf: beta4IBSS)
         let records = try IBSSBootArgsResolver().resolve(in: image)
         let byID = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
@@ -130,9 +117,6 @@ final class IBSSValidateResolverTests: XCTestCase {
     }
 
     func testCombinedBeta4IBSSPlanAppliesAllFiveRanges() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let image = try BinaryImage(contentsOf: beta4IBSS)
         let records = try IBSSNormalResolver().resolve(in: image)
         let result = try GuardedPatchApplier.apply(records, to: image)
@@ -147,22 +131,18 @@ final class IBSSValidateResolverTests: XCTestCase {
     }
 
     func testNormalManifestVerifiesSitesAndCompleteOutput() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
+        let binary = try beta4IBSS
         let manifestURL = packageRoot
             .appendingPathComponent("fixtures/24A5390f/n104ap/ibss-normal-n104-24A5390f.json")
         let manifest = try FixtureManifest.load(from: manifestURL)
 
         // The manifest checks the pristine input identity, all five records and
         // the SHA-256 of the fully patched result.
-        XCTAssertEqual(try manifest.verify(binaryAt: beta4IBSS).count, 5)
+        XCTAssertEqual(try manifest.verify(binaryAt: binary).count, 5)
     }
 
     func testRestoreAndRamdiskPlansMatchReviewedOutputs() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
+        let binary = try beta4IBSS
 
         // Each manifest binds the resolver to the pristine payload, checks all
         // five selected ranges, then hashes the entire result. The output hashes
@@ -176,7 +156,7 @@ final class IBSSValidateResolverTests: XCTestCase {
             let manifest = try FixtureManifest.load(
                 from: packageRoot.appendingPathComponent("fixtures/24A5390f/n104ap/\(fixture)")
             )
-            XCTAssertEqual(try manifest.verify(binaryAt: beta4IBSS).count, 5)
+            XCTAssertEqual(try manifest.verify(binaryAt: binary).count, 5)
         }
     }
 }
