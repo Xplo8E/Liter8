@@ -21,6 +21,8 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 | `payloads` | `ssh.tar.gz` and the sftp entitlements, both hash-pinned |
 | `tools` | `usbliter8ctl`, plus `ldid`/`gtar`/`sshpass` fallbacks for hosts without them, plus the `idevicerestore` `make setup` builds |
 | `docs` | porting procedure, design notes, device evidence |
+| `scripts/hybrid_*` | hybrid rootfs bundle, Mach-O, VirtualAudio, wireless and board-asset helpers |
+| `device/hybrid27fix` | `l8hybrid27.dylib`, the marker-gated iOS 27 compatibility interposer |
 
 ## Where a command goes
 
@@ -59,6 +61,24 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 For an already-booted jailbroken device, `fw userspace-reboot [--check]` validates the prepared `BuildManifest.plist` via `FirmwareWorkflowRunner` (requiring `--board` on multi-board IPSWs, e.g. `--board d331pap` on reviewed iPhone XS Max `22H390`, plus `--experimental` for experimental boards such as `d331ap`) before dispatching through `scripts/device_userspace_reboot.py` to verify and run `/usr/local/bin/l8reboot` over normal-boot SSH. `l8reboot` checks `uname.version` for `/PATCHED_ARM64_` and restarts userspace via `reboot3(RB2_USERREBOOT)` while preserving the active patched kernel, trustcaches, and PPL/TXM state (permissive TXM on A13 iOS 27; PPL without TXM/SPTM on A12 `T8020`) without the Mac or RP2350. The userspace-reboot path itself is **hardware-unverified** (see [docs/runs/UNTETHERED_RUNBOOK.md](docs/runs/UNTETHERED_RUNBOOK.md)); a full reboot still requires step 7 (`fw boot`) from pwn DFU.
 
 Opt-in RootHide mode (`--jb-mode roothide`, **device-tested**, full feature parity with rootless mode; default `rootless`) is scoped to `fw bootstrap`, `fw provision`, `fw hybrid-provision`, `fw finalize`, `fw setup-shell`, `fw setup-debugger`, and `fw userspace-reboot`, plus post-boot management under `fw roothide` (`status`, `blacklist`, `varclean`, `rerandomize`). `device/common/l8_jbroot.h` provides pure-C runtime `<jbroot>` and AppGroup secondary-container discovery (`l8_jbroot_discover`, `l8_jbroot_discover_secondary`) and `dladdr()` shim resolution (`l8_jbroot_from_dso`), `device/launchdhook/lhook_blacklist.h` handles pure-C XML/`bplist00` app blacklisting and `RootHideConfig.plist` whitelist/blacklist policy (`lhookctl blacklist`), `device/roothidehooks/` provides pure-ObjC PPL-safe `SpringBoard`/`lsd` hiding hooks (marker-gated by `<jbroot>/.liter8-roothide-hooks`), `device/cfprefshook/` provides a RootHide-only marker-gated `cfprefsd` preference-redirection hook (`.liter8-cfprefsd-hook`, automatically dormant on A12 `T8020` PPL), `device/libroot/` supplies a `libroot.dylib` compatibility shim, `device/roothide/` provides System-volume `/usr/local/bin/l8roothide` (`status`, `varclean`, `rerandomize`), and `device/roothide_fixlinks.py` / `device/tweaksign/roothide-fixlinks.sh` maintain `@loader_path/.jbroot` symlinks without kernel R/W `dyldhook`; see [docs/ROOTHIDE_MODE.md](docs/ROOTHIDE_MODE.md).
+
+## Hybrid iOS 27 userland on the 22H390 kernel
+
+The hybrid path boots the iOS 27.2.1 (`24B156`) userland on the A12 `22H390` boot chain, kernel and hardware SEP. `HybridWorkflowRegistry` in `Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift` lists the supported pairings. `iphone11,6-d331pap-22H390+24B156` pairs the reviewed XS Max `22H390` boot profile with the iPhone 12,5 (`d431ap`) `24B156` userland profile. Selecting it requires `--experimental`, both IPSW identities, and an explicit board when either IPSW is multi-board. `fw hybrid-profiles` prints the registry.
+
+Patch discovery stays in Swift:
+
+- Kernel plan `boot-hybrid-sep` (`KernelBootHybridSEPResolver` in `Sources/Liter8Core/Resolvers/Kernel/KernelPlanResolvers.swift`) extends `boot-sep` with an AKS passthrough and the `KernelHybrid*Resolver` set. The resolver covers shared-region size, sandbox profiles, Mach IPC, sysctl, IOMFB, IOGPU, IOSurface transactions, Skywalk, HID events, BatteryPack, haptics, workloop flags, DevMotion, wake gestures, developer mode and VM flags. Duplicate offsets fail the plan.
+- DeviceTree plan `normal-hybrid-sep` (`DeviceTreePatchKind.normalHybridSEP` in `Sources/Liter8Core/Resolvers/DeviceTree/DeviceTreePatcher.swift`) extends `normal-sep` with `/product/unique-model` and AMFI trust-cache loads.
+- Shared cache plans `dsc-a12-va-mask`, `dsc-a12-baseband-boot-strategy`, `dsc-a12-telephony-capabilities`, `dsc-a12-camera-caps-data`, `dsc-a12-camera-caps-avf`, `dsc-a12-camera-caps-cm`, `dsc-a12-camera-cva-cm` and `dsc-unencrypted-splashboard-protclass` live in `Sources/Liter8Core/Resolvers/Userland/DyldSharedCache*.swift` and dispatch through `Sources/Liter8CLI/Support.swift`.
+
+Python builds and stages the bundle:
+
+- `scripts/hybrid_rootfs.py` has six subcommands: `validate-userland`, `stage-cryptex`, `donor-overlay`, `prepare-bundle`, `pack-root-tar`, `verify-bundle`. It validates the userland against the same guards as the boot profile, stages Cryptex1 Preboot without a `cryptex1` canary, and records the donor overlay manifest. `scripts/hybrid_board_assets.py` supplies board assets derived from the registry. `scripts/hybrid_macho_fix.py` rebuilds standalone Mach-O images from a shared cache, `scripts/hybrid_virtualaudio_fix.py` restores the A12 audio product entries and telemetry check, and `scripts/hybrid_wireless_overlay.py` adds the BCM4377 firmware missing from the donor.
+- `scripts/device_hybrid_provision.py` validates `hybrid-bundle.json` and calls `device/sshrd_hybrid_transplant.sh` inside SSHRD. The script refuses non-SSHRD mounts, resolves APFS targets at run time, refuses a `cryptex1` canary, verifies every staged file with SHA-256 on readback, and supports `--check` and `--rollback`.
+- `device/hybrid27fix/` produces `l8hybrid27.dylib`, a marker-gated pure-C interposer. It needs no inline executable-page patches because the A12 PPL rejects them. Its README documents the interposed functions and marker contract. `device/fetch_payloads.sh` builds or stages it with the other payloads.
+
+The operator sequence and recovery steps are in [docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md](docs/runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md).
 
 ## Supported builds
 

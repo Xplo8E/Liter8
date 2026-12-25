@@ -425,3 +425,36 @@ RootHide mode, via `TWEAK_SET`), and `com.jbboot` (`device/boot/jbboot.sh`) runs
   permits `access("/private/var/mobile", W_OK | X_OK)` and atomic writes to
   `/private/var/mobile/.liter8-reboot-request` is also unverified on device; see
   [the userspace reboot runbook](../docs/runs/UNTETHERED_RUNBOOK.md).
+
+### Hybrid iOS 27 shim (`hybrid27fix/l8hybrid27.dylib`)
+
+`device/hybrid27fix/` builds `l8hybrid27.dylib`, an opt-in, marker-gated
+compatibility interposer for the iOS 27.2.1 (`24B156`) userland on the
+`22H390` kernel. The A12 `T8020` boots under PPL, so the dylib is pure C,
+links only `IOKit.framework` and `libSystem.B.dylib`, and uses
+`__DATA,__interpose` rather than inline executable-page patches. It is built
+with the iPhoneOS SDK or reused as a signed prebuilt by
+`device/fetch_payloads.sh`; `device/sshrd_hybrid_transplant.sh` installs it as
+`/mnt1/usr/lib/l8hybrid27.dylib`.
+
+The shim activates only when `/private/var/jb/.liter8-hybrid27` is a
+root-owned, non-group/world-writable regular file. When the marker is absent,
+unreadable or untrusted, every interposed call forwards to the stock
+implementation. Its `README.md` documents the interposed functions:
+`sysctlbyname` for `hw.jetsam_properties_product_type` and `hw.mempath`,
+`IOConnectCallMethod` and `IOConnectCallScalarMethod` for the
+`AppleKeyStore` selector 12 input-count fallback, `dlopen` for
+`/System/Library/VideoCodecs/ave.videoencoder`, and the
+`DYLD_INSERT_LIBRARIES` scrub constructor.
+
+### Hybrid transplant (`sshrd_hybrid_transplant.sh`)
+
+`device/sshrd_hybrid_transplant.sh` is the SSHRD-side helper called by
+`fw hybrid-provision` through `scripts/device_hybrid_provision.py`. It refuses
+a normal-boot install, resolves the System, Data and Preboot volumes at run
+time, refuses any `cryptex1` canary, and verifies every staged file by
+SHA-256 on readback. `--check` performs a read-only inspection, `--rollback`
+disarms the hybrid27 markers and restores donor backups, and `--sync-cryptex`
+forces Preboot Cryptex sync. The script itself performs no host-side
+resolution; the bundle and records come from Swift and
+`scripts/hybrid_rootfs.py`.

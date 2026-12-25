@@ -401,6 +401,19 @@ Measure the new board's stock launchd hash, service-cache hash and daemon count,
 
 Then follow the fixture, test and exact-device sequence from Case 1.
 
+## Case 3: a hybrid pairing (two IPSWs)
+
+A hybrid profile pairs a boot IPSW with a newer userland IPSW. The first entry is `iphone11,6-d331pap-22H390+24B156`: `22H390` (`iPhone11,6` / `d331pap`) supplies the boot chain, kernel and SEP, and `24B156` (`iPhone12,5` / `d431ap`) supplies the userland. The two IPSW identities are stored in one `HybridWorkflowProfile` in `Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift`:
+
+- `bootProfileID` and `userlandProfileID` must name existing `DeviceWorkflowProfile` entries. Both `BuildManifest.plist` files are checked, and a multi-board IPSW still requires an explicit board.
+- `kernelPlanName` selects the hybrid kernel plan. The first pairing uses `boot-hybrid-sep` (`KernelBootHybridSEPResolver` and its `KernelHybrid*Resolver` entries in `Sources/Liter8Core/Resolvers/Kernel/`). Every added patch must be a semantic resolver that derives its site from the input; the plan rejects duplicate offsets.
+- The DeviceTree plan is `normal-hybrid-sep` (`DeviceTreePatchKind.normalHybridSEP` in `Sources/Liter8Core/Resolvers/DeviceTree/DeviceTreePatcher.swift`). It adds `/product/unique-model` and AMFI trust-cache loads. Shared-cache changes are separate userland plans named `dsc-a12-*` and `dsc-unencrypted-splashboard-protclass`.
+- `requiresCryptexPrebootStaging`, `requiresDonorGraphicsOverlay` and `unverifiedSubsystems` record what the pairing still needs. Keep the profile `.experimental` and the pairing visible to the explicit `--experimental` gate until the device run is recorded.
+
+The host build is in `scripts/hybrid_rootfs.py` (`validate-userland`, `stage-cryptex`, `donor-overlay`, `prepare-bundle`, `pack-root-tar`, `verify-bundle`), with `hybrid_board_assets.py`, `hybrid_macho_fix.py`, `hybrid_virtualaudio_fix.py` and `hybrid_wireless_overlay.py` for the overlay pieces. `scripts/device_hybrid_provision.py` validates the bundle and invokes `device/sshrd_hybrid_transplant.sh` over SSHRD. Stage new bundles only through these helpers so path containment, SHA-256 readback and canary checks stay in one place.
+
+Exact-build fixtures and tests belong with the resolvers they exercise. Device evidence goes in `docs/runs/`; use [the hybrid runbook](runs/IPHONE11_6_IOS27_HYBRID_RUNBOOK.md) for the operator sequence. When a pairing passes its device run, record the commands, the build and board identities, and the unverified subsystems still listed on the profile.
+
 ## Failure conditions
 
 Stop the port and keep it experimental when any of these remains true:
@@ -427,5 +440,8 @@ Stop the port and keep it experimental when any of these remains true:
 | Exact-build oracles | `fixtures/<build>/<board>/` |
 | Focused tests | `Tests/Liter8CoreTests/` |
 | Device evidence | `docs/runs/` |
+| Hybrid pairing | `Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift` |
+| Hybrid kernel and DeviceTree plans | `Sources/Liter8Core/Resolvers/Kernel/`, `Sources/Liter8Core/Resolvers/DeviceTree/` |
+| Hybrid bundle and overlay | `scripts/hybrid_*.py`, `device/sshrd_hybrid_transplant.sh`, `device/hybrid27fix/` |
 
 Python should change only when the generic workflow itself changes. A new firmware offset, signature family, board name or component filename is not a reason to edit Python.
