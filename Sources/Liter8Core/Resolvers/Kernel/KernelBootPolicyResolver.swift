@@ -36,66 +36,53 @@ public struct KernelBootPolicyResolver: Sendable {
     private func personaGuards(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         var matches: [(uid: UInt64, gid: UInt64)] = []
 
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 24 <= range.upperBound {
-                let siblingLoad = try image.readUInt32(at: offset)
-                let siblingBranch = try image.readUInt32(at: offset + 4)
-                let uidLoad = try image.readUInt32(at: offset + 8)
-                let uidBranch = try image.readUInt32(at: offset + 12)
-                let gidLoad = try image.readUInt32(at: offset + 16)
-                let gidBranch = try image.readUInt32(at: offset + 20)
+        for offset in layout.executableOffsets(window: 24) {
+            let siblingLoad = try image.readUInt32(at: offset)
+            let siblingBranch = try image.readUInt32(at: offset + 4)
+            let uidLoad = try image.readUInt32(at: offset + 8)
+            let uidBranch = try image.readUInt32(at: offset + 12)
+            let gidLoad = try image.readUInt32(at: offset + 16)
+            let gidBranch = try image.readUInt32(at: offset + 20)
 
-                guard let sibling = decodeLDRWUnsigned(siblingLoad), sibling.byteOffset == 0x18,
-                      isCBZW(siblingBranch, register: sibling.destination),
-                      let uid = decodeLDRWUnsigned(uidLoad), uid.byteOffset == 0x08,
-                      let gid = decodeLDRWUnsigned(gidLoad), gid.byteOffset == 0x0C,
-                      uid.base == gid.base,
-                      isCBZW(uidBranch, register: uid.destination),
-                      isCBZW(gidBranch, register: gid.destination),
-                      let uidAddress = layout.virtualAddress(forFileOffset: offset + 12),
-                      let gidAddress = layout.virtualAddress(forFileOffset: offset + 20),
-                      let uidTargetAddress = ARM64.conditionalTarget(
-                        instruction: uidBranch,
-                        at: uidAddress
-                      ),
-                      let gidTargetAddress = ARM64.conditionalTarget(
-                        instruction: gidBranch,
-                        at: gidAddress
-                      ),
-                      uidTargetAddress == gidTargetAddress,
-                      let denyOffset = layout.fileOffset(forVirtualAddress: uidTargetAddress),
-                      denyOffset + 4 <= UInt64(image.count)
-                else {
-                    offset += 4
-                    continue
-                }
+            guard let sibling = decodeLDRWUnsigned(siblingLoad), sibling.byteOffset == 0x18,
+                  isCBZW(siblingBranch, register: sibling.destination),
+                  let uid = decodeLDRWUnsigned(uidLoad), uid.byteOffset == 0x08,
+                  let gid = decodeLDRWUnsigned(gidLoad), gid.byteOffset == 0x0C,
+                  uid.base == gid.base,
+                  isCBZW(uidBranch, register: uid.destination),
+                  isCBZW(gidBranch, register: gid.destination),
+                  let uidAddress = layout.virtualAddress(forFileOffset: offset + 12),
+                  let gidAddress = layout.virtualAddress(forFileOffset: offset + 20),
+                  let uidTargetAddress = ARM64.conditionalTarget(
+                    instruction: uidBranch,
+                    at: uidAddress
+                  ),
+                  let gidTargetAddress = ARM64.conditionalTarget(
+                    instruction: gidBranch,
+                    at: gidAddress
+                  ),
+                  uidTargetAddress == gidTargetAddress,
+                  let denyOffset = layout.fileOffset(forVirtualAddress: uidTargetAddress),
+                  denyOffset + 4 <= UInt64(image.count)
+            else { continue }
 
-                // The fallthrough accepts the request with result zero; the
-                // common branch target rejects it with result one. Require the
-                // same destination register so the CFG meaning is explicit.
-                let accept = try image.readUInt32(at: offset + 24)
-                let deny = try image.readUInt32(at: denyOffset)
-                let resultRegister = accept & 0x1F
-                guard accept & 0xFFFF_FFE0 == 0x5280_0000, // MOV Wn,#0
-                      deny == 0x5280_0020 | resultRegister // MOV Wn,#1
-                else {
-                    offset += 4
-                    continue
-                }
+            // The fallthrough accepts the request with result zero; the
+            // common branch target rejects it with result one. Require the
+            // same destination register so the CFG meaning is explicit.
+            let accept = try image.readUInt32(at: offset + 24)
+            let deny = try image.readUInt32(at: denyOffset)
+            let resultRegister = accept & 0x1F
+            guard accept & 0xFFFF_FFE0 == 0x5280_0000, // MOV Wn,#0
+                  deny == 0x5280_0020 | resultRegister // MOV Wn,#1
+            else { continue }
 
-                matches.append((offset + 12, offset + 20))
-                offset += 4
-            }
+            matches.append((offset + 12, offset + 20))
         }
 
-        guard let match = matches.only else {
-            if matches.isEmpty { throw PatchfinderError.noCandidate("spawn_validate_persona sibling guards") }
-            throw PatchfinderError.ambiguousCandidate(
-                "spawn_validate_persona sibling guards",
-                offsets: matches.flatMap { [$0.uid, $0.gid] }
-            )
-        }
+        let match = try matches.uniqueCandidate(
+            "spawn_validate_persona sibling guards",
+            offsets: { $0.flatMap { [$0.uid, $0.gid] } }
+        )
         return try [
             wordPatch(
                 id: "kernel.persona.uid-zero",
@@ -134,11 +121,7 @@ public struct KernelBootPolicyResolver: Sendable {
     private func restoreModeStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         let prefix = "1211111212221212111111111111111111111"
         let cluster = Data((prefix + "\0rd\0rootdev\0-restore\0%02X").utf8)
-        let clusters = image.findAll(cluster)
-        guard let clusterOffset = clusters.only else {
-            if clusters.isEmpty { throw PatchfinderError.missingAnchor("rd/rootdev boot-argument cluster") }
-            throw PatchfinderError.ambiguousAnchor("rd/rootdev boot-argument cluster", count: clusters.count)
-        }
+        let clusterOffset = try image.findAll(cluster).uniqueAnchor("rd/rootdev boot-argument cluster")
         let rdOffset = clusterOffset + UInt64(prefix.utf8.count + 1)
         let references = try layout.adrpAddReferences(toFileOffset: rdOffset)
         var candidates: [UInt64] = []
@@ -173,8 +156,8 @@ public struct KernelBootPolicyResolver: Sendable {
                     in: image,
                     layout: layout
                    ),
-                   try directCallTarget(at: siblingCall, in: image, layout: layout)
-                    == directCallTarget(at: firstCall, in: image, layout: layout)
+                   try layout.directCallTarget(at: siblingCall)
+                    == layout.directCallTarget(at: firstCall)
                 {
                     foundSibling = true
                     break
@@ -185,10 +168,7 @@ public struct KernelBootPolicyResolver: Sendable {
         }
 
         let uniqueCandidates = Array(Set(candidates)).sorted()
-        guard let entry = uniqueCandidates.only else {
-            if uniqueCandidates.isEmpty { throw PatchfinderError.noCandidate("isDeviceInRestoreMode") }
-            throw PatchfinderError.ambiguousCandidate("isDeviceInRestoreMode", offsets: uniqueCandidates)
-        }
+        let entry = try uniqueCandidates.uniqueCandidate("isDeviceInRestoreMode")
         // Write from the prologue so a BTI landing pad, when the build has one,
         // stays intact for any indirect branch to this predicate.
         let start = ARM64.stubStart(atEntry: entry, in: image)
@@ -226,7 +206,7 @@ public struct KernelBootPolicyResolver: Sendable {
         guard addOffset + 16 <= UInt64(image.count),
               try image.readUInt32(at: addOffset + 4) == 0x9100_03E1, // MOV X1,SP
               try image.readUInt32(at: addOffset + 8) == 0x5280_0402, // MOV W2,#0x20
-              try directCallTarget(at: addOffset + 12, in: image, layout: layout) != nil
+              try layout.directCallTarget(at: addOffset + 12) != nil
         else { return nil }
         return addOffset + 12
     }
@@ -257,20 +237,6 @@ public struct KernelBootPolicyResolver: Sendable {
         return start
     }
 
-    private func directCallTarget(
-        at offset: UInt64,
-        in image: BinaryImage,
-        layout: MachOLayout
-    ) throws -> UInt64? {
-        guard let sourceAddress = layout.virtualAddress(forFileOffset: offset),
-              let targetAddress = ARM64.branchLinkTarget(
-                instruction: try image.readUInt32(at: offset),
-                at: sourceAddress
-              )
-        else { return nil }
-        return layout.fileOffset(forVirtualAddress: targetAddress)
-    }
-
     private func decodeLDRWUnsigned(_ instruction: UInt32) -> (destination: UInt32, base: UInt32, byteOffset: UInt32)? {
         guard instruction & 0xFFC0_0000 == 0xB940_0000 else { return nil } // LDR Wt,[Xn,#imm]
         return (
@@ -291,27 +257,4 @@ public struct KernelBootPolicyResolver: Sendable {
     private func isADDX0X0(_ instruction: UInt32) -> Bool {
         instruction & 0xFFC0_03FF == 0x9100_0000 // ADD X0,X0,#imm
     }
-
-    private func wordPatch(
-        id: String,
-        offset: UInt64,
-        replacement: UInt32,
-        summary: String,
-        evidence: [String],
-        image: BinaryImage
-    ) throws -> PatchRecord {
-        PatchRecord(
-            id: id,
-            component: "kernelcache",
-            offset: offset,
-            original: try image.readUInt32(at: offset),
-            replacement: replacement,
-            summary: summary,
-            evidence: evidence
-        )
-    }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

@@ -79,16 +79,12 @@ enum FirmwareScriptRunner {
         var environment = ProcessInfo.processInfo.environment
         // Python patch tables call back into this exact Liter8 executable for
         // binary patching, so the workflow never depends on PATH or a stale build.
-        environment["LITER8_SELF"] = try currentExecutable().path
+        environment["LITER8_SELF"] = Liter8Resources.runningExecutable().resolvingSymlinksInPath().path
         environment["LITER8_RESOURCE_DIR"] = resources.base.path
         environment["LITER8_FW_ACTION"] = action
-        // Bundled helper tools and the selected venv win over unrelated host
-        // installations while ordinary system directories remain available.
-        let toolPaths = [
-            interpreter.deletingLastPathComponent().path,
-            resources.toolsDirectory.path,
-        ]
-        environment["PATH"] = (toolPaths + [environment["PATH"] ?? ""]) .joined(separator: ":")
+        environment["PATH"] = searchPath(
+            interpreter: interpreter, resources: resources, inherited: environment["PATH"]
+        )
         if let ipswSource {
             // The manifest above was validated from this exact tree. Override a
             // stale caller value so Python cannot quietly copy another IPSW via
@@ -136,21 +132,27 @@ enum FirmwareScriptRunner {
         // This is the path that reaches the device. Interrupting Liter8 has to
         // stop the helper and the restore tools it spawned, not leave them
         // streaming to a phone in DFU. See InterruptibleProcess.
-        try InterruptibleProcess.run(process, foregroundTerminal: action == "get-rd")
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            throw PatchfinderError.invalidFixture(
-                "\(scriptName) exited with status \(process.terminationStatus)"
-            )
-        }
+        try runChecked(process, script: scriptName, foregroundTerminal: action == "get-rd")
     }
 
-    /// Resolve the executable itself rather than trusting argv[0] to remain
-    /// relative after Python changes or inspects its working directory.
-    private static func currentExecutable() throws -> URL {
-        if let executable = Bundle.main.executableURL {
-            return executable.resolvingSymlinksInPath()
+    /// Child PATH for a bundled script: the selected interpreter and the bundled
+    /// helper tools win over unrelated host installations, while ordinary system
+    /// directories remain available.
+    static func searchPath(interpreter: URL, resources: Liter8Resources, inherited: String?) -> String {
+        [
+            interpreter.deletingLastPathComponent().path,
+            resources.toolsDirectory.path,
+            inherited ?? "",
+        ].joined(separator: ":")
+    }
+
+    /// Run a configured script process and fail unless it exits with status 0.
+    static func runChecked(_ process: Process, script: String, foregroundTerminal: Bool = false) throws {
+        try InterruptibleProcess.run(process, foregroundTerminal: foregroundTerminal)
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw PatchfinderError.invalidFixture(
+                "\(script) exited with status \(process.terminationStatus)"
+            )
         }
-        let argument = URL(fileURLWithPath: CommandLine.arguments[0])
-        return argument.absoluteURL.resolvingSymlinksInPath()
     }
 }

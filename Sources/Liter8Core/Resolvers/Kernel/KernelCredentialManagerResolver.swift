@@ -87,7 +87,7 @@ public struct KernelCredentialManagerResolver: Sendable {
             // 24A435 and are reached only through a taken address, so the stub
             // starts after any BTI C landing pad rather than on top of it.
             let start = ARM64.stubStart(atEntry: entry, in: image)
-            patches.append(try credentialPatch(
+            patches.append(try wordPatch(
                 id: "kernel.credential-manager.\(descriptor.id).result",
                 offset: start,
                 replacement: payload.result,
@@ -95,7 +95,7 @@ public struct KernelCredentialManagerResolver: Sendable {
                 evidence: [method, "genuine PACIBSP or BTI C function entry"],
                 image: image
             ))
-            patches.append(try credentialPatch(
+            patches.append(try wordPatch(
                 id: "kernel.credential-manager.\(descriptor.id).return",
                 offset: start + 4,
                 replacement: payload.returnInstruction,
@@ -161,23 +161,4 @@ public struct KernelCredentialManagerResolver: Sendable {
         }
         return best.offset
     }
-}
-
-private func credentialPatch(
-    id: String,
-    offset: UInt64,
-    replacement: UInt32,
-    summary: String,
-    evidence: [String],
-    image: BinaryImage
-) throws -> PatchRecord {
-    PatchRecord(
-        id: id,
-        component: "kernelcache",
-        offset: offset,
-        original: try image.readUInt32(at: offset),
-        replacement: replacement,
-        summary: summary,
-        evidence: evidence
-    )
 }

@@ -94,7 +94,7 @@ public enum IPSWManifestInspector {
     /// Apple plists have represented these identifiers as hexadecimal strings
     /// and as integer objects across different tooling. Accept both forms but
     /// reject anything else instead of silently treating it as zero.
-    private static func integer(_ value: Any?) -> UInt64? {
+    static func integer(_ value: Any?) -> UInt64? {
         if let number = value as? NSNumber {
             return number.uint64Value
         }

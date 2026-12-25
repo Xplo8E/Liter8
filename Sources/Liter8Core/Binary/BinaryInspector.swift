@@ -121,18 +121,7 @@ public struct BinaryInspector {
     /// hits, because seeing the real count is the point of a diagnosis.
     public func patternMatches(values: [UInt32], masks: [UInt32]) throws -> [UInt64] {
         let pattern = MaskedInstructionPattern(name: "inspect", values: values, masks: masks)
-        var hits: [UInt64] = []
-        let byteCount = UInt64(values.count * 4)
-        for range in layout.executableFileRanges
-            where range.upperBound - range.lowerBound >= byteCount
-        {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + byteCount <= range.upperBound {
-                if try pattern.matches(in: image, at: offset) { hits.append(offset) }
-                offset += 4
-            }
-        }
-        return hits
+        return try pattern.allMatches(in: image, layout: layout)
     }
 
     /// How many words of a signature survive at a candidate offset. Used to

@@ -44,26 +44,18 @@ public struct IBootProductionStatusResolver: Sendable {
     public init() {}
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
-        let anchors = image.findAll(utf8: Self.anchor, nulTerminated: true)
-        guard let stringOffset = anchors.only else {
-            if anchors.isEmpty { throw PatchfinderError.missingAnchor(Self.anchor) }
-            throw PatchfinderError.ambiguousAnchor(Self.anchor, count: anchors.count)
-        }
+        let stringOffset = try image.findAll(utf8: Self.anchor, nulTerminated: true)
+            .uniqueAnchor(Self.anchor)
 
         let references = try ARM64.adrpAddReferences(
             in: image,
             to: stringOffset,
             maximumInstructionGap: 2
         )
-        guard let reference = references.only else {
-            if references.isEmpty {
-                throw PatchfinderError.noCandidate("\(Self.name) string xref")
-            }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) string xref",
-                offsets: references.map(\.adrpOffset)
-            )
-        }
+        let reference = try references.uniqueCandidate(
+            "\(Self.name) string xref",
+            offsets: { $0.map(\.adrpOffset) }
+        )
 
         // The publish sequence is fixed-length from the ADD that completes the
         // name pointer, so validate every instruction rather than just the TBZ.
@@ -115,8 +107,4 @@ public struct IBootProductionStatusResolver: Sendable {
             ]
         )]
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

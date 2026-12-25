@@ -194,7 +194,3 @@ struct ObjCMetadata: Sendable {
         return result >= 0 ? UInt64(result) : nil
     }
 }
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
-}

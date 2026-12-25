@@ -18,6 +18,12 @@
 void l8_acm_install_if_ready(void);
 BOOL l8_acm_installed(void);
 
+/* l8_acm.m - byte access to, and creation of, LACSecureData-shaped objects.
+ * Shared with l8_acmdaemon.m; hidden so the dylib does not export them. */
+__attribute__((visibility("hidden"))) void l8_acm_bytes_of(id data, const void **bytes,
+                                                           size_t *len);
+__attribute__((visibility("hidden"))) id l8_acm_secure_data(const void *bytes, size_t len);
+
 /* l8_acmpool.m - the daemon-side ACM pool accounting override. */
 void l8_acmpool_install_if_ready(void);
 BOOL l8_acmpool_installed(void);

@@ -63,18 +63,27 @@ final class ReleaseFixtureTests: XCTestCase {
         ("mobileactivationd-n104-24A435.json", "mobileactivationd", 5),
     ]
 
-    func testEveryReleaseFixtureRediscoversItsSitesAndOutput() throws {
+    /// Verify every table row on `build`'s own binaries, then the total, which
+    /// alone notices a row removed from the table.
+    private func verifyEveryFixture(
+        build: String, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
         var checked = 0
-        for (fixture, binaryName, expected) in Self.fixtures {
-            let url = binary(binaryName)
+        for (releaseFixture, binaryName, expected) in Self.fixtures {
+            let fixture = releaseFixture.replacingOccurrences(of: "24A435", with: build)
+            let url = binary(binaryName, build: build)
             guard FileManager.default.fileExists(atPath: url.path) else {
-                throw XCTSkip("local 24A435 fixture binary \(binaryName) is absent")
+                throw XCTSkip("local \(build) fixture binary \(binaryName) is absent", file: file, line: line)
             }
-            let records = try manifest(fixture).verify(binaryAt: url)
-            XCTAssertEqual(records.count, expected, "\(fixture) record count")
+            let records = try manifest(fixture, build: build).verify(binaryAt: url)
+            XCTAssertEqual(records.count, expected, "\(fixture) record count", file: file, line: line)
             checked += records.count
         }
-        XCTAssertEqual(checked, 219, "every release record must be covered")
+        XCTAssertEqual(checked, 219, "every \(build) record must be covered", file: file, line: line)
+    }
+
+    func testEveryReleaseFixtureRediscoversItsSitesAndOutput() throws {
+        try verifyEveryFixture(build: "24A435")
     }
 
     /// The same oracles for `24A437`, the shipping build of the same kernel.
@@ -85,18 +94,7 @@ final class ReleaseFixtureTests: XCTestCase {
     /// proves the resolvers tracked the change rather than that the bytes never
     /// moved.
     func testEveryStableFixtureRediscoversItsSitesAndOutput() throws {
-        var checked = 0
-        for (fixture, binaryName, expected) in Self.fixtures {
-            let stableFixture = fixture.replacingOccurrences(of: "24A435", with: "24A437")
-            let url = binary(binaryName, build: "24A437")
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                throw XCTSkip("local 24A437 fixture binary \(binaryName) is absent")
-            }
-            let records = try manifest(stableFixture, build: "24A437").verify(binaryAt: url)
-            XCTAssertEqual(records.count, expected, "\(stableFixture) record count")
-            checked += records.count
-        }
-        XCTAssertEqual(checked, 219, "every stable record must be covered")
+        try verifyEveryFixture(build: "24A437")
     }
 
     /// The same oracles for iOS 27.2 `24B5084k`.
@@ -107,18 +105,7 @@ final class ReleaseFixtureTests: XCTestCase {
     /// the 219 records still resolve, so this suite is what would catch a
     /// resolver being quietly narrowed to fit one of the three builds.
     func testEveryTwoSevenTwoFixtureRediscoversItsSitesAndOutput() throws {
-        var checked = 0
-        for (fixture, binaryName, expected) in Self.fixtures {
-            let name = fixture.replacingOccurrences(of: "24A435", with: "24B5084k")
-            let url = binary(binaryName, build: "24B5084k")
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                throw XCTSkip("local 24B5084k fixture binary \(binaryName) is absent")
-            }
-            let records = try manifest(name, build: "24B5084k").verify(binaryAt: url)
-            XCTAssertEqual(records.count, expected, "\(name) record count")
-            checked += records.count
-        }
-        XCTAssertEqual(checked, 219, "every 27.2 record must be covered")
+        try verifyEveryFixture(build: "24B5084k")
     }
 
     func testTFP0ResolverMatchesEverySupportedKernel() throws {
@@ -207,6 +194,30 @@ final class ReleaseFixtureTests: XCTestCase {
         }
     }
 
+    /// `subject` must be `build`'s own manifest, pin a complete output hash and
+    /// describe the same operations as `reference`.
+    private func assertSameOperations(
+        _ subject: FixtureManifest, _ reference: FixtureManifest, build: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let name = "\(subject.resolver) \(build)"
+        XCTAssertEqual(subject.target.build, build, name, file: file, line: line)
+        XCTAssertEqual(subject.target.board, reference.target.board, name, file: file, line: line)
+        XCTAssertEqual(subject.target.component, reference.target.component, name, file: file, line: line)
+        XCTAssertEqual(subject.resolver, reference.resolver, name, file: file, line: line)
+        XCTAssertEqual(
+            subject.expectedPatches.map(\.id).sorted(),
+            reference.expectedPatches.map(\.id).sorted(),
+            "\(name) must cover the same patch ids as \(reference.target.build)",
+            file: file, line: line
+        )
+        XCTAssertNotNil(
+            subject.expectedOutputSHA256,
+            "\(name) must pin a complete output hash",
+            file: file, line: line
+        )
+    }
+
     /// 27.2 must describe the same operations as the release builds.
     ///
     /// This is the comparison that matters most of the three, because 27.2
@@ -219,15 +230,7 @@ final class ReleaseFixtureTests: XCTestCase {
             let release = try manifest(fixture)
             let newer = try manifest(name, build: "24B5084k")
 
-            XCTAssertEqual(newer.target.build, "24B5084k")
-            XCTAssertEqual(newer.target.board, release.target.board)
-            XCTAssertEqual(newer.resolver, release.resolver)
-            XCTAssertEqual(
-                newer.expectedPatches.map(\.id).sorted(),
-                release.expectedPatches.map(\.id).sorted(),
-                "\(newer.resolver) must cover the same patch ids on 27.2"
-            )
-            XCTAssertNotNil(newer.expectedOutputSHA256)
+            assertSameOperations(newer, release, build: "24B5084k")
             // Every 27.2 input really is a different file. 24A437 shipped some
             // components byte-identical to 24A435, so that build deliberately
             // does not assert this; asserting it here is what proves these
@@ -256,19 +259,7 @@ final class ReleaseFixtureTests: XCTestCase {
             let release = try manifest(fixture)
             let stable = try manifest(stableFixture, build: "24A437")
 
-            XCTAssertEqual(stable.target.build, "24A437")
-            XCTAssertEqual(stable.target.board, release.target.board)
-            XCTAssertEqual(stable.target.component, release.target.component)
-            XCTAssertEqual(stable.resolver, release.resolver)
-            XCTAssertEqual(
-                stable.expectedPatches.map(\.id).sorted(),
-                release.expectedPatches.map(\.id).sorted(),
-                "\(stable.resolver) must cover the same patch ids on both builds"
-            )
-            XCTAssertNotNil(
-                stable.expectedOutputSHA256,
-                "\(stable.resolver) must pin a complete output hash"
-            )
+            assertSameOperations(stable, release, build: "24A437")
         }
     }
 
@@ -302,18 +293,7 @@ final class ReleaseFixtureTests: XCTestCase {
                 betaByResolver[release.resolver],
                 "no beta-4 fixture for resolver \(release.resolver)"
             )
-            XCTAssertEqual(release.target.build, "24A435")
-            XCTAssertEqual(release.target.board, beta.target.board)
-            XCTAssertEqual(release.target.component, beta.target.component)
-            XCTAssertEqual(
-                release.expectedPatches.map(\.id).sorted(),
-                beta.expectedPatches.map(\.id).sorted(),
-                "\(release.resolver) must cover the same patch ids on both builds"
-            )
-            XCTAssertNotNil(
-                release.expectedOutputSHA256,
-                "\(release.resolver) must pin a complete output hash"
-            )
+            assertSameOperations(release, beta, build: "24A435")
             XCTAssertNotEqual(
                 release.sha256, beta.sha256,
                 "\(release.resolver) release input must not be the beta-4 binary"

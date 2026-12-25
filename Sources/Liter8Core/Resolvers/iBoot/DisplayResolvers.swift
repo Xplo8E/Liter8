@@ -38,10 +38,7 @@ public struct IBSSSkipDisplayInitResolver: Sendable {
             }
             offset += 4
         }
-        guard let callOffset = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate(Self.name) }
-            throw PatchfinderError.ambiguousCandidate(Self.name, offsets: candidates)
-        }
+        let callOffset = try candidates.uniqueCandidate(Self.name)
         return [PatchRecord(
             id: "ibss.display.skip-initialization",
             component: "iBSS",
@@ -207,8 +204,4 @@ public struct IBECPinotForceIDResolver: Sendable {
             ),
         ]
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

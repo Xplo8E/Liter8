@@ -4,18 +4,8 @@ import XCTest
 @testable import Liter8Core
 
 final class DeviceTreeAndIM4PTests: XCTestCase {
-    private var researchRoot: URL {
-        // Large Apple firmware files are local research inputs and are never
-        // committed to the public package.
-        liter8PrivateFixtureRoot(from: #filePath)
-    }
-
     private func localFile(_ relativePath: String) throws -> URL {
-        let url = researchRoot.appendingPathComponent(relativePath)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw XCTSkip("local firmware fixture is absent: \(relativePath)")
-        }
-        return url
+        try liter8PrivateFixture(relativePath, orSkip: "local firmware fixture is absent: \(relativePath)")
     }
 
     private func sha256(_ data: Data) -> String {

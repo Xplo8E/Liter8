@@ -69,15 +69,52 @@ def validate_document(document: dict, expected_pristine: int | None) -> dict:
     launch_daemons = document["LaunchDaemons"]
     if not isinstance(launch_daemons, dict):
         raise JobShapeError("cache has no usable LaunchDaemons dictionary")
-    if expected_pristine is not None:
-        additions = sum(key in launch_daemons for key in KNOWN_LITER8_JOBS)
-        expected = expected_pristine + additions
-        if len(launch_daemons) != expected:
-            raise JobShapeError(
-                f"cache has {len(launch_daemons)} daemons, expected {expected} "
-                f"({expected_pristine} pristine plus {additions} Liter8 jobs)"
-            )
+    validate_daemon_count(document, expected_pristine)
     return launch_daemons
+
+
+def validate_daemon_count(document: dict, expected_pristine: int | None) -> None:
+    """Require the profile's daemon count plus the Liter8 jobs already present.
+
+    Kept apart from validate_document because patch_watchdogd_job.py uses it
+    without the top-level key requirement.
+    """
+    if expected_pristine is None:
+        return
+    launch_daemons = document.get("LaunchDaemons")
+    if not isinstance(launch_daemons, dict):
+        raise JobShapeError("cache has no usable LaunchDaemons dictionary")
+    additions = sum(key in launch_daemons for key in KNOWN_LITER8_JOBS)
+    expected = expected_pristine + additions
+    if len(launch_daemons) != expected:
+        raise JobShapeError(
+            f"cache has {len(launch_daemons)} daemons, expected {expected} "
+            f"({expected_pristine} pristine plus {additions} Liter8 jobs)"
+        )
+
+
+def parse_arguments(
+    description: str, *, apply_help: str, remove_help: str
+) -> tuple[argparse.Namespace, Path]:
+    """Parse the guarded cache-editor options and require an existing cache."""
+    parser = argparse.ArgumentParser(
+        description=description, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("cache", help="path to launchd.plist (the service cache)")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--apply", action="store_true", help=apply_help)
+    action.add_argument("--remove", action="store_true", help=remove_help)
+    parser.add_argument(
+        "--expected-pristine-daemons",
+        type=int,
+        help="profile-owned daemon count before Liter8 adds its jobs",
+    )
+    arguments = parser.parse_args()
+
+    path = Path(arguments.cache)
+    if not path.is_file():
+        sys.exit(f"[!] not a file: {path}")
+    return arguments, path
 
 
 def apply_job(document: dict) -> bool:
@@ -104,23 +141,11 @@ def remove_job(document: dict) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    arguments, path = parse_arguments(
+        __doc__,
+        apply_help="add the registration job",
+        remove_help="remove the registration job",
     )
-    parser.add_argument("cache", help="path to launchd.plist (the service cache)")
-    action = parser.add_mutually_exclusive_group()
-    action.add_argument("--apply", action="store_true", help="add the registration job")
-    action.add_argument("--remove", action="store_true", help="remove the registration job")
-    parser.add_argument(
-        "--expected-pristine-daemons",
-        type=int,
-        help="profile-owned daemon count before Liter8 adds its jobs",
-    )
-    arguments = parser.parse_args()
-
-    path = Path(arguments.cache)
-    if not path.is_file():
-        sys.exit(f"[!] not a file: {path}")
 
     try:
         document = load(path)

@@ -72,4 +72,12 @@ public struct BinaryImage: Sendable {
         if nulTerminated { needle.append(0) }
         return findAll(needle)
     }
+
+    /// Return the byte after the NUL terminating the previous C string.
+    /// If the phrase begins at file offset zero, zero is already the start.
+    func containingCStringStart(beforeOrAt offset: UInt64) -> UInt64 {
+        var cursor = Int(offset)
+        while cursor > 0, data[cursor - 1] != 0 { cursor -= 1 }
+        return UInt64(cursor)
+    }
 }

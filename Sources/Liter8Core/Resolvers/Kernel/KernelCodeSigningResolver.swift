@@ -95,9 +95,10 @@ public struct KernelPPLAllowInvalidResolver: Sendable {
 
     // The 13-word final-state producer, exact for T8020. Index 10 has two
     // encodings (STP of two words vs a 64-bit STUR) depending on the Darwin 25
-    // point release; both clear pmap+0xb4. Nothing here is masked: this is an
+    // point release; both clear pmap+0xb4. The pattern ignores that word and `resolve`
+    // then accepts only those two values. No other word is masked: this is an
     // exact byte signature, and a build that differs must be re-confirmed.
-    private static let producer: [UInt32] = [
+    private static let producer = MaskedInstructionPattern(name: "PPL pmap allow-invalid producer", referenceWords: [
         0x6f00_e400, // movi.2d v0, #0
         0x3c85_8260, // stur q0, [x19, #0x58]
         0xf900_3e7f, // str xzr, [x19, #0x78]
@@ -108,30 +109,23 @@ public struct KernelPPLAllowInvalidResolver: Sendable {
         0x3902_627f, // strb wzr, [x19, #0x98]
         Opcode.movW8One,
         0x780c_1268, // sturh w8, [x19, #0xc1]
-        0x2916_fe7f, // stp wzr, wzr, [x19, #0xb4]   (variant A)
+        0x2916_fe7f, // one of producerWord10
         0xd503_3bbf, // dmb ish
         Opcode.strW8X19_0xb0,
+    ], ignoring: [10])
+    private static let producerWord10: Set<UInt32> = [
+        0x2916_fe7f, // stp wzr, wzr, [x19, #0xb4]   (variant A)
+        0xf80b_427f, // stur xzr, [x19, #0xb4]       (variant B)
     ]
-    private static let producerVariantBWord10: UInt32 = 0xf80b_427f // stur xzr, [x19, #0xb4]
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
 
-        var hits: [UInt64] = []
-        let count = Self.producer.count
-        let byteCount = UInt64(count * 4)
-        for range in layout.executableFileRanges
-            where range.upperBound - range.lowerBound >= byteCount {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + byteCount <= range.upperBound {
-                if try Self.matchesProducer(in: image, at: offset) { hits.append(offset) }
-                offset += 4
-            }
-        }
-        guard hits.count == 1, let entry = hits.first else {
-            if hits.isEmpty { throw PatchfinderError.noCandidate("PPL pmap allow-invalid producer") }
-            throw PatchfinderError.ambiguousCandidate("PPL pmap allow-invalid producer", offsets: hits)
-        }
+        // Filter before the uniqueness check, so a lookalike with some other
+        // word 10 is neither accepted nor counted as a second candidate.
+        let entry = try Self.producer.allMatches(in: image, layout: layout)
+            .filter { Self.producerWord10.contains(try image.readUInt32(at: $0 + 10 * 4)) }
+            .uniqueCandidate(Self.producer.name)
 
         let immOffset = entry + 8 * 4
         let refcountOffset = entry + 12 * 4
@@ -161,18 +155,6 @@ public struct KernelPPLAllowInvalidResolver: Sendable {
                 evidence: evidence
             ),
         ]
-    }
-
-    private static func matchesProducer(in image: BinaryImage, at offset: UInt64) throws -> Bool {
-        for index in producer.indices {
-            let word = try image.readUInt32(at: offset + UInt64(index * 4))
-            if index == 10 {
-                if word != producer[10] && word != producerVariantBWord10 { return false }
-            } else if word != producer[index] {
-                return false
-            }
-        }
-        return true
     }
 }
 
@@ -213,12 +195,7 @@ public struct KernelVMFaultCSBypassResolver: Sendable {
                 offset += 4
             }
         }
-        guard candidates.count == 1, let site = candidates.first else {
-            if candidates.isEmpty {
-                throw PatchfinderError.noCandidate("vm_fault_enter cs_bypass test")
-            }
-            throw PatchfinderError.ambiguousCandidate("vm_fault_enter cs_bypass test", offsets: candidates)
-        }
+        let site = try candidates.uniqueCandidate("vm_fault_enter cs_bypass test")
         return [PatchRecord(
             id: "kernel.codesign.vm-fault-cs-bypass",
             component: "kernelcache",
@@ -324,12 +301,10 @@ public struct KernelVMMapProtectResolver: Sendable {
                 offset += 4
             }
         }
-        guard hits.count == 1, let hit = hits.first else {
-            if hits.isEmpty { throw PatchfinderError.noCandidate("vm_map_protect execute-downgrade gate") }
-            throw PatchfinderError.ambiguousCandidate(
-                "vm_map_protect execute-downgrade gate", offsets: hits.map(\.offset)
-            )
-        }
+        let hit = try hits.uniqueCandidate(
+            "vm_map_protect execute-downgrade gate",
+            offsets: { $0.map(\.offset) }
+        )
 
         // The executable range holding the gate, so the follow-up stays in code.
         // `conditionalTarget` yields a file offset and

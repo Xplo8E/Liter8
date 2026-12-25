@@ -166,9 +166,7 @@ enum ARM64 {
 
     static func branchLinkTarget(instruction: UInt32, at offset: UInt64) -> UInt64? {
         guard instruction & 0xFC00_0000 == 0x9400_0000 else { return nil }
-        let encoded = Int64(instruction & 0x03FF_FFFF)
-        let signed = (encoded & (1 << 25)) == 0 ? encoded : encoded - (1 << 26)
-        return UInt64(bitPattern: Int64(bitPattern: offset) &+ signed * 4)
+        return directBranchTarget(instruction: instruction, at: offset)
     }
 
     /// Encode a direct B or BL after every semantic destination has been

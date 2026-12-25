@@ -50,10 +50,6 @@ BOOL l8_acmdaemon_installed(void) {
     return atomic_load(&gDaemonInstalled);
 }
 
-#ifndef LITER8_PASSCODE_STATE
-#define LITER8_PASSCODE_STATE "/var/mobile/Library/l8acm.passcode-set"
-#endif
-
 static void l8_acmdaemon_mark_state(void) {
     int fd = open(LITER8_PASSCODE_STATE, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (fd >= 0) close(fd);
@@ -97,35 +93,12 @@ static BOOL l8_acmdaemon_fetch(long type, uint8_t *out, size_t *outLen) {
     return NO;
 }
 
-/* Same byte accessors as the client section: the credential data object is
- * the LACSecureData-shaped externalization, bytes + length by msgSend. */
-static const void *l8_acmdaemon_bytes_of(id data, size_t *len) {
-    if (data == nil) {
-        *len = 0;
-        return NULL;
-    }
-    const void *bytes = ((const void *(*)(id, SEL))objc_msgSend)(
-        data, sel_registerName("bytes"));
-    *len = (size_t)((unsigned long (*)(id, SEL))objc_msgSend)(data,
-                                                              sel_registerName("length"));
-    return bytes;
-}
-
-static id l8_acmdaemon_secure_data(const void *bytes, size_t len) {
-    Class secureData = NSClassFromString(@"LACSecureData");
-    if (secureData == Nil) return nil;
-    /* Class factory: already autoreleased, never release again (the
-     * double-autorelease was the client-side stale-pool bug). */
-    return ((id (*)(id, SEL, const void *, unsigned long))objc_msgSend)(
-        (id)secureData, sel_registerName("secureDataWithBytes:length:"), bytes,
-        (unsigned long)len);
-}
-
 /* v56@0:8@16q24@32@40@?48 */
 static void l8_daemon_setCredential(id self, SEL sel, id data, long type, id options,
                                     id originator, id reply) {
-    size_t len = 0;
-    const void *bytes = l8_acmdaemon_bytes_of(data, &len);
+    const void *bytes;
+    size_t len;
+    l8_acm_bytes_of(data, &bytes, &len);
     if (l8_marker_enabled() && bytes != NULL && len > 0) {
         l8_acmdaemon_store(type, bytes, len);
         os_log_error(OS_LOG_DEFAULT,
@@ -143,7 +116,7 @@ static void l8_daemon_credentialOfType(id self, SEL sel, long type, id originato
         uint8_t blob[L8_ACMD_MAX_BLOB];
         size_t len = 0;
         if (reply != nil && l8_acmdaemon_fetch(type, blob, &len)) {
-            id data = l8_acmdaemon_secure_data(blob, len);
+            id data = l8_acm_secure_data(blob, len);
             if (data != nil) {
                 os_log_error(OS_LOG_DEFAULT,
                              "l8acmdaemon: serving %zu-byte blob for type %{public}ld "

@@ -25,4 +25,11 @@ public extension Data {
         }
         self = decoded
     }
+
+    /// Little-endian bytes of ARM64 instruction words, as they appear in a file.
+    internal init(instructionWords words: [UInt32]) {
+        self.init(words.flatMap { word in
+            Swift.withUnsafeBytes(of: word.littleEndian, Array.init)
+        })
+    }
 }

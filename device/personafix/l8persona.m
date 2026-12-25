@@ -52,6 +52,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import "../localauthfix/l8_hooking.h"
 
 #include <dlfcn.h>
 #include <mach-o/loader.h>
@@ -150,16 +151,6 @@ static NSString *string_property(id object, const char *name) {
  * meant any request at all got rewritten, because on this hardware the second
  * half of that condition is permanently true. Rejections are logged, so a build
  * that changes these values shows up as lost fallbacks rather than silence. */
-/* A method's type encoding with the frame offsets stripped, leaving the type
- * letters the casts actually depend on. Same helper as l8localauth. */
-static void encoding_letters(const char *encoding, char *out, size_t size) {
-    size_t n = 0;
-    for (const char *p = encoding; p != NULL && *p != '\0' && n + 1 < size; p++) {
-        if (*p < '0' || *p > '9') out[n++] = *p;
-    }
-    out[n] = '\0';
-}
-
 static BOOL persona_is_substitutable(NSString *named, NSString *primary) {
     if (![named isKindOfClass:[NSString class]]) return NO;
     if ([named isEqualToString:@L8_PERSONA_PLACEHOLDER]) return YES;
@@ -269,7 +260,7 @@ static void install_if_ready(void) {
      *
      * B@:^@ read from the live runtime on n104/24B5099f. */
     char letters[64];
-    encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
+    l8_encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
     if (strcmp(letters, "B@:^@") != 0) {
         os_log_error(OS_LOG_DEFAULT, "l8persona: resolvePersonaWithError: encoding is "
                      "%{public}s, expected B@:^@; not hooked (pid %d)", letters, getpid());

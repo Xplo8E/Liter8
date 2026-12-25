@@ -49,7 +49,7 @@ public struct KernelValeriaResolver: Sendable {
             description: "Valeria selector-8 owner load to inactive-owner shim"
         )
 
-        var patches = [try valeriaPatch(
+        var patches = [try wordPatch(
             id: "kernel.valeria.class-command-registration.inactive-owner-check",
             offset: ownerLoad,
             replacement: redirectedOwnerLoad,
@@ -62,7 +62,7 @@ public struct KernelValeriaResolver: Sendable {
         )]
 
         for (index, item) in shim.enumerated() {
-            patches.append(try valeriaPatch(
+            patches.append(try wordPatch(
                 id: "kernel.valeria.registration-shim.\(index)",
                 offset: cave + UInt64(index * 4),
                 replacement: item.word,
@@ -95,9 +95,10 @@ public struct KernelValeriaResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> UInt64 {
-        let tail = try Self.cavePredecessor.uniqueMatch(in: image, layout: layout)
-        let sandboxCave = tail + UInt64(Self.cavePredecessor.values.count * 4)
-        let cave = sandboxCave + UInt64(Self.sandboxReservedWords * 4)
+        let predecessor = KernelSandboxResolver.cavePredecessor()
+        let tail = try predecessor.uniqueMatch(in: image, layout: layout)
+        let sandboxCave = tail + UInt64(predecessor.values.count * 4)
+        let cave = sandboxCave + UInt64(KernelSandboxResolver.shimTemplate.count * 4)
         let completeRange = sandboxCave..<(cave
             + UInt64(Self.registrationShimTemplate.count * 4))
         let caveRange = cave..<completeRange.upperBound
@@ -114,42 +115,8 @@ public struct KernelValeriaResolver: Sendable {
             throw PatchfinderError.noCandidate("zero-filled Valeria cave after Sandbox reservation")
         }
 
-        // A direct branch into these words means the padding is not actually
-        // unclaimed. Decode in virtual-address space because this shim calls
-        // from a fileset kext into padding owned by the kernel Mach-O.
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                let instruction = try image.readUInt32(at: offset)
-                if let sourceAddress = layout.virtualAddress(forFileOffset: offset),
-                   let targetAddress = ARM64.directBranchTarget(
-                    instruction: instruction,
-                    at: sourceAddress
-                   ),
-                   let target = layout.fileOffset(forVirtualAddress: targetAddress),
-                   caveRange.contains(target)
-                {
-                    throw PatchfinderError.invalidFixture(
-                        "direct branch at \(offset.hex) targets the proposed Valeria cave"
-                    )
-                }
-                offset += 4
-            }
-        }
-
-        // Kernel collections encode authenticated pointer targets in the low
-        // word as file offsets. Reject a pre-existing pointer into our range.
-        var pointerOffset: UInt64 = 0
-        while pointerOffset + 8 <= UInt64(image.count) {
-            let pointer = try image.readUInt64(at: pointerOffset)
-            let target = UInt64(UInt32(truncatingIfNeeded: pointer))
-            if pointer >> 32 != 0, caveRange.contains(target) {
-                throw PatchfinderError.invalidFixture(
-                    "chained pointer at \(pointerOffset.hex) targets the proposed Valeria cave"
-                )
-            }
-            pointerOffset += 8
-        }
+        try rejectDirectBranches(into: caveRange, named: "Valeria", layout: layout)
+        try rejectChainedPointers(into: caveRange, named: "Valeria", image: image)
         return cave
     }
 
@@ -190,12 +157,12 @@ public struct KernelValeriaResolver: Sendable {
     }
 }
 
-private extension KernelValeriaResolver {
+extension KernelValeriaResolver {
     // Selector 8 reaches the provider's +0x5c0 command-gate action. Its tail
     // differs from the adjacent message-callback action by storing X20 in the
     // second callback slot, which makes this owner check unique. PAC
     // discriminator immediates may drift between linked collections.
-    static let classCommandRegistrationOwnerCheck = MaskedInstructionPattern(
+    private static let classCommandRegistrationOwnerCheck = MaskedInstructionPattern(
         name: "IOUSBDeviceInterface class-command callback owner check",
         values: [
             0xF940_6A68, 0xB400_0008, 0x1100_4C00, 0x1400_0000,
@@ -215,7 +182,7 @@ private extension KernelValeriaResolver {
 
     // BTI C; PACIBSP; save X20/X19 and FP/LR; establish FP; preserve provider;
     // load provider->_callbackOwner from +0xd0; skip release when null.
-    static let directClear = MaskedInstructionPattern(
+    private static let directClear = MaskedInstructionPattern(
         name: "IOUSBDeviceInterface direct callback owner clear",
         values: [
             0xD503_245F, 0xD503_237F, 0xA9BE_4FF4, 0xA901_7BFD,
@@ -231,37 +198,19 @@ private extension KernelValeriaResolver {
         ]
     )
 
-    static let legacyDirectClear = MaskedInstructionPattern(
+    // `directClear` without its leading BTI C landing pad.
+    private static let legacyDirectClear = MaskedInstructionPattern(
         name: "IOUSBDeviceInterface legacy direct callback owner clear",
-        values: [
-            0xD503_237F, 0xA9BE_4FF4, 0xA901_7BFD,
-            0x9100_43FD, 0xAA00_03F3, 0xF940_6800, 0xB400_0000,
-            0, 0, 0, 0, 0, 0, 0,
-            0xA90D_7E7F, 0xF900_727F, 0x5280_0000,
-        ],
-        masks: [
-            0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
-            0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFF00_001F,
-            0, 0, 0, 0, 0, 0, 0,
-            0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
-        ]
+        values: Array(directClear.values.dropFirst()),
+        masks: Array(directClear.masks.dropFirst())
     )
-
-    // Same reviewed function tail used to allocate the scoped Sandbox shim.
-    // Its 33 words remain exclusively owned by KernelSandboxResolver.
-    static let cavePredecessor = MaskedInstructionPattern(
-        name: "completed function before shared kernel executable padding",
-        values: [0xF940_07EF, 0xF82D_798F, 0x1400_0000, 0x9100_43FF, 0xD65F_03C0],
-        masks:  [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF]
-    )
-
-    static let sandboxReservedWords = 33
 
     // The patched instruction originally loads callbackOwner into X8. The shim
     // reproduces that result for null and live owners. For an inactive owner,
     // it clears the retained owner while already on the provider command gate,
     // restores the replacement user client in X1, and returns X8 == 0 so the
-    // existing CBZ enters the stock registration path.
+    // existing CBZ enters the stock registration path. The tfp0 shim starts
+    // after this template's word count.
     static let registrationShimTemplate: [(word: UInt32, summary: String)] = [
         (0xD503_245F, "BTI C - indirect-call landing pad"),
         (0xD503_237F, "PACIBSP - sign LR before making nested calls"),
@@ -278,23 +227,4 @@ private extension KernelValeriaResolver {
         (0xA8C1_7BF5, "LDP X21,LR,[SP],#0x10 - restore state and signed return"),
         (0xD65F_0FFF, "RETAB - authenticated return to selector-8 registration"),
     ]
-}
-
-private func valeriaPatch(
-    id: String,
-    offset: UInt64,
-    replacement: UInt32,
-    summary: String,
-    evidence: [String],
-    image: BinaryImage
-) throws -> PatchRecord {
-    PatchRecord(
-        id: id,
-        component: "kernelcache",
-        offset: offset,
-        original: try image.readUInt32(at: offset),
-        replacement: replacement,
-        summary: summary,
-        evidence: evidence
-    )
 }

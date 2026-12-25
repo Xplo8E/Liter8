@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +16,7 @@ from pathlib import Path
 import usb.core
 
 from apticket import TICKET_NAME, capture_from_debug_log, tickets_from_debug_log
+from device_boot import require_executable
 from liter8_workflow import Context, WorkflowError, main_guard, run
 
 # libirecovery.h: IRECV_K_RECOVERY_MODE_1 through _4.
@@ -59,19 +59,6 @@ def restore_log_path(context: Context) -> Path:
         candidate = logs / f"restore-cfw-{timestamp}-{suffix}.log"
         suffix += 1
     return candidate
-
-
-def executable_from_environment(variable: str, command: str) -> str:
-    value = os.environ.get(variable)
-    if value:
-        path = Path(value).expanduser().resolve()
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-        raise WorkflowError(f"{variable} is not executable: {path}")
-    found = shutil.which(command)
-    if not found:
-        raise WorkflowError(f"{command} is required; pass --{command} <executable>")
-    return found
 
 
 @contextmanager
@@ -153,10 +140,15 @@ def restore() -> None:
     verifier = context.resources / "scripts/verify_cfw.py"
     run([Path(sys.executable), verifier])
 
-    usbliter8ctl = shutil.which("usbliter8ctl")
-    if not usbliter8ctl:
-        raise WorkflowError("bundled usbliter8ctl is missing")
-    idevicerestore = executable_from_environment("LITER8_IDEVICERESTORE", "idevicerestore")
+    usbliter8ctl = require_executable(
+        None, name="usbliter8ctl", missing="bundled usbliter8ctl is missing"
+    )
+    idevicerestore = require_executable(
+        os.environ.get("LITER8_IDEVICERESTORE"),
+        name="idevicerestore",
+        value_label="LITER8_IDEVICERESTORE",
+        missing="idevicerestore is required; pass --idevicerestore <executable>",
+    )
     log_path = restore_log_path(context)
 
     stage(2, "start the restore-scoped TSS proxy")
