@@ -15,6 +15,7 @@ func measuredThree(_ value: Int) -> Int { return value + 303 }
 func measuredFour(_ value: Int) -> Int { return value + 404 }
 func measuredFive(_ value: Int) -> Int { return value + 505 }
 func measuredSix(_ value: Int) -> Int { return value + 606 }
+func measuredSeven(_ value: Int) -> Int { return value + 707 }
 """
 
 
@@ -134,6 +135,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(skipped, 0)
         self.assertTrue(any("Sources/copied.swift:1-6" in item and "Sources/original.swift:1-6" in item
                             for item in messages))
+        self.assertEqual(len(messages), 1)
         self.write("docs/note.md", "Unrelated docs.\n")
         untouched = self.commit("docs only")
         _, _, merge_base, changes = self.inspect(copied, untouched)

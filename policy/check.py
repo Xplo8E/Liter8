@@ -324,8 +324,11 @@ def duplication(repo: GitRepo, base: str, head: str, changes: list[Change]) -> t
                           if place[0] != origin[0] or abs(place[1] - origin[1]) >= BLOCK_LINES), None)
             if other is None:
                 continue
-            if any(origin[0] == old[0] and abs(origin[1] - old[1]) < BLOCK_LINES
-                   and other[0] == prior[0] and abs(other[1] - prior[1]) < BLOCK_LINES
+            def near(left, right):
+                return left[0] == right[0] and abs(left[1] - right[1]) < BLOCK_LINES
+
+            if any((near(origin, old) and near(other, prior))
+                   or (near(origin, prior) and near(other, old))
                    for old, prior in reported):
                 continue
             reported.append((origin, other))
