@@ -125,6 +125,19 @@ class PolicyTests(unittest.TestCase):
         errors, _, _, _ = self.inspect(head, fixed)
         self.assertEqual(errors, [])
 
+    def test_legacy_whitespace_is_untouched_and_fixture_examples_are_advisory(self):
+        self.write("scripts/legacy.py", "old = 1  \n")
+        old = self.commit("legacy whitespace")
+        self.write("scripts/legacy.py", "old = 1  \nnew = 2\n")
+        changed = self.commit("new clean line")
+        errors, _, _, _ = self.inspect(old, changed)
+        self.assertEqual(errors, [])
+        self.write("fixtures/conflict-example.txt", "<<<<<<< HEAD\nleft  \n=======\nright\n>>>>>>> branch\n")
+        fixture = self.commit("fixture example")
+        errors, notes, _, _ = self.inspect(changed, fixture)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("conflict marker" in note for note in notes))
+
     def test_new_copy_is_advisory_but_existing_or_removed_copy_is_not(self):
         self.write("Sources/original.swift", CODE_BLOCK)
         original = self.commit("one block")
