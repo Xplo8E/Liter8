@@ -60,6 +60,7 @@ class Change:
 class GitRepo:
     def __init__(self, root: Path):
         self.root = root
+        self._tree_modes: dict[str, dict[str, str]] = {}
 
     def run(self, *args: str) -> bytes:
         result = subprocess.run(
@@ -77,9 +78,24 @@ class GitRepo:
     def blob(self, rev: str, path: str) -> bytes:
         return self.run("show", f"{rev}:{path}")
 
+    def tree_modes(self, rev: str) -> dict[str, str]:
+        if rev not in self._tree_modes:
+            modes = {}
+            for entry in self.run("ls-tree", "-r", "-z", rev).split(b"\0"):
+                if entry:
+                    metadata, path = entry.split(b"\t", 1)
+                    modes[path.decode("utf-8", "surrogateescape")] = metadata.split(b" ", 1)[0].decode("ascii")
+            self._tree_modes[rev] = modes
+        return self._tree_modes[rev]
+
     def paths(self, rev: str) -> list[str]:
-        raw = self.run("ls-tree", "-r", "--name-only", "-z", rev)
-        return [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+        return [path for path, mode in self.tree_modes(rev).items() if mode != "160000"]
+
+    def entry_mode(self, rev: str, path: str) -> str:
+        mode = self.tree_modes(rev).get(path)
+        if mode is None:
+            raise PolicyUnavailable(f"incomplete PR diff: missing tree entry for {path}")
+        return mode
 
     def changes(self, base: str, head: str) -> list[Change]:
         raw = self.run("diff", "--no-ext-diff", "--find-renames", "--name-status", "-z", base, head)
@@ -233,6 +249,9 @@ def objective(repo: GitRepo, pr: dict, base: str, head: str, changes: list[Chang
             reason = artifact_reason(path)
             if reason:
                 errors.append(f"{path}: new path contains a {reason}; remove it from this PR")
+        if repo.entry_mode(head, path) == "160000":
+            notes.append(f"{path}: submodule pin; text checks skipped")
+            continue
         lines = read_text(repo, head, path)
         if lines is None:
             notes.append(f"{path}: binary or non-UTF-8 data; text checks skipped")
@@ -276,6 +295,9 @@ def duplication(repo: GitRepo, base: str, head: str, changes: list[Change]) -> t
     skipped = 0
     for change in changes:
         if change.new is None or not code_path(change.new):
+            continue
+        if repo.entry_mode(head, change.new) == "160000":
+            skipped += 1
             continue
         data = repo.blob(head, change.new)
         if len(data) > 512_000 or b"\0" in data:

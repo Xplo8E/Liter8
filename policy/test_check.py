@@ -116,6 +116,18 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(any("binary" in note for note in notes))
         self.assertTrue(any(change.status == "R" and change.new == "docs/new name.md" for change in changes))
 
+    def test_submodule_pin_change_skips_text_without_failing(self):
+        path = "vendor/idevicerestore"
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{path}")
+        self.git("commit", "-q", "-m", "first submodule pin")
+        old = self.git("rev-parse", "HEAD")
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{'2' * 40},{path}")
+        self.git("commit", "-q", "-m", "update submodule pin")
+        head = self.git("rev-parse", "HEAD")
+        errors, notes, _, _ = self.inspect(old, head)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("submodule pin" in note for note in notes))
+
     def test_new_whitespace_and_conflict_block_but_fenced_example_passes(self):
         self.write("scripts/example.py", "value = 1  \n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> branch\n")
         head = self.commit("bad text")
