@@ -23,7 +23,7 @@ BLOCK_LINES = 6
 MAX_ADVISORIES = 8
 CODE_SUFFIXES = {".swift", ".py", ".sh", ".zsh", ".c", ".h", ".m", ".mm", ".cpp"}
 POLICY_PATHS = {
-    "AGENTS.md", "README.md", "docs/CONTRIBUTING.md", "docs/RELEASE_PROCESS.md",
+    "AGENTS.md", "docs/CONTRIBUTING.md", "docs/RELEASE_PROCESS.md",
     ".github/pull_request_template.md", ".github/workflows/liter8-policy.yml",
     "policy/check.py", "policy/README.md", "policy/test_check.py",
 }
