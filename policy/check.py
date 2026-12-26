@@ -153,11 +153,12 @@ def route_error(pr: dict) -> str | None:
 
 def artifact_reason(path: str) -> str | None:
     parts = path.split("/")
-    root = parts[0]
     name = parts[-1].lower()
-    if root in {".build", ".swiftpm", ".liter8", ".setup-cache"} | LOCAL_WORK_DIRS:
+    directories = parts[:-1]
+    if any(part in {".build", ".swiftpm", ".liter8", ".setup-cache"} | LOCAL_WORK_DIRS
+           for part in directories):
         return "generated or local work directory"
-    if root.startswith(".run-") or "__pycache__" in parts:
+    if any(part.startswith(".run-") or part == "__pycache__" for part in directories):
         return "generated cache or run directory"
     if name == ".ds_store" or name.endswith(".pyc"):
         return "generated cache or Finder metadata"

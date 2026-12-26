@@ -94,10 +94,13 @@ class PolicyTests(unittest.TestCase):
 
     def test_new_prohibited_artifact_then_deletion(self):
         self.write(".build/generated.bin", b"\x00\x01")
+        self.write("nested/.build/generated.bin", b"\x00\x01")
         added = self.commit("add artifact")
         errors, _, _, _ = self.inspect(self.base, added)
         self.assertTrue(any(".build/generated.bin" in error for error in errors))
+        self.assertTrue(any("nested/.build/generated.bin" in error for error in errors))
         (self.root / ".build/generated.bin").unlink()
+        (self.root / "nested/.build/generated.bin").unlink()
         deleted = self.commit("remove artifact")
         errors, _, _, _ = self.inspect(added, deleted)
         self.assertEqual(errors, [])
