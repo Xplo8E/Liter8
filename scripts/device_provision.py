@@ -29,9 +29,32 @@ def prepare_runtime(context: Context) -> Path:
     workflow = root / "workflow"
     workflow.mkdir(parents=True, exist_ok=True)
 
-    # Refresh source-controlled inputs on every invocation, while leaving
-    # payload/, boot/work and other generated state intact for resumability.
-    shutil.copytree(source, workflow, dirs_exist_ok=True)
+    # Ignore locally built products when refreshing the reviewed sources. A
+    # check after provisioning must compare the device against the products
+    # just built in this runtime, not older ignored files in the source tree.
+    generated = {
+        ".": {"payload"},
+        "photoforce": {"pfruntimeprobe", "pfwatch"},
+        "ddiwatch": {"ddiwatch"},
+        "boothelper": {"l8boot"},
+        "launchdhook": {"lhook.dylib", "systemhook.dylib", "sbextissue", "lhookctl"},
+        "pairingfix": {"l8pair.dylib"},
+        "coreauthfix": {"l8coreauth.dylib"},
+        "remotexpcfix": {"l8remotepairing.dylib"},
+        "fdrfix": {"l8fdr.dylib", "l8radio"},
+        "keychainprobe": {"l8keychain.dylib"},
+        "acmucfix": {"l8acmuc.dylib"},
+        "wififix": {"l8wifi.dylib"},
+        "localauthfix": {"l8localauth.dylib"},
+        "personafix": {"l8persona.dylib"},
+        "trustdfix": {"l8trustd.dylib"},
+    }
+
+    def ignore_generated(directory: str, names: list[str]) -> set[str]:
+        relative = Path(directory).relative_to(source).as_posix()
+        return generated.get(relative, set()).intersection(names)
+
+    shutil.copytree(source, workflow, dirs_exist_ok=True, ignore=ignore_generated)
 
     tools = root / "tools"
     tools.mkdir(exist_ok=True)

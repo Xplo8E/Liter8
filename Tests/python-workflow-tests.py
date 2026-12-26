@@ -912,13 +912,58 @@ class ContextTests(unittest.TestCase):
         self.assertTrue((runtime.parent / "tools/sshpass").is_symlink())
 
         # Generated payloads are intentionally resumable across CLI runs.
-        # exist_ok because prepare_runtime copies the whole of device/, so this
-        # directory is already there on any checkout where payloads were built.
         generated = runtime / "payload/operator-note"
         generated.parent.mkdir(exist_ok=True)
         generated.write_text("keep me")
         self.assertEqual(prepare_runtime(context), runtime)
         self.assertEqual(generated.read_text(), "keep me")
+
+    def test_device_runtime_refresh_does_not_replace_built_payloads(self):
+        """A post-provision check must retain this run's device references."""
+        device = self.resources / "device"
+        payloads = self.resources / "payloads"
+        tools = self.resources / "tools"
+        for directory in (device, payloads, tools):
+            directory.mkdir()
+        bootstrap = device / "bootstrap_1900.tar.zst"
+        ssh = payloads / "ssh.tar.gz"
+        oslog = payloads / "oslog"
+        for artifact in (bootstrap, ssh, oslog):
+            artifact.write_bytes(b"fixture")
+        (tools / "sshpass").write_bytes(b"fixture")
+
+        generated = (
+            "payload/l8pair.dylib",
+            "payload/lhookctl",
+            "payload/tweaks/TweakInject/l8localauth.dylib",
+            "boothelper/l8boot",
+            "launchdhook/lhookctl",
+        )
+        for relative in generated:
+            artifact = device / relative
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.write_bytes(b"stale source build")
+        script = device / "sshrd_provision.sh"
+        script.write_text("old source")
+
+        context = self.make_context()
+        with (
+            patch("device_provision.BOOTSTRAP_SHA256", sha256_file(bootstrap)),
+            patch("device_provision.SSHRD_PAYLOAD_SHA256", sha256_file(ssh)),
+            patch("device_provision.OSLOG_SHA256", sha256_file(oslog)),
+        ):
+            runtime = prepare_runtime(context)
+            for relative in generated:
+                self.assertFalse((runtime / relative).exists(), relative)
+                artifact = runtime / relative
+                artifact.parent.mkdir(parents=True, exist_ok=True)
+                artifact.write_bytes(b"current runtime build")
+            script.write_text("updated source")
+            self.assertEqual(prepare_runtime(context), runtime)
+
+        self.assertEqual((runtime / "sshrd_provision.sh").read_text(), "updated source")
+        for relative in generated:
+            self.assertEqual((runtime / relative).read_bytes(), b"current runtime build")
 
     def test_command_runner_passes_curated_environment(self):
         result = run(

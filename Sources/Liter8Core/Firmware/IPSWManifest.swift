@@ -901,9 +901,9 @@ public enum DeviceWorkflowRegistry {
                 restoreIBSSAdditionalPlans: []
             )
         ),
-        // iOS 27.3.1 (24C101), the 24C69 point release. Host-side only, no
-        // device run: `fw prepare`, `survey` (29 resolved, 0 failed, every
-        // plan count matching 24C69 on a kernelcache byte-identical apart
+        // iOS 27.3.1 (24C101), the 24C69 point release. `fw prepare` and
+        // `survey` passed (29 resolved, 0 failed, every plan count matching
+        // 24C69 on a kernelcache byte-identical apart
         // from UUID and build strings), the userland plans against this
         // build's own restore ramdisk and mounted rootfs (asr 1, restored-fdr
         // 1, coreauthd 1, ctkd 2, mobileactivationd 5, commcenter 3, the
@@ -911,8 +911,17 @@ public enum DeviceWorkflowRegistry {
         // commands that first reproduced 24B156's recorded values. launchd
         // shares 24C69's digest (byte-identical rootfs binaries) while the
         // service-cache digest is this volume's own; 738 daemons and 64
-        // Setup methods, matching 24C69. Nothing has booted this build, so
-        // `supportsTFP0KernelTaskPort` stays off.
+        // Setup methods, matching 24C69. On iPhone12,1/n104ap, an erase
+        // restore, SSHRD boot, bootstrap, provisioning, first normal boot,
+        // and first-boot finalization passed on device. The post-finalize
+        // check passed, and lockdownd still reported 27.3.1 (24C101).
+        // A second tethered normal boot and post-finalize check passed. The
+        // operator completed Setup and opened Safari, Camera, Photos and
+        // Sileo; those processes were observed, and Sileo opened again after
+        // the repeat boot and unlock. Baseband firmware and CommCenter were
+        // present, but there was no SIM, so carrier service, voice, SMS and
+        // cellular data remain unverified. Keep this profile experimental
+        // and `supportsTFP0KernelTaskPort` off; tfp0 is untested.
         DeviceWorkflowProfile(
             id: "iphone12,1-n104ap-24C101",
             productVersion: "27.3.1",
