@@ -2,6 +2,8 @@
 
 For someone about to change the code. [README.md](README.md) covers using it.
 
+Start with the [contribution guide](docs/CONTRIBUTING.md) for branch selection, PR scope and evidence expectations.
+
 Swift decides, Python plumbs. Swift picks the firmware profile, parses the binary formats, works out where each patch goes, checks the bytes before writing, and signs the artifacts. Python mounts images, moves files, calls the external tools and walks the device through each stage. No offsets in the Python, no `device_class` branches either.
 
 ## What's where
