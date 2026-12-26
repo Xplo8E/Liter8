@@ -613,7 +613,9 @@ final class FirmwareProfileTests: XCTestCase {
     /// shipped kernelcache is byte-identical to 24C69's apart from UUID and
     /// build strings, so no new kernel entry; the device entries carry
     /// oracles measured from each board family's own volume, launchd shared
-    /// with 24C69 and service caches new, all experimental, no device run.
+    /// with 24C69 and service caches new. n104 is reviewed after its own
+    /// restore, provisioning, finalization and repeat boot; Pro boards remain
+    /// experimental without device runs.
     ///
     /// The Pro entries are checked in
     /// `testProEntriesAreExperimentalAndMeasuredSeparately`.
@@ -633,7 +635,7 @@ final class FirmwareProfileTests: XCTestCase {
         let n104 = try XCTUnwrap(
             DeviceWorkflowRegistry.profiles.first { $0.id == "iphone12,1-n104ap-24C101" }
         )
-        XCTAssertEqual(n104.validationState, .experimental)
+        XCTAssertEqual(n104.validationState, .reviewed)
         XCTAssertEqual(n104.launchdSHA256,
                        "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a")
         XCTAssertEqual(n104.launchdCacheSHA256,

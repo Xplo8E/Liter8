@@ -57,7 +57,7 @@ PRs welcome on any of these, especially SEP.
 | iOS 27.2.1      | `24B156`   | run          | experimental | experimental | experimental      |
 | iOS 27.3 beta 1 | `24C5037i` | run          | experimental | experimental | -                 |
 | iOS 27.3        | `24C69`    | experimental | experimental | experimental | -                 |
-| iOS 27.3.1      | `24C101`   | experimental | experimental | experimental | -                 |
+| iOS 27.3.1      | `24C101`   | run          | experimental | experimental | -                 |
 | iOS 27.4 beta 1 | `24D5036h` | experimental | experimental | experimental | -                 |
 
 **run**: I did an erase restore, booted it normally, then rebooted and it came back up.
@@ -238,6 +238,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 - [Baseband and cellular](docs/design/BASEBAND_AND_CELLULAR.md): how each problem was found, and what failed
 - [iOS 27 `24A435` resolver and device evidence](docs/plans/IOS_27_24A435_RC_PATCHES.md)
 - [iPhone 11 beta 4 device run](docs/runs/IOS_27_BETA4_IPHONE11.md)
+- [iPhone 11 `24C101` device run](docs/runs/IOS_27_3_1_24C101_N104AP.md)
 - [iPhone SE 2nd generation `24B156` port run](docs/runs/IOS_27_2_24B156_D79AP_SE2020.md)
 - [iPhone 11 `24A446` pairing and watchdog research](docs/runs/IOS_27_24A446_PAIRING_AND_WATCHDOG.md)
 - tfp0 kernel read/write on [`24A446`](docs/runs/IOS_27_24A446_TFP0.md) and [`24C5037i`](docs/runs/IOS_273_24C5037i_TFP0.md)

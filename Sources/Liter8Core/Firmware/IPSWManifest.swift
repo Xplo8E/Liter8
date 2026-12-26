@@ -903,8 +903,8 @@ public enum DeviceWorkflowRegistry {
         ),
         // iOS 27.3.1 (24C101), the 24C69 point release. `fw prepare` and
         // `survey` passed (29 resolved, 0 failed, every plan count matching
-        // 24C69 on a kernelcache byte-identical apart
-        // from UUID and build strings), the userland plans against this
+        // 24C69 on a kernelcache byte-identical apart from UUID and build
+        // strings), as did the userland plans against this
         // build's own restore ramdisk and mounted rootfs (asr 1, restored-fdr
         // 1, coreauthd 1, ctkd 2, mobileactivationd 5, commcenter 3, the
         // same counts as 24C69), and the four oracles below, measured with
@@ -920,8 +920,10 @@ public enum DeviceWorkflowRegistry {
         // Sileo; those processes were observed, and Sileo opened again after
         // the repeat boot and unlock. Baseband firmware and CommCenter were
         // present, but there was no SIM, so carrier service, voice, SMS and
-        // cellular data remain unverified. Keep this profile experimental
-        // and `supportsTFP0KernelTaskPort` off; tfp0 is untested.
+        // cellular data remain unverified. This n104ap workflow is reviewed;
+        // the Pro boards below remain experimental. Keep
+        // `supportsTFP0KernelTaskPort` off; tfp0 is untested. See
+        // docs/runs/IOS_27_3_1_24C101_N104AP.md for the device evidence.
         DeviceWorkflowProfile(
             id: "iphone12,1-n104ap-24C101",
             productVersion: "27.3.1",
@@ -931,7 +933,7 @@ public enum DeviceWorkflowRegistry {
             chipID: 0x8030,
             boardID: 0x04,
             extractedDirectoryName: "iPhone12,1_27.3.1_24C101_Restore",
-            validationState: .experimental,
+            validationState: .reviewed,
             launchdSHA256: "d5505e1608e9551ddb09cf9efcf2a5a6a003daf60282bafe70400502d170934a",
             launchdCacheSHA256: "c61441f98d264f596bdfce3cf569d9d6670f178dace4a05886b94954d71164a1",
             launchdCacheDaemonCount: 738,

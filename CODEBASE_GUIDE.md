@@ -58,8 +58,8 @@ Swift decides, Python plumbs. Swift picks the firmware profile, parses the binar
 
 ## Supported builds
 
-Twenty `DeviceWorkflowProfile` entries. Nine are iPhone 11 `n104ap`, and all
-nine are `.reviewed` after full device runs:
+Thirty `DeviceWorkflowProfile` entries. Thirteen are iPhone 11 `n104ap`;
+eleven are `.reviewed` after device runs:
 
 | Build | Version | State |
 | --- | --- | --- |
@@ -73,21 +73,23 @@ nine are `.reviewed` after full device runs:
 | `24B119` | 27.2 | reviewed |
 | `24B156` | 27.2.1 | reviewed |
 | `24C5037i` | 27.3 beta 1 | reviewed |
+| `24C101` | 27.3.1 | reviewed |
 
-The remaining eleven are `.experimental` entries for `d421ap` and `d431ap` on
-`24A437`, `24A446`, `24B119`, `24B156` and `24C5037i`, which have no device run
-on those boards.
+The other two n104 entries (`24C69` and `24D5036h`) are `.experimental`.
+Sixteen Pro and Pro Max entries are `.experimental` across `24A437`,
+`24A446`, `24B119`, `24B156`, `24C5037i`, `24C69`, `24C101` and `24D5036h`.
+The iPhone SE 2nd generation `24B156` entry is also `.experimental` pending
+broader validation.
 
 `supports()` requires an exact build match, so anything else fails at `fw prepare`.
 
 Resolver profiles are a separate list and do not line up one to one. `ios27-24A435-n104ap` covers `24A435`, `24A437` and `24A446` because the kernels share an XNU fingerprint, and `ios272-24B119-n104ap` covers all three 24B119 boards plus `24B156` for the same reason: `kernelcache.release.iphone12` and `kernelcache.release.iphone12b` are different artifacts that embed the same XNU string, so they cannot be given separate profiles without making `detect` ambiguous. 24B156 joined that profile's `builds` because its kernelcache is byte-identical to 24B119's apart from UUID/version metadata and every kernel plan resolves to identical records on both. `ios273b1-24C5037i-n104ap` is the same situation again for 27.3 beta 1: both kernelcaches were measured (every applicable plan resolves on each) and the full userland set resolves against each board's own ramdisk and root filesystem. The n104 device entry is reviewed after a full device run; the Pro boards behind it stay experimental. `ios27-beta2-24A5370h-d421ap` exists only as a credential-manager signature reference for `d421ap`/`d431ap`, with no workflow behind it. A resolver profile existing says nothing about whether the device workflow is supported.
 
-`.experimental` means the build's exact-build data is recorded and every plan
-resolves, but no restore or boot has been run on that board. `fw prepare` and
-every prepared device action refuse such a build unless `--experimental` is
-passed. The six `d421ap`/`d431ap` entries are in that state: their oracles were
-measured from their own root filesystems, but nobody has restored or booted an
-11 Pro or Pro Max.
+`.experimental` means the profile has not completed device validation. `fw
+prepare` and every prepared device action refuse such a build unless
+`--experimental` is passed. The Pro and Pro Max oracles were measured from
+their own root filesystems, but those boards have no device run. The SE entry
+has one contributor run and remains experimental pending broader validation.
 
 ## Flags and environment
 

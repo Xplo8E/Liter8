@@ -160,6 +160,31 @@ struct IPSWManifestTests {
         #expect(profile?.validationState == .reviewed)
     }
 
+    @Test func twentyFourC101SelectsReviewedIPhone11ButNotProBoards() throws {
+        let iphone11 = try identity(
+            version: "27.3.1", build: "24C101",
+            products: ["iPhone12,1"], boards: [("0x04", "n104ap")]
+        )
+        let profile = DeviceWorkflowRegistry.profile(for: iphone11)
+        #expect(profile?.id == "iphone12,1-n104ap-24C101")
+        #expect(profile?.validationState == .reviewed)
+        #expect(profile?.bootPlan.supportsTFP0KernelTaskPort == false)
+
+        let proIPSW = try identity(
+            version: "27.3.1", build: "24C101",
+            products: ["iPhone12,3", "iPhone12,5"],
+            boards: [("0x06", "d421ap"), ("0x02", "d431ap")]
+        )
+        #expect(DeviceWorkflowRegistry.matchingProfiles(for: proIPSW).isEmpty)
+        let proProfiles = DeviceWorkflowRegistry.matchingProfiles(
+            for: proIPSW, includeExperimental: true
+        )
+        #expect(Set(proProfiles.map(\.id)) == [
+            "iphone12,3-d421ap-24C101", "iphone12,5-d431ap-24C101",
+        ])
+        #expect(proProfiles.allSatisfy { $0.validationState == .experimental })
+    }
+
     /// The identity parsed from a synthetic binary-plist BuildManifest for T8030
     /// boards, with the hex-string IDs Apple ships.
     private func identity(
