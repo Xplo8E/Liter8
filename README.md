@@ -39,8 +39,6 @@ Tethered iOS 27 jailbreak for iPhone 11.
 - **Apple services**, iCloud included (the App Store is the exception, see above). Push has no token, because minting one needs a real activation record, which needs a SEP-attested key. Measured, not assumed
 - **MobileBackup2**. Both clients reach the service and negotiate, then the backup fails because the boot has no normal persona state
 
-PRs welcome on any of these, especially SEP.
-
 ## Supported firmware
 
 | Firmware        | Build      | iPhone 11    | 11 Pro       | 11 Pro Max   | iPhone SE 2nd gen |
@@ -260,7 +258,9 @@ git push -u origin docs/fix-link
 
 Choose `Xplo8E/Liter8:dev` as the PR base on GitHub. The [contribution guide](docs/CONTRIBUTING.md) has the review and evidence expectations.
 
-PRs are welcome on anything under [Doesn't work yet](#doesnt-work-yet), especially SEP. The 11 Pro and Pro Max are open too: if you own one and want to take the port on, I'll help where I can. Or if you'd rather help on the hardware side, there's a [coffee link](https://buymeacoffee.com/xplo8e) and that's what it'd go towards. Either route is fine, and so is neither.
+Focused fixes and research that narrow a [known limitation](#doesnt-work-yet) are welcome. State the build, board, observed result and remaining gaps; describe partial progress as research, and reserve device-support claims for end-to-end evidence.
+
+The 11 Pro and Pro Max are open too: if you own one and want to take the port on, I'll help where I can. Or if you'd rather help on the hardware side, there's a [coffee link](https://buymeacoffee.com/xplo8e) and that's what it'd go towards. Either route is fine, and so is neither.
 
 ## Credits
 
