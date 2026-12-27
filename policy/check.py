@@ -222,17 +222,21 @@ def fence_lines(lines: list[str], path: str) -> set[int]:
 
 
 def conflict_ranges(lines: list[str], added: set[int], fenced: set[int]) -> list[int]:
-    starts = [n for n, line in enumerate(lines, 1) if n not in fenced and line.startswith("<<<<<<< ")]
     hits = []
-    for start in starts:
-        separator = next((n for n in range(start + 1, min(start + 201, len(lines) + 1))
-                          if n not in fenced and lines[n - 1] == "======="), None)
-        if separator is None:
+    start = separator = None
+    for number, line in enumerate(lines, 1):
+        if number in fenced:
             continue
-        end = next((n for n in range(separator + 1, min(separator + 201, len(lines) + 1))
-                    if n not in fenced and lines[n - 1].startswith(">>>>>>> ")), None)
-        if end is not None and any(n in added for n in (start, separator, end)):
-            hits.append(start)
+        if line.startswith("<<<<<<< "):
+            start, separator = number, None
+        elif line == "=======" and start is not None and separator is None:
+            separator = number
+        elif line.startswith(">>>>>>> "):
+            if start is not None and separator is not None and any(
+                marker in added for marker in (start, separator, number)
+            ):
+                hits.append(start)
+            start = separator = None
     return hits
 
 

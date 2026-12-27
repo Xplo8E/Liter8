@@ -140,6 +140,18 @@ class PolicyTests(unittest.TestCase):
         errors, _, _, _ = self.inspect(head, fixed)
         self.assertEqual(errors, [])
 
+    def test_long_conflict_sides_are_rejected(self):
+        self.write("scripts/long-left.sh", "<<<<<<< HEAD\n" + "echo left\n" * 201
+                   + "=======\necho right\n>>>>>>> branch\n")
+        self.write("scripts/long-right.sh", "<<<<<<< HEAD\necho left\n=======\n"
+                   + "echo right\n" * 201 + ">>>>>>> branch\n")
+        head = self.commit("unresolved long conflicts")
+        errors, _, _, _ = self.inspect(self.base, head)
+        self.assertTrue(any("scripts/long-left.sh:1: unresolved conflict marker block" == error
+                            for error in errors))
+        self.assertTrue(any("scripts/long-right.sh:1: unresolved conflict marker block" == error
+                            for error in errors))
+
     def test_legacy_whitespace_is_untouched_and_fixture_examples_are_advisory(self):
         self.write("scripts/legacy.py", "old = 1  \n")
         old = self.commit("legacy whitespace")
