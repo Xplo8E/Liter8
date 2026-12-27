@@ -3,25 +3,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
 from pathlib import Path
 
-from liter8_workflow import Context, WorkflowError, main_guard, run
+from liter8_workflow import Context, WorkflowError, main_guard, run, sha256_file
 
 
 BOOTSTRAP_SHA256 = "8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb"
 SSHRD_PAYLOAD_SHA256 = "ddfa230acd2789c7e61ddb0d2ec3df9a6c741f2ddcab58fc1a826d278be1d74d"
 OSLOG_SHA256 = "b15e0091dbf9d4276a2159d1f8f912425411c0b1516e8f0df873364ce909bbeb"
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def prepare_runtime(context: Context) -> Path:
@@ -37,9 +29,32 @@ def prepare_runtime(context: Context) -> Path:
     workflow = root / "workflow"
     workflow.mkdir(parents=True, exist_ok=True)
 
-    # Refresh source-controlled inputs on every invocation, while leaving
-    # payload/, boot/work and other generated state intact for resumability.
-    shutil.copytree(source, workflow, dirs_exist_ok=True)
+    # Ignore locally built products when refreshing the reviewed sources. A
+    # check after provisioning must compare the device against the products
+    # just built in this runtime, not older ignored files in the source tree.
+    generated = {
+        ".": {"payload"},
+        "photoforce": {"pfruntimeprobe", "pfwatch"},
+        "ddiwatch": {"ddiwatch"},
+        "boothelper": {"l8boot"},
+        "launchdhook": {"lhook.dylib", "systemhook.dylib", "sbextissue", "lhookctl"},
+        "pairingfix": {"l8pair.dylib"},
+        "coreauthfix": {"l8coreauth.dylib"},
+        "remotexpcfix": {"l8remotepairing.dylib"},
+        "fdrfix": {"l8fdr.dylib", "l8radio"},
+        "keychainprobe": {"l8keychain.dylib"},
+        "acmucfix": {"l8acmuc.dylib"},
+        "wififix": {"l8wifi.dylib"},
+        "localauthfix": {"l8localauth.dylib"},
+        "personafix": {"l8persona.dylib"},
+        "trustdfix": {"l8trustd.dylib"},
+    }
+
+    def ignore_generated(directory: str, names: list[str]) -> set[str]:
+        relative = Path(directory).relative_to(source).as_posix()
+        return generated.get(relative, set()).intersection(names)
+
+    shutil.copytree(source, workflow, dirs_exist_ok=True, ignore=ignore_generated)
 
     tools = root / "tools"
     tools.mkdir(exist_ok=True)

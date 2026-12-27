@@ -105,20 +105,27 @@ static BOOL l8_acm_read_random(uint8_t out[L8_ACM_MASTER_LEN]) {
     return ok;
 }
 
-static void l8_acm_load_master_once(void) {
+/* Read the published master key into gMasterKey and mark it loaded when all of
+ * it arrived. Returns the byte count, or -1 when the file cannot be opened; a
+ * short read leaves partial bytes in gMasterKey for the caller to clear. */
+static ssize_t l8_acm_read_master(void) {
     int fd = open(LITER8_ACM_MASTER, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t got = 0;
-        while (got < L8_ACM_MASTER_LEN) {
-            ssize_t n = read(fd, gMasterKey + got, (size_t)(L8_ACM_MASTER_LEN - got));
-            if (n <= 0) break;
-            got += n;
-        }
-        close(fd);
-        if (got == L8_ACM_MASTER_LEN) {
-            gMasterLoaded = YES;
-            return;
-        }
+    if (fd < 0) return -1;
+    ssize_t got = 0;
+    while (got < L8_ACM_MASTER_LEN) {
+        ssize_t n = read(fd, gMasterKey + got, (size_t)(L8_ACM_MASTER_LEN - got));
+        if (n <= 0) break;
+        got += n;
+    }
+    close(fd);
+    if (got == L8_ACM_MASTER_LEN) gMasterLoaded = YES;
+    return got;
+}
+
+static void l8_acm_load_master_once(void) {
+    ssize_t got = l8_acm_read_master();
+    if (got == L8_ACM_MASTER_LEN) return;
+    if (got >= 0) {
         memset(gMasterKey, 0, sizeof gMasterKey);
         os_log_error(OS_LOG_DEFAULT,
                      "l8acm: master key at %{public}s short-read (%zd), forwarding to ACM",
@@ -133,7 +140,7 @@ static void l8_acm_load_master_once(void) {
      * so "come back later" would permanently disable software crypto in
      * this process. */
     const char *temp = LITER8_ACM_MASTER ".new";
-    fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd >= 0) {
         BOOL ok = l8_acm_read_random(gMasterKey);
         if (ok) {
@@ -171,20 +178,7 @@ static void l8_acm_load_master_once(void) {
     /* Lost the creation race: the winner is between open() and rename().
      * Bounded wait for the published file, then a fresh full read. */
     for (int attempt = 0; attempt < 100; attempt++) {
-        fd = open(LITER8_ACM_MASTER, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            ssize_t got = 0;
-            while (got < L8_ACM_MASTER_LEN) {
-                ssize_t n = read(fd, gMasterKey + got, (size_t)(L8_ACM_MASTER_LEN - got));
-                if (n <= 0) break;
-                got += n;
-            }
-            close(fd);
-            if (got == L8_ACM_MASTER_LEN) {
-                gMasterLoaded = YES;
-                return;
-            }
-        }
+        if (l8_acm_read_master() == L8_ACM_MASTER_LEN) return;
         usleep(10000); /* 10 ms; the publish is microseconds away */
     }
     memset(gMasterKey, 0, sizeof gMasterKey);
@@ -203,18 +197,17 @@ static BOOL l8_acm_load_master(void) {
  * call bytes/length on the inputs and build the output with
  * +[LACSecureData secureDataWithBytes:length:]). Access stays behind
  * objc_msgSend casts: nothing here links LocalAuthenticationCore. */
-static BOOL l8_acm_bytes_of(id data, const void **bytes, size_t *len) {
+void l8_acm_bytes_of(id data, const void **bytes, size_t *len) {
     if (data == nil) {
         *bytes = NULL;
         *len = 0;
-        return YES;
+        return;
     }
     *bytes = ((const void *(*)(id, SEL))objc_msgSend)(data, sel_registerName("bytes"));
     *len = (size_t)((unsigned long (*)(id, SEL))objc_msgSend)(data, sel_registerName("length"));
-    return YES;
 }
 
-static id l8_acm_secure_data(const void *bytes, size_t len) {
+id l8_acm_secure_data(const void *bytes, size_t len) {
     Class secureData = NSClassFromString(@"LACSecureData");
     if (secureData == Nil) return nil;
     id result = ((id (*)(id, SEL, const void *, unsigned long))objc_msgSend)(

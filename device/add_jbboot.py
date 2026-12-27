@@ -40,6 +40,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from add_ddi_services import load
+
 CACHE_KEY = "/System/Library/LaunchDaemons/com.jbboot.plist"
 LABEL = "com.jbboot"
 SCRIPT = "/usr/local/bin/jbboot.sh"
@@ -60,10 +62,6 @@ JBBOOT_JOB = {
     "StandardOutPath": "/var/mobile/jbboot.log",
     "StandardErrorPath": "/var/mobile/jbboot.log",
 }
-
-def load(path):
-    with open(path, "rb") as f:
-        return plistlib.load(f)
 
 
 def main():

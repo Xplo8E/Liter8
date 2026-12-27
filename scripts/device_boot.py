@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -13,7 +12,7 @@ import time
 from pathlib import Path
 
 from boot_artifacts import has_txm, selected_passthrough
-from liter8_workflow import Context, WorkflowError, main_guard, run
+from liter8_workflow import Context, WorkflowError, main_guard, run, sha256_file
 
 
 # The order and pauses come from the beta-4 sequence that was reliable on the
@@ -60,28 +59,22 @@ def firmware_sequence(context: Context, mode: str) -> list[tuple[str, str, int]]
     )
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def require_executable(
-    value: str | None, *, name: str, path_fallback: bool, missing: str = ""
+    value: str | None, *, name: str, value_label: str = "", missing: str = ""
 ) -> str:
-    """Resolve a transport, preferring an explicit selection over the PATH."""
+    """Resolve a host tool, preferring an explicit selection over the PATH.
+
+    value_label is what a bad explicit value is called in the error.
+    """
     if value:
         path = Path(value).expanduser().resolve()
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
-        raise WorkflowError(f"{name} is not executable: {path}")
-    if path_fallback:
-        found = shutil.which(name)
-        if found:
-            return found
-    raise WorkflowError(missing or f"{name} is required")
+        raise WorkflowError(f"{value_label or name} is not executable: {path}")
+    found = shutil.which(name)
+    if not found:
+        raise WorkflowError(missing or f"{name} is required")
+    return found
 
 
 def validate_boot_set(context: Context, expected_mode: str) -> Path:
@@ -147,14 +140,13 @@ def boot() -> None:
     irecovery = require_executable(
         os.environ.get("LITER8_IRECOVERY"),
         name="irecovery",
-        path_fallback=True,
         missing=(
             "irecovery was not found on PATH.\n"
             "  install it with: brew install libirecovery\n"
             "  or pass the one you want: --irecovery /path/to/irecovery"
         ),
     )
-    usbliter8ctl = require_executable(None, name="usbliter8ctl", path_fallback=True)
+    usbliter8ctl = require_executable(None, name="usbliter8ctl")
 
     print("[*] stage 1: raw iBSS through the RP2350 transport", flush=True)
     result = subprocess.run([usbliter8ctl, "boot", str(root / "iBSS.raw")])

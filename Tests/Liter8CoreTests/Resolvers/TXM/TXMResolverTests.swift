@@ -61,11 +61,10 @@ final class TXMResolverTests: XCTestCase {
 
     /// Same sites on the 27.2 build the device runs, where every offset moved.
     func testDebugMappingResolverOn24B5099f() throws {
-        let txm = liter8PrivateFixtureRoot(from: #filePath)
-            .appendingPathComponent("offsets/txm/txm_24B5099f_n104_pristine.raw")
-        guard FileManager.default.fileExists(atPath: txm.path) else {
-            throw XCTSkip("local 24B5099f TXM fixture is absent")
-        }
+        let txm = try liter8PrivateFixture(
+            "offsets/txm/txm_24B5099f_n104_pristine.raw",
+            orSkip: "local 24B5099f TXM fixture is absent"
+        )
         let records = try TXMDebugMappingResolver().resolve(in: BinaryImage(contentsOf: txm))
         XCTAssertEqual(
             Dictionary(uniqueKeysWithValues: records.map { ($0.offset, $0.replacementWord) }),
@@ -139,11 +138,10 @@ final class TXMResolverTests: XCTestCase {
     /// its shape. STRH WZR,[X20,#0x220] / STRB WZR,[X20,#0x222] /
     /// STRB W8,[X20,#0x226] / STRH WZR,[X20,#0x2CC].
     func testPermissiveFlagsResolverOn24B5099f() throws {
-        let txm = liter8PrivateFixtureRoot(from: #filePath)
-            .appendingPathComponent("offsets/txm/txm_24B5099f_n104_pristine.raw")
-        guard FileManager.default.fileExists(atPath: txm.path) else {
-            throw XCTSkip("local 24B5099f TXM fixture is absent")
-        }
+        let txm = try liter8PrivateFixture(
+            "offsets/txm/txm_24B5099f_n104_pristine.raw",
+            orSkip: "local 24B5099f TXM fixture is absent"
+        )
         let records = try TXMPermissiveFlagsResolver().resolve(in: BinaryImage(contentsOf: txm))
         XCTAssertEqual(
             Dictionary(uniqueKeysWithValues: records.map { ($0.offset, $0.replacementWord) }),
@@ -215,20 +213,6 @@ final class TXMResolverTests: XCTestCase {
             data.replaceSubrange(start..<start + 4, with: withUnsafeBytes(of: word.littleEndian, Array.init))
         }
         return BinaryImage(data: data)
-    }
-
-    private func assertThrows<T>(
-        _ expression: @autoclosure () throws -> T,
-        file: StaticString = #filePath,
-        line: UInt = #line,
-        matching: (PatchfinderError) -> Bool
-    ) {
-        XCTAssertThrowsError(try expression(), file: file, line: line) { error in
-            guard let patchError = error as? PatchfinderError else {
-                return XCTFail("unexpected error \(error)", file: file, line: line)
-            }
-            XCTAssertTrue(matching(patchError), "wrong error: \(patchError)", file: file, line: line)
-        }
     }
 
     func testTXMPlanManifestsVerifyCompleteOutputs() throws {

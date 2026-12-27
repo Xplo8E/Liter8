@@ -72,23 +72,27 @@ struct MaskedInstructionPattern: Sendable {
         return true
     }
 
-    func uniqueMatch(in image: BinaryImage, layout: MachOLayout) throws -> UInt64 {
+    /// Every matching offset in executable code, in file order.
+    ///
+    /// `limit` stops the scan once that many hits are found. A caller that
+    /// needs the complete list, as an ambiguity error does, must not pass it.
+    func allMatches(
+        in image: BinaryImage,
+        layout: MachOLayout,
+        limit: Int = .max
+    ) throws -> [UInt64] {
         var hits: [UInt64] = []
-        let byteCount = UInt64(values.count * 4)
-        for range in layout.executableFileRanges
-            where range.upperBound - range.lowerBound >= byteCount
+        for offset in layout.executableOffsets(window: UInt64(values.count * 4))
+            where try matches(in: image, at: offset)
         {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + byteCount <= range.upperBound {
-                if try matches(in: image, at: offset) { hits.append(offset) }
-                offset += 4
-            }
+            hits.append(offset)
+            if hits.count >= limit { break }
         }
-        guard let hit = hits.only else {
-            if hits.isEmpty { throw PatchfinderError.noCandidate(name) }
-            throw PatchfinderError.ambiguousCandidate(name, offsets: hits)
-        }
-        return hit
+        return hits
+    }
+
+    func uniqueMatch(in image: BinaryImage, layout: MachOLayout) throws -> UInt64 {
+        try allMatches(in: image, layout: layout).uniqueCandidate(name)
     }
 
     /// Count matching instructions without imposing a pass/fail threshold.
@@ -136,6 +140,33 @@ struct MaskedInstructionPattern: Sendable {
     }
 }
 
-private extension Collection {
+extension Collection {
+    /// The sole element, or nil when there are none or several.
     var only: Element? { count == 1 ? first : nil }
+
+    /// The sole candidate for a patch site. Refuses an empty result, and
+    /// refuses several while naming every location in `offsets`.
+    func uniqueCandidate(_ name: String, offsets: ([Element]) -> [UInt64]) throws -> Element {
+        guard let candidate = only else {
+            if isEmpty { throw PatchfinderError.noCandidate(name) }
+            throw PatchfinderError.ambiguousCandidate(name, offsets: offsets(Array(self)))
+        }
+        return candidate
+    }
+
+    /// The sole occurrence of an anchor. Refuses a missing or repeated one.
+    func uniqueAnchor(_ name: String) throws -> Element {
+        guard let anchor = only else {
+            if isEmpty { throw PatchfinderError.missingAnchor(name) }
+            throw PatchfinderError.ambiguousAnchor(name, count: count)
+        }
+        return anchor
+    }
+}
+
+extension Collection where Element == UInt64 {
+    /// `uniqueCandidate` for results that are already file offsets.
+    func uniqueCandidate(_ name: String) throws -> UInt64 {
+        try uniqueCandidate(name, offsets: { $0 })
+    }
 }

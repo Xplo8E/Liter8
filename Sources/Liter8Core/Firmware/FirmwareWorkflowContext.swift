@@ -42,8 +42,8 @@ public struct FirmwareWorkflowContext: Codable, Equatable, Sendable {
         let hardwareMatches = identities.filter { identity in
             guard let info = identity["Info"] as? [String: Any] else { return false }
             return info["DeviceClass"] as? String == profile.deviceClass
-                && integer(identity["ApChipID"]) == profile.chipID
-                && integer(identity["ApBoardID"]) == profile.boardID
+                && IPSWManifestInspector.integer(identity["ApChipID"]) == profile.chipID
+                && IPSWManifestInspector.integer(identity["ApBoardID"]) == profile.boardID
         }
         let eraseMatches = hardwareMatches.filter { identity in
             guard let info = identity["Info"] as? [String: Any],
@@ -108,15 +108,6 @@ public struct FirmwareWorkflowContext: Codable, Equatable, Sendable {
                 "BuildManifest component \(name) has unsafe path: \(path)"
             )
         }
-    }
-
-    private static func integer(_ value: Any?) -> UInt64? {
-        if let number = value as? NSNumber { return number.uint64Value }
-        guard let text = value as? String else { return nil }
-        if text.hasPrefix("0x") || text.hasPrefix("0X") {
-            return UInt64(text.dropFirst(2), radix: 16)
-        }
-        return UInt64(text, radix: 10)
     }
 }
 

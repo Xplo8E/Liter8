@@ -62,7 +62,9 @@ public enum KernelCredentialManagerProbe: Sendable {
                     values: Array(pattern.values.prefix(count)),
                     masks: Array(pattern.masks.prefix(count))
                 )
-                let hits = try allMatches(of: prefix, in: image, layout: layout)
+                // Stop early on a badly ambiguous prefix. The exact count
+                // stops being informative well before it stops growing.
+                let hits = try prefix.allMatches(in: image, layout: layout, limit: 33)
                 // Keep searching with a shorter prefix only while nothing at
                 // all matched. A prefix that matches many places has still
                 // located the shape; the ambiguity is the finding.
@@ -82,33 +84,5 @@ public enum KernelCredentialManagerProbe: Sendable {
                 offsets: []
             )
         }
-    }
-
-    /// Every offset matching `pattern`, rather than requiring uniqueness.
-    ///
-    /// `uniqueMatch` throws on zero or many, which is right for a resolver and
-    /// wrong here: the count is the diagnostic.
-    private static func allMatches(
-        of pattern: MaskedInstructionPattern,
-        in image: BinaryImage,
-        layout: MachOLayout
-    ) throws -> [UInt64] {
-        var hits: [UInt64] = []
-        let byteCount = UInt64(pattern.values.count * 4)
-        for range in layout.executableFileRanges
-            where range.upperBound - range.lowerBound >= byteCount
-        {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + byteCount <= range.upperBound {
-                if try pattern.matches(in: image, at: offset) {
-                    hits.append(offset)
-                    // Stop early on a badly ambiguous prefix. The exact count
-                    // stops being informative well before it stops growing.
-                    if hits.count > 32 { return hits }
-                }
-                offset += 4
-            }
-        }
-        return hits
     }
 }

@@ -26,25 +26,12 @@ struct KernelPanicResolver: Sendable {
     func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
         return try anchors.map { anchor in
-            let substrings = image.findAll(utf8: anchor.text, nulTerminated: false)
-            guard let substringOffset = substrings.only else {
-                if substrings.isEmpty { throw PatchfinderError.missingAnchor(anchor.text) }
-                throw PatchfinderError.ambiguousAnchor(anchor.text, count: substrings.count)
-            }
-            let stringOffset = containingCStringStart(
-                beforeOrAt: substringOffset,
-                in: image
+            let substringOffset = try layout.uniqueLiteral(anchor.text, nulTerminated: false)
+            let stringOffset = image.containingCStringStart(beforeOrAt: substringOffset)
+            let reference = try layout.uniqueReference(
+                toFileOffset: stringOffset,
+                describedAs: "kernel panic xref: \(anchor.text)"
             )
-            let references = try layout.adrpAddReferences(toFileOffset: stringOffset)
-            guard let reference = references.only else {
-                if references.count > 1 {
-                    throw PatchfinderError.ambiguousCandidate(
-                        "kernel panic xref: \(anchor.text)",
-                        offsets: references.map(\.adrpOffset)
-                    )
-                }
-                throw PatchfinderError.noCandidate("kernel panic xref: \(anchor.text)")
-            }
 
             // A panic guard targets the beginning of the cold block. The
             // string materialization follows shortly afterwards. There can be
@@ -54,36 +41,26 @@ struct KernelPanicResolver: Sendable {
             // the beta-4 fixture below.
             var branches: [(offset: UInt64, target: UInt64)] = []
             let targetFloor = reference.adrpOffset - min(reference.adrpOffset, 0x40)
-            for range in layout.executableFileRanges {
-                var offset = (range.lowerBound + 3) & ~UInt64(3)
-                while offset + 4 <= range.upperBound {
-                    let instruction = try image.readUInt32(at: offset)
-                    guard let sourceAddress = layout.virtualAddress(forFileOffset: offset),
-                          let targetAddress = ARM64.anyConditionalTarget(
-                            instruction: instruction,
-                            at: sourceAddress
-                          ),
-                          let targetOffset = layout.fileOffset(forVirtualAddress: targetAddress),
-                          targetOffset >= targetFloor,
-                          targetOffset <= reference.adrpOffset
-                    else {
-                        offset += 4
-                        continue
-                    }
-                    branches.append((offset, targetOffset))
-                    offset += 4
-                }
+            for offset in layout.executableOffsets(window: 4) {
+                let instruction = try image.readUInt32(at: offset)
+                guard let sourceAddress = layout.virtualAddress(forFileOffset: offset),
+                      let targetAddress = ARM64.anyConditionalTarget(
+                        instruction: instruction,
+                        at: sourceAddress
+                      ),
+                      let targetOffset = layout.fileOffset(forVirtualAddress: targetAddress),
+                      targetOffset >= targetFloor,
+                      targetOffset <= reference.adrpOffset
+                else { continue }
+                branches.append((offset, targetOffset))
             }
 
             let nearestGap = branches.map { reference.adrpOffset - $0.target }.min()
             let nearest = branches.filter { reference.adrpOffset - $0.target == nearestGap }
-            guard let branch = nearest.only else {
-                if nearest.isEmpty { throw PatchfinderError.noCandidate("kernel panic: \(anchor.text)") }
-                throw PatchfinderError.ambiguousCandidate(
-                    "kernel panic: \(anchor.text)",
-                    offsets: nearest.map(\.offset)
-                )
-            }
+            let branch = try nearest.uniqueCandidate(
+                "kernel panic: \(anchor.text)",
+                offsets: { $0.map(\.offset) }
+            )
             return PatchRecord(
                 id: "kernel.panic.\(anchor.id)",
                 component: "kernelcache",
@@ -99,18 +76,4 @@ struct KernelPanicResolver: Sendable {
             )
         }
     }
-
-    /// Return the byte after the NUL terminating the previous C string.
-    /// If the phrase begins at file offset zero, zero is already the start.
-    private func containingCStringStart(beforeOrAt offset: UInt64, in image: BinaryImage) -> UInt64 {
-        var cursor = Int(offset)
-        while cursor > 0, image.data[cursor - 1] != 0 {
-            cursor -= 1
-        }
-        return UInt64(cursor)
-    }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

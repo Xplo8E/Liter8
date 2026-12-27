@@ -43,17 +43,13 @@ public struct KernelPPLTrustCacheResolver: Sendable {
         // Independently verify the caller gives success trust level 9
         // (PMAP_CS_IN_LOADED_TRUST_CACHE), not a different trust decision.
         var callers: [UInt64] = []
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 16 <= range.upperBound {
-                if let address = layout.virtualAddress(forFileOffset: offset),
-                   ARM64.branchLinkTarget(instruction: try image.readUInt32(at: offset), at: address) == entryVA,
-                   try image.readUInt32(at: offset + 4) == 0x36000060,
-                   try image.readUInt32(at: offset + 8) == 0x52800128,
-                   try image.readUInt32(at: offset + 12) & 0xfc000000 == 0x14000000 {
-                    callers.append(offset)
-                }
-                offset += 4
+        for offset in layout.executableOffsets(window: 16) {
+            if let address = layout.virtualAddress(forFileOffset: offset),
+               ARM64.branchLinkTarget(instruction: try image.readUInt32(at: offset), at: address) == entryVA,
+               try image.readUInt32(at: offset + 4) == 0x36000060,
+               try image.readUInt32(at: offset + 8) == 0x52800128,
+               try image.readUInt32(at: offset + 12) & 0xfc000000 == 0x14000000 {
+                callers.append(offset)
             }
         }
         guard callers.count == 1 else {

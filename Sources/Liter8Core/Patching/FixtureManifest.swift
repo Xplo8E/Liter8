@@ -67,7 +67,7 @@ public struct FixtureManifest: Codable, Sendable {
 
     public func verify(binaryAt url: URL) throws -> [PatchRecord] {
         let image = try BinaryImage(contentsOf: url)
-        let actual = try resolve(in: image)
+        let actual = try ResolverRegistry.resolve(named: resolver, in: image)
         try verify(resolved: actual, in: image)
         return actual
     }
@@ -87,7 +87,7 @@ public struct FixtureManifest: Codable, Sendable {
             throw PatchfinderError.fixtureMismatch("size \(image.count), expected \(expectedSize)")
         }
 
-        let digest = SHA256.hash(data: image.data).map { String(format: "%02x", $0) }.joined()
+        let digest = Self.digest(of: image.data)
         guard digest.caseInsensitiveCompare(sha256) == .orderedSame else {
             throw PatchfinderError.fixtureMismatch("SHA-256 \(digest), expected \(sha256)")
         }
@@ -119,100 +119,12 @@ public struct FixtureManifest: Codable, Sendable {
 
         if let expectedOutputSHA256 {
             let result = try GuardedPatchApplier.apply(actual, to: image)
-            let outputDigest = SHA256.hash(data: result.data)
-                .map { String(format: "%02x", $0) }
-                .joined()
+            let outputDigest = Self.digest(of: result.data)
             guard outputDigest.caseInsensitiveCompare(expectedOutputSHA256) == .orderedSame else {
                 throw PatchfinderError.fixtureMismatch(
                     "output SHA-256 \(outputDigest), expected \(expectedOutputSHA256)"
                 )
             }
-        }
-    }
-
-    /// Resolve the plan named by the fixture. This remains the production/CLI
-    /// path; tests that deliberately share a completed resolution call the
-    /// verification-only overload above.
-    private func resolve(in image: BinaryImage) throws -> [PatchRecord] {
-        switch resolver {
-        case IBSSValidateResolver.name:
-            return try IBSSValidateResolver().resolve(in: image)
-        case IBSSNormalResolver.name:
-            return try IBSSNormalResolver().resolve(in: image)
-        case IBSSRestoreResolver.name:
-            return try IBSSRestoreResolver().resolve(in: image)
-        case IBECRestoreResolver.name:
-            return try IBECRestoreResolver().resolve(in: image)
-        case IBSSRamdiskResolver.name:
-            return try IBSSRamdiskResolver().resolve(in: image)
-        case RestoredExternalResolver.name:
-            return try RestoredExternalResolver().resolve(in: image)
-        case ASRSignatureResolver.name:
-            return try ASRSignatureResolver().resolve(in: image)
-        case TXMRestoreResolver.name:
-            return try TXMRestoreResolver().resolve(in: image)
-        case TXMBootResolver.name:
-            return try TXMBootResolver().resolve(in: image)
-        case TXMDebugMappingResolver.name:
-            return try TXMDebugMappingResolver().resolve(in: image)
-        case TXMBootDebugResolver.name:
-            return try TXMBootDebugResolver().resolve(in: image)
-        case TXMPermissiveFlagsResolver.name:
-            return try TXMPermissiveFlagsResolver().resolve(in: image)
-        case TXMBootPermissiveResolver.name:
-            return try TXMBootPermissiveResolver().resolve(in: image)
-        case CoreAuthDResolver.name:
-            return try CoreAuthDResolver().resolve(in: image)
-        case CTKDResolver.name:
-            return try CTKDResolver().resolve(in: image)
-        case MobileActivationDResolver.name:
-            return try MobileActivationDResolver().resolve(in: image)
-        case CommCenterDataActivationResolver.name:
-            return try CommCenterDataActivationResolver().resolve(in: image)
-        case IBSSSkipDisplayInitResolver.name:
-            return try IBSSSkipDisplayInitResolver().resolve(in: image)
-        case IBECPinotIgnoreFailureResolver.name:
-            return try IBECPinotIgnoreFailureResolver().resolve(in: image)
-        case KernelRestoreResolver.name:
-            return try KernelRestoreResolver().resolve(in: image)
-        case KernelPPLTrustCacheResolver.name:
-            return try KernelPPLTrustCacheResolver().resolve(in: image)
-        case KernelBootPolicyResolver.name:
-            return try KernelBootPolicyResolver().resolve(in: image)
-        case KernelAKSResolver.name:
-            return try KernelAKSResolver().resolve(in: image)
-        case KernelSEPSilenceResolver.name:
-            return try KernelSEPSilenceResolver().resolve(in: image)
-        case KernelSEPResolver.name:
-            return try KernelSEPResolver().resolve(in: image)
-        case KernelCredentialManagerResolver.name:
-            return try KernelCredentialManagerResolver().resolve(in: image)
-        case KernelSandboxResolver.name:
-            return try KernelSandboxResolver().resolve(in: image)
-        case KernelSandboxCompatibilityResolver.name:
-            return try KernelSandboxCompatibilityResolver().resolve(in: image)
-        case KernelPPLAllowInvalidResolver.name:
-            return try KernelPPLAllowInvalidResolver().resolve(in: image)
-        case KernelVMFaultCSBypassResolver.name:
-            return try KernelVMFaultCSBypassResolver().resolve(in: image)
-        case KernelVMMapProtectResolver.name:
-            return try KernelVMMapProtectResolver().resolve(in: image)
-        case KernelValeriaResolver.name:
-            return try KernelValeriaResolver().resolve(in: image)
-        case KernelExceptionPortResolver.name:
-            return try KernelExceptionPortResolver().resolve(in: image)
-        case KernelTFP0Resolver.variantKey:
-            return try KernelTFP0Resolver().resolve(in: image)
-        case KernelBootResolver.name:
-            return try KernelBootResolver().resolve(in: image)
-        case KernelBootCompatibilityResolver.name:
-            return try KernelBootCompatibilityResolver().resolve(in: image)
-        case KernelBootJITResolver.name:
-            return try KernelBootJITResolver().resolve(in: image)
-        case KernelDiagnosticResolver.name:
-            return try KernelDiagnosticResolver().resolve(in: image)
-        default:
-            throw PatchfinderError.invalidFixture("unknown resolver \(resolver)")
         }
     }
 }

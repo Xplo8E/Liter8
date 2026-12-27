@@ -7,11 +7,7 @@ import XCTest
 /// (0xbc3278, 0xbc7158, 0xbc7158, 0xbff278).
 final class KernelExceptionPortResolverTests: XCTestCase {
     private func kernel(_ path: String) throws -> URL {
-        let url = liter8PrivateFixtureRoot(from: #filePath).appendingPathComponent(path)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw XCTSkip("local kernelcache \(path) is absent")
-        }
-        return url
+        try liter8PrivateFixture(path, orSkip: "local kernelcache \(path) is absent")
     }
 
     private var beta4: URL {
@@ -126,19 +122,5 @@ final class KernelExceptionPortResolverTests: XCTestCase {
             data[Int(offset)] = byte
         }
         return BinaryImage(data: data)
-    }
-
-    private func assertThrows<T>(
-        _ expression: @autoclosure () throws -> T,
-        file: StaticString = #filePath,
-        line: UInt = #line,
-        matching: (PatchfinderError) -> Bool
-    ) {
-        XCTAssertThrowsError(try expression(), file: file, line: line) { error in
-            guard let patchError = error as? PatchfinderError else {
-                return XCTFail("unexpected error \(error)", file: file, line: line)
-            }
-            XCTAssertTrue(matching(patchError), "wrong error: \(patchError)", file: file, line: line)
-        }
     }
 }

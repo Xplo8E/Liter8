@@ -5,8 +5,8 @@
 # AppleKeyStore interpose. Marker-gated at runtime; marker off = pure forward.
 set -e
 cd "$(dirname "$0")"
-LDID=../../tools/ldid_macosx_arm64
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
+BASE=$PWD
+. "$BASE/../build_common.sh"
 
 # Host self-test first: the dispatch contract against fabricated client
 # blobs. No IOKit calls happen on the host (the interposers stay dormant).
@@ -15,9 +15,6 @@ if command -v clang >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then
     ./.l8acmuc-test
     rm -f .l8acmuc-test
 fi
-
-SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
-[ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
 
 xcrun clang -isysroot "$SDK" -arch arm64 -arch arm64e \
     -miphoneos-version-min=15.0 -O2 -Wall -Wextra -dynamiclib \

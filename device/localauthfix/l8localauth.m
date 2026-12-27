@@ -278,15 +278,7 @@ static id l8_accessSync(id self, SEL sel, CFTypeRef accessControl, NSInteger ope
  * debugDescription:"Passcode not set."]). Producing the identical object keeps
  * every downstream consumer on the branch it already has for that case. */
 static NSError *passcode_not_set_error(void) {
-    Class lacError = NSClassFromString(@"LACError");
-    SEL factory = sel_registerName("errorWithCode:debugDescription:");
-    if (lacError != Nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(
-                               (id)lacError, sel_registerName("respondsToSelector:"),
-                               factory)) {
-        return ((id (*)(id, SEL, NSInteger, NSString *))objc_msgSend)(
-            (id)lacError, factory, kL8PasscodeNotSet, @"Passcode not set.");
-    }
-    return [NSError errorWithDomain:kL8LADomain code:kL8PasscodeNotSet userInfo:nil];
+    return l8_make_lac_error(kL8PasscodeNotSet, @"Passcode not set.");
 }
 
 /* One body for both hooked classes: NO with the not-set error. The passcode
@@ -734,18 +726,6 @@ static void l8_ratchet_install(void) {
     }
 }
 
-/* A method's type encoding with the frame offsets stripped, leaving only the
- * type letters. The offsets are frame-layout detail and say nothing about
- * whether the casts above are valid; the letters are exactly what they depend
- * on, and dropping the numbers keeps the expectation readable. */
-static void encoding_letters(const char *encoding, char *out, size_t size) {
-    size_t n = 0;
-    for (const char *p = encoding; p != NULL && *p != '\0' && n + 1 < size; p++) {
-        if (*p < '0' || *p > '9') out[n++] = *p;
-    }
-    out[n] = '\0';
-}
-
 /* Swizzle one method if it exists with the expected argument count and the
  * expected type encoding. The original is published before the replacement is
  * installed, so a thread that enters the hook at once never sees a NULL
@@ -764,7 +744,7 @@ static BOOL swap(Class cls, const char *name, unsigned arguments, const char *ty
     Method method = class_getInstanceMethod(cls, sel_registerName(name));
     if (method == NULL || method_getNumberOfArguments(method) != arguments) return NO;
     char letters[160];
-    encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
+    l8_encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
     if (strcmp(letters, types) != 0) {
         os_log_error(OS_LOG_DEFAULT,
                      "l8localauth: %{public}s encoding is %{public}s, expected %{public}s; "
@@ -785,23 +765,8 @@ static BOOL swap(Class cls, const char *name, unsigned arguments, const char *ty
 static BOOL swap_any(Class cls, const char *name, unsigned arguments,
                      const char *const *candidates, unsigned candidate_count,
                      IMP replacement, IMP *original) {
-    Method method = class_getInstanceMethod(cls, sel_registerName(name));
-    if (method == NULL || method_getNumberOfArguments(method) != arguments) return NO;
-    char letters[160];
-    encoding_letters(method_getTypeEncoding(method), letters, sizeof letters);
-    for (unsigned i = 0; i < candidate_count; i++) {
-        if (strcmp(letters, candidates[i]) != 0) continue;
-        IMP current = method_getImplementation(method);
-        if (current == replacement) return YES;
-        *original = current;
-        method_setImplementation(method, replacement);
-        return YES;
-    }
-    os_log_error(OS_LOG_DEFAULT,
-                 "l8localauth: %{public}s encoding is %{public}s, expected one of "
-                 "%{public}s; not hooked",
-                 name, letters, candidates[0]);
-    return NO;
+    return l8_swap_any(class_getInstanceMethod(cls, sel_registerName(name)), name, arguments,
+                       candidates, candidate_count, replacement, original);
 }
 
 static atomic_bool gLAFInstalled;

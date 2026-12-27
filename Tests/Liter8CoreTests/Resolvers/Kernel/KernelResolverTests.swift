@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import XCTest
 @testable import Liter8Core
@@ -41,70 +40,44 @@ final class KernelFixtureTests: XCTestCase {
         )
     }
 
-    func testKernelRestoreManifestRediscoversBeta4SitesAndOutput() async throws {
+    /// Check one plan's resolved records against its manifest: input identity,
+    /// every site, original and replacement bytes, and the complete patched-image
+    /// digest. The digest covers generated cave words, so a branch-encoding error
+    /// cannot pass merely by finding the right sites.
+    private func verify(
+        _ plan: KernelFixturePlan, against manifestName: String, count: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
         let fixture = try requireBeta4Fixture()
         let snapshot = try await KernelFixtureStore.shared.snapshot(for: fixture)
-        let records = try await KernelFixtureStore.shared.records(for: .restore, fixture: fixture)
-        let manifest = try manifest("kernel-restore-n104-24A5390f.json")
-        try manifest.verify(resolved: records, in: snapshot.image)
-        XCTAssertEqual(records.count, 20)
+        let records = try await KernelFixtureStore.shared.records(for: plan, fixture: fixture)
+        try manifest(manifestName).verify(resolved: records, in: snapshot.image)
+        XCTAssertEqual(records.count, count, manifestName, file: file, line: line)
+    }
+
+    func testKernelRestoreManifestRediscoversBeta4SitesAndOutput() async throws {
+        try await verify(.restore, against: "kernel-restore-n104-24A5390f.json", count: 20)
     }
 
     func testKernelBootPolicyRediscoversBeta4Sites() async throws {
-        let fixture = try requireBeta4Fixture()
-        let snapshot = try await KernelFixtureStore.shared.snapshot(for: fixture)
-        let records = try await KernelFixtureStore.shared.records(for: .bootPolicy, fixture: fixture)
-        let manifest = try manifest("kernel-boot-policy-n104-24A5390f.json")
-        try manifest.verify(resolved: records, in: snapshot.image)
-        XCTAssertEqual(records.count, 4)
+        try await verify(.bootPolicy, against: "kernel-boot-policy-n104-24A5390f.json", count: 4)
     }
 
     func testKernelSEPFamilyRediscoversBeta4Sites() async throws {
-        let fixture = try requireBeta4Fixture()
-        let snapshot = try await KernelFixtureStore.shared.snapshot(for: fixture)
-        let records = try await KernelFixtureStore.shared.records(for: .sep, fixture: fixture)
-        let manifest = try manifest("kernel-sep-n104-24A5390f.json")
-
-        // The fixture checks input identity, all 32 discovered sites, guarded
-        // original bytes, replacements, and the final patched-image digest.
-        try manifest.verify(resolved: records, in: snapshot.image)
-        XCTAssertEqual(records.count, 32)
+        try await verify(.sep, against: "kernel-sep-n104-24A5390f.json", count: 32)
     }
 
     func testKernelCredentialManagerRediscoversBeta4Entries() async throws {
-        let fixture = try requireBeta4Fixture()
-        let snapshot = try await KernelFixtureStore.shared.snapshot(for: fixture)
-        let records = try await KernelFixtureStore.shared.records(for: .credentialManager, fixture: fixture)
-        let manifest = try manifest("kernel-credential-manager-n104-24A5390f.json")
-
-        // This checks every resolved entry and the complete patched-image hash,
-        // not just the number of functions the resolver happened to return.
-        try manifest.verify(resolved: records, in: snapshot.image)
-        XCTAssertEqual(records.count, 52)
+        try await verify(.credentialManager, against: "kernel-credential-manager-n104-24A5390f.json", count: 52)
     }
 
     func testKernelSandboxRediscoversBeta4Plan() async throws {
-        let fixture = try requireBeta4Fixture()
-        let snapshot = try await KernelFixtureStore.shared.snapshot(for: fixture)
-        let records = try await KernelFixtureStore.shared.records(for: .sandbox, fixture: fixture)
-        let manifest = try manifest("kernel-sandbox-n104-24A5390f.json")
-
-        // This includes the generated cave words and final output digest, so a
-        // branch-encoding error cannot pass merely by finding the right sites.
-        try manifest.verify(resolved: records, in: snapshot.image)
-        XCTAssertEqual(records.count, 46)
+        try await verify(.sandbox, against: "kernel-sandbox-n104-24A5390f.json", count: 46)
     }
 
     func testKernelValeriaRediscoversBeta4InactiveOwnerGuard() async throws {
-        let fixture = try requireBeta4Fixture()
-        let snapshot = try await KernelFixtureStore.shared.snapshot(for: fixture)
-        let records = try await KernelFixtureStore.shared.records(for: .valeria, fixture: fixture)
-        let manifest = try manifest("kernel-valeria-n104-24A5390f.json")
-
-        // The manifest pins the selector-8 owner check, every shim word, and
-        // the complete patched-kernelcache digest.
-        try manifest.verify(resolved: records, in: snapshot.image)
-        XCTAssertEqual(records.count, 15)
+        // The manifest pins the selector-8 owner check and every shim word.
+        try await verify(.valeria, against: "kernel-valeria-n104-24A5390f.json", count: 15)
     }
 
     func testCompatibilityKernelPlanCompositionAgainstBeta4Oracle() async throws {
@@ -136,9 +109,7 @@ final class KernelFixtureTests: XCTestCase {
 
         let snapshot = try await KernelFixtureStore.shared.snapshot(for: fixture)
         let patched = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        let digest = SHA256.hash(data: patched.data)
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let digest = FixtureManifest.digest(of: patched.data)
         XCTAssertEqual(
             digest,
             "e06ade2de75fe3107786e1830d0dd6c619f6bc06c8652f10f7431175414a3993"
@@ -153,11 +124,9 @@ final class KernelFixtureTests: XCTestCase {
 /// the right configuration? Keep it in the explicit end-to-end test tier.
 final class KernelEndToEndTests: XCTestCase {
     func testCompatibilityKernelProductionWiringAgainstBeta4Oracle() throws {
-        let privateFixtureRoot = liter8PrivateFixtureRoot(from: #filePath)
-        let beta4Kernel = privateFixtureRoot.appendingPathComponent("offsets/kc/kc_b4_n104.raw")
-        guard FileManager.default.fileExists(atPath: beta4Kernel.path) else {
-            throw XCTSkip("local beta-4 kernelcache fixture is absent")
-        }
+        let beta4Kernel = try liter8PrivateFixture(
+            "offsets/kc/kc_b4_n104.raw", orSkip: "local beta-4 kernelcache fixture is absent"
+        )
 
         let image = try BinaryImage(contentsOf: beta4Kernel)
         let records = try KernelBootCompatibilityResolver().resolve(in: image)
@@ -170,9 +139,7 @@ final class KernelEndToEndTests: XCTestCase {
         // Pin the complete default output so wiring changes cannot quietly drop
         // the Valeria repair while preserving a plausible record count.
         let patched = try GuardedPatchApplier.apply(records, to: image)
-        let digest = SHA256.hash(data: patched.data)
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let digest = FixtureManifest.digest(of: patched.data)
         XCTAssertEqual(
             digest,
             "e06ade2de75fe3107786e1830d0dd6c619f6bc06c8652f10f7431175414a3993"
@@ -180,11 +147,9 @@ final class KernelEndToEndTests: XCTestCase {
     }
 
     func testCompleteKernelPlanKeepsSandboxAndValeriaCavesDisjoint() throws {
-        let privateFixtureRoot = liter8PrivateFixtureRoot(from: #filePath)
-        let beta4Kernel = privateFixtureRoot.appendingPathComponent("offsets/kc/kc_b4_n104.raw")
-        guard FileManager.default.fileExists(atPath: beta4Kernel.path) else {
-            throw XCTSkip("local beta-4 kernelcache fixture is absent")
-        }
+        let beta4Kernel = try liter8PrivateFixture(
+            "offsets/kc/kc_b4_n104.raw", orSkip: "local beta-4 kernelcache fixture is absent"
+        )
 
         let image = try BinaryImage(contentsOf: beta4Kernel)
         let records = try KernelBootResolver().resolve(in: image)

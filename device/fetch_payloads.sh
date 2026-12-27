@@ -154,6 +154,22 @@ fetch_cached() {
     return 1
 }
 
+# verify_sha256 <file> <expected> [label]: stop unless the file has the pinned
+# digest. The label names the file in the failure message.
+verify_sha256() {
+    got=$(shasum -a 256 "$1" | awk '{print $1}')
+    [ "$got" = "$2" ] || die "${3:+$3 }sha256 mismatch: got $got expected $2"
+}
+
+# ship_shim <dir/lib.dylib> <label> <scope>: copy a built shim into the payload
+# set and check the signature of the copy.
+ship_shim() {
+    lib=${1##*/}
+    cp "$1" "$OUT/$lib"
+    codesign -v "$OUT/$lib" || die "$2 signature verification failed"
+    ok "$3 $lib ready"
+}
+
 # -x passes for an arm64 binary on an Intel Mac, so check that it runs and
 # identifies itself. ldid -v exits non-zero even when it works.
 "$LDID" -v 2>&1 | grep -q "Link Identity Editor" \
@@ -181,8 +197,7 @@ if wants sileo; then
     say "Sileo $SILEO_VER"
     deb="$WORK/$SILEO_DEB"
     fetch_cached "$deb" "$SILEO_URL" || die "download failed: $SILEO_URL"
-    got=$(shasum -a 256 "$deb" | awk '{print $1}')
-    [ "$got" = "$SILEO_SHA" ] || die "sha256 mismatch: got $got expected $SILEO_SHA"
+    verify_sha256 "$deb" "$SILEO_SHA"
     ok "downloaded and hash-verified"
 
     rm -rf "$WORK/sileo" && mkdir -p "$WORK/sileo"
@@ -301,9 +316,7 @@ if wants injection; then
     say "launchd injection payload"
     STOCK="$IPSW_ROOT/sbin/launchd"
     [ -f "$STOCK" ] || die "stock launchd missing at $STOCK; mount the selected profile's rootfs"
-    got=$(shasum -a 256 "$STOCK" | awk '{print $1}')
-    [ "$got" = "$LAUNCHD_SHA" ] \
-        || die "stock launchd sha256 mismatch: got $got expected $LAUNCHD_SHA"
+    verify_sha256 "$STOCK" "$LAUNCHD_SHA" "stock launchd"
     ok "stock launchd hash verified"
 
     ( cd launchdhook && ./build.sh ) || die "launchd payload build failed"
@@ -390,9 +403,7 @@ if wants tweaks; then
     fi
 fi
 if [ "$EK_FETCHED" = 1 ]; then
-    got=$(shasum -a 256 "$deb" | awk '{print $1}')
-    [ "$got" = "$ELLEKIT_SHA" ] \
-        || die "$ELLEKIT_DEB sha256 mismatch: got $got expected $ELLEKIT_SHA"
+    verify_sha256 "$deb" "$ELLEKIT_SHA" "$ELLEKIT_DEB"
 
     rm -rf "$WORK/ellekit" && mkdir -p "$WORK/ellekit"
     # Only the two regular files provisioning installs, named explicitly.
@@ -536,28 +547,16 @@ if wants pairing; then
     ( cd pairingfix && ./build.sh ) || die "pairing fallback build failed"
     ( cd remotexpcfix && ./build.sh ) || die "RemoteXPC fallback build failed"
     ( cd coreauthfix && ./build.sh ) || die "coreauthd fallback build failed"
-    cp pairingfix/l8pair.dylib "$OUT/l8pair.dylib"
-    cp remotexpcfix/l8remotepairing.dylib "$OUT/l8remotepairing.dylib"
-    cp coreauthfix/l8coreauth.dylib "$OUT/l8coreauth.dylib"
-    codesign -v "$OUT/l8pair.dylib" \
-        || die "pairing fallback signature verification failed"
-    codesign -v "$OUT/l8remotepairing.dylib" \
-        || die "RemoteXPC fallback signature verification failed"
-    codesign -v "$OUT/l8coreauth.dylib" \
-        || die "coreauthd fallback signature verification failed"
-    ok "marker-gated l8pair.dylib ready"
-    ok "remotepairingdeviced-only l8remotepairing.dylib ready"
-    ok "coreauthd-only l8coreauth.dylib ready"
+    ship_shim pairingfix/l8pair.dylib "pairing fallback" "marker-gated"
+    ship_shim remotexpcfix/l8remotepairing.dylib "RemoteXPC fallback" "remotepairingdeviced-only"
+    ship_shim coreauthfix/l8coreauth.dylib "coreauthd fallback" "coreauthd-only"
 fi
 
 # --------------------------------------------------------------------- wifi
 if wants wifi; then
     say "AirPort credential fallback"
     ( cd wififix && ./build.sh ) || die "AirPort credential shim build failed"
-    cp wififix/l8wifi.dylib "$OUT/l8wifi.dylib"
-    codesign -v "$OUT/l8wifi.dylib" \
-        || die "AirPort credential shim signature verification failed"
-    ok "marker-gated wifid-only l8wifi.dylib ready"
+    ship_shim wififix/l8wifi.dylib "AirPort credential shim" "marker-gated wifid-only"
 fi
 
 # --------------------------------------------------------------- keychain
@@ -570,10 +569,7 @@ fi
 if wants keychain; then
     say "software system keychain"
     ( cd keychainprobe && ./build.sh ) || die "l8keychain build failed"
-    cp keychainprobe/l8keychain.dylib "$OUT/l8keychain.dylib"
-    codesign -v "$OUT/l8keychain.dylib" \
-        || die "l8keychain signature verification failed"
-    ok "marker-gated securityd-only l8keychain.dylib ready"
+    ship_shim keychainprobe/l8keychain.dylib "l8keychain" "marker-gated securityd-only"
 fi
 
 # -------------------------------------------------------------- trust store
@@ -587,20 +583,14 @@ fi
 if wants truststore; then
     say "user-domain trust store"
     ( cd trustdfix && ./build.sh ) || die "l8trustd build failed"
-    cp trustdfix/l8trustd.dylib "$OUT/l8trustd.dylib"
-    codesign -v "$OUT/l8trustd.dylib" \
-        || die "l8trustd signature verification failed"
-    ok "marker-gated trustd-only l8trustd.dylib ready"
+    ship_shim trustdfix/l8trustd.dylib "l8trustd" "marker-gated trustd-only"
 fi
 
 # ----------------------------------------------------------------- cellular
 if wants cellular; then
     say "baseband calibration FDR bypass"
     ( cd fdrfix && ./build.sh ) || die "FDR bypass build failed"
-    cp fdrfix/l8fdr.dylib "$OUT/l8fdr.dylib"
-    codesign -v "$OUT/l8fdr.dylib" \
-        || die "FDR bypass signature verification failed"
-    ok "CommCenter-only l8fdr.dylib ready"
+    ship_shim fdrfix/l8fdr.dylib "FDR bypass" "CommCenter-only"
 fi
 
 # ------------------------------------------------------------------- cache
@@ -614,9 +604,7 @@ if wants cache; then
         skip "IPSW not mounted at $IPSW_ROOT; cannot build the cache"
     else
         mkdir -p boot/work
-        got=$(shasum -a 256 "$STOCK" | awk '{print $1}')
-        [ "$got" = "$LAUNCHD_CACHE_SHA" ] \
-            || die "stock launchd cache sha256 mismatch: got $got expected $LAUNCHD_CACHE_SHA"
+        verify_sha256 "$STOCK" "$LAUNCHD_CACHE_SHA" "stock launchd cache"
         pristine_n=$(python3 -c "import plistlib;print(len(plistlib.load(open('$STOCK','rb'))['LaunchDaemons']))")
         [ "$pristine_n" = "$LAUNCHD_CACHE_DAEMONS" ] \
             || die "stock launchd cache has $pristine_n daemons, expected $LAUNCHD_CACHE_DAEMONS"
@@ -683,9 +671,7 @@ if wants helpers; then
     uicache_asset="$WORK/uicache27-$UICACHE_VER"
     fetch_cached "$uicache_asset" "$UICACHE_URL" \
         || die "uicache download failed: $UICACHE_URL"
-    got=$(shasum -a 256 "$uicache_asset" | awk '{print $1}')
-    [ "$got" = "$UICACHE_SHA" ] \
-        || die "uicache sha256 mismatch: got $got expected $UICACHE_SHA"
+    verify_sha256 "$uicache_asset" "$UICACHE_SHA" uicache
     cp "$uicache_asset" "$OUT/uicache"
     chmod 0755 "$OUT/uicache"
     ok "uicache $UICACHE_VER downloaded and hash-verified"
@@ -714,9 +700,7 @@ if wants debugserver; then
     deb="$WORK/$DEBUGSERVER_DEB"
     fetch_cached "$deb" "$PROCURSUS_LLVM/$DEBUGSERVER_DEB" \
         || die "download failed: $PROCURSUS_LLVM/$DEBUGSERVER_DEB"
-    got=$(shasum -a 256 "$deb" | awk '{print $1}')
-    [ "$got" = "$DEBUGSERVER_SHA" ] \
-        || die "$DEBUGSERVER_DEB sha256 mismatch: got $got expected $DEBUGSERVER_SHA"
+    verify_sha256 "$deb" "$DEBUGSERVER_SHA" "$DEBUGSERVER_DEB"
     ok "$DEBUGSERVER_DEB hash-verified"
 
     # Procursus ships this zstd-compressed, unlike Sileo's xz.
@@ -778,9 +762,7 @@ if wants trollstore; then
     deb="$WORK/$TROLLSTORE_DEB"
     fetch_cached "$deb" "$TROLLSTORE_URL" \
         || die "download failed: $TROLLSTORE_URL"
-    got=$(shasum -a 256 "$deb" | awk '{print $1}')
-    [ "$got" = "$TROLLSTORE_SHA" ] \
-        || die "$TROLLSTORE_DEB sha256 mismatch: got $got expected $TROLLSTORE_SHA"
+    verify_sha256 "$deb" "$TROLLSTORE_SHA" "$TROLLSTORE_DEB"
 
     # Confirm it is the package we think it is before shipping it to a device.
     rm -rf "$WORK/trollstore" && mkdir -p "$WORK/trollstore"

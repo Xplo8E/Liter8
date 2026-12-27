@@ -31,32 +31,16 @@
 set -e
 cd "${0:A:h}"
 
-SSHOPT=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-        -o LogLevel=ERROR -o ConnectTimeout=25
-        -o HostKeyAlgorithms=+ecdsa-sha2-nistp521 -o Ciphers=+aes128-ctr
-        -p "${LITER8_SSH_PORT:-2222}")
-DEV="root@${LITER8_SSH_HOST:-localhost}"
-PW=alpine
-# ssh's own askpass hook rather than sshpass, which races this dropbear's
-# password prompt and intermittently sends the wrong secret. The shim keeps the
-# `-p <password> ssh|scp ...` call shape, so the call sites below are unchanged.
-# Its header has the measurements.
-SSHPASS=${0:A:h}/askpass-sshpass
+. ./normal_boot_ssh.zsh
 
 CHECK_ONLY=0
 [[ "$1" == "--check" ]] && CHECK_ONLY=1
 
-say()  { printf '\n\033[1m==> %s\033[0m\n' "$1" }
-ok()   { printf '    [+] %s\n' "$1" }
-skip() { printf '    [=] %s\n' "$1" }
-die()  { printf '    [!] %s\n' "$1"; exit 1 }
-
-sh_dev() { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "$@" }
-put()    { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "cat > $2" < "$1" }
-
-# apt_install_dev <deb> <tail-lines> [extra apt flags...]
+# apt_install_dev <tail-lines> <apt-get install arguments...>
 #
-# Install one staged deb and return apt's own exit status.
+# Run one apt-get install and return apt's own exit status. Name a staged deb by
+# absolute path: the repair call runs before the staging directory exists, so
+# this must not cd into it.
 #
 # This exists because the obvious spelling is wrong in a way that hides
 # failures. `apt-get install ... | tail -6` returns *tail's* status, which is
@@ -71,9 +55,9 @@ put()    { "$SSHPASS" -p "$PW" ssh "${SSHOPT[@]}" "$DEV" "cat > $2" < "$1" }
 # whatever /bin/sh the ramdisk and the booted device provide, and POSIX sh does
 # not require pipefail.
 apt_install_dev() {
-    local deb=$1 lines=$2; shift 2
-    sh_dev "$RPATH; cd /var/root/.liter8-debs || exit 1
-        DEBIAN_FRONTEND=noninteractive apt-get install -y $* ./$deb \
+    local lines=$1; shift
+    sh_dev "$RPATH
+        DEBIAN_FRONTEND=noninteractive apt-get install -y $* \
             > /tmp/.liter8-apt.log 2>&1
         rc=\$?
         tail -$lines /tmp/.liter8-apt.log
@@ -81,7 +65,19 @@ apt_install_dev() {
         exit \$rc"
 }
 
-RPATH='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin'
+# report_trollstore <skip text>: say whether TrollStore Lite is registered. The
+# callers' skip texts differ because the install hint names a file that only
+# exists once the helper deb is installed.
+report_trollstore() {
+    local app
+    app=$(sh_dev "$RPATH
+        find /var/containers/Bundle/Application -maxdepth 2 -name 'TrollStoreLite.app' -print -quit 2>/dev/null" | tr -d '\r')
+    if [[ -n "$app" ]]; then
+        ok "TrollStore Lite registered at $app"
+    else
+        skip "$1"
+    fi
+}
 
 # Must match the pins in fetch_payloads.sh.
 LLVM_VER="16.0.0~5.9.2~RELEASE-1"
@@ -108,15 +104,8 @@ PAYLOAD_SHA=$(shasum -a 256 payload/debugserver | awk '{print $1}')
 ok "payload present, re-signed, all three entitlements"
 
 say "checking the device"
-if ! sh_dev 'exit 0' >/dev/null 2>&1; then
-    [[ "$DEV" == root@localhost && "${LITER8_SSH_PORT:-2222}" == 2222 ]] \
-        || die "cannot reach $DEV on port ${LITER8_SSH_PORT:-2222}"
-    command -v iproxy >/dev/null 2>&1 || die "iproxy not found (brew install libimobiledevice)"
-    iproxy 2222:22 >/dev/null 2>&1 &
-    IPROXY_PID=$!
-    trap 'kill "$IPROXY_PID" 2>/dev/null' EXIT
-    sleep 2
-fi
+trap '[[ -z "$IPROXY_PID" ]] || kill "$IPROXY_PID" 2>/dev/null' EXIT
+connect_normal_boot
 
 if ! MOUNTS=$(sh_dev '/sbin/mount' 2>/dev/null); then
     die "cannot reach normal-boot SSH on port 2222; the device may still be booting"
@@ -164,12 +153,8 @@ if sh_dev "$RPATH; apt-get check" >/dev/null 2>&1; then
 elif (( CHECK_ONLY )); then
     skip "broken dependencies; a normal run repairs them with apt --fix-broken install"
 else
-    sh_dev "$RPATH
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --fix-broken > /tmp/.liter8-apt.log 2>&1
-        rc=\$?
-        tail -8 /tmp/.liter8-apt.log
-        rm -f /tmp/.liter8-apt.log
-        exit \$rc" || die "apt could not repair dependencies without removing packages; run 'apt --fix-broken install' on the device and review what it removes"
+    apt_install_dev 8 --no-remove --fix-broken \
+        || die "apt could not repair dependencies without removing packages; run 'apt --fix-broken install' on the device and review what it removes"
     sh_dev "$RPATH; apt-get check" >/dev/null 2>&1 \
         || die "dependencies are still broken after apt --fix-broken install"
     ok "broken dependencies repaired"
@@ -201,10 +186,7 @@ if (( CHECK_ONLY )); then
     # dpkg-query -f uses ${variable} substitution, not printf conversions.
     sh_dev "$RPATH; dpkg-query -W -f='    \${Package} \${Version} \${db:Status-Status}\n' \
         debugserver-16 libllvm16 libclang-cpp16 ldid com.opa334.trollstorehelper27 2>&1" || true
-    TS_APP=$(sh_dev "$RPATH
-        find /var/containers/Bundle/Application -maxdepth 2 -name 'TrollStoreLite.app' -print -quit 2>/dev/null" | tr -d '\r')
-    [[ -n "$TS_APP" ]] && ok "TrollStore Lite registered at $TS_APP" \
-                       || skip "TrollStore Lite not registered"
+    report_trollstore "TrollStore Lite not registered"
     exit 0
 fi
 
@@ -218,7 +200,7 @@ if (( ! INSTALLED )); then
     # its dependencies from the repo, which is why the internet check above is a
     # hard requirement rather than a warning.
     put "payload/$DEBUGSERVER_DEB" "/var/root/.liter8-debs/$DEBUGSERVER_DEB"
-    apt_install_dev "$DEBUGSERVER_DEB" 6 --allow-downgrades \
+    apt_install_dev 6 --allow-downgrades "/var/root/.liter8-debs/$DEBUGSERVER_DEB" \
         || die "apt-get install of $DEBUGSERVER_DEB failed"
     ok "debugserver-16 and its dependencies installed"
 
@@ -249,7 +231,7 @@ else
     # postinst installs the bundled TrollStoreLite.ipa. apt pulls ldid, and
     # libplist3 beneath it.
     put "payload/$TROLLSTORE_DEB" "/var/root/.liter8-debs/$TROLLSTORE_DEB"
-    apt_install_dev "$TROLLSTORE_DEB" 8 \
+    apt_install_dev 8 "/var/root/.liter8-debs/$TROLLSTORE_DEB" \
         || die "apt-get install of $TROLLSTORE_DEB failed"
     TS_NOW=$(sh_dev "$RPATH; dpkg-query -W -f='\${Version}' com.opa334.trollstorehelper27 2>/dev/null" | tr -d '\r')
     [[ "$TS_NOW" == "$TROLLSTORE_VER" ]] \
@@ -260,13 +242,7 @@ fi
 # The postinst registers TrollStore Lite as a container app. Report it rather
 # than asserting: registration can legitimately be deferred, and a missing
 # bundle is worth seeing without failing the whole stage.
-TS_APP=$(sh_dev "$RPATH
-    find /var/containers/Bundle/Application -maxdepth 2 -name 'TrollStoreLite.app' -print -quit 2>/dev/null" | tr -d '\r')
-if [[ -n "$TS_APP" ]]; then
-    ok "TrollStore Lite registered at $TS_APP"
-else
-    skip "TrollStore Lite not registered yet; run: trollstorehelper install /var/jb/usr/share/trollstore27/TrollStoreLite.ipa"
-fi
+report_trollstore "TrollStore Lite not registered yet; run: trollstorehelper install /var/jb/usr/share/trollstore27/TrollStoreLite.ipa"
 
 sh_dev "$RPATH; rm -rf /var/root/.liter8-debs" >/dev/null 2>&1 || true
 

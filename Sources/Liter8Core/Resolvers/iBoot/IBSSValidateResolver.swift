@@ -16,11 +16,8 @@ public struct IBSSValidateResolver: Sendable {
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         // The diagnostic string is the stable semantic anchor. The known
         // beta-4 patch offset is intentionally absent from production code.
-        let anchors = image.findAll(utf8: Self.anchor, nulTerminated: true)
-        guard let anchorOffset = anchors.only else {
-            if anchors.isEmpty { throw PatchfinderError.missingAnchor(Self.anchor) }
-            throw PatchfinderError.ambiguousAnchor(Self.anchor, count: anchors.count)
-        }
+        let anchorOffset = try image.findAll(utf8: Self.anchor, nulTerminated: true)
+            .uniqueAnchor(Self.anchor)
 
         // Apple arm64 code normally materializes a nearby string with ADRP for
         // its 4 KiB page followed by ADD for the within-page offset.
@@ -53,10 +50,7 @@ public struct IBSSValidateResolver: Sendable {
         // Multiple xrefs may converge on the same branch; deduplicate that
         // harmless case but reject genuinely different candidates.
         candidates = Array(Set(candidates)).sorted()
-        guard let branchOffset = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate(Self.name) }
-            throw PatchfinderError.ambiguousCandidate(Self.name, offsets: candidates)
-        }
+        let branchOffset = try candidates.uniqueCandidate(Self.name)
 
         // Read the pre-image from the selected binary rather than copying the
         // known beta-4 words. GuardedPatchApplier will require these exact bytes
@@ -65,7 +59,7 @@ public struct IBSSValidateResolver: Sendable {
         let originalMove = try image.readUInt32(at: branchOffset + 4)
         let commonEvidence = [
             "unique string anchor at \(anchorOffset.hex)",
-            "ADRP+ADD xref at \(references.first { $0.adrpOffset == branchTarget(of: originalBranch, at: branchOffset)! + 8 }?.adrpOffset.hex ?? (branchTarget(of: originalBranch, at: branchOffset)! + 8).hex)",
+            "ADRP+ADD xref at \((ARM64.conditionalTarget(instruction: originalBranch, at: branchOffset)! + 8).hex)",
             "conditional branch target contains anchor xref at target+8",
             "preceding BL and following mov x0,x20 / ldp x29,x30,[sp,#0xd0]",
         ]
@@ -132,16 +126,4 @@ public struct IBSSValidateResolver: Sendable {
             return operands[2].mem.disp == 0xD0
         }
     }
-
-    private func branchTarget(of instruction: UInt32, at offset: UInt64) -> UInt64? {
-        // Match B.cond and decode its signed imm19 branch displacement.
-        guard instruction & 0xFF00_0010 == 0x5400_0000 else { return nil }
-        let encoded = Int64((instruction >> 5) & 0x7FFFF)
-        let signed = (encoded & (1 << 18)) == 0 ? encoded : encoded - (1 << 19)
-        return UInt64(bitPattern: Int64(bitPattern: offset) &+ (signed << 2))
-    }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

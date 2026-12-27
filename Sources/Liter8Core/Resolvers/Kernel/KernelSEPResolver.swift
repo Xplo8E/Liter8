@@ -141,19 +141,10 @@ public struct KernelSEPSilenceResolver: Sendable {
     /// stronger anchor and has exactly one executable reference.
     private func powerChangeNotification(in image: BinaryImage, layout: MachOLayout) throws -> UInt64 {
         let phrase = "AppleSEPManager: Received Paging off notification"
-        let strings = image.findAll(utf8: phrase)
-        guard let stringOffset = strings.only else {
-            if strings.isEmpty { throw PatchfinderError.missingAnchor(phrase) }
-            throw PatchfinderError.ambiguousAnchor(phrase, count: strings.count)
-        }
-        let references = try layout.adrpAddReferences(toFileOffset: stringOffset)
-        guard let reference = references.only else {
-            if references.isEmpty { throw PatchfinderError.noCandidate("SEP paging-off diagnostic xref") }
-            throw PatchfinderError.ambiguousCandidate(
-                "SEP paging-off diagnostic xref",
-                offsets: references.map(\.adrpOffset)
-            )
-        }
+        let reference = try layout.uniqueReference(
+            toFileOffset: try layout.uniqueLiteral(phrase, nulTerminated: false),
+            describedAs: "SEP paging-off diagnostic xref"
+        )
         guard let range = layout.executableFileRanges.first(where: { $0.contains(reference.adrpOffset) }) else {
             throw PatchfinderError.noCandidate("SEP paging-off executable range")
         }
@@ -266,7 +257,9 @@ private extension KernelAKSResolver {
     }
 }
 
-private func wordPatch(
+/// Build a one-instruction kernelcache patch whose original word is read from
+/// the input, so the guarded applier checks what this image really holds.
+func wordPatch(
     id: String,
     offset: UInt64,
     replacement: UInt32,
@@ -283,8 +276,4 @@ private func wordPatch(
         summary: summary,
         evidence: evidence
     )
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

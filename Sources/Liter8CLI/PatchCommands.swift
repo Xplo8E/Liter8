@@ -17,20 +17,19 @@ private func requireResolver(component: String, plan: String) throws -> String {
     return resolver
 }
 
-private let componentDiscussion = """
-COMPONENTS AND PLANS:
-  iboot       ibss-validate, ibss-bootargs, ibss-normal, ibss-restore,
-              ibec-restore, ibss-ramdisk, ibss-skip-display-init,
-              ibec-ignore-pinot-failure, ibec-force-pinot-id
-  kernel      restore, ppl-trust-cache, boot-policy, aks, sep-silence, sep,
-              credential-manager, sandbox, sandbox-public, ppl-allow-invalid,
-              vm-fault-cs-bypass, vm-map-protect, valeria, exception-port, boot,
-              boot-public, boot-jit, boot-tfp0, diagnostic
-  txm         restore, boot, debug-mapping, boot-debug, permissive-flags,
-              boot-permissive
-  userland    restored-fdr, asr, coreauthd, ctkd, mobileactivationd, commcenter
-  devicetree  restore, normal
-"""
+/// The `--help` table, built from `resolverGroups` so a new plan needs no edit here.
+private let componentDiscussion = (["COMPONENTS AND PLANS:"] + resolverGroups
+    // Device trees take a separate patcher, so they stay last.
+    .sorted { ($0.key == "devicetree" ? 1 : 0, $0.key) < ($1.key == "devicetree" ? 1 : 0, $1.key) }
+    .map { component, plans in
+        let names = plans.keys.sorted()
+        // ArgumentParser has no hanging indent, so break and align the rows here.
+        let rows = stride(from: 0, to: names.count, by: 3).map {
+            names[$0..<min($0 + 3, names.count)].joined(separator: ", ")
+        }
+        return "  " + component.padding(toLength: 12, withPad: " ", startingAt: 0)
+            + rows.joined(separator: ",\n" + String(repeating: " ", count: 14))
+    }).joined(separator: "\n")
 
 struct Resolve: ParsableCommand {
     static let configuration = CommandConfiguration(
@@ -181,7 +180,7 @@ struct Apply: ParsableCommand {
             // Publish evidence only after the patched artifact is complete. A
             // resolution, pre-image, encoding or artifact-write failure therefore
             // cannot leave records claiming a successful output.
-            try encodedRecords(records).write(to: recordsOutput, options: .atomic)
+            try encodedJSON(records).write(to: recordsOutput, options: .atomic)
         }
         try printRecords(records, json: false)
         print("wrote \(outputURL.path)")
@@ -261,11 +260,7 @@ struct Fixture: ParsableCommand {
             },
             expectedOutputSHA256: FixtureManifest.digest(of: patched.data)
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        var json = try encoder.encode(built)
-        json.append(0x0A)
-        try json.write(to: outputURL, options: .atomic)
+        try encodedJSON(built).write(to: outputURL, options: .atomic)
 
         let written = try FixtureManifest.load(from: outputURL)
         let verified = try written.verify(binaryAt: inputURL)

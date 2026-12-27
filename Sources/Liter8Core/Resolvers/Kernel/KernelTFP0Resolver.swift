@@ -137,7 +137,7 @@ struct KernelTFP0Resolver: Sendable {
                 evidence: ["unique \(pattern.name) instruction sequence"]
             )
         }
-        return records + (try scopedSlideRecords(in: image, layout: layout))
+        return records + (try scopedSlideRecords(in: image, layout: layout, siteRecords: records))
     }
 
     private static let scopedSlideRecordID = "kernel.tfp0.dyld-info-slide-scoped"
@@ -157,10 +157,11 @@ struct KernelTFP0Resolver: Sendable {
     /// unchanged for everyone else.
     private func scopedSlideRecords(
         in image: BinaryImage,
-        layout: MachOLayout
+        layout: MachOLayout,
+        siteRecords: [PatchRecord]
     ) throws -> [PatchRecord] {
         let slide = try kernelSlideGlobal(in: image, layout: layout)
-        let kernelTask = try kernelTaskGlobal(in: image, layout: layout)
+        let kernelTask = try kernelTaskGlobal(in: image, layout: layout, siteRecords: siteRecords)
         let sequence = try Self.taskDyldInfoPattern.uniqueMatch(in: image, layout: layout)
         let site = sequence + 12
         let cave = try resolveCave(in: image, layout: layout, patchedSite: site)
@@ -225,7 +226,7 @@ struct KernelTFP0Resolver: Sendable {
             stockReturn,                                      // B back past the fourth word
         ]
 
-        let shimBytes = Self.instructionData(shim)
+        let shimBytes = Data(instructionWords: shim)
         let blank = Data(repeating: 0, count: shimBytes.count)
         let currentCave = try image.bytes(at: cave, count: shimBytes.count)
         guard currentCave == blank || currentCave == shimBytes else {
@@ -262,19 +263,18 @@ struct KernelTFP0Resolver: Sendable {
     }
 
     /// `kernel_task`, taken from the ADRP/LDR pair the task-conversion site
-    /// already uses to load it.
-    private func kernelTaskGlobal(in image: BinaryImage, layout: MachOLayout) throws -> UInt64 {
-        guard let site = Self.sites.first(where: { $0.id == "kernel.tfp0.task-conversion" })
+    /// already uses to load it. `siteRecords` holds that site's unique match.
+    private func kernelTaskGlobal(
+        in image: BinaryImage,
+        layout: MachOLayout,
+        siteRecords: [PatchRecord]
+    ) throws -> UInt64 {
+        let id = "kernel.tfp0.task-conversion"
+        guard let site = Self.sites.first(where: { $0.id == id }),
+              let record = siteRecords.first(where: { $0.id == id })
         else { throw PatchfinderError.missingAnchor("task-conversion site") }
 
-        let pattern = MaskedInstructionPattern(
-            name: site.name,
-            referenceWords: site.words,
-            allowDataLayoutDrift: site.allowDataLayoutDrift,
-            ignoring: [site.patchIndex]
-        )
-        let start = try pattern.uniqueMatch(in: image, layout: layout)
-        let pageOffset = start + 24
+        let pageOffset = record.offset - UInt64(site.patchIndex * 4) + 24
         let page = try image.readUInt32(at: pageOffset)
         let load = try image.readUInt32(at: pageOffset + 4)
 
@@ -308,21 +308,12 @@ struct KernelTFP0Resolver: Sendable {
         layout: MachOLayout,
         patchedSite: UInt64
     ) throws -> UInt64 {
-        // Mirrors KernelValeriaResolver's reservations. A committed version
-        // would share one owner for this padding instead of restating it.
-        let predecessor = MaskedInstructionPattern(
-            name: "completed function before shared kernel executable padding",
-            values: [0xF940_07EF, 0xF82D_798F, 0x1400_0000, 0x9100_43FF, 0xD65F_03C0],
-            masks:  [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFC00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF]
-        )
-        let sandboxReservedWords = 33
-        let valeriaReservedWords = 14
-
+        let predecessor = KernelSandboxResolver.cavePredecessor()
         let tail = try predecessor.uniqueMatch(in: image, layout: layout)
         let sandboxCave = tail + UInt64(predecessor.values.count * 4)
         let cave = sandboxCave
-            + UInt64(sandboxReservedWords * 4)
-            + UInt64(valeriaReservedWords * 4)
+            + UInt64(KernelSandboxResolver.shimTemplate.count * 4)
+            + UInt64(KernelValeriaResolver.registrationShimTemplate.count * 4)
         let caveRange = cave..<(cave + UInt64(Self.shimWords * 4))
 
         guard layout.executableFileRanges.contains(where: {
@@ -330,37 +321,16 @@ struct KernelTFP0Resolver: Sendable {
         }) else {
             throw PatchfinderError.noCandidate("file-backed executable tfp0 cave")
         }
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                if offset == patchedSite { offset += 4; continue }
-                let instruction = try image.readUInt32(at: offset)
-                if let sourceAddress = layout.virtualAddress(forFileOffset: offset),
-                   let targetAddress = ARM64.directBranchTarget(
-                    instruction: instruction, at: sourceAddress
-                   ),
-                   let target = layout.fileOffset(forVirtualAddress: targetAddress),
-                   caveRange.contains(target)
-                {
-                    throw PatchfinderError.invalidFixture(
-                        "direct branch at \(offset.hex) targets the proposed tfp0 cave"
-                    )
-                }
-                offset += 4
-            }
-        }
+        try rejectDirectBranches(
+            into: caveRange, named: "tfp0", layout: layout, excluding: patchedSite
+        )
         return cave
     }
 
     private func kernelSlideGlobal(in image: BinaryImage, layout: MachOLayout) throws -> UInt64 {
-        let string = try unique(
-            image.findAll(utf8: Self.slideFormat, nulTerminated: true),
-            named: Self.slideFormat
-        )
-        let reference = try unique(
-            try layout.adrpAddReferences(toFileOffset: string),
-            named: "kernel slide format reference"
-        )
+        let string = try layout.uniqueLiteral(Self.slideFormat)
+        let reference = try layout.adrpAddReferences(toFileOffset: string)
+            .uniqueAnchor("kernel slide format reference")
         guard reference.adrpOffset >= 12,
               try image.readUInt32(at: reference.adrpOffset) & 0x1F == 0,
               ARM64.branchLinkTarget(
@@ -407,21 +377,7 @@ struct KernelTFP0Resolver: Sendable {
         return address
     }
 
-    private func unique<T>(_ values: [T], named name: String) throws -> T {
-        guard values.count == 1 else {
-            if values.isEmpty { throw PatchfinderError.missingAnchor(name) }
-            throw PatchfinderError.ambiguousAnchor(name, count: values.count)
-        }
-        return values[0]
-    }
-
     private static func unsignedByteOffset(_ instruction: UInt32) -> UInt32 {
         ((instruction >> 10) & 0xFFF) * 8
-    }
-
-    private static func instructionData(_ words: [UInt32]) -> Data {
-        Data(words.flatMap { word in
-            withUnsafeBytes(of: word.littleEndian, Array.init)
-        })
     }
 }

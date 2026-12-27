@@ -4,14 +4,12 @@ import XCTest
 
 final class IBootProductionStatusResolverTests: XCTestCase {
     private var beta4IBSS: URL {
-        liter8PrivateFixtureRoot(from: #filePath)
-            .appendingPathComponent("offsets/ibss/iBSS.raw")
+        get throws {
+            try liter8PrivateFixture("offsets/ibss/iBSS.raw", orSkip: "local beta-4 iBSS fixture is absent")
+        }
     }
 
     func testResolvesTheConditionalPublishAndKeepsItsOwnTarget() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let image = try BinaryImage(contentsOf: beta4IBSS)
         let records = try IBootProductionStatusResolver().resolve(in: image)
 
@@ -43,9 +41,6 @@ final class IBootProductionStatusResolverTests: XCTestCase {
     }
 
     func testNormalPlanOmitsTheRecordUnlessRequested() throws {
-        guard FileManager.default.fileExists(atPath: beta4IBSS.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let image = try BinaryImage(contentsOf: beta4IBSS)
         XCTAssertNil(ProcessInfo.processInfo.environment[APDemotion.environmentKey])
 

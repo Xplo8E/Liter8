@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import hashlib
 import re
 import subprocess
 import tempfile
@@ -15,50 +14,48 @@ from liter8_workflow import (
     WorkflowError,
     run,
     runnable_tool,
+    sha256_file,
 )
 
 
 REVIEWED_PAYLOAD_SHA256 = "ddfa230acd2789c7e61ddb0d2ec3df9a6c741f2ddcab58fc1a826d278be1d74d"
 
 
-def sha256_file(path: Path) -> str:
-    """Hash a large payload without reading the whole archive into memory."""
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def hdiutil(arguments: list[object], *, capture: bool = False):
     return run(["/usr/bin/hdiutil", *arguments], capture=capture)
 
 
-def attach(image: Path, *, readonly: bool) -> tuple[str, Path]:
-    arguments: list[object] = ["attach", "-nobrowse", "-owners", "off"]
-    if readonly:
-        arguments.append("-readonly")
-    arguments.append(image)
-    result = hdiutil(arguments, capture=True)
+def attach_image(image: Path, *options: str) -> tuple[str, Path]:
+    """Attach an image with these hdiutil options; return its device and mountpoint."""
+    result = hdiutil(["attach", "-nobrowse", *options, image], capture=True)
     device = next((line.split()[0] for line in result.stdout.splitlines()
                    if line.startswith("/dev/")), None)
     mount = next((re.search(r"(/Volumes/\S.*)$", line).group(1)
                   for line in result.stdout.splitlines() if "/Volumes/" in line), None)
     if not device or not mount:
         raise WorkflowError("could not parse hdiutil attach output")
-    mounted = Path(mount.strip())
+    return device, Path(mount.strip())
+
+
+def attach(image: Path, *, readonly: bool) -> tuple[str, Path]:
+    """Attach an SSHRD image, refusing a read-only mount when writes are needed."""
+    options = ["-owners", "off"]
+    if readonly:
+        options.append("-readonly")
+    device, mounted = attach_image(image, *options)
     if not readonly and os.statvfs(mounted).f_flag & os.ST_RDONLY:
         detach(device)
         raise WorkflowError(f"SSHRD image mounted read-only: {mounted}")
     return device, mounted
 
 
-def detach(device: str) -> None:
+def detach(device: str, *, label: str = "") -> None:
+    """Detach a device, forcing it on refusal; label prefixes it in the error."""
     result = subprocess.run(["/usr/bin/hdiutil", "detach", device])
     if result.returncode:
         result = subprocess.run(["/usr/bin/hdiutil", "detach", "-force", device])
     if result.returncode:
-        raise WorkflowError(f"could not detach {device}")
+        raise WorkflowError(f"could not detach {label}{device}")
 
 
 def privileged(arguments: list[object]) -> None:

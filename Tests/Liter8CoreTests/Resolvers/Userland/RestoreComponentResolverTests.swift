@@ -8,11 +8,7 @@ final class RestoreComponentResolverTests: XCTestCase {
     }
 
     private func fixture(_ relativePath: String) throws -> URL {
-        let url = liter8PrivateFixtureRoot(from: #filePath).appendingPathComponent(relativePath)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw XCTSkip("local fixture is absent: \(relativePath)")
-        }
-        return url
+        try liter8PrivateFixture(relativePath, orSkip: "local fixture is absent: \(relativePath)")
     }
 
     /// One record, and only one. This resolver used to emit five: the FDR

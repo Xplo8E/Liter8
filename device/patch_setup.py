@@ -102,15 +102,17 @@ def discover_targets(data):
                 return s["addr"] + (offset - s["off"])
         return None
 
+    def rebase_address(raw):
+        """Decode a chained rebase to a VA, or None for a bind."""
+        if raw & (1 << 62):
+            return None
+        return BASE + (raw & (0xFFFFFFFF if raw & (1 << 63) else 0x7FFFFFFFFFF))
+
     def chained_pointer_at(offset):
         if offset is None or offset + 8 > len(d):
             return None
-        raw = struct.unpack_from("<Q", d, offset)[0]
-        if raw & (1 << 62):  # bind, not a local rebase
-            return None
-        target = raw & (0xFFFFFFFF if raw & (1 << 63) else 0x7FFFFFFFFFF)
-        address = BASE + target
-        return address if va2off(address) is not None else None
+        address = rebase_address(struct.unpack_from("<Q", d, offset)[0])
+        return address if address is not None and va2off(address) is not None else None
 
     def pointer_at_va(va):
         return chained_pointer_at(va2off(va))
@@ -182,24 +184,19 @@ def discover_targets(data):
         if class_file_offset is None or class_file_offset + 0x28 > len(d):
             raise ValueError(f"classlist entry {index} does not resolve")
 
-        raw_data = struct.unpack_from("<Q", d, class_file_offset + 0x20)[0]
-        if raw_data & (1 << 62):
+        data_va = rebase_address(struct.unpack_from("<Q", d, class_file_offset + 0x20)[0])
+        if data_va is None:
             raise ValueError(f"classlist entry {index} has a bound class data pointer")
-        ro_target = raw_data & (0xFFFFFFFF if raw_data & (1 << 63) else 0x7FFFFFFFFFF)
-        ro_va = (BASE + ro_target) & ~0x7
-        ro_offset = va2off(ro_va)
+        ro_offset = va2off(data_va & ~0x7)
         if ro_offset is None or ro_offset + 0x28 > len(d):
             raise ValueError(f"classlist entry {index} has an invalid class_ro_t")
 
         name_va = chained_pointer_at(ro_offset + 0x18)
-        class_name = cstring(name_va, method_names) if name_va else None
+        name_offset = va2off(name_va) if name_va else None
         # Swift class names live outside __objc_methname, so accept any mapped
-        # NUL-terminated name after first trying the strict ObjC string section.
-        if not class_name and name_va:
-            name_offset = va2off(name_va)
-            end = d.find(b"\x00", name_offset) if name_offset is not None else -1
-            if name_offset is not None and end >= 0:
-                class_name = bytes(d[name_offset:end]).decode(errors="replace")
+        # NUL-terminated name.
+        end = d.find(b"\x00", name_offset) if name_offset is not None else -1
+        class_name = bytes(d[name_offset:end]).decode(errors="replace") if end >= 0 else None
         if not class_name:
             raise ValueError(f"classlist entry {index} has no readable name")
 

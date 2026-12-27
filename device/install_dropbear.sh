@@ -44,22 +44,9 @@ cd "${0:A:h}"
 
 PKG=ssh.tar.gz
 STAGE=${TMPDIR:-/tmp}/dropbear-stage-$$
-# ssh's own askpass hook rather than sshpass, which races this dropbear's
-# password prompt and intermittently sends the wrong secret. The shim keeps the
-# `-p <password> ssh|scp ...` call shape, so the call sites below are unchanged.
-# Its header has the measurements.
-SSHPASS=${0:A:h}/askpass-sshpass
 
-# ssh takes -p <port>, scp takes -P <port>. Keeping them as separate arrays avoids the
-# obvious trap: `-p 2222` inside one array is TWO elements, so trying to rewrite it with a
-# string substitution silently does nothing and scp ends up with -p (preserve times) and
-# no port at all, connecting to localhost:22.
-# Allow the device's ECDSA key and AES-CTR cipher without dropping SSH defaults.
-COMMON=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-        -o LogLevel=ERROR -o ConnectTimeout=8
-        -o HostKeyAlgorithms=+ecdsa-sha2-nistp521 -o Ciphers=+aes128-ctr)
-SSH_OPTS=("${COMMON[@]}" -p 2222)
-SCP_OPTS=("${COMMON[@]}" -P 2222)
+SSHRD_CONNECT_TIMEOUT=8
+. ./sshrd_ssh.zsh || exit 1
 
 CHECK_ONLY=0
 [[ "${1:-}" == "--check" ]] && CHECK_ONLY=1
@@ -99,64 +86,18 @@ HOST_KEYS=(
 [[ -f "$PKG" ]]     || { print -u2 "[!] missing $PKG"; exit 1; }
 [[ -x "$SSHPASS" ]] || { print -u2 "[!] missing $SSHPASS"; exit 1; }
 
-# Insurance on a physical link, not a workaround for a known fault: the
-# password-prompt race that used to make this look flaky was sshpass, and
-# askpass-sshpass fixed it. iproxy over USB can still drop a connection under
-# load, so one transport failure is not treated as the device being
-# unreachable. 255 is ssh's own transport/auth failure; every other status is
-# the remote command's result and must be passed through untouched, because
-# callers use this for boolean tests.
-sshdev() {
-    # Not named `status`: zsh reserves that as a read-only alias for $?.
-    local -i attempt rc
-    for attempt in 1 2 3 4; do
-        # SSHRD's shell has umask 0000; see sh_dev in sshrd_provision.sh.
-        "$SSHPASS" -p alpine ssh "${SSH_OPTS[@]}" root@localhost "umask 022;" "$@"
-        rc=$?
-        (( rc == 255 )) || return $rc
-        sleep 1
-    done
-    return 255
-}
-
-# Same reasoning. scp has no status that means "the file legitimately
-# did not copy", so retrying any failure is safe.
-scpdev() {
-    local -i attempt
-    for attempt in 1 2 3 4; do
-        "$SSHPASS" -p alpine scp "${SCP_OPTS[@]}" "$@" && return 0
-        sleep 1
-    done
-    return 1
-}
-
 # A following workflow phase may need the same local port immediately. Merely
 # sending SIGTERM leaves a small window where the old forward still accepts a
 # connection and then vanishes underneath it, so reap it before returning.
 stop_owned_iproxy() {
+    [[ -n "$IPROXY_PID" ]] || return 0
     kill "$IPROXY_PID" 2>/dev/null || true
     wait "$IPROXY_PID" 2>/dev/null || true
 }
 
-if ! sshdev true 2>/dev/null; then
-    command -v iproxy >/dev/null || { print -u2 "[!] iproxy not installed (brew install libimobiledevice)"; exit 1; }
-    iproxy 2222:22 >/dev/null 2>&1 &
-    IPROXY_PID=$!
-    trap stop_owned_iproxy EXIT
-    sleep 2
-fi
-
-sshdev true 2>/dev/null || { print -u2 "[!] no SSH on port 2222. Is the device booted into SSHRD?"; exit 1; }
-
-# Refuse to run against a normally-booted device. /mnt1 only exists under SSHRD, and this
-# check is upstream's own (COMMANDS.md section 3).
-WHERE=$(sshdev "/sbin/mount | grep -q 'md0 on /' && echo SSHRD || echo NORMAL" 2>/dev/null)
-if [[ "$WHERE" != "SSHRD" ]]; then
-    print -u2 "[!] device reports '${WHERE:-unknown}', not SSHRD."
-    print -u2 "    Refusing: /mnt1 only exists on the ramdisk, so this would write nothing useful."
-    exit 1
-fi
-print "[*] device is in SSHRD"
+trap stop_owned_iproxy EXIT
+# /mnt1 only exists under SSHRD, so a normally-booted device is refused.
+connect_sshrd "\n    Refusing: /mnt1 only exists on the ramdisk, so this would write nothing useful."
 
 sshdev "/sbin/mount | grep -q ' /mnt1 ' || /sbin/mount_apfs /dev/disk1s1 /mnt1" >/dev/null 2>&1
 sshdev "/sbin/mount | grep -q ' /mnt1 '" || { print -u2 "[!] /mnt1 not mounted"; exit 1; }
@@ -207,23 +148,23 @@ report_key() {
     return 1
 }
 
-# A check must report the device exactly as it is. In particular, do not make
-# an absent installation look partially present by creating its directories.
-if (( CHECK_ONLY )); then
-    print "\n[*] --check\n"
-    check_failed=0
+# Report every required file, the key directory, every host key and the optional
+# set. Returns 1 when anything required is missing or wrong.
+report_all() {
+    local e key_dir
+    local -i failed=0
     for e in "${FILES[@]}"; do
-        report "${e%%|*}" "${e#*|}" || check_failed=1
+        report "${e%%|*}" "${e#*|}" || failed=1
     done
     key_dir=$(sshdev "ls -ld /mnt2/dropbear 2>/dev/null" | awk '{print $1}')
     if [[ "$key_dir" == "drwx------" ]]; then
         printf "  OK        %-56s %s\n" "/mnt2/dropbear" "$key_dir"
     else
         printf "  MISMATCH  %-56s have %s, want drwx------\n" "/mnt2/dropbear" "${key_dir:-absent}"
-        check_failed=1
+        failed=1
     fi
     for e in "${HOST_KEYS[@]}"; do
-        report_key "${${e#*|}%%|*}" || check_failed=1
+        report_key "${${e#*|}%%|*}" || failed=1
     done
     # Reported, never counted. A device provisioned before sftp-server was added
     # is complete for boot, ssh and com.jbboot, so this must not turn a passing
@@ -232,6 +173,15 @@ if (( CHECK_ONLY )); then
     for e in "${OPTIONAL_FILES[@]}"; do
         report "${e%%|*}" "${e#*|}" || true
     done
+    return $failed
+}
+
+# A check must report the device exactly as it is. In particular, do not make
+# an absent installation look partially present by creating its directories.
+if (( CHECK_ONLY )); then
+    print "\n[*] --check\n"
+    check_failed=0
+    report_all || check_failed=1
     rm -rf "$STAGE"
     (( check_failed == 0 )) || exit 1
     exit 0
@@ -336,22 +286,7 @@ sshdev sync >/dev/null 2>&1
 # ---------------------------------------------------------------- verify
 print "\n[*] verifying on-device\n"
 fail=0
-for e in "${FILES[@]}"; do report "${e%%|*}" "${e##*|}" || fail=1; done
-key_dir=$(sshdev "ls -ld /mnt2/dropbear 2>/dev/null" | awk '{print $1}')
-if [[ "$key_dir" == "drwx------" ]]; then
-    printf "  OK        %-56s %s\n" "/mnt2/dropbear" "$key_dir"
-else
-    printf "  MISMATCH  %-56s have %s, want drwx------\n" "/mnt2/dropbear" "${key_dir:-absent}"
-    fail=1
-fi
-for e in "${HOST_KEYS[@]}"; do
-    report_key "${${e#*|}%%|*}" || fail=1
-done
-# Same reasoning as the --check block: reported, not counted.
-print "\n  optional (reported only, does not affect the exit status)"
-for e in "${OPTIONAL_FILES[@]}"; do
-    report "${e%%|*}" "${e##*|}" || true
-done
+report_all || fail=1
 
 print ""
 if (( fail )); then

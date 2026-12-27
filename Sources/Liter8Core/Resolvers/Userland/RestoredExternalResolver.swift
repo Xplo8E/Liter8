@@ -25,20 +25,11 @@ public struct RestoredExternalResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let anchors = image.findAll(utf8: Self.anchor, nulTerminated: true)
-        guard let anchorOffset = anchors.only else {
-            if anchors.isEmpty { throw PatchfinderError.missingAnchor(Self.anchor) }
-            throw PatchfinderError.ambiguousAnchor(Self.anchor, count: anchors.count)
-        }
-
-        let references = try layout.adrpAddReferences(toFileOffset: anchorOffset)
-        guard let reference = references.only else {
-            if references.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) string xref") }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) string xref",
-                offsets: references.map(\.adrpOffset)
-            )
-        }
+        let anchorOffset = try layout.uniqueLiteral(Self.anchor)
+        let reference = try layout.uniqueReference(
+            toFileOffset: anchorOffset,
+            describedAs: "\(Self.name) string xref"
+        )
 
         let disassembler = try ARM64Disassembler()
         let scanLength = min(0x400, image.count - Int(reference.adrpOffset))
@@ -69,10 +60,7 @@ public struct RestoredExternalResolver: Sendable {
             candidates.append(move.address)
         }
 
-        guard let patchOffset = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate(Self.name) }
-            throw PatchfinderError.ambiguousCandidate(Self.name, offsets: candidates)
-        }
+        let patchOffset = try candidates.uniqueCandidate(Self.name)
 
         return [
             PatchRecord(
@@ -90,8 +78,4 @@ public struct RestoredExternalResolver: Sendable {
             ),
         ]
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

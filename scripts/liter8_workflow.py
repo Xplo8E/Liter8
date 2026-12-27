@@ -337,6 +337,15 @@ class Context:
         (hashes / f"{record_name}.sha256").write_text(f"{digest}\n")
 
 
+def sha256_file(path: Path) -> str:
+    """Hash a file without loading it into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def required_environment_path(name: str) -> Path:
     value = os.environ.get(name)
     if not value:

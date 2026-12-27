@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from liter8_workflow import Context, WorkflowError, main_guard, run, runnable_tool
+from sshrd import attach_image, detach
 
 
 # These paths and identifiers are stable semantic interfaces inside Apple's
@@ -18,17 +19,6 @@ TARGETS = [
     ("usr/local/bin/restored_external", "restored-fdr", "com.apple.restored_external"),
     ("usr/sbin/asr", "asr", "com.apple.asr"),
 ]
-
-
-def attach(dmg: Path) -> tuple[str, Path]:
-    result = run(["/usr/bin/hdiutil", "attach", "-nobrowse", dmg], capture=True)
-    device = next((line.split()[0] for line in result.stdout.splitlines()
-                   if line.startswith("/dev/")), None)
-    mount = next((re.search(r"(/Volumes/\S.*)$", line).group(1)
-                  for line in result.stdout.splitlines() if "/Volumes/" in line), None)
-    if not device or not mount:
-        raise WorkflowError("could not parse hdiutil attach output")
-    return device, Path(mount.strip())
 
 
 def signing_identifier(path: Path) -> str | None:
@@ -47,14 +37,6 @@ def entitlement_size(ldid: str, path: Path) -> int:
     return len(result.stdout)
 
 
-def detach(device: str) -> None:
-    result = subprocess.run(["/usr/bin/hdiutil", "detach", device])
-    if result.returncode:
-        result = subprocess.run(["/usr/bin/hdiutil", "detach", "-force", device])
-    if result.returncode:
-        raise WorkflowError(f"could not detach restore ramdisk device {device}")
-
-
 def patch_ramdisk() -> None:
     context = Context.load()
     if len(sys.argv) != 2:
@@ -71,7 +53,8 @@ def patch_ramdisk() -> None:
             "a runnable ldid is required; install it or place it in Liter8's tools directory"
         )
 
-    device, mount = attach(raw)
+    # No `-owners off` here: the uid/gid comparison below needs real ownership.
+    device, mount = attach_image(raw)
     try:
         for relative, plan, identifier in TARGETS:
             installed = mount / relative
@@ -100,7 +83,7 @@ def patch_ramdisk() -> None:
             ):
                 raise WorkflowError(f"metadata changed while patching {relative}")
     finally:
-        detach(device)
+        detach(device, label="restore ramdisk device ")
 
     with tempfile.NamedTemporaryFile(
         prefix=f".{container.name}.liter8-", dir=container.parent, delete=False

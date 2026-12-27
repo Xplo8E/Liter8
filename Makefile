@@ -1,8 +1,11 @@
 SWIFT ?= swift
+HOST_PYTHON ?= python3
+VENV_DIR := .venv
+VENV_PYTHON := $(VENV_DIR)/bin/python3
 PREFIX ?= /usr/local
 DESTDIR ?=
 
-.PHONY: all build release setup test test-host-files test-fixtures test-full test-e2e integration check install clean
+.PHONY: all build release setup venv test test-host-files test-fixtures test-full test-e2e integration check install clean
 
 # Debug is the normal development build and keeps repeated CLI runs fast.
 all: build
@@ -17,6 +20,18 @@ setup:
 	@./setup.sh
 	@$(SWIFT) build --quiet
 	@.build/debug/liter8 setup
+
+# Use the same project-local environment that the Swift CLI recognizes. Keep
+# its requirements marker in sync so device workflows can reuse this venv.
+venv:
+	@if [ ! -x "$(VENV_PYTHON)" ]; then $(HOST_PYTHON) -m venv "$(VENV_DIR)"; fi
+	@expected="$$(shasum -a 256 requirements.txt | cut -d ' ' -f 1)"; \
+	current="$$(cat "$(VENV_DIR)/.liter8-requirements.sha256" 2>/dev/null || true)"; \
+	if [ "$$current" != "$$expected" ] || ! "$(VENV_PYTHON)" -c 'import sys, usb; assert sys.prefix != sys.base_prefix' >/dev/null 2>&1; then \
+		"$(VENV_PYTHON)" -m pip install --disable-pip-version-check -r requirements.txt && \
+		"$(VENV_PYTHON)" -c 'import sys, usb; assert sys.prefix != sys.base_prefix' && \
+		printf '%s' "$$expected" > "$(VENV_DIR)/.liter8-requirements.sha256"; \
+	fi
 
 test:
 	# Keep the normal edit/test loop responsive. Real-kernel fixture scans and
@@ -46,22 +61,22 @@ test-e2e:
 	$(SWIFT) test -c release --filter KernelEndToEndTests
 
 # Exercise the real CLI handoff without requiring a multi-gigabyte IPSW.
-integration: build test-host-files
-	bash Tests/fw-workflow-integration.sh
-	python3 Tests/ipsw-robustness-integration.py
-	python3 Tests/firmware-container-integration.py
-	python3 Tests/python-workflow-tests.py
+integration: build test-host-files venv
+	PATH="$(CURDIR)/$(VENV_DIR)/bin:$$PATH" bash Tests/fw-workflow-integration.sh
+	$(VENV_PYTHON) Tests/ipsw-robustness-integration.py
+	$(VENV_PYTHON) Tests/firmware-container-integration.py
+	$(VENV_PYTHON) Tests/python-workflow-tests.py
 	# The session guard that decides whether launchd injects. Compiles the
 	# header's probe and exercises absent, legacy-empty, malformed, stale and
 	# current markers. Boot-critical and otherwise uncovered by any target.
-	python3 Tests/lhook-session-tests.py
+	$(VENV_PYTHON) Tests/lhook-session-tests.py
 	# The AirPort credential shim: compiles the real source for the host with
 	# redirected paths and checks which keychain item it claims, which it
 	# leaves alone, and that it stays inert without its marker.
-	python3 Tests/l8wifi-tests.py
+	$(VENV_PYTHON) Tests/l8wifi-tests.py
 	# The per-boot helper: SSH PATH links in a world-writable /tmp and the
 	# lhook auto-enable opt-in, compiled for the host with redirected paths.
-	python3 Tests/l8boot-tests.py
+	$(VENV_PYTHON) Tests/l8boot-tests.py
 	# Scoped help and per-action option isolation. Needs no firmware: the checks
 	# that want one skip unless MACHO, KERNEL and IM4P are exported.
 	zsh Tests/cli_assert.sh .build/debug/liter8

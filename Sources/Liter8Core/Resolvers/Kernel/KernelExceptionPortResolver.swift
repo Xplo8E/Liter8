@@ -35,16 +35,10 @@ public struct KernelExceptionPortResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let anchors = image.findAll(Data([0]) + Data(Self.anchor.utf8) + Data([0]))
-        guard let anchor = anchors.only else {
-            if anchors.isEmpty { throw PatchfinderError.missingAnchor(Self.anchor) }
-            throw PatchfinderError.ambiguousAnchor(Self.anchor, count: anchors.count)
-        }
-        let refs = try layout.adrpAddReferences(toFileOffset: anchor + 1)
-        guard let ref = refs.only else {
-            if refs.isEmpty { throw PatchfinderError.missingAnchor("\(Self.name) \(Self.anchor) reference") }
-            throw PatchfinderError.ambiguousAnchor("\(Self.name) \(Self.anchor) reference", count: refs.count)
-        }
+        let anchor = try image.findAll(Data([0]) + Data(Self.anchor.utf8) + Data([0]))
+            .uniqueAnchor(Self.anchor)
+        let ref = try layout.adrpAddReferences(toFileOffset: anchor + 1)
+            .uniqueAnchor("\(Self.name) \(Self.anchor) reference")
         guard let start = ARM64.functionStart(beforeOrAt: ref.adrpOffset, in: image, layout: layout) else {
             throw PatchfinderError.noCandidate("\(Self.name) policy function")
         }
@@ -70,10 +64,7 @@ public struct KernelExceptionPortResolver: Sendable {
             if targets.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) enforcement byte load") }
             throw PatchfinderError.ambiguousCandidate("\(Self.name) enforcement byte", offsets: targets.sorted())
         }
-        guard let guardCall = guardCalls.only else {
-            if guardCalls.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) flavor-6 guard call") }
-            throw PatchfinderError.ambiguousCandidate("\(Self.name) flavor-6 guard call", offsets: guardCalls)
-        }
+        let guardCall = try guardCalls.uniqueCandidate("\(Self.name) flavor-6 guard call")
         guard try loads.contains(where: { try gates(load: $0, guardCall: guardCall, image: image) }) else {
             throw PatchfinderError.noCandidate("\(Self.name) byte test whose bypass derives KERN_DENIED and skips the guard call")
         }
@@ -217,8 +208,4 @@ public struct KernelExceptionPortResolver: Sendable {
         }
         return false
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }
