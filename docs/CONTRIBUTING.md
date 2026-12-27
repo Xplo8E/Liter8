@@ -111,6 +111,18 @@ Keep what you observed separate from what you think it means. Include the comman
 
 One resolver family, one build, one workflow fix, or one documentation change per PR. Say what changed and why. Name the build and board. Name the semantic anchors and what failure you expect on wrong input. List the tests you ran, and the private-fixture tests that skipped. Give the device evidence, or state plainly that you did not run it. Say what is still broken.
 
+Branch from the latest upstream `dev` and select `Xplo8E/Liter8:dev` as the PR base, including for maintainer PRs. `main` stays stable for users; a release promotion into `main` comes from this repository's `dev` branch. If the base is wrong, edit the existing PR's base rather than opening a replacement. See the [release process](RELEASE_PROCESS.md) for the review and promotion sequence.
+
+Before adding a helper or a second workflow, check the implementation and tests in the owning module. Keep behavior changes and unrelated cleanup in separate PRs when they need different reviews. Describe what existing work you reused, what behavior changed, what passed, what skipped, and what is still unknown. Ask for review with the specific risk or decision the reviewer should assess. A corrected broken link in one page can be a small docs PR with a sentence about the link check. A new firmware profile and a host workflow refactor deserve separate PRs with their own evidence.
+
+### Code Quality and AI-Assisted Contributions
+
+Liter8 has been developed extensively with the help of AI-assisted tools, and we welcome contributions made using them. As the project grows, we're working towards improving code quality, reducing duplication, and keeping the codebase maintainable.
+
+We encourage contributors to understand the changes they introduce, reuse existing implementations wherever possible, and clearly communicate what has been tested and what remains unverified.
+
+These expectations apply equally to everyone, including project maintainers. We're continuously improving the existing codebase, and contributions towards that effort are always welcome.
+
 > [!IMPORTANT]
 > Do not describe a hypothesis or a resolver-only result as device support. There are three states and they are not interchangeable: pending research, resolver verified, end-to-end verified.
 
