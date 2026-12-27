@@ -99,6 +99,202 @@ public struct KernelBootTFP0Resolver: Sendable {
     }
 }
 
+/// Opt-in A13 research plan intended to preserve hardware SEPOS access. Only
+/// the ephemeral system-bag lock/device-state replies are synthesized; other
+/// AKS calls retain their original kernel path. Device behavior is unverified.
+public struct KernelBootWithSEPResolver: Sendable {
+    public static let name = "kernel-boot-sep"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootPlanComposer.compose(
+            restore: KernelRestoreResolver().resolve(in: image),
+            bootPolicy: KernelBootPolicyResolver().resolve(in: image),
+            sep: KernelAKSSelector7PassthroughResolver().resolve(in: image)
+                + KernelSEPSilenceResolver().resolve(in: image),
+            credentialManager: KernelCredentialManagerResolver().resolve(in: image),
+            sandbox: KernelSandboxCompatibilityResolver().resolve(in: image),
+            valeria: KernelValeriaResolver.compositeRecords(in: image)
+        )
+            + KernelCodeSigningResolver.requiredRecords(in: image)
+            + KernelExceptionPortResolver().resolve(in: image)
+    }
+}
+
+/// 24C101 research discriminator: retain the live-SEP selector shim but skip
+/// only the AKSUserClient::start virtual call that the reviewed boot-jit plan
+/// skips. All other boot-sep records remain identical. A boot here would
+/// implicate that start call; it would not by itself establish SEP service.
+public struct KernelBootWithSEPStartSkipResolver: Sendable {
+    public static let name = "kernel-boot-sep-start-skip"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootWithSEPResolver().resolve(in: image)
+            + [KernelAKSResolver.startSkipRecord(
+                in: image, layout: MachOLayout(image: image)
+            )]
+    }
+}
+
+/// 24C101 research discriminator: retain the reviewed boot-jit inline AKS
+/// externalMethod stub while leaving AKSUserClient::start's indirect call
+/// intact. This is the other one-variable cell against boot-jit, and tests
+/// whether the stock start call can coexist with the old AKS stub.
+public struct KernelBootJITWithAKSStartResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        let reviewed = try KernelBootJITResolver().resolve(in: image)
+        let startID = "kernel.aks.start.sep-call"
+        guard reviewed.filter({ $0.id == startID }).count == 1 else {
+            throw PatchfinderError.invalidFixture(
+                "reviewed boot-jit plan has no unique AKS start-call record"
+            )
+        }
+        return reviewed.filter { $0.id != startID }
+    }
+}
+
+/// 24C101 research discriminator: keep AKS workloop event-source registration
+/// but bypass only the following conditional provider helper. The reviewed
+/// inline externalMethod stub remains, so a boot result isolates this part of
+/// AppleKeyStoreUserClient::start from the selector shim.
+public struct KernelBootJITWithAKSStartSkipHelperResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-skip-helper"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootJITWithAKSStartResolver().resolve(in: image)
+            + [KernelAKSResolver.startSkipConditionalHelperRecord(
+                in: image, layout: MachOLayout(image: image)
+            )]
+    }
+}
+
+/// Exact-24C101 return test for the failed stock-AKS-start boot-jit cell.
+/// Only the instruction after addEventSource changes, to BRK #0xA13. A visible
+/// breakpoint panic means the call returned; silence remains ambiguous until
+/// the same marker is calibrated on the start-skipping control below.
+public struct KernelBootJITWithAKSStartReturnTrapResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-return-trap"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        let marker = try KernelAKSResolver.startReturnTrapRecord(
+            in: image, layout: MachOLayout(image: image)
+        )
+        return try KernelBootJITWithAKSStartResolver().resolve(in: image) + [marker]
+    }
+}
+
+/// Exact-24C101 entry test against the failed stock-start return-trap set.
+/// Its only record delta is BRK #0xA14 in place of the client start BLRAA.
+/// The existing post-call BRK #0xA13 remains for a one-instruction comparison.
+public struct KernelBootJITWithAKSStartEntryTrapResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-entry-trap"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        let marker = try KernelAKSResolver.startEntryTrapRecord(
+            in: image, layout: MachOLayout(image: image)
+        )
+        return try KernelBootJITWithAKSStartReturnTrapResolver().resolve(in: image) + [marker]
+    }
+}
+
+/// Exact-24C101 lock preflight against the failed stock-start return-trap
+/// set. Only the BLRAA call changes to a direct BL to tryCloseGate; the
+/// calibrated BRK #0xA13 remains and prints the returned X0 status.
+public struct KernelBootJITWithAKSStartLockProbeResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-lock-probe"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        let probe = try KernelAKSResolver.startLockProbeRecord(
+            in: image, layout: MachOLayout(image: image)
+        )
+        return try KernelBootJITWithAKSStartReturnTrapResolver().resolve(in: image) + [probe]
+    }
+}
+
+/// Exact-24C101 terminal client-callsite snapshot after the lock preflight
+/// returned busy. It replaces four stock start instructions with owner/thread
+/// loads and BRK #0xA19; no common workloop/provider path is instrumented.
+public struct KernelBootJITWithAKSStartLockOwnerProbeResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-lock-owner-probe"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootJITWithAKSStartResolver().resolve(in: image)
+            + KernelAKSResolver.startLockOwnerProbeRecords(
+                in: image, layout: MachOLayout(image: image)
+            )
+    }
+}
+
+/// Exact-24C101 terminal client-callsite comparison of the workloop gate
+/// owner with its stored worker thread. This adds only four A1C probe records
+/// to the stock-start boot-jit cell; it cannot test registration completion.
+public struct KernelBootJITWithAKSStartOwnerVsWorkerProbeResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-owner-vs-worker-probe"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootJITWithAKSStartResolver().resolve(in: image)
+            + KernelAKSResolver.startOwnerVsWorkerProbeRecords(
+                in: image, layout: MachOLayout(image: image)
+            )
+    }
+}
+
+/// Exact-24C101 terminal comparison of the workloop gate owner with the
+/// provider's separate queue-drain thread. Five guarded client instructions
+/// replace the stock addEventSource path; equality cannot identify which
+/// queued command, including type 1 versus type 5, held the gate.
+public struct KernelBootJITWithAKSStartOwnerVsProviderWorkerProbeResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-owner-vs-provider-worker-probe"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootJITWithAKSStartResolver().resolve(in: image)
+            + KernelAKSResolver.startOwnerVsProviderWorkerProbeRecords(
+                in: image, layout: MachOLayout(image: image)
+            )
+    }
+}
+
+/// Exact-24C101 terminal client-callsite snapshot of both the external lock
+/// owner and this CPU's aidearlyboot thread. Ten guarded instructions end in
+/// BRK #0xA1E; this plan cannot complete AKS event-source registration.
+public struct KernelBootJITWithAKSStartOwnerPIDProbeResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-owner-pid-probe"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootJITWithAKSStartResolver().resolve(in: image)
+            + KernelAKSResolver.startOwnerPIDProbeRecords(
+                in: image, layout: MachOLayout(image: image)
+            )
+    }
+}
+
+/// Marker calibration on the reviewed boot-jit plan, where the immediately
+/// preceding AKS start call is already NOP. This is a separate one-record
+/// addition to that control plan, not a claim about live SEP behavior.
+public struct KernelBootJITAKSReturnTrapControlResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-return-trap-control"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        let marker = try KernelAKSResolver.startReturnTrapRecord(
+            in: image, layout: MachOLayout(image: image)
+        )
+        return try KernelBootJITResolver().resolve(in: image) + [marker]
+    }
+}
+
 /// Diagnostic kernel plan: retain the anti-hang AKS changes, but deliberately
 /// omit SEP panic silencing, CredentialManager suppression, USB restore-mode
 /// forcing, persona changes, and Sandbox relaxation. If SEP still fails, this

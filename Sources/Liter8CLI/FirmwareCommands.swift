@@ -120,6 +120,7 @@ func runPreparedFirmwareAction(
     prepared: FirmwarePreparedOptions,
     ticket: URL? = nil,
     sshrdPayload: String? = nil,
+    withSEP: Bool = false,
     environment: [String: String] = [:]
 ) throws {
     try FirmwareWorkflowRunner.runPreparedAction(
@@ -133,6 +134,7 @@ func runPreparedFirmwareAction(
         },
         includeExperimental: common.experimental,
         board: common.board,
+        withSEP: withSEP,
         workflowEnvironment: environment
     )
 }
@@ -351,10 +353,22 @@ struct Firmware: ParsableCommand {
         )
         var tfp0 = false
 
+        @Flag(
+            name: .customLong("with-sep"),
+            help: "Build the experimental live-SEP kernel and DeviceTree plans. Off by default."
+        )
+        var withSEP = false
+
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var serial: SerialConsoleOption
         @OptionGroup var demotion: APDemotionOption
+
+        func validate() throws {
+            if withSEP && tfp0 {
+                throw ValidationError("fw get-boot --with-sep cannot be combined with --tfp0")
+            }
+        }
 
         func run() throws {
             let resolved = try resolveAPTicket(
@@ -365,6 +379,7 @@ struct Firmware: ParsableCommand {
             try runPreparedFirmwareAction(
                 "get-boot", common: common, prepared: prepared,
                 ticket: resolved,
+                withSEP: withSEP,
                 environment: serial.environment
                     .merging(demotion.environment) { _, new in new }
                     .merging(["LITER8_TFP0": tfp0 ? "1" : "0"]) { _, new in new }

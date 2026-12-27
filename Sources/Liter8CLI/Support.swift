@@ -57,6 +57,18 @@ let resolverGroups: [String: [String: String]] = [
         "boot": KernelBootResolver.name,
         "boot-jit": KernelBootJITResolver.name,
         "boot-tfp0": KernelBootTFP0Resolver.name,
+        "boot-sep": KernelBootWithSEPResolver.name,
+        "boot-sep-start-skip": KernelBootWithSEPStartSkipResolver.name,
+        "boot-jit-aks-start": KernelBootJITWithAKSStartResolver.name,
+        "boot-jit-aks-start-skip-helper": KernelBootJITWithAKSStartSkipHelperResolver.name,
+        "boot-jit-aks-start-return-trap": KernelBootJITWithAKSStartReturnTrapResolver.name,
+        "boot-jit-aks-start-entry-trap": KernelBootJITWithAKSStartEntryTrapResolver.name,
+        "boot-jit-aks-start-lock-probe": KernelBootJITWithAKSStartLockProbeResolver.name,
+        "boot-jit-aks-start-lock-owner-probe": KernelBootJITWithAKSStartLockOwnerProbeResolver.name,
+        "boot-jit-aks-start-owner-vs-worker-probe": KernelBootJITWithAKSStartOwnerVsWorkerProbeResolver.name,
+        "boot-jit-aks-start-owner-vs-provider-worker-probe": KernelBootJITWithAKSStartOwnerVsProviderWorkerProbeResolver.name,
+        "boot-jit-aks-start-owner-pid-probe": KernelBootJITWithAKSStartOwnerPIDProbeResolver.name,
+        "boot-jit-aks-return-trap-control": KernelBootJITAKSReturnTrapControlResolver.name,
         // Keep the public CLI spelling stable while the Swift type describes
         // the plan's real cross-build compatibility contract.
         "boot-public": KernelBootCompatibilityResolver.name,
@@ -81,6 +93,7 @@ let resolverGroups: [String: [String: String]] = [
     "devicetree": [
         "restore": DeviceTreePatchPlan.restore.rawValue,
         "normal": DeviceTreePatchPlan.normal.rawValue,
+        "normal-sep": DeviceTreePatchPlan.normalWithSEP.rawValue,
     ],
 ]
 

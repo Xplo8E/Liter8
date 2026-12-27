@@ -28,6 +28,7 @@ from liter8_workflow import Context, WorkflowError, run, runnable_tool  # noqa: 
 import measure_guards  # noqa: E402
 from boot_artifacts import (  # noqa: E402
     PASSTHROUGH_IMG4,
+    devicetree_plan,
     has_txm,
     normal_boot_plans,
     publish_directory,
@@ -1795,6 +1796,32 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
             ("boot-tfp0", "boot-permissive"),
         )
 
+    def test_live_sep_selects_matching_kernel_and_devicetree(self):
+        self.assertEqual(
+            normal_boot_plans(patch_txm=True, with_sep=True),
+            ("boot-sep", "boot-permissive"),
+        )
+        self.assertEqual(devicetree_plan("normal", with_sep=True), "normal-sep")
+        self.assertEqual(devicetree_plan("normal"), "normal")
+        self.assertEqual(devicetree_plan("restore"), "restore")
+        with self.assertRaisesRegex(WorkflowError, "cannot combine"):
+            normal_boot_plans(patch_txm=True, tfp0=True, with_sep=True)
+        with self.assertRaises(WorkflowError):
+            devicetree_plan("restore", with_sep=True)
+
+    def test_live_sep_manifest_marks_the_selected_boot_set(self):
+        fixture_context = self.make_boot_set(
+            "normal", kernel_plan="boot-sep", with_sep=True
+        )
+        manifest = json.loads((self.work / "Ramdisk/liter8-boot.json").read_text())
+        self.assertIs(manifest["withSep"], True)
+        self.assertEqual(manifest["kernelPlan"], "boot-sep")
+        self.assertEqual(validate_boot_set(fixture_context, "normal"), self.work / "Ramdisk")
+
+    def test_live_sep_manifest_rejects_a_mismatched_kernel_plan(self):
+        with self.assertRaisesRegex(WorkflowError, "selected together"):
+            self.make_boot_set("normal", kernel_plan="boot-jit", with_sep=True)
+
     def test_boot_sequence_uses_only_firmware_in_the_identity(self):
         # The j171aap 23H30 erase identity has no SPTM/TXM, PMP or WCH, and its
         # profile says so. The absence alone is not enough any more.
@@ -1940,7 +1967,7 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
             ["/custom/irecovery", "-c", "bootx"],
         )
 
-    def make_boot_set(self, mode, *, kernel_plan=None, txm_plan=None, components=None,
+    def make_boot_set(self, mode, *, kernel_plan=None, txm_plan=None, with_sep=False, components=None,
                       optional_firmware=frozenset()):
         staging = self.work / "boot-staging"
         staging.mkdir()
@@ -1971,7 +1998,8 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
             "optional_passthrough_firmware": optional_firmware,
         })()
         write_boot_manifest(
-            fixture_context, staging, mode, kernel_plan=kernel_plan, txm_plan=txm_plan
+            fixture_context, staging, mode, kernel_plan=kernel_plan,
+            txm_plan=txm_plan, with_sep=with_sep,
         )
         publish_directory(staging, self.work / "Ramdisk")
         return fixture_context

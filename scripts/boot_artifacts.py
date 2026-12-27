@@ -89,7 +89,9 @@ def has_txm(components: dict[str, str], mode: str) -> bool:
     return has_monitor
 
 
-def normal_boot_plans(*, patch_txm: bool, tfp0: bool = False) -> tuple[str, str | None]:
+def normal_boot_plans(
+    *, patch_txm: bool, tfp0: bool = False, with_sep: bool = False
+) -> tuple[str, str | None]:
     """Kernel and TXM plans for a normal boot, as (kernel_plan, txm_plan).
 
     Every normal boot is built for runtime function hooks with TXM's policy
@@ -102,11 +104,21 @@ def normal_boot_plans(*, patch_txm: bool, tfp0: bool = False) -> tuple[str, str 
     mapping a modified code page needs before it can execute again. No TXM in
     the identity means no TXM plan.
 
-    `tfp0` is the one caller-visible choice here. It swaps the kernel plan for
-    boot-tfp0, which is boot-jit plus the task_for_pid(0) patches, and is only
-    reachable for a profile whose boot plan opts in.
+    `tfp0` selects boot-tfp0. `with_sep` selects the experimental live-SEP
+    plan. They are distinct artifact families and cannot be combined here.
     """
-    return ("boot-tfp0" if tfp0 else "boot-jit"), "boot-permissive" if patch_txm else None
+    if tfp0 and with_sep:
+        raise WorkflowError("normal boot cannot combine --tfp0 and --with-sep")
+    kernel_plan = "boot-sep" if with_sep else "boot-tfp0" if tfp0 else "boot-jit"
+    return kernel_plan, "boot-permissive" if patch_txm else None
+
+
+def devicetree_plan(mode: str, *, with_sep: bool = False) -> str:
+    if mode == "normal":
+        return "normal-sep" if with_sep else "normal"
+    if mode == "restore" and not with_sep:
+        return "restore"
+    raise WorkflowError(f"unsupported DeviceTree mode or SEP option: {mode}")
 
 
 def ticket_from_environment() -> Path:
@@ -160,8 +172,13 @@ def write_boot_manifest(
     *,
     kernel_plan: str | None = None,
     txm_plan: str | None = None,
+    with_sep: bool = False,
 ) -> None:
     """Bind a device command to the exact artifact family it is about to send."""
+    if with_sep and mode != "normal":
+        raise WorkflowError("restore boot manifest cannot set withSep")
+    if with_sep != (kernel_plan == "boot-sep"):
+        raise WorkflowError("withSep and boot-sep kernel plan must be selected together")
     artifacts = {}
     for path in sorted(staging.iterdir()):
         if not path.is_file() or path.name.startswith("."):
@@ -183,6 +200,8 @@ def write_boot_manifest(
     # visible.
     if txm_plan is not None:
         document["txmPlan"] = txm_plan
+    if with_sep:
+        document["withSep"] = True
     (staging / "liter8-boot.json").write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n"
     )
@@ -243,6 +262,7 @@ def sign_firmware_and_kernel(
     *,
     kernel_plan: str,
     txm_plan: str | None,
+    dt_plan: str | None = None,
 ) -> None:
     """Sign passthrough firmware, then patch and sign TXM, DeviceTree and kernel.
 
@@ -269,7 +289,7 @@ def sign_firmware_and_kernel(
     devicetree = staging / ".DeviceTree.im4p"
     shutil.copy2(context.component(chain.devicetree_component), devicetree)
     context.apply(
-        "devicetree", chain.devicetree_plan, devicetree,
+        "devicetree", dt_plan or chain.devicetree_plan, devicetree,
         record_name=f"{chain.record_prefix}-devicetree", capture_records=False,
     )
     create_img4(context, devicetree, ticket, staging / "DeviceTree.img4", fourcc="rdtr")
@@ -290,9 +310,11 @@ def build_normal_boot() -> None:
         optional_firmware=context.optional_passthrough_firmware,
     )
     patch_txm = has_txm(context.components, "normal")
+    with_sep = os.environ.get("LITER8_WITH_SEP") == "1"
     kernel_plan, txm_plan = normal_boot_plans(
         patch_txm=patch_txm,
         tfp0=os.environ.get("LITER8_TFP0") == "1",
+        with_sep=with_sep,
     )
 
     # Build beside .liter8 first. A failed resolver or signing step leaves the
@@ -318,13 +340,15 @@ def build_normal_boot() -> None:
         sign_firmware_and_kernel(
             context, NORMAL_CHAIN, ticket, staging, firmware,
             kernel_plan=kernel_plan, txm_plan=txm_plan,
+            dt_plan=devicetree_plan("normal", with_sep=with_sep),
         )
 
         # Dot-prefixed intermediates are not part of the public boot artifact set.
         for intermediate in staging.glob(".*"):
             intermediate.unlink()
         write_boot_manifest(
-            context, staging, "normal", kernel_plan=kernel_plan, txm_plan=txm_plan
+            context, staging, "normal", kernel_plan=kernel_plan,
+            txm_plan=txm_plan, with_sep=with_sep,
         )
         publish_directory(staging, context.work / "Ramdisk")
 

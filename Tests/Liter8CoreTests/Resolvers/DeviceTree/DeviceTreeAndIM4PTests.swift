@@ -46,6 +46,28 @@ final class DeviceTreeAndIM4PTests: XCTestCase {
         XCTAssertTrue(second.changes.allSatisfy { $0.disposition == .alreadyApplied })
     }
 
+    func test24C101LiveSEPDeviceTreeOmitsDiagnosticsAndIsIdempotent() throws {
+        guard let path = ProcessInfo.processInfo.environment["LITER8_SEP_24C101_DT"] else {
+            throw XCTSkip("set LITER8_SEP_24C101_DT to the clean n104ap DeviceTree IM4P")
+        }
+        let source = try Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertEqual(sha256(source), "1283400907ae3d103fab5fee72c1e74f79342b4cf6a669411e1e65c71b673e23")
+        let artifact = try FirmwareArtifact(data: source)
+        let first = try DeviceTreePatcher.patch(artifact.payload, plan: .normalWithSEP)
+        XCTAssertEqual(first.changes.map(\.path), [
+            "/defaults/content-protect",
+            "/defaults/no-effaceable-storage",
+            "/chosen/ephemeral-storage",
+        ])
+        XCTAssertFalse(first.changes.contains { $0.path == "/product/boot-ios-diagnostics" })
+        try DeviceTreePatcher.verify(first.data, plan: .normalWithSEP)
+        let rebuilt = try artifact.encoded(replacingPayloadWith: first.data)
+        XCTAssertEqual(sha256(rebuilt), "d009c92fec6a4c24e02391c6e36191bd86f17b088d2fbc895d6b40ddfceaabbf")
+        let second = try DeviceTreePatcher.patch(first.data, plan: .normalWithSEP)
+        XCTAssertEqual(second.data, first.data)
+        XCTAssertTrue(second.changes.allSatisfy { $0.disposition == .alreadyApplied })
+    }
+
     func testVendorExtractsAndRepackagesDeviceTreeIM4P() throws {
         let im4pURL = try localFile("ipsw/n104_24A5390f/Firmware/all_flash/DeviceTree.n104ap.im4p")
         let rawURL = try localFile("work-27.0b4-n104/DeviceTree.raw")

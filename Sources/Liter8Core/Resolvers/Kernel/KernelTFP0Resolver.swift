@@ -142,7 +142,9 @@ struct KernelTFP0Resolver: Sendable {
 
     private static let scopedSlideRecordID = "kernel.tfp0.dyld-info-slide-scoped"
     private static let caveRecordID = "kernel.tfp0.dyld-info-cave"
-    private static let shimWords = 14
+    // Shared executable padding is reserved in Sandbox, Valeria, tfp0 order.
+    // The live-SEP shim follows all three reservations even when tfp0 is off.
+    static let shimWords = 14
     // LDR X8,[X20,#0x3e0]; STR X8,[X22]; LDR X8,[X20,#0x3e8]; STR X8,[X22,#8].
     private static let stockDyldInfoWords: [UInt32] = [
         0xF941_F288, 0xF900_02C8, 0xF941_F688, 0xF900_06C8,

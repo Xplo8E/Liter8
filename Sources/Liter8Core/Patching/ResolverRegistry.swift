@@ -83,6 +83,30 @@ package enum ResolverRegistry {
             return try KernelBootJITResolver().resolve(in: image)
         case KernelBootTFP0Resolver.name:
             return try KernelBootTFP0Resolver().resolve(in: image)
+        case KernelBootWithSEPResolver.name:
+            return try KernelBootWithSEPResolver().resolve(in: image)
+        case KernelBootWithSEPStartSkipResolver.name:
+            return try KernelBootWithSEPStartSkipResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartResolver.name:
+            return try KernelBootJITWithAKSStartResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartSkipHelperResolver.name:
+            return try KernelBootJITWithAKSStartSkipHelperResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartReturnTrapResolver.name:
+            return try KernelBootJITWithAKSStartReturnTrapResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartEntryTrapResolver.name:
+            return try KernelBootJITWithAKSStartEntryTrapResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartLockProbeResolver.name:
+            return try KernelBootJITWithAKSStartLockProbeResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartLockOwnerProbeResolver.name:
+            return try KernelBootJITWithAKSStartLockOwnerProbeResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartOwnerVsWorkerProbeResolver.name:
+            return try KernelBootJITWithAKSStartOwnerVsWorkerProbeResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartOwnerVsProviderWorkerProbeResolver.name:
+            return try KernelBootJITWithAKSStartOwnerVsProviderWorkerProbeResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartOwnerPIDProbeResolver.name:
+            return try KernelBootJITWithAKSStartOwnerPIDProbeResolver().resolve(in: image)
+        case KernelBootJITAKSReturnTrapControlResolver.name:
+            return try KernelBootJITAKSReturnTrapControlResolver().resolve(in: image)
         case KernelDiagnosticResolver.name:
             return try KernelDiagnosticResolver().resolve(in: image)
         default:

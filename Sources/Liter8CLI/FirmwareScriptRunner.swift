@@ -39,6 +39,7 @@ enum FirmwareScriptRunner {
         contextFile: URL? = nil,
         ticket: URL? = nil,
         sshrdPayload: URL? = nil,
+        withSEP: Bool = false,
         workflowEnvironment: [String: String] = [:]
     ) throws {
         guard let scriptName = scripts[action] else {
@@ -114,6 +115,8 @@ enum FirmwareScriptRunner {
         for (name, value) in workflowEnvironment {
             environment[name] = value
         }
+        // An inherited environment must not silently select a different boot set.
+        environment["LITER8_WITH_SEP"] = withSEP ? "1" : "0"
         process.environment = environment
 
         // Inherit the terminal handles. Python progress and the records printed

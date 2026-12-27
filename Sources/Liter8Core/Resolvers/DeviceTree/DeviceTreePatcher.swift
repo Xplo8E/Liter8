@@ -1,12 +1,13 @@
 import Foundation
 
-/// The two DeviceTree plans used by the beta-4 boot flows.
+/// DeviceTree plans used by the boot flows.
 ///
-/// The SSH ramdisk only needs content protection removed. Normal boot also
-/// carries the three state properties used by the AKS/diagnostic workarounds.
+/// The SSH ramdisk only needs content protection removed. Normal boot adds
+/// state properties; the live-SEP research plan omits the diagnostic flag.
 public enum DeviceTreePatchPlan: String, CaseIterable, Sendable {
     case restore = "devicetree-restore"
     case normal = "devicetree-normal"
+    case normalWithSEP = "devicetree-normal-sep"
 }
 
 public enum DeviceTreeChangeDisposition: String, Sendable {
@@ -157,13 +158,15 @@ public enum DeviceTreePatcher {
 
     private static func operations(for plan: DeviceTreePatchPlan) -> [Operation] {
         var operations: [Operation] = [
-            // Without SEP, the research build cannot provide an encrypted data
-            // volume. Removing this property matches the existing Python/QEMU
-            // path and prevents the boot flow from demanding one.
+            // Both research normal-boot plans use an unencrypted Data volume.
+            // Removing this property matches the existing Python/QEMU path.
             .remove(nodePath: "/defaults", property: "content-protect"),
         ]
 
-        if plan == .normal {
+        switch plan {
+        case .restore:
+            return operations
+        case .normal:
             operations += [
                 // Tell AppleKeyStore that effaceable storage is unavailable.
                 .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
@@ -176,22 +179,30 @@ public enum DeviceTreePatcher {
                 // normal plan prevents a stale SSHRD DeviceTree being reused.
                 .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
             ]
+        case .normalWithSEP:
+            // The unencrypted Data volume still uses these properties. The
+            // fork omits boot-ios-diagnostics for SEP-backed BAA signing;
+            // that effect remains unverified on this A13 device.
+            operations += [
+                .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
+                .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
+            ]
+        }
 
-            if APDemotion.isRequested {
-                // iBoot never publishes this one, so the template value is what
-                // the kernel sees. The other two terms of
-                // AMFDRIsNonDefaultDemotionState are handled elsewhere:
-                // certificate-security-mode already reads 1, and
-                // effective-production-status-ap is suppressed in iBoot because
-                // iBoot would otherwise overwrite whatever is set here.
-                operations.append(
-                    .set(
-                        nodePath: "/chosen",
-                        property: "effective-security-mode-sep",
-                        value: littleEndianOne
-                    )
+        if APDemotion.isRequested {
+            // iBoot never publishes this one, so the template value is what
+            // the kernel sees. The other two terms of
+            // AMFDRIsNonDefaultDemotionState are handled elsewhere:
+            // certificate-security-mode already reads 1, and
+            // effective-production-status-ap is suppressed in iBoot because
+            // iBoot would otherwise overwrite whatever is set here.
+            operations.append(
+                .set(
+                    nodePath: "/chosen",
+                    property: "effective-security-mode-sep",
+                    value: littleEndianOne
                 )
-            }
+            )
         }
         return operations
     }
