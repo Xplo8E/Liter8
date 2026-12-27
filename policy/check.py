@@ -193,14 +193,28 @@ def fixture_data(path: str) -> bool:
     return path.startswith("fixtures/") or "/fixtures/" in path.lower()
 
 
-def read_text(repo: GitRepo, rev: str, path: str) -> list[str] | None:
-    data = repo.blob(rev, path)
+def git_text_lines(data: bytes) -> list[str] | None:
+    """Decode text using Git's LF line boundaries, preserving hunk line numbers."""
     if b"\0" in data:
         return None
     try:
-        return data.decode("utf-8").splitlines()
+        text = data.decode("utf-8")
     except UnicodeDecodeError:
         return None
+    if not text:
+        return []
+    lines = text.split("\n")
+    terminated = text.endswith("\n")
+    if terminated:
+        lines.pop()
+    for index, line in enumerate(lines):
+        if line.endswith("\r") and (index < len(lines) - 1 or terminated):
+            lines[index] = line[:-1]  # Strip CR only when it precedes LF.
+    return lines
+
+
+def read_text(repo: GitRepo, rev: str, path: str) -> list[str] | None:
+    return git_text_lines(repo.blob(rev, path))
 
 
 def fence_lines(lines: list[str], path: str) -> set[int]:
@@ -289,7 +303,7 @@ def code_path(path: str) -> bool:
 
 def windows(lines: list[str]):
     for start in range(len(lines) - BLOCK_LINES + 1):
-        block = tuple(line.rstrip() for line in lines[start:start + BLOCK_LINES])
+        block = tuple(line.rstrip(" \t") for line in lines[start:start + BLOCK_LINES])
         if sum(bool(line.strip()) for line in block) >= 4 and sum(len(line.strip()) for line in block) >= 120:
             yield start + 1, block
 
@@ -304,12 +318,11 @@ def duplication(repo: GitRepo, base: str, head: str, changes: list[Change]) -> t
             skipped += 1
             continue
         data = repo.blob(head, change.new)
-        if len(data) > 512_000 or b"\0" in data:
+        if len(data) > 512_000:
             skipped += 1
             continue
-        try:
-            lines = data.decode("utf-8").splitlines()
-        except UnicodeDecodeError:
+        lines = git_text_lines(data)
+        if lines is None:
             skipped += 1
             continue
         added = repo.added_lines(base, head, change)
@@ -325,11 +338,10 @@ def duplication(repo: GitRepo, base: str, head: str, changes: list[Change]) -> t
             if not code_path(path):
                 continue
             data = repo.blob(rev, path)
-            if len(data) > 512_000 or b"\0" in data:
+            if len(data) > 512_000:
                 continue
-            try:
-                lines = data.decode("utf-8").splitlines()
-            except UnicodeDecodeError:
+            lines = git_text_lines(data)
+            if lines is None:
                 continue
             for number, block in windows(lines):
                 if block in candidates:

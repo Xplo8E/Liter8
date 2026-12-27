@@ -165,6 +165,16 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(any("conflict marker" in note for note in notes))
 
+    def test_text_lines_match_git_lf_hunk_numbers(self):
+        self.write("scripts/form-feed.py", "# First section\n\f# Second section\nvalue = 1  \n")
+        self.write("scripts/unicode-separator.py", "# First\u2028continued\nvalue = 1  \n")
+        self.write("scripts/crlf.py", "# First\r\nvalue = 1  \r\n")
+        head = self.commit("text with non-LF separators")
+        errors, _, _, _ = self.inspect(self.base, head)
+        self.assertIn("scripts/form-feed.py:3: newly introduced trailing whitespace", errors)
+        self.assertIn("scripts/unicode-separator.py:2: newly introduced trailing whitespace", errors)
+        self.assertIn("scripts/crlf.py:2: newly introduced trailing whitespace", errors)
+
     def test_new_copy_is_advisory_but_existing_or_removed_copy_is_not(self):
         self.write("Sources/original.swift", CODE_BLOCK)
         original = self.commit("one block")
