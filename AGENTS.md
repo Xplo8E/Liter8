@@ -8,6 +8,8 @@ Liter8 is a macOS-hosted, tethered custom-firmware and jailbreak workflow for iO
 
 **This is a firmware patcher, not a collection of fixed offsets.** A patch is acceptable only when its location and original bytes are derived from the supplied binary and independently verified. A compiled binary, a matching resolver, a constructed IMG4, and a successful hardware boot are four different levels of evidence.
 
+Follow the [contribution guide](docs/CONTRIBUTING.md) for PR scope and evidence, including maintainer work. Before proposing another implementation, inspect the relevant existing implementation and tests; reuse the owning module where it fits. Avoid unrelated churn, identify any behavior change, and report checks actually run, skips and unknowns.
+
 Read `README.md`, `CODEBASE_GUIDE.md`, and `docs/CONTRIBUTING.md` before substantial work. For firmware or board support also read `docs/FIRMWARE_SUPPORT_GUIDE.md` and `docs/ADDING_FIRMWARE_SUPPORT.md`. Read the matching design note, run log, resolver, and tests before editing a subsystem. Some prose documentation can lag the implementation: verify commands, paths, profiles, and behavior against **current source and tests**, not an older example. In particular, the present CLI entry point is `Sources/Liter8CLI/Liter8Command.swift`, using Swift ArgumentParser.
 
 ## Architecture and ownership

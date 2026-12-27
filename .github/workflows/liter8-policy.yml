@@ -1,0 +1,62 @@
+name: Liter8 policy
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  objective:
+    name: policy / objective
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch PR data and the trusted checker
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          case "$PR_NUMBER" in ''|*[!0-9]*) echo 'Invalid PR number'; exit 1;; esac
+          git init -q "$GITHUB_WORKSPACE"
+          git remote add origin https://github.com/Xplo8E/Liter8.git
+          git fetch -q --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/dev:refs/remotes/origin/dev \
+            "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
+          if ! git show refs/remotes/origin/main:policy/check.py > "$RUNNER_TEMP/liter8-policy-check.py"; then
+            echo 'Objective policy unavailable: trusted main has no checker yet.'
+            exit 1
+          fi
+      - name: Check PR routing, added paths and changed text
+        run: python3 "$RUNNER_TEMP/liter8-policy-check.py" objective --event "$GITHUB_EVENT_PATH" --repo "$GITHUB_WORKSPACE"
+
+  duplication:
+    name: policy / duplication advisory
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch PR data and the trusted checker
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          case "$PR_NUMBER" in ''|*[!0-9]*) echo 'Duplication advisory unavailable: invalid PR number' >> "$GITHUB_STEP_SUMMARY"; exit 0;; esac
+          git init -q "$GITHUB_WORKSPACE"
+          git remote add origin https://github.com/Xplo8E/Liter8.git
+          if ! git fetch -q --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/dev:refs/remotes/origin/dev \
+            "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"; then
+            echo 'Duplication advisory unavailable: could not fetch PR snapshot.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! git show refs/remotes/origin/main:policy/check.py > "$RUNNER_TEMP/liter8-policy-check.py"; then
+            echo 'Duplication advisory unavailable: trusted main has no checker yet.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Compare newly changed code with existing code
+        run: |
+          if test -s "$RUNNER_TEMP/liter8-policy-check.py"; then
+            python3 "$RUNNER_TEMP/liter8-policy-check.py" advisory --event "$GITHUB_EVENT_PATH" --repo "$GITHUB_WORKSPACE"
+          fi
