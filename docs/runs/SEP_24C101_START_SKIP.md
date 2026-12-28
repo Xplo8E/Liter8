@@ -2648,7 +2648,7 @@ of callback entry, status `0x810c`, read return/word, and manager
 state/power in one boot, correlated to the IMG4 ACK. No phone action was
 taken for this host trace.
 
-### Manager receive serial diagnostic: host verified, awaiting device boot
+### Manager receive serial diagnostic: device-tested failure
 
 A guarded host-only builder in the private run directory produced a
 24C101 `n104ap` kernel from the device-tested A22/A23 raw image. The input
@@ -2698,7 +2698,7 @@ manifest SHA-256
 All artifact hashes match the manifest; only `Kernelcache.img4` differs from
 the device-tested A22/A23 set. The repacked IM4P and ticket-bearing IMG4
 were verified by Liter8. The active `.ios2731/Ramdisk/` remains the 19-member
-verified control at this checkpoint. **This diagnostic has not been booted.**
+verified control after the diagnostic upload. The device result is below.
 
 ### Post-ACK Booter path and SEP-silence countercheck: host only
 
@@ -2740,3 +2740,46 @@ would not have appeared in that run. Restoring `sepPanicCheck` alone would
 only expose its trace-count panic condition, not mailbox pending status.
 These are host instruction and observed-timing conclusions; a shorter
 device property for `boot-timeout-ms` was not read back.
+
+### Manager receive serial diagnostic: early interrupt-context panic
+
+The operator returned the same phone to usbliter8 pwnDFU. The diagnostic
+19-artifact set above was staged at `.ios2731/Ramdisk/` after verifying
+its manifest and every member. `fw boot --work-dir .ios2731 --board n104ap
+--python .venv/bin/python3` exited 0 after `bootx`. The host immediately
+restored the verified control set at `.ios2731/Ramdisk/`; the diagnostic
+set and its manifest remain isolated. No erase or Preboot write ran.
+
+Direct Serialis reading from absolute offset `8546692` produced the
+immutable private snapshot
+`.ios2731/sep-research/sep-live-boundary-24C101/manager-rx-serial.serialis.snapshot-panic.raw`
+(101,234 bytes, SHA-256
+`f23ef06a24e6e531099354f0d0fecde975e07bab5007ace13c816f868a35e027`).
+It contains **no** `L8 SEP RX` line and **no** `SEP accepted IMG4`.
+Instead, `seputil` PID 6 panicked at
+`Console I/O from interrupt-disabled context @serial_console.c:174`.
+The panic stack LR `0xfffffff0366a5c34`, minus the recorded KC slide
+`0x2d500000`, is `0xfffffff0091a5c34`, the instruction immediately
+after the diagnostic logger `BL` at raw `0x21a1c30`. This directly
+ties the failure to our injected synchronous serial call in the SEP
+receive callback. The earlier static logger ABI check was correct but
+missed this runtime context restriction. This boot yielded **no**
+post-ACK return code, mailbox word, or evidence about SEPOS execution.
+
+After the operator's next pwnDFU transition, the already restored
+19-artifact control manifest and members reverified. Its `fw boot`
+host commands exited 0. Direct Serialis reading from absolute offset
+`8647926` produced the immutable private snapshot
+`manager-rx-serial.control-after-panic.serialis.snapshot-userspace.raw`
+(197,472 bytes, SHA-256
+`c025489bfef020b4be327edf38841037d6ef7b252f439aefe166a0098f7c4795`).
+It includes `SEP accepted IMG4`, `backboardd`, and `lockdownd`, with no
+`SEP/OS is alive` or panic marker at that checkpoint. This verifies
+initial userspace recovery, not durable SEP service.
+
+**Correction:** no synchronous console call belongs in this callback.
+The next direct probe must use an interrupt-safe mechanism, such as a
+terminal `BRK` guarded to a *new* callback invocation after the `0x6a`
+ACK, or defer telemetry to a context where interrupts are enabled. A
+trap on manager state 5 alone is insufficient because state 5 precedes
+the ACK. No candidate replacement has been device-booted yet.

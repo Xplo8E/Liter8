@@ -108,11 +108,13 @@ The stock client's exact sleeping PC and the reason no SKS endpoint is
 published remain unproved; there is no verified SEPOS
 request/reply. Feasibility remains
 open; the poll is a research discriminator, not a usable SEP fix.
-The next isolated diagnostic is a host-verified manager receive logger built
-from the device-tested A22/A23 kernel. It records the processor read return
-and raw output slot before routing, with the original read call and dispatch
-preserved. It has not yet been device-booted, so the post-ACK receive state
-and the reason for missing `0xfd` remain unproved.
+A manager receive logger built from the device-tested A22/A23 kernel was
+booted. It panicked in `seputil` at its first synchronous serial call with
+`Console I/O from interrupt-disabled context`, before IMG4 acceptance.
+The panic stack maps directly to the injected logger call; the test design
+missed the callback's interrupt context and produced no mailbox measurement.
+The verified control boot was restored and reached initial userspace.
+The post-ACK receive state and the reason for missing `0xfd` remain unproved.
 
 ## Controlled results
 
@@ -135,6 +137,7 @@ and the reason for missing `0xfd` remain unproved.
 | Pre-iBEC fresh-ticket chain plus original A22/A23 DeviceTree | All 16 IMG4 members were fresh-signed in iBSS; both nonces stayed stable after iBEC. The kernel ran without the DT rejection. `seputil` then logged ENOENT for `sep-firmware.img4` under the fresh ticket's SHA-384 Preboot directory and exited with status 5, triggering a panic before A22/A23 or `SEP accepted IMG4`. The verified control boot and target-scoped lockdown succeeded afterward. | The new early blocker is a ticket-derived Preboot path with no SEP file. It prevents this fully fresh chain from testing `0xfd`. Whether the corrected DT or fresh iBEC cleared the prior DT rejection is still not isolated. |
 | Fresh `sepi` via iBoot generic `firmware` | The exact 24C101 `sepi` and all 16 chain members used a fresh live-nonce ticket. `bootx` reached `seputil`, which again found no `sep-firmware.img4` under the fresh ticket hash and panicked before `SEP accepted IMG4`. The verified control boot then reached `backboardd` and `lockdownd` without panic. | Generic upload alone did not supply a usable iBoot preload. It cannot answer the earlier post-IMG4 `0xfd` gap. |
 | Fresh `sepi` via one-BL recovery iBEC preload call | A guarded iBEC change redirected the `/boot/sep-firmware` call to the `sepi` preload routine; the fresh `sepi` upload and `bootx` host commands exited 0. `seputil` nevertheless opened the absent fresh-ticket Preboot file and panicked. The verified control boot succeeded afterward. | The kernel did not see `sepfw-loaded`; this one-BL route was insufficient. The test stopped before the original `0xfd` question. |
+| Manager receive serial logger | The guarded A22/A23 kernel booted, but the first injected logger call panicked with `Console I/O from interrupt-disabled context` in `seputil`, before `SEP accepted IMG4`. Its panic LR maps to the injected `BL`. The verified control boot again reached initial userspace. | The callback cannot use synchronous serial I/O. No post-ACK mailbox state was captured; the missing `0xfd` cause remains open. |
 
 The stock-start call is the authenticated `BLRAA X8,X16` at clean raw
 `0x214d960` / unslid `0xfffffff009151960`. Bounded vtable and constructor
