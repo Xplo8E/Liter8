@@ -2640,3 +2640,55 @@ evidence. The next useful discriminator is bounded nonterminal telemetry
 of callback entry, status `0x810c`, read return/word, and manager
 state/power in one boot, correlated to the IMG4 ACK. No phone action was
 taken for this host trace.
+
+### Manager receive serial diagnostic: host verified, awaiting device boot
+
+A guarded host-only builder in the private run directory produced a
+24C101 `n104ap` kernel from the device-tested A22/A23 raw image. The input
+SHA-256 is `d34678442446821eb1a539a02c7b696929a3886a2007698136603c408bab690d`;
+the diagnostic raw SHA-256 is
+`3b5e50050d3f5ce462ab20ecf06e8d0b7e64e259837810191eab1eb441bdbcf4`.
+Its exact 13 instruction preimages and replacements are recorded in
+`.ios2731/sep-research/sep-live-boundary-24C101/manager-rx-serial.24C101.json`
+and `MANAGER_RX_SERIAL_DIAGNOSTIC.md` beside it. The complete raw diff
+changes 82 bytes in six runs. The authenticated processor `BLRAA`,
+the A22/A23 traps, and normal endpoint dispatch remain byte-identical.
+The guarded word record is below (raw offset, original word, diagnostic
+word, all as decoded little-endian ARM64 instructions):
+
+| Raw | Original | Diagnostic |
+| --- | --- | --- |
+| `0x21a1bfc` | `35001080` | `35000120` |
+| `0x21a1c20` | `b9400309` | `f90003e0` |
+| `0x21a1c24` | `721c793f` | `f90007e8` |
+| `0x21a1c28` | `54000180` | `90feff60` |
+| `0x21a1c2c` | `d360fd02` | `91060800` |
+| `0x21a1c30` | `2a0803e1` | `94008d9c` |
+| `0x21a1c34` | `52800400` | `b94003e0` |
+| `0x21a1c38` | `72b04120` | `35000ea0` |
+| `0x21a1c3c` | `d2800003` | `d503201f` |
+| `0x21a1c40` | `d2800004` | `d503201f` |
+| `0x21a1c44` | `d2800005` | `d503201f` |
+| `0x21a1c48` | `94008f9a` | `d503201f` |
+| `0x21a1e08` | `34fff0c0` | `17ffff86` |
+
+The patch redirects initial and subsequent manager receive results through
+the old optional kdebug block. It logs the read return code and output slot
+through the kernel's stock serial logger stub, restores `W0`, then takes the
+original error cleanup or endpoint dispatch. The format lives in a verified
+62-byte mapped zero section-alignment gap, not over an existing string. A
+stock EP0 callsite and the root KC fixup establish the logger target and
+Apple arm64 stack-vararg ABI. On a nonzero read return, the output slot may
+be the `0xAA` sentinel or an earlier word; only a zero return makes it a new
+mailbox word. The logger is not rate-limited, so a high callback rate could
+affect timing or fill the serial capture. The original optional kdebug event
+is replaced in this diagnostic.
+
+The isolated 19-artifact boot set is
+`.ios2731/sep-research/Ramdisk.A22-A23.manager-rx-serial.host-preflight/`,
+manifest SHA-256
+`28601cac4687dade9cc3050ec5da953ad1f6b88c7f81d13e37cc03a61c91aec1`.
+All artifact hashes match the manifest; only `Kernelcache.img4` differs from
+the device-tested A22/A23 set. The repacked IM4P and ticket-bearing IMG4
+were verified by Liter8. The active `.ios2731/Ramdisk/` remains the 19-member
+verified control at this checkpoint. **This diagnostic has not been booted.**

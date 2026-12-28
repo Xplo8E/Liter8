@@ -108,6 +108,11 @@ The stock client's exact sleeping PC and the reason no SKS endpoint is
 published remain unproved; there is no verified SEPOS
 request/reply. Feasibility remains
 open; the poll is a research discriminator, not a usable SEP fix.
+The next isolated diagnostic is a host-verified manager receive logger built
+from the device-tested A22/A23 kernel. It records the processor read return
+and raw output slot before routing, with the original read call and dispatch
+preserved. It has not yet been device-booted, so the post-ACK receive state
+and the reason for missing `0xfd` remain unproved.
 
 ## Controlled results
 
