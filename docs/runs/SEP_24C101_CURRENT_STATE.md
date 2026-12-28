@@ -92,10 +92,12 @@ DeviceTree or kernel. **Inference:** if the modified iBEC executed, the
 observed kernel start means the `sepi` loader returned zero. Its success
 globals and the eventual kernel-visible `sepfw-loaded` value were not
 captured, so apparent loader success is not proof of a usable preload.
-The staged iBEC contains the intended patched BL, and the loader's
-success path stores a nonzero preload flag. A guarded capture at its
-DeviceTree property builder is the next direct discriminator for the
-state/export gap. The failed ideas and their corrections are recorded in the
+The staged iBEC contains the intended patched BL. Corrected iBoot
+disassembly shows that the loader's success path stores a selected payload
+size, which it does not explicitly require to be nonzero. A zero size would
+make the later two-global check fail despite a zero loader return. The
+source and runtime value of that size remain under investigation. The
+failed ideas and their corrections are recorded in the
 [decision ledger](SEP_24C101_START_SKIP.md#decision-ledger-after-the-two-fresh-sepi-boots).
 The original and `normal-sep` A22/A23 DeviceTrees differ structurally only
 by removing `/product/boot-ios-diagnostics`. The clean kernel has no direct
@@ -380,6 +382,35 @@ recovery-boot fix. The later one-BL recovery candidate reached the kernel
 but still produced no `sepfw-loaded` value visible to `seputil`. Its
 loader-return, state export, and DeviceTree handoff need a direct runtime
 capture before treating that route as a fix.
+
+The subsequent single-site iBEC probe replaced only the `sepfw-loaded`
+setter call at raw `0xc9f14` with a terminal BRK, in addition to the
+recovery redirect at `0x61bc`. It reached the kernel without an iBoot
+panic, then `seputil` again failed to open the exact new ticket-hash
+Preboot `sep-firmware.img4` path and exited with status 5. Thus the
+setter was not reached in this boot. The preceding two-branch iBoot probe
+had ended in an iBoot panic but did not identify which branch fired.
+The next one-site probe trapped only the *positive* preload-global arm at
+raw `0x2ae64`. It did not fire; the kernel again reached the fresh
+ticket-hash Preboot ENOENT and `seputil` panic. Combined with the prior
+two-arm trap, this supports the zero branch from `sub_c9e10` at
+`0x2ae5c..2ae60`: the pointer at `0x2878d0` or size at `0x2878f0`
+was zero when the builder ran. The exact zero field and cause remain
+unproved. Host branch tracing disproved a tempting cleanup explanation:
+both recovery paths build the DeviceTree before their `sub_2ba04`
+cleanup, and the only other cleanup call is on a loader error path.
+These are pre-IMG4 failures, so they do not explain the earlier missing
+runtime `0xfd` message.
+
+The tail of the *preceding* `.ios2731/Ramdisk` control boot was also
+captured: after initial userspace boot, SEP endpoint `0x78617273` timed
+out and `AppleSEPManager::_setPowerState` panicked on
+`nullptr != xartSEPSlaveEP()`. Earlier control snapshots were taken before
+this later failure and should not be read as long-term SEP stability.
+The current recovery control again reached early boot and `SEP accepted
+IMG4`; it has not shown `SEP/OS is alive` at the current checkpoint.
+Exact serial offsets, immutable segment hashes, and host command evidence
+are in [the AKS run note](SEP_24C101_START_SKIP.md).
 
 After a registration fix is demonstrated, validate stock AKS calls and real
 SEPOS responses separately, then passcode/Data Protection and userland

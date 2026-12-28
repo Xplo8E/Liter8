@@ -2246,15 +2246,24 @@ through `0x634c` and `0x6378` to the error/retry path at `0x6004`, rather
 than advancing to DeviceTree and kernel. `sub_cac70` calls the `sepi`
 loader `sub_ca2cc` at `0xcadac..0xcadc8` and returns success only if that
 loader succeeds. On success, `sub_ca2cc` writes preload globals at
-`0x2878d0..0x2878f0` (`0xca49c..0xca4a8`); the latter receives the nonzero
-constant `0x2000000` from `sub_e5370`. The staged iBEC IM4P contains
+`0x2878d0..0x2878f0` (`0xca49c..0xca4a8`). An earlier reading here
+**incorrectly** identified the last global as the nonzero constant
+`0x2000000`. `sub_e5370` supplies that value as an allocation ceiling,
+but `0xca3c8` overwrites X20 with the selected `[X25]` payload length
+plus an optional `0x18` header, and `0xca4a8` stores that computed size
+at `0x2878f0`. The success path has an upper-bound check but no explicit
+nonzero-size check. A zero-size selection can therefore return zero while
+`sub_c9e10` still fails its two-global nonzero check. Whether the uploaded
+`sepi` actually produces that zero-size selection remains unproved.
+The staged iBEC IM4P contains
 the intended patched BL bytes `ad 12 03 94` at raw `0x61bc`. Later,
 `bootx` calls `sub_f58` at `0x62e4`; its DeviceTree path reaches
 `sub_2adb8`, which consults those
 globals through `sub_c9e10` and builds `sepfw-loaded` at
 `0x2ae64..2aeb4`. **Inference:** if the modified iBEC was the executing
 image, reaching the kernel means the patched loader returned zero. The
-remaining gap is between that apparent success and the property read by
+remaining gap may be the selected payload size, a skipped publisher, or
+the handoff to the kernel property read by
 `seputil`, not a demonstrated `rsep` type gate. The current serial does not
 show W0, the globals, the exported DeviceTree, or the executing iBEC bytes.
 
@@ -2293,3 +2302,192 @@ Swift 6.2 stopped at dependency-plugin compilation with an unsupported
 `-target-arch-variant` argument, before compiling Liter8. The diagnostic
 scripts, signed IMG4s, tickets, and serial captures remain in the private
 `.ios2731` workspace; only their evidence paths and hashes enter Git.
+
+### Two-branch iBoot property probe: terminal but nondiscriminating
+
+After the operator supplied usbliter8 pwnDFU, the private
+`fresh_sepi_property_branch_probe.py` performed the same fresh-ticket
+16-member chain and `sepi` signing as the one-BL baseline. Its isolated
+iBEC differed from the clean source at exactly three raw instructions:
+`0x61bc` redirected the recovery call to `sub_cac70`, while terminal
+`BRK #0xA31` at `0x2ae64` and `BRK #0xA30` at `0x2aeb8` bracketed the
+second `sub_c9e10` preload-global test. Both nonces stayed stable after
+iBEC, `rsepfirmware` returned host status 0 with no explicit rejection,
+and `bootx` returned host status 0. The 7,468-byte serial segment at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-property-branch.serialis.snapshot-iboot-panic.raw`
+has SHA-256
+`5a9b0b22f5bdf97f409bf9dabf89fc92713c64622d6f1fa7078b6a7077562e12`.
+It ended with `iBoot Panic` before kernel output. **The experiment failed
+to distinguish the branches:** iBoot's serial panic omits the faulting
+BRK address and immediate, and both inserted branches terminate the same
+way. The baseline one-BL boot reached the kernel, so a marker firing is
+consistent with the one changed experiment, but the serial does not prove
+which marker fired. Do not repeat this two-marker layout unchanged.
+
+After the next operator pwnDFU transition, the unchanged `.ios2731/Ramdisk`
+control manifest and all 19 artifact hashes passed, and `fw boot` exited
+0. The 237,692-byte control segment at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-property-branch-control.serialis.snapshot-success.raw`
+has SHA-256
+`712de8b5add261cc1697f5b5cc7ae2545b96302702486c35919910384be6e719`.
+It reached `Early boot complete`, `backboardd`, and `lockdownd` without
+`panic(` or `iBoot Panic`. No erase or Preboot write ran.
+
+The host follow-up corrected two further readings. First, the byte read
+at `0xc9e70` is at runtime BSS `0x2878a8`, not on-disk `0x2708a8`; the
+earlier raw-byte inspection used the wrong address. More importantly,
+literal decoding shows that `sub_c9ea8` publishes `sepfw-loaded` from
+`0x2ae78`, while `sub_c9e68` at `0x2ae94` gates only the later
+`sep-boot-slot` property. The private `fresh_sepi_preload_gate_probe.py`
+was disabled before boot because its proposed gate patch does not address
+the missing `sepfw-loaded` property. The actual `sub_c9ea8` route looks
+up `arm-io/sep` and, if found, calls the four-byte value-1 setter at
+`0xc9f14`. Exact `seputil` disassembly reads the same
+`IODeviceTree:/arm-io/sep` node and requires four-byte nonzero
+`sepfw-loaded`; there is no established path or value-width mismatch.
+
+The corrected preload-size trace shows that the zero return from
+`sub_ca2cc` does not by itself prove the published size is nonzero.
+The size stored at `0x2878f0` comes from an output slot filled by the
+`sub_ca4c0` verifier, through `sub_68de8`/`sub_68b70`; the slot begins
+zero, while the adjacent allocation ceiling is `0x2000000`. Whether that
+verifier can return success with a zero selected payload size for this
+`sepi` IMG4 is still under host review. A one-site terminal setter-entry
+candidate, `fresh_sepi_property_setter_probe.py`, changed only the
+recovery BL at `0x61bc` and the setter BL at `0xc9f14`. Its device result
+follows.
+
+### One-site `sepfw-loaded` setter probe: setter was not reached
+
+The operator supplied the same phone in usbliter8 pwnDFU and authorized the
+one-site probe. `fresh_sepi_property_setter_probe.py` signed the full
+16-member chain and exact 24C101 `sepi` against the live AP and SEP nonces;
+post-iBEC nonces were unchanged. Its isolated iBEC IM4P changed only the
+recovery BL at raw `0x61bc` (`sub_cb21c` to `sub_cac70`) and the
+`sepfw-loaded` setter BL at raw `0xc9f14` to `BRK #0xA32` (`40 46 21 d4`).
+IMG4 extraction round-tripped the signed iBEC. The `rsepfirmware` host
+command and `bootx` each exited 0 without an explicit device acceptance
+response. These host statuses do not prove a populated preload.
+
+The Serialis bytes for this boot were read directly from `capture.raw`,
+starting at absolute offset `7457022`. The immutable 95,505-byte segment
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-property-setter.serialis.snapshot-seputil-panic.raw`
+has SHA-256
+`fa9e58d7e392ae663a70894c115d6cf6840f3fc6d30f9cba4bf32eaa2e0e788a`.
+It contains no `iBoot Panic` or setter marker. The kernel reached
+`init_data_protection`, which logged ENOENT for the exact fresh ticket-hash
+path
+`/private/preboot/A1E21F9A8A05C3D1D8491A7A979DE681657C9B8A84BC24945F23F141E2861167B7A8FEFF84E457B28115C6A80F707148/usr/standalone/firmware/sep-firmware.img4`.
+`seputil[6]` exited with status 5 and triggered the panic. There was no
+`SEP accepted IMG4`, `SEP/OS is alive`, or A23 marker in this boot.
+SHA-384 of this boot's fresh IM4M equals the logged 96-hex Preboot
+directory, confirming that the path belongs to the ticket minted for this
+same boot.
+Because raw `0x2ae5c` calls the two-global check and branches around the
+publisher at `0x2ae60`, while `sub_c9ea8` can also skip its setter if the
+`arm-io/sep` node lookup fails, the direct observation proves only that the
+setter was not reached. Which of those earlier conditions failed is not
+yet captured. This boot disproves the one-BL recovery redirect as a
+sufficient way to bypass the absent Preboot file; it does not test the
+post-IMG4 missing `0xfd` route.
+
+The serial span immediately before this diagnostic, from absolute offset
+`7432312` to `7457022`, belongs to the *preceding* control boot. Its
+24,710-byte immutable tail snapshot
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-property-setter.prior-control-tail.snapshot-xart-panic.raw`
+has SHA-256
+`4b5bef9b0bdd599fbf54290e62d671f8d72ca49d3874543c52a35ce4fb7d60f4`.
+After the earlier early-boot snapshot, that control timed out for endpoint
+`0x78617273` in `AppleSEPManager::_getServiceFromEndpointName` and panicked
+at `AppleSEPManager::_setPowerState`: `nullptr != xartSEPSlaveEP()`.
+The earlier control record therefore establishes successful *initial*
+userspace boot, not long-term SEP stability. This tail was separated from
+the new probe at the next `======== Start of iBoot serial output` marker;
+the two panics are different boot sessions.
+
+After the operator returned the phone to usbliter8 pwnDFU, the unchanged
+`.ios2731/Ramdisk` manifest SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`
+and all 19 members passed hash checks. `liter8 fw boot` host commands exited
+0. Reading Serialis `capture.raw` directly from absolute offset `7552527`,
+the immutable 262,942-byte snapshot
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-property-setter-control.serialis.snapshot-userspace.raw`
+has SHA-256
+`43923308ec6d32edc724c609b93200cb9fa2034342b36c8f4d121039f5da3230`.
+It includes one `SEP accepted IMG4`, early boot completion, `backboardd`,
+and `lockdownd`, with no `SEP/OS is alive`, `panic(` or `iBoot Panic` at
+this checkpoint. This is a snapshot of initial userspace progress, not a
+long-term stability claim. No erase or Preboot write ran.
+
+One host-only follow-up considered whether `sub_2ba04` had cleared the
+preload globals at `0x2bb50` before the DeviceTree setter. That reading
+used raw address order and was **incorrect** for the two direct recovery
+branches of `sub_272ac`: the main branch calls `sub_2adb8` at `0x2771c`
+before `sub_2ba04` at `0x284d0`, while the alternate branch calls the
+builder through `sub_28728` at `0x28828` and skips `0x284d0`. Skipping
+cleanup at `0x2bb50` is therefore not a justified fix. The failed
+pre-builder global check or `arm-io/sep` lookup remains to be isolated.
+That alternate function's later `sub_2ba04` call at `0x29e3c` also
+follows its DeviceTree builder.
+Exact iBEC `sub_c9dc0` has only two direct B/BL callers: `0x2bb50`,
+after `sub_cbf80` copies the 0x28-byte preload descriptor, and
+`0xcaf24`, an error path after `sub_cac70` returns nonzero. On the
+patched recovery BL path, a nonzero return would send `bootx` into its
+error/retry branch at `0x61c4`, so kernel progress supports loader W0=0
+but does not expose either preload global. No property-only bypass or
+cleanup skip is justified by these instructions.
+
+The next private `fresh_sepi_property_global_probe.py` is exact-build
+host-preflighted. It retains the recovery BL at `0x61bc` and changes
+only the positive arm after the two-global check at raw `0x2ae64` from
+`ADRP X0` (`60 08 00 f0`) to `BRK #0xA33` (`60 46 21 d4`). The zero
+branch at `0x2ae60` skips the marker. This one-site discriminator can
+separate the zero-global branch from a later `arm-io/sep` lookup failure;
+the outcome follows.
+
+### Positive preload-global branch probe: branch was not taken
+
+The operator returned the phone to usbliter8 pwnDFU and authorized the
+one-site diagnostic boot. The exact-build host preflight passed; the
+script minted a ticket bound to both live nonces, signed and round-tripped
+the 16 chain members and `sepi`, and checked stable nonces after iBEC.
+The isolated iBEC changed only the recovery BL at raw `0x61bc` and the
+positive-branch instruction at raw `0x2ae64` to `BRK #0xA33`.
+`rsepfirmware` and `bootx` host commands exited 0 without a device-side
+acceptance acknowledgement.
+
+Serialis `capture.raw` was read directly from absolute offset `7817218`.
+The immutable 97,684-byte segment
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-property-global.serialis.snapshot-seputil-panic.raw`
+has SHA-256
+`d4228deb2536c281f4e44f30cc10a00506409848cd845a6f42897bd87e8b252b`.
+It contains no `iBoot Panic`. The kernel reached `init_data_protection`,
+which failed to open
+`/private/preboot/C831AE68AE0D1C2B3D3A5BE1E9FFB68FA8061AB76D36DA9EB0F0BE38453D7DA22464C41C1AFC2ADC5902A73166F01B5D/usr/standalone/firmware/sep-firmware.img4`;
+`seputil[6]` exited with status 5 and panicked. The directory equals
+SHA-384 of this boot's fresh IM4M. There was no `SEP accepted IMG4`,
+`SEP/OS is alive`, or A23 marker, so this boot again stopped before the
+runtime mailbox question.
+
+The earlier two-arm probe panicked in iBoot, proving that the DeviceTree
+builder reached one of its marked arms in that otherwise comparable
+boot. This single positive-arm probe reached the kernel. **Inference,
+bounded by the same host-preflighted path:** `sub_c9e10` returned zero at
+`0x2ae5c..2ae60`, so the preload pointer at `0x2878d0` or payload size
+at `0x2878f0` was zero when the builder ran. The previous setter-entry
+probe also did not fire. A node-name mismatch is no longer the leading
+cause for this run; the exact zero field and how it became zero remain
+unproved. Do not force `sepfw-loaded=1` without a validated descriptor.
+
+After the operator returned the same phone to usbliter8 pwnDFU, the
+unchanged `.ios2731/Ramdisk` manifest and all 19 members passed hashes.
+The verified control `fw boot` host commands exited 0. Directly read
+Serialis `capture.raw` from absolute offset `7914902`; the immutable
+249,240-byte snapshot
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-property-global-control.serialis.snapshot-userspace.raw`
+has SHA-256
+`cd20eec69f1a51b7cbd5825ce50f0c99763190aeea7c65ee34b7fdf40e1ea685`.
+It reached `SEP accepted IMG4`, early boot, `backboardd`, and
+`lockdownd`, with no `SEP/OS is alive` or `panic(` at this checkpoint.
+This does not establish durable SEP recovery. No erase or Preboot write
+ran.
