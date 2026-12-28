@@ -2612,7 +2612,14 @@ The V4 `+0x5a8` target is `0xfffffff00827d688` (raw `0x1279688`): its
 `0x827d69c..0x827d6cc` wrapper moves the word output pointer to `X1`,
 sets a one-word count at `[FP-4]`, and calls V4 `+0x5d8` at
 `0xfffffff00827d6f8` (raw `0x12796f8`). These are the ABI path before
-any `0xfd` Discovery decision.
+any `0xfd` Discovery decision. `ipsw kernel cpp --methods -c AppleA7IOPV4`
+on the exact clean KC resolves that class's vtable at
+`0xfffffff007cd9d20`, with authenticated slots `+0x5a8` ->
+`0xfffffff00827d688`, `+0x5d8` -> `0xfffffff00827d6f8`, `+0x658` ->
+`0xfffffff00827d870`, and `+0x668` -> `0xfffffff00827e0e4`. This
+verifies the static V4 slot map; the manager's dynamic processor pointer
+was not captured, so use of V4 on this boot remains inferred from the
+`n104ap` DeviceTree and IOKit personality.
 
 The V4 reader's raw `0x1279794` sets MMIO offset `0x810c` and calls
 vtable `+0x668`; raw `0x12797b4` masks the returned status with
@@ -2721,3 +2728,15 @@ missing `0x15` and `0xfd`. If the next boot shows no post-ACK callback,
 that still will not alone distinguish absent SEPOS output from lost AP
 interrupt delivery; SEP-side status or timeout-time MMIO would then be
 the direct discriminator.
+
+Restoring only `didTimeout` was considered and rejected as the next boot.
+The Booter action arms manager+`0xf8` for `boot-timeout-ms + 5000` (stock
+fallback 60000 ms); this is the `didTimeout` callback. The separate
+manager+`0x100` timer fires at 10000 ms, rearms itself, and calls
+`sepPanicCheck`; neither timer path reads the V4 `OUTBOX_CTRL` register.
+The A22/A23 panic calendar is about 12 seconds after the ACK, before the
+default 65-second `didTimeout`. Its full stock failure dump therefore
+would not have appeared in that run. Restoring `sepPanicCheck` alone would
+only expose its trace-count panic condition, not mailbox pending status.
+These are host instruction and observed-timing conclusions; a shorter
+device property for `boot-timeout-ms` was not read back.
