@@ -2700,7 +2700,35 @@ the device-tested A22/A23 set. The repacked IM4P and ticket-bearing IMG4
 were verified by Liter8. The active `.ios2731/Ramdisk/` remains the 19-member
 verified control after the diagnostic upload. The device result is below.
 
-### Post-ACK Booter path and SEP-silence countercheck: host only
+### Booter launch order and SEP-silence countercheck
+
+**Launch-order correction.** The AP boot send occurs before the `0x6a`
+ACK. In the exact 24C101 manager bootstrap at
+`0xfffffff0091a6e54..6e60`, `X0` is Booter (manager+`0xe8`), `X1` is
+`AppleSEPFirmware` (manager+`0xe0`), `X2` is the boot flag, `X3` is the
+shared buffer (manager+`0x128`), and `X4` points to two flag bytes for
+Booter `bootSEP` at `0xfffffff00919da24`. With a nonnull firmware
+descriptor, `0xfffffff00919e148..e174` builds an EP0 packet with opcode
+byte `0x06` (the other branch uses `0x08`). At `0x919e17c..e19c`,
+Booter vtable+`0xe8` sends it with `X0=Booter`, `X1=&packet`, `X2=0`,
+`W3=1`. That endpoint method at `0x9191dc0` forwards through manager
+vtable+`0x568` (`0x91a83a8`) toward the processor send. Booter checks
+the result and then logs `SEP booting`.
+
+With nonnull firmware and shared buffer, `0x919e23c..e270` sends the
+shared-buffer descriptor to endpoint `0xfe` through the same manager
+send path and checks its return. The A22/A23 serial records `SEP booting`,
+then `Shmbuf for SEP: { slave addr = 0x3e90000, size = 0x70000 }`, then
+`SEP accepted IMG4` (recorded lines 1667, 1670, 1685). Booter only
+then waits at `0x919e2c8..e2d0` for +`0xa9` to clear. The `0x6a` ACK
+branch clears that wait flag and sets +`0xb2=0x65`; it contains no
+subsequent AP launch send. The manager bootstrap, Booter send and wait,
+endpoint forwarder, ACK, firmware constructor, and firmware-byte setter
+instruction windows are byte-identical in the clean and device-tested
+A22/A23 raw kernels. Thus the absent iBoot preload descriptor does not
+statically skip the observed descriptor-fed AP boot send. An accepted
+IMG4 and successful send returns still do not prove SEP jumped into
+SEPOS. That execution boundary remains unmeasured.
 
 The exact Booter EP0 callback at `0xfffffff00919ce44` extracts opcode bits
 16..23. Its `0x6a` branch logs `SEP accepted IMG4`, clears booter+`0xa9`,
