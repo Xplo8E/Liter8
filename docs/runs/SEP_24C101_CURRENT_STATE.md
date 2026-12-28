@@ -402,6 +402,16 @@ cleanup, and the only other cleanup call is on a loader error path.
 These are pre-IMG4 failures, so they do not explain the earlier missing
 runtime `0xfd` message.
 
+Host review found that those fresh-`sepi` probes sent `sepi` through
+`rsepfirmware` and omitted the ordinary fresh `rsep` carrier. A guarded
+follow-up restored the freshly signed `SEP.img4` (`rsep`) upload with the
+same one-BL recovery redirect, but still reached the new ticket-hash
+Preboot ENOENT and `seputil` panic before `SEP accepted IMG4`. Thus the
+carrier omission was real, but correcting it alone was insufficient.
+The source `rsep` and `sepi` IM4Ps have identical encrypted payloads and
+only a four-byte type-tag difference. The deeper verifier outcome and
+actual preload-global values remain unmeasured.
+
 The tail of the *preceding* `.ios2731/Ramdisk` control boot was also
 captured: after initial userspace boot, SEP endpoint `0x78617273` timed
 out and `AppleSEPManager::_setPowerState` panicked on

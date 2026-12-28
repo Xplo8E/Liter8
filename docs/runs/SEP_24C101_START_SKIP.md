@@ -2491,3 +2491,73 @@ It reached `SEP accepted IMG4`, early boot, `backboardd`, and
 `lockdownd`, with no `SEP/OS is alive` or `panic(` at this checkpoint.
 This does not establish durable SEP recovery. No erase or Preboot write
 ran.
+
+Host review after the zero-global probe found a concrete carrier mismatch
+in the experimental scripts. The working baseline `fresh_sep_ticket_probe.py`
+uploads fresh `SEP.img4` (`rsep`) through `rsepfirmware`; the preceding
+fresh-`sepi` probes omitted that upload and sent only `SEPPreload.img4`
+(`sepi`) through the same command. The command's host exit 0 was not a
+device-side acceptance acknowledgement. The exact source `rsep` and
+`sepi` IM4Ps are both 6,980,974 bytes and differ only in their four-byte
+IM4P type at offsets `13..16`; their encrypted firmware payload bytes are
+identical. This does not prove that iBoot's deeper signed-type policy
+accepts `rsep` through the `sepi` preload helper.
+
+The instruction-level write audit shows `sub_ca2cc` requires a nonzero
+allocation at raw `0xca428` before its success stores at `0xca49c..ca4a8`.
+The pointer is stored first; the selected payload size comes from the
+verifier's output slot. `sub_c9dc0` has only two direct callers, after
+DeviceTree construction at `0x2bb50` and on a loader-error branch at
+`0xcaf24`. **Inference:** if the patched `sub_cac70` returned success and
+`sub_ca2cc` ran its success path, a zero selected size is the likely
+reason the later two-global test failed. Neither global was read on the
+device, and an omitted carrier may have changed which parser path ran.
+
+The private `fresh_rsep_carrier_preload_probe.py` is host-preflighted with
+only the guarded iBEC recovery BL at `0x61bc`. It checks the exact
+`rsep`/`sepi` payload relationship, signs the chain and `rsep` to the
+live nonces, and uploads fresh `SEP.img4` through `rsepfirmware` without
+a second `sepi` command. This is a direct test of carrier delivery and
+preload, not a demonstrated SEP fix. The result follows.
+
+### Fresh `rsep` carrier with one-BL preload redirect: still no preload
+
+The operator supplied usbliter8 pwnDFU for this candidate. The script
+signed and round-tripped all 16 chain members, including fresh `SEP.img4`
+(`rsep`), against the live AP and SEP nonces. Its exact iBEC changed only
+the recovery BL at raw `0x61bc`; host preflight checked the clean iBEC
+hash, original instruction, `rsep`/`sepi` four-byte-only source delta,
+and saved-ticket IMG4 roundtrip. AP and SEP nonces stayed stable after
+iBEC. `rsepfirmware` with fresh `SEP.img4` and `bootx` each returned host
+status 0 without a device-side acceptance acknowledgement.
+
+Direct reading of Serialis `capture.raw` from absolute offset `8172122`
+produced the immutable 98,260-byte segment
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-rsep-carrier-preload.serialis.snapshot-seputil-panic.raw`,
+SHA-256
+`fa0840a7ee92700f5c1a8abb9864e339f1fc204dda9eae15518603ce93b51caf`.
+At logical line 1608, `init_data_protection` again reported ENOENT for
+the exact fresh-ticket SHA-384 Preboot path's `sep-firmware.img4`; at
+line 1612, `seputil[6]` exited with status 5 and panicked. The logged
+96-hex directory equals SHA-384 of this boot's fresh IM4M. There was
+no `SEP accepted IMG4`, `SEP/OS is alive`, or A23 marker.
+
+The earlier omission of the `rsep` carrier was a real test-design error,
+but supplying that carrier alone did **not** make the one-BL preload
+usable or advance past `seputil`. The exact loaded descriptor, selected
+size, and deeper type policy remain unobserved. Do not attribute this
+failure solely to `rsep` versus `sepi` tagging or to Preboot without a
+new verifier artifact. This boot again cannot explain the older
+post-IMG4 missing `0xfd` message.
+
+After the operator returned the phone to usbliter8 pwnDFU, the unchanged
+`.ios2731/Ramdisk` manifest and all 19 members passed hash checks. The
+control `fw boot` host commands exited 0. Direct Serialis reading from
+absolute offset `8270382` produced the immutable 190,932-byte snapshot
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-rsep-carrier-preload-control.serialis.snapshot-userspace.raw`,
+SHA-256
+`402abba3917ec855ceabbe5ef3ecbfa2bba4b76044e205bb60ec849d94a48756`.
+It reached `SEP accepted IMG4`, early boot, `backboardd`, and
+`lockdownd`; no `SEP/OS is alive` or `panic(` appears at this
+checkpoint. This is initial userspace progress, not durable SEP recovery.
+No erase or Preboot write ran.
