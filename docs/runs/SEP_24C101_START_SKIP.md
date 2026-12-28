@@ -2730,6 +2730,18 @@ statically skip the observed descriptor-fed AP boot send. An accepted
 IMG4 and successful send returns still do not prove SEP jumped into
 SEPOS. That execution boundary remains unmeasured.
 
+The ACK check is narrower than its log wording suggests. The Booter
+callback at `0xfffffff00919ce44` dispatches `0x6a` by opcode alone; its
+separate opcode-zero path would report `SEP Boot failure`, which the
+A22/A23 serial does not show. After the `0x6a` handler clears +`0xa9`,
+the wait helper at `0x919d4dc` returns zero when that flag's bit 0 is
+clear. `bootSEP` treats this as success at `0x919e2d4..e2f4` without an
+AP-side SEP-nonce comparison or SEPOS-alive check. This **does not**
+establish whether SEP itself can send `0x6a` for a stale-nonce image and
+fail later; that SEP-side behavior has not been measured. The A22 live
+SEP nonce and historical Preboot `sepi` bytes were not captured, so a
+stale runtime ticket remains a candidate rather than a cause.
+
 The exact Booter EP0 callback at `0xfffffff00919ce44` extracts opcode bits
 16..23. Its `0x6a` branch logs `SEP accepted IMG4`, clears booter+`0xa9`,
 stores `0x65` at booter+`0xb2`, and wakes the waiter through booter+`0x120`
