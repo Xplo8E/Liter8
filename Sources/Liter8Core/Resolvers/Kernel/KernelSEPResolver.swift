@@ -75,7 +75,7 @@ public struct KernelAKSResolver: Sendable {
     }
 
     /// The fingerprint shared with 24C69 and Pro boards is insufficient for
-    /// these terminal diagnostics. Match the complete clean n104ap raw input;
+    /// these research records. Match the complete clean n104ap raw input;
     /// its digest is an identity gate, never an offset lookup.
     private static func requireClean24C101N104AP(_ image: BinaryImage) throws {
         let digest = SHA256.hash(data: image.data)
@@ -84,9 +84,180 @@ public struct KernelAKSResolver: Sendable {
               digest == "4de366457c5757ce7e930137def009b6cc33b821672081187e0d721e90c446d1"
         else {
             throw PatchfinderError.invalidFixture(
-                "AKS start trap requires the clean 24C101 n104ap raw kernel"
+                "AKS research record requires the clean 24C101 n104ap raw kernel"
             )
         }
+    }
+
+    /// The digest pins the research input; the unique instruction sequence
+    /// and matching-string xref discover the site within it.
+    private static func endpointWaitTimeoutArgumentOffset(
+        in image: BinaryImage, layout: MachOLayout
+    ) throws -> UInt64 {
+        try requireClean24C101N104AP(image)
+        let match = try Self.sksEndpointWait.uniqueMatch(in: image, layout: layout)
+        let endpoint = try layout.uniqueLiteral("sep-endpoint,sks")
+        let reference = try layout.uniqueReference(
+            toFileOffset: endpoint,
+            describedAs: "SKS endpoint wait matching string"
+        )
+        let timeoutArgument = match + 24 // ADRP; ADD; MOV; BL; CBZ; MOV; MOV X1,#-1
+        guard reference.adrpOffset == match,
+              try image.readUInt32(at: timeoutArgument) == 0x9280_0001
+        else {
+            throw PatchfinderError.invalidFixture(
+                "AKS SKS endpoint wait has no verified matching-string reference"
+            )
+        }
+        return timeoutArgument
+    }
+
+    /// Research-only causal probe for a gate-held SKS endpoint lookup. The
+    /// lazy provider+0x160 path calls a service-wait wrapper for
+    /// "sep-endpoint,sks" with timeout -1 before the provider action releases
+    /// its workloop gate. A zero timeout bounds that lookup. The device test
+    /// returned from AKS start but repeatedly lacked the endpoint and later
+    /// panicked, so this is not a usable SEP fix.
+    static func endpointWaitPollRecord(
+        in image: BinaryImage, layout: MachOLayout
+    ) throws -> PatchRecord {
+        let timeoutArgument = try endpointWaitTimeoutArgumentOffset(in: image, layout: layout)
+        return try wordPatch(
+            id: "kernel.aks.sks-endpoint.wait-poll",
+            offset: timeoutArgument,
+            replacement: 0xD280_0001, // MOV X1,#0
+            summary: "Poll for the SKS endpoint instead of waiting indefinitely under the provider gate",
+            evidence: [
+                "clean 24C101 n104ap raw-kernel SHA-256, unique endpoint wait body, and matching-string xref",
+                "provider gate action -> lazy endpoint lookup -> unlimited service wait",
+            ],
+            image: image
+        )
+    }
+
+    /// Terminal marker immediately before the same lazy service wait. If
+    /// reached in a stock-start boot, its panic backtrace identifies the
+    /// thread and callers that would pass X1=-1 to the wait wrapper. The
+    /// original argument is deliberately never consumed in this experiment.
+    static func endpointWaitEntryTrapRecord(
+        in image: BinaryImage, layout: MachOLayout
+    ) throws -> PatchRecord {
+        let timeoutArgument = try endpointWaitTimeoutArgumentOffset(in: image, layout: layout)
+        // BRK #0xA20 = 0xd4200000 | (0x0a20 << 5) = 0xd4214400.
+        // This replaces one aligned MOV and terminates before its BL. It
+        // changes no branch, PAC landing pad, or other call-site ABI.
+        return try wordPatch(
+            id: "kernel.aks.sks-endpoint.wait-entry.brk-a20",
+            offset: timeoutArgument,
+            replacement: 0xD421_4400,
+            summary: "Trap before the SKS endpoint service wait to capture its caller stack",
+            evidence: [
+                "clean 24C101 n104ap raw-kernel SHA-256, unique endpoint wait body, and matching-string xref",
+                "MOV X1,#-1 immediately before BL service wait",
+            ],
+            image: image
+        )
+    }
+
+    /// Terminal probe after AppleSEPDiscovery validates a nonnull message,
+    /// its workloop gate, message type 0xfd, and opcode 0. W8 then holds the
+    /// endpoint ID and W9 its four-byte name. One boot can directly establish
+    /// whether a name advertisement reaches the AP and identify the first
+    /// name; it cannot by itself rule out later SKS advertisements.
+    static func discoveryNameAdvertisementTrapRecord(
+        in image: BinaryImage, layout: MachOLayout
+    ) throws -> PatchRecord {
+        try requireClean24C101N104AP(image)
+        let nameLoad = try discoveryNameAdvertisement.uniqueMatch(in: image, layout: layout)
+        let trap = nameLoad + 36 // type/opcode guards; ID load; name load; ADD X11,X19,#0xa9
+        guard try image.readUInt32(at: trap - 8) == 0x3940_0E88, // LDRB W8,[X20,#3]
+              try image.readUInt32(at: trap - 4) == 0xB940_0689, // LDR W9,[X20,#4]
+              try image.readUInt32(at: trap) == 0x9102_A66B // ADD X11,X19,#0xa9
+        else {
+            throw PatchfinderError.invalidFixture(
+                "SEP discovery name advertisement has no verified ID/name loads"
+            )
+        }
+        return try wordPatch(
+            id: "kernel.sep.discovery.name-advertisement.brk-a21",
+            offset: trap,
+            replacement: 0xD421_4420, // BRK #0xA21
+            summary: "Capture the first SEP endpoint name advertisement in W8/W9",
+            evidence: [
+                "clean 24C101 n104ap raw-kernel SHA-256 and unique executable 0xfd opcode-0 decoder",
+                "message ID in W8 and four-byte endpoint name in W9 immediately before the trap",
+            ],
+            image: image
+        )
+    }
+
+    /// Terminal mailbox-routing probe after the A21 boot reached the SEP
+    /// panic without a Discovery name advertisement. A22 catches the
+    /// 0xff/0xff word that would set manager+0xdc to mode 4; A23 catches a
+    /// 0xfd word selected for Discovery while mode is not 4. In either case,
+    /// the first instruction copies the complete mailbox word from
+    /// [SP+0x28] to X0 for the panic register dump, then BRK terminates
+    /// before the original store or endpoint enqueue. The ordinary 0xff/0x6a
+    /// IMG4 acceptance message reaches neither trap.
+    static func mailboxRoutingTrapRecords(
+        in image: BinaryImage, layout: MachOLayout
+    ) throws -> [PatchRecord] {
+        try requireClean24C101N104AP(image)
+        let route = try sepMailboxRoute.uniqueMatch(in: image, layout: layout)
+        let modeCapture = route + 32 // MOV W8,#4
+        let modeTrap = route + 36 // STR W8,[X19,#0xdc]
+        let discoveryCapture = route + 88 // LDR X0,[X19,#0xf0]
+        let discoveryTrap = route + 92 // CBNZ X0,enqueue
+        guard let branchVA = layout.virtualAddress(forFileOffset: route + 4),
+              let targetVA = ARM64.anyConditionalTarget(
+                  instruction: try image.readUInt32(at: route + 4), at: branchVA
+              ),
+              layout.fileOffset(forVirtualAddress: targetVA) == discoveryCapture,
+              layout.executableFileRanges.contains(where: { $0.contains(discoveryTrap) }),
+              try image.readUInt32(at: modeCapture) == 0x5280_0088,
+              try image.readUInt32(at: modeTrap) == 0xB900_DE68,
+              try image.readUInt32(at: discoveryCapture) == 0xF940_7A60,
+              try image.readUInt32(at: discoveryTrap) == 0xB5FF_FE80
+        else {
+            throw PatchfinderError.invalidFixture(
+                "SEP mailbox route lacks verified mode-4 and Discovery branch sites"
+            )
+        }
+        let captureWord: UInt32 = 0xF940_17E0 // LDR X0,[SP,#0x28]
+        return try [
+            wordPatch(
+                id: "kernel.sep.mailbox.mode-four.capture-word",
+                offset: modeCapture,
+                replacement: captureWord,
+                summary: "Copy the mode-4 transition mailbox word to X0",
+                evidence: ["clean 24C101 n104ap raw SHA-256 and unique 0xfd/0xff mailbox dispatcher"],
+                image: image
+            ),
+            wordPatch(
+                id: "kernel.sep.mailbox.mode-four.brk-a22",
+                offset: modeTrap,
+                replacement: 0xD421_4440, // BRK #0xA22
+                summary: "Trap before a 0xff/0xff word switches manager routing to mode 4",
+                evidence: ["0xff endpoint and opcode checks immediately precede the mode-4 store"],
+                image: image
+            ),
+            wordPatch(
+                id: "kernel.sep.mailbox.discovery-route.capture-word",
+                offset: discoveryCapture,
+                replacement: captureWord,
+                summary: "Copy the first normally routed 0xfd mailbox word to X0",
+                evidence: ["verified B.EQ from the 0xfd comparison to the Discovery branch"],
+                image: image
+            ),
+            wordPatch(
+                id: "kernel.sep.mailbox.discovery-route.brk-a23",
+                offset: discoveryTrap,
+                replacement: 0xD421_4460, // BRK #0xA23
+                summary: "Trap before enqueueing the first normally routed 0xfd word",
+                evidence: ["mode-4 diversion precedes this branch; ordinary Booter words do not reach it"],
+                image: image
+            ),
+        ]
     }
 
     /// Terminal entry marker at the authenticated workloop addEventSource
@@ -618,6 +789,46 @@ private extension KernelAKSResolver {
     // destinations and other build-dependent fields are cleared by the paired
     // mask array: a 1 bit must match, while a 0 bit is deliberately ignored.
     // Therefore the mask words are bitfields, not executable opcodes.
+
+    // ADRP/ADD X0 -> "sep-endpoint,sks"; MOV X1,#0; BL matcher factory;
+    // CBZ X0; MOV X19,X0; MOV X1,#-1; BL service wait; CBZ X0.
+    // Only the ADRP page and branch displacements vary. The xref check above
+    // ties the unique executable body to the exact matching string.
+    static let sksEndpointWait = MaskedInstructionPattern(
+        name: "AKS SKS endpoint matching and unlimited wait",
+        referenceWords: [
+            0xD0FF2A80, 0x91002400, 0xD2800001,
+            0x940023E5, 0xB4001C20, 0xAA0003F3,
+            0x92800001, 0x940023F9, 0xB4001900,
+        ]
+    )
+
+    // AppleSEPDiscovery callback: type 0xfd, opcode 0, then load endpoint ID
+    // and four-byte name. The conditional branch displacements are masked by
+    // referenceWords. The exact clean-kernel digest and full local sequence
+    // guard the terminal marker at the following ADD instruction.
+    static let discoveryNameAdvertisement = MaskedInstructionPattern(
+        name: "SEP discovery endpoint name advertisement",
+        referenceWords: [
+            0x3940_0288, 0x7103_F51F, 0x5400_1401,
+            0x3940_0A88, 0x7100_051F, 0x5400_06A0,
+            0x3500_09E8, 0x3940_0E88, 0xB940_0689,
+            0x9102_A66B,
+        ]
+    )
+
+    // AppleSEPManager receive dispatcher: endpoint-byte comparisons, normal
+    // 0xfd branch, 0xff/0xff mode-4 switch. The 0xfd B.EQ target is verified
+    // against the exact Discovery load outside this window above.
+    static let sepMailboxRoute = MaskedInstructionPattern(
+        name: "SEP manager mailbox Discovery and mode-4 routing",
+        referenceWords: [
+            0x7103_F41F, 0x5400_02A0, 0x7103_FC1F,
+            0x5400_06E1, 0xF940_7660, 0x3940_ABE8,
+            0x7103_FD1F, 0x5400_0061, 0x5280_0088,
+            0xB900_DE68,
+        ]
+    )
 
     // PACIBSP; save X20/X19 and FP/LR; establish FP; MOV X19,X0;
     // LDR X0,[X0,#0x108]; CBZ X0,<target>; BL <target>; CBNZ W0,<target>;

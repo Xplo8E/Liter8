@@ -137,6 +137,53 @@ public struct KernelBootWithSEPStartSkipResolver: Sendable {
     }
 }
 
+/// Opt-in 24C101 candidate for a gate-held SKS service wait. It retains the
+/// stock AKS client registration and the live-SEP plan, changing only the
+/// unlimited lazy endpoint lookup to a poll. The device boot reached
+/// SpringBoard but later panicked after repeated missing-SKS errors; this
+/// remains a diagnostic, not a usable live-SEP fix.
+public struct KernelBootWithSEPEndpointWaitPollResolver: Sendable {
+    public static let name = "kernel-boot-sep-endpoint-poll"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootWithSEPResolver().resolve(in: image)
+            + [KernelAKSResolver.endpointWaitPollRecord(
+                in: image, layout: MachOLayout(image: image)
+            )]
+    }
+}
+
+/// Terminal direct test of the SEP runtime advertisement boundary. The
+/// diagnostic endpoint poll permits boot progress; A21 traps on the first
+/// valid opcode-0 name advertisement with ID in W8 and name in W9.
+public struct KernelBootWithSEPEndpointWaitPollDiscoveryNameTrapResolver: Sendable {
+    public static let name = "kernel-boot-sep-endpoint-poll-discovery-name-trap"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootWithSEPEndpointWaitPollResolver().resolve(in: image)
+            + [KernelAKSResolver.discoveryNameAdvertisementTrapRecord(
+                in: image, layout: MachOLayout(image: image)
+            )]
+    }
+}
+
+/// Terminal direct test of the mailbox routing boundary before Discovery.
+/// A22 captures a mode-4 switch, or A23 captures the first normally routed
+/// 0xfd word. Both copy the complete received word to X0 before BRK.
+public struct KernelBootWithSEPEndpointWaitPollMailboxRoutingTrapsResolver: Sendable {
+    public static let name = "kernel-boot-sep-endpoint-poll-mailbox-routing-traps"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootWithSEPEndpointWaitPollResolver().resolve(in: image)
+            + KernelAKSResolver.mailboxRoutingTrapRecords(
+                in: image, layout: MachOLayout(image: image)
+            )
+    }
+}
+
 /// 24C101 research discriminator: retain the reviewed boot-jit inline AKS
 /// externalMethod stub while leaving AKSUserClient::start's indirect call
 /// intact. This is the other one-variable cell against boot-jit, and tests
@@ -186,6 +233,36 @@ public struct KernelBootJITWithAKSStartReturnTrapResolver: Sendable {
             in: image, layout: MachOLayout(image: image)
         )
         return try KernelBootJITWithAKSStartResolver().resolve(in: image) + [marker]
+    }
+}
+
+/// Causal test for the same candidate using the calibrated A13 marker. The
+/// stock addEventSource call remains intact; only the endpoint wait argument
+/// differs from the previously stalled return-trap set.
+public struct KernelBootJITWithAKSStartEndpointWaitPollReturnTrapResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-endpoint-poll-return-trap"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootJITWithAKSStartReturnTrapResolver().resolve(in: image)
+            + [KernelAKSResolver.endpointWaitPollRecord(
+                in: image, layout: MachOLayout(image: image)
+            )]
+    }
+}
+
+/// Direct stock-start diagnostic for the suspected gate owner. The existing
+/// post-call A13 remains, while A20 traps at the lazy SKS service wait entry
+/// and records the callers before any unlimited sleep can begin.
+public struct KernelBootJITWithAKSStartEndpointWaitEntryTrapResolver: Sendable {
+    public static let name = "kernel-boot-jit-aks-start-endpoint-wait-entry-trap"
+    public init() {}
+
+    public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
+        try KernelBootJITWithAKSStartReturnTrapResolver().resolve(in: image)
+            + [KernelAKSResolver.endpointWaitEntryTrapRecord(
+                in: image, layout: MachOLayout(image: image)
+            )]
     }
 }
 

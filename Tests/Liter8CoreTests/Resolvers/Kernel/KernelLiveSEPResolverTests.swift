@@ -500,4 +500,140 @@ final class KernelLiveSEPResolverTests: XCTestCase {
         ), matching: { if case .invalidFixture = $0 { true } else { false } })
         XCTAssertThrowsError(try GuardedPatchApplier.apply(probe, to: alteredPreimage))
     }
+
+    func test24C101SKSEndpointPollCandidateChangesOnlyTheWaitArgument() throws {
+        let image = try cleanImage()
+        let jitBase = try KernelBootJITWithAKSStartReturnTrapResolver().resolve(in: image)
+        let jitCandidate = try KernelBootJITWithAKSStartEndpointWaitPollReturnTrapResolver()
+            .resolve(in: image)
+        let sepBase = try KernelBootWithSEPResolver().resolve(in: image)
+        let sepCandidate = try KernelBootWithSEPEndpointWaitPollResolver().resolve(in: image)
+        let id = "kernel.aks.sks-endpoint.wait-poll"
+
+        for (base, candidate) in [(jitBase, jitCandidate), (sepBase, sepCandidate)] {
+            XCTAssertEqual(candidate.count, base.count + 1)
+            let byID = Dictionary(uniqueKeysWithValues: candidate.map { ($0.id, $0) })
+            XCTAssertEqual(Set(byID.keys).subtracting(base.map(\.id)), Set([id]))
+            XCTAssertTrue(base.allSatisfy { byID[$0.id] == $0 })
+        }
+
+        let record = try XCTUnwrap(jitCandidate.first { $0.id == id })
+        XCTAssertEqual(record, try XCTUnwrap(sepCandidate.first { $0.id == id }))
+        XCTAssertEqual(record.offset, 0x2176d30)
+        XCTAssertEqual(record.originalWord, 0x9280_0001) // MOV X1,#-1
+        XCTAssertEqual(record.replacementWord, 0xD280_0001) // MOV X1,#0
+
+        let patched = try GuardedPatchApplier.apply(jitCandidate, to: image)
+        XCTAssertEqual(patched.dispositions.count, jitCandidate.count)
+        let output = BinaryImage(data: patched.data)
+        XCTAssertEqual(try output.readUInt32(at: 0x2176d30), 0xD280_0001)
+        XCTAssertEqual(try output.readUInt32(at: 0x214d960), 0xD73F_0910) // stock BLRAA
+        XCTAssertEqual(try output.readUInt32(at: 0x214d964), 0xD421_4260) // A13
+
+        var alteredBytes = image.data
+        alteredBytes[0x2176d30] ^= 1
+        let altered = BinaryImage(data: alteredBytes)
+        assertThrows(try KernelAKSResolver.endpointWaitPollRecord(
+            in: altered, layout: MachOLayout(image: altered)
+        ), matching: { if case .invalidFixture = $0 { true } else { false } })
+        XCTAssertThrowsError(try GuardedPatchApplier.apply([record], to: altered))
+    }
+
+    func test24C101SKSEndpointWaitEntryTrapKeepsStockClientStart() throws {
+        let image = try cleanImage()
+        let base = try KernelBootJITWithAKSStartReturnTrapResolver().resolve(in: image)
+        let candidate = try KernelBootJITWithAKSStartEndpointWaitEntryTrapResolver()
+            .resolve(in: image)
+        let id = "kernel.aks.sks-endpoint.wait-entry.brk-a20"
+        XCTAssertEqual(candidate.count, base.count + 1)
+        let byID = Dictionary(uniqueKeysWithValues: candidate.map { ($0.id, $0) })
+        XCTAssertEqual(Set(byID.keys).subtracting(base.map(\.id)), Set([id]))
+        XCTAssertTrue(base.allSatisfy { byID[$0.id] == $0 })
+
+        let record = try XCTUnwrap(byID[id])
+        XCTAssertEqual(record.offset, 0x2176d30)
+        XCTAssertEqual(record.originalWord, 0x9280_0001) // MOV X1,#-1
+        XCTAssertEqual(record.replacementWord, 0xD421_4400) // BRK #0xA20
+
+        let output = BinaryImage(data: try GuardedPatchApplier.apply(candidate, to: image).data)
+        XCTAssertEqual(try output.readUInt32(at: 0x214d960), 0xD73F_0910) // stock BLRAA
+        XCTAssertEqual(try output.readUInt32(at: 0x214d964), 0xD421_4260) // post-call A13
+        XCTAssertEqual(try output.readUInt32(at: 0x2176d30), 0xD421_4400)
+
+        var alteredBytes = image.data
+        alteredBytes[0x2176d30] ^= 1
+        let altered = BinaryImage(data: alteredBytes)
+        assertThrows(try KernelAKSResolver.endpointWaitEntryTrapRecord(
+            in: altered, layout: MachOLayout(image: altered)
+        ), matching: { if case .invalidFixture = $0 { true } else { false } })
+    }
+
+    func test24C101DiscoveryNameTrapCapturesOpcodeZeroWithoutChangingSEPPlan() throws {
+        let image = try cleanImage()
+        let base = try KernelBootWithSEPEndpointWaitPollResolver().resolve(in: image)
+        let candidate = try KernelBootWithSEPEndpointWaitPollDiscoveryNameTrapResolver()
+            .resolve(in: image)
+        let id = "kernel.sep.discovery.name-advertisement.brk-a21"
+        XCTAssertEqual(candidate.count, base.count + 1)
+        let byID = Dictionary(uniqueKeysWithValues: candidate.map { ($0.id, $0) })
+        XCTAssertEqual(Set(byID.keys).subtracting(base.map(\.id)), Set([id]))
+        XCTAssertTrue(base.allSatisfy { byID[$0.id] == $0 })
+
+        let record = try XCTUnwrap(byID[id])
+        XCTAssertEqual(record.offset, 0x21824e0)
+        XCTAssertEqual(record.originalWord, 0x9102_A66B) // ADD X11,X19,#0xa9
+        XCTAssertEqual(record.replacementWord, 0xD421_4420) // BRK #0xA21
+
+        let output = BinaryImage(data: try GuardedPatchApplier.apply(candidate, to: image).data)
+        XCTAssertEqual(try output.readUInt32(at: 0x21824e0), 0xD421_4420)
+        XCTAssertEqual(try output.readUInt32(at: 0x2176d30), 0xD280_0001) // diagnostic poll
+        XCTAssertEqual(try output.readUInt32(at: 0x214d960), 0xD73F_0910) // stock start
+
+        var alteredBytes = image.data
+        alteredBytes[0x21824e0] ^= 1
+        let altered = BinaryImage(data: alteredBytes)
+        assertThrows(try KernelAKSResolver.discoveryNameAdvertisementTrapRecord(
+            in: altered, layout: MachOLayout(image: altered)
+        ), matching: { if case .invalidFixture = $0 { true } else { false } })
+        XCTAssertThrowsError(try GuardedPatchApplier.apply([record], to: altered))
+    }
+
+    func test24C101MailboxRoutingTrapsCaptureRawWordBeforeDiscovery() throws {
+        let image = try cleanImage()
+        let base = try KernelBootWithSEPEndpointWaitPollResolver().resolve(in: image)
+        let candidate = try KernelBootWithSEPEndpointWaitPollMailboxRoutingTrapsResolver()
+            .resolve(in: image)
+        let byID = Dictionary(uniqueKeysWithValues: candidate.map { ($0.id, $0) })
+        XCTAssertEqual(candidate.count, base.count + 4)
+        XCTAssertTrue(base.allSatisfy { byID[$0.id] == $0 })
+
+        let expected: [(String, UInt64, UInt32, UInt32)] = [
+            ("kernel.sep.mailbox.mode-four.capture-word", 0x21a1cf0, 0x5280_0088, 0xF940_17E0),
+            ("kernel.sep.mailbox.mode-four.brk-a22", 0x21a1cf4, 0xB900_DE68, 0xD421_4440),
+            ("kernel.sep.mailbox.discovery-route.capture-word", 0x21a1d28, 0xF940_7A60, 0xF940_17E0),
+            ("kernel.sep.mailbox.discovery-route.brk-a23", 0x21a1d2c, 0xB5FF_FE80, 0xD421_4460),
+        ]
+        XCTAssertEqual(Set(byID.keys).subtracting(base.map(\.id)), Set(expected.map(\.0)))
+        for (id, offset, original, replacement) in expected {
+            let record = try XCTUnwrap(byID[id])
+            XCTAssertEqual(record.offset, offset)
+            XCTAssertEqual(record.originalWord, original)
+            XCTAssertEqual(record.replacementWord, replacement)
+        }
+
+        let output = BinaryImage(data: try GuardedPatchApplier.apply(candidate, to: image).data)
+        for (_, offset, _, replacement) in expected {
+            XCTAssertEqual(try output.readUInt32(at: offset), replacement)
+        }
+        XCTAssertEqual(try output.readUInt32(at: 0x2176d30), 0xD280_0001) // diagnostic poll
+        XCTAssertEqual(try output.readUInt32(at: 0x214d960), 0xD73F_0910) // stock AKS start
+
+        var alteredBytes = image.data
+        alteredBytes[0x21a1cf4] ^= 1
+        let altered = BinaryImage(data: alteredBytes)
+        assertThrows(try KernelAKSResolver.mailboxRoutingTrapRecords(
+            in: altered, layout: MachOLayout(image: altered)
+        ), matching: { if case .invalidFixture = $0 { true } else { false } })
+        XCTAssertThrowsError(try GuardedPatchApplier.apply(candidate, to: altered))
+    }
 }

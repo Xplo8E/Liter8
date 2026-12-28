@@ -87,12 +87,22 @@ package enum ResolverRegistry {
             return try KernelBootWithSEPResolver().resolve(in: image)
         case KernelBootWithSEPStartSkipResolver.name:
             return try KernelBootWithSEPStartSkipResolver().resolve(in: image)
+        case KernelBootWithSEPEndpointWaitPollResolver.name:
+            return try KernelBootWithSEPEndpointWaitPollResolver().resolve(in: image)
+        case KernelBootWithSEPEndpointWaitPollDiscoveryNameTrapResolver.name:
+            return try KernelBootWithSEPEndpointWaitPollDiscoveryNameTrapResolver().resolve(in: image)
+        case KernelBootWithSEPEndpointWaitPollMailboxRoutingTrapsResolver.name:
+            return try KernelBootWithSEPEndpointWaitPollMailboxRoutingTrapsResolver().resolve(in: image)
         case KernelBootJITWithAKSStartResolver.name:
             return try KernelBootJITWithAKSStartResolver().resolve(in: image)
         case KernelBootJITWithAKSStartSkipHelperResolver.name:
             return try KernelBootJITWithAKSStartSkipHelperResolver().resolve(in: image)
         case KernelBootJITWithAKSStartReturnTrapResolver.name:
             return try KernelBootJITWithAKSStartReturnTrapResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartEndpointWaitPollReturnTrapResolver.name:
+            return try KernelBootJITWithAKSStartEndpointWaitPollReturnTrapResolver().resolve(in: image)
+        case KernelBootJITWithAKSStartEndpointWaitEntryTrapResolver.name:
+            return try KernelBootJITWithAKSStartEndpointWaitEntryTrapResolver().resolve(in: image)
         case KernelBootJITWithAKSStartEntryTrapResolver.name:
             return try KernelBootJITWithAKSStartEntryTrapResolver().resolve(in: image)
         case KernelBootJITWithAKSStartLockProbeResolver.name:

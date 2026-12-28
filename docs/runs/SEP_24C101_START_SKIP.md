@@ -3,8 +3,8 @@
 Target: iPhone 11 (`iPhone12,1`, `n104ap`), iOS 27.3.1 `24C101`.
 For the current conclusion and active boot-set state, see
 [the research checkpoint](SEP_24C101_CURRENT_STATE.md).
-Status: chronological device and host evidence through the unbooted A1E
-diagnostic; native SEP remains unverified.
+Status: chronological device and host evidence through the A22/A23 mailbox
+probe and control recovery; native SEP remains unverified.
 This experiment uses the ordinary normal-boot DeviceTree and keeps the
 previous SEP selector shim. No restore or provisioning is involved.
 
@@ -1033,3 +1033,1263 @@ The exact-24C101 `normal-sep` DeviceTree release test exited 0: **1 test,
 exited 0: **91 tests, 0 failures, 2 skips**. The logs remain ignored under
 `.ios2731/sep-research/`. These are host results; they add no A1E device
 observation or live SEP proof. `make check` was not run at this checkpoint.
+
+### Host trace after A1E preparation: registration and provider gate
+
+Read-only Kuna analysis used the clean 24C101 `n104ap` raw kernel (SHA-256
+`4de366457c5757ce7e930137def009b6cc33b821672081187e0d721e90c446d1`)
+and its `com.apple.driver.AppleSEPKeyStore` and `com.apple.kernel` fileset
+entries. Raw offsets below map to unslid VA by adding `0xfffffff007004000`.
+The bounded kernel export is ignored at
+`.ios2731/sep-research/kuna-aks-gate-24C101/`. No device action ran.
+
+| Raw site | Instruction and ABI evidence |
+| --- | --- |
+| `0x214d960` | Client `start` calls workloop vtable `+0xa0` via `BLRAA X8,X16`; X0 is the provider workloop and X1 is the new client command gate. The slot points to raw `0x397239c`. |
+| `0x39723c4..0x397240c` | The workloop method loads its control gate from workloop+`0x20`, passes command 0 in X1 and client gate in X2, then dispatches gate vtable `+0xe0`. A pre-dispatch source/thread policy branch at `0x3972410..0x39724c8` is present; its runtime branch is unknown. |
+| `0x3976300`, `0x39760e0` | The actual control-gate vtable `+0xe0/+0xe8` resolves to `runCommand`/`runAction`. The former loads the signed action from gate+`0x20`. The latter loads workloop from gate+`0x30`, calls workloop vtable `+0xe0` at `0x3976158`, then invokes the action at `0x39761a8`. The workloop slot points to `closeGate` at raw `0x3971ed0`. |
+| `0x3971ee0..0x3971f40` | `closeGate` loads lock from workloop+`0x10`, compares owner at lock+`0x18` with `TPIDR_EL1`, and attempts `CASA X8,X9,[lock+0x8]` at `0x3971f00`. Nonzero prior state branches at `0x3971f08` to `0x3971f30`; X0=lock, X1=current `thread_t`, W2=0 at the call to wait helper raw `0x3235e14` at `0x3971f3c`. This is a static contention wait edge. |
+| `0x397321c`, `0x397276c` | Workloop initialization supplies this maintenance action. Its command-0 add path retains and chains the source. The client's command-gate `setWorkLoop` target at raw `0x397654c` stores a nonnull workloop at gate+`0x30`, with no sleep on that path. |
+
+The control gate's init writes enabled byte 1 at gate+`0x28` (raw
+`0x39763e4`), but `runAction` can later sleep on that byte at raw
+`0x3976248`. The evidence does not show whether stock client registration
+enters the contended `closeGate` branch, the disabled-gate sleep, or the
+pre-dispatch policy branch.
+
+The provider queue's type-5 route at raw `0x2149344..0x2149518` enters
+action `0x2149fdc`. Its helper sets W1=`0x2f` at `0x217a50c` and calls
+a **provider gate wrapper** at `0x2143820`, which reaches a send/reply
+routine at `0x2147c68`. The caller at raw `0x2143b64` passes `0x2143820`
+in X0, which raw `0x216ad20` copies to X22. Thus `BLRAA X22,X17` at
+`0x217a514` is not a direct SEPOS transport call. The response wait helper
+at raw `0x21491cc`
+uses gate slot `+0x110` -> raw `0x3975de8` -> workloop slot `+0x110` ->
+raw `0x3971b84`. The endpoint wait uses gate slot `+0x100` -> raw
+`0x3975ec4` -> workloop slot `+0xf0` -> raw `0x3971e34`. Workloop `0x3971b84`
+clears lock recursion `+0x20` and owner `+0x18` at `0x3971ba4..0x3971ba8`,
+calls a sleep helper, then restores them at `0x3971bb8..0x3971bc0`.
+Workloop raw `0x3971e34` does the same at `0x3971e54..0x3971e70`.
+This weakens the hypothesis that the type-5 thread owns the measured lock
+throughout a response wait; it does not rule out ownership before or after
+sleep. A1D excluded the queue worker only at its terminal snapshot.
+
+The bounded direct-call inventory for the provider gate's run-action stub
+`0x217fa98` has ten AKS sites in raw `0x2140000..0x2180000`. The following
+additional sites resolve to these signed actions; these are static routes,
+not observations of the A1D owner:
+
+| Run-action call | Gate provenance and action | Traced effect while the gate is held |
+| --- | --- | --- |
+| `0x214152c` | Endpoint callback type 3 -> provider+`0x180`; action `0x21464ac` | Calls `0x2146344`, which can issue the Mach send described below. |
+| `0x21438a8` | Global provider+`0x180`; action `0x2147c4c` | Enters SKS send/reply `0x2147c68`; an endpoint virtual send precedes its lock-releasing response sleeps. |
+| `0x2145558` | Global provider+`0x180`; action `0x2174b20` | Parses/copies cached message data and calls `0x2143298` -> `0x216f64c`; no explicit sleep in the traced slice. |
+| `0x21498a0` | Global provider+`0x180`; action `0x2149fb8` | Calls `0x2143b64` -> `0x2143820` -> the same SKS send/reply route. |
+| `0x214a4a0` | Provider+`0x180`; action `0x214a538` | Shutdown state, timer, and gate-wake operations; no explicit sleep in the traced slice. |
+| `0x2158ba8` | Client+`0xd8` provider -> gate+`0x180`; action `0x21466ec` or `0x21466a8` selected by W3 | Stores client references, with an optional Mach send; no explicit local wait. |
+
+Other reachable actions remain unassigned to the observed owner. Client
+stop at raw `0x214da3c` uses action `0x2146748`, which clears and releases
+provider references without an explicit wait in this trace. Provider raw
+`0x214256c` uses action `0x21464ac` then `0x2146344`; the latter can call
+an imported Mach send when provider+`0xd0` is nonzero. A separate
+`sep-endpoint,sks` registrar at raw `0x2176ce8` installs callback `0x2148d98`.
+For message type 7, that callback loads provider gate+`0x180` at
+`0x2148ea8`, signs action `0x214614c`, and calls gate `runAction` at
+`0x2148f0c`. The action calls the same imported send API via stub `0x2180088`
+with X0=0, W1=8, X2=a stack descriptor. The import slot at raw `0xeea968`
+rebases to kernel raw `0x3226b8c`, which places the descriptor in X5, sets
+X2=`0x2000050001`, W3=0, and X4=0, then tail-calls raw `0x3226958`. That path
+builds a Mach message and reaches raw `0x31f762c` -> `0x31f8324`
+(`ipc_mqueue_send`). The latter copies X2 to X23 at raw `0x31f8348`; at raw
+`0x31f83f8`, `TBNZ W23,#0x10` bypasses the ordinary full-queue wait branch
+because option bit 16 is set. No reply receive appears in this wrapper. Type
+3 reaches the other send action. Neither action has a local sleep or
+client-start call. The send's other paths and both callbacks' execution at
+the stall remain unproved. No owner stack, action
+identity, or unmodified client `closeGate` wait has been observed.
+
+#### Gate-held lazy SKS endpoint wait: concrete candidate
+
+The `0x21438a8` action `0x2147c4c` tails into SKS send/reply raw
+`0x2147c68` while the provider action owns the workloop gate. At raw
+`0x2147ca0`, send/reply calls lazy endpoint accessor `0x2148ca4` **before**
+either lock-releasing `commandSleep`. The accessor loads provider+`0x160`
+at raw `0x2148cc8`. If it is null and readiness check `0x2148b54` passes,
+raw `0x2148cfc` calls `0x2176ce8` with X0=provider and
+X1=provider+`0x160`. That function creates a matching object for
+`"sep-endpoint,sks"` at raw `0x2176d18..0x2176d24`, sets X1=`-1` at
+`0x2176d30`, and calls import stub `0x217fd18` at `0x2176d34`.
+The import slot raw `0xeea7b0` rebases to kernel raw `0x39498e0`, which
+sets X2=0 and enters raw `0x393a0e8`. At its unslid VA
+`0xfffffff00a93e224`, `CMN X23,#1` selects the unlimited-timeout branch;
+raw `0x393a308..0x393a328` releases that service wait's own recursive
+lock and calls sleep raw `0x323c528`. It does **not** call the provider
+workloop's `commandSleep` or release its lock. A missing endpoint can
+therefore leave a provider action holding the AKS workloop gate while it
+waits for service publication. This is a static, reachable gate-held wait
+candidate, not proof that it executed in the stalled boot.
+
+The readiness check requires provider+`0x1f0` to be zero and either a true
+`sep-booted` property or nonzero `/chosen/sepfw-load-at-boot`. The captured
+stock-start UART reports
+`/chosen/sepfw-load-at-boot = 0x1`, `AppleSEPKeyStore` `_sep_enabled = 1`,
+and later `SEP accepted IMG4` before the last SEP trace timer. It has no
+post-call A13 and no direct log of provider+`0x160`, service-wait entry,
+or the owner stack. These lines support the prerequisite for the readiness
+check, but do not prove the endpoint was absent or this action owned the
+gate. The endpoint virtual send after lookup resolves through
+`AppleSEPEndpoint` vtable+`0xe8` raw `0x218ddc0` to `AppleSEPManager`
+vtable+`0x568` raw `0x21a43a8`, which can enter the manager command gate
+before posting to its mailbox. No reply receive or reverse manager-to-AKS
+wait edge was found in that send action.
+
+An **opt-in research candidate** changes only raw `0x2176d30` from
+`MOV X1,#-1` (`0x92800001`) to `MOV X1,#0` (`0xd2800001`), bounding the
+lazy service lookup while keeping stock client event-source registration
+and gate locking. With X1=0, the kernel service wait takes the other branch
+at raw `0x393a224`, computes a deadline from the current counter, and passes
+it in X4 to deadline sleep raw `0x323c6f8` at raw `0x393a2c4`.
+`KernelAKSResolver.endpointWaitPollRecord` requires the
+complete clean 24C101 n104ap SHA-256, uniquely matches the executable
+ADRP/ADD, matcher construction, null checks, and unlimited service-wait
+sequence, then verifies that its ADRP/ADD resolves the unique
+`"sep-endpoint,sks"` literal. The digest is an identity guard, not an
+offset lookup. `kernel-boot-jit-aks-start-endpoint-poll-return-trap`
+adds this one record to the calibrated stock-start A13 plan;
+`kernel-boot-sep-endpoint-poll` adds it to the live-SEP plan. Neither plan
+has been booted or staged into `.ios2731/Ramdisk`. A zero-timeout lookup
+can return no endpoint, so even an A13 return would not establish SEPOS
+communication. The focused host test passed with `xcrun swift test -c
+release --filter
+KernelLiveSEPResolverTests/test24C101SKSEndpointPollCandidateChangesOnlyTheWaitArgument`
+(1 test, 0 failures). A production fix still requires proof that this is
+the stock wait/owner path and that endpoint acquisition succeeds or retries
+without losing required work. A1E supplies only process fields.
+
+### Isolated endpoint-poll boot set, host verified only
+
+The semantic resolver's focused release test passed again after replacing
+its recorded offset with the unique instruction sequence and matching-string
+xref: 1 test, 0 failures. The CLI applied
+`boot-jit-aks-start-endpoint-poll-return-trap` to the clean 24C101 IM4P,
+emitting 136 records. Independent replay of every bounded, nonoverlapping
+record against the SHA-256-pinned clean raw kernel reproduced the entire
+68,091,904-byte output (`999207a9bae4e99a081fde03105a86bb35565f04ab4ed57918e14a4f1ac98954`).
+The stock `BLRAA X8,X16` and calibrated post-call A13 marker remain.
+Compared with the previously stalled A13 raw kernel, only byte
+`0x2176d33` differs, the high byte of `MOV X1,#-1` becoming `MOV X1,#0`.
+
+The new ticket-bearing `Kernelcache.img4` is 68,101,832 bytes, SHA-256
+`e829a30da2d8cd246be69bb5a0213fd5f6e2c87f2e8e9a1a70dac855c3b333f3`.
+It differs from the stalled A13 IMG4 at only payload byte `0x2176d77`;
+its extracted IM4M matches `.ios2731/apticket.im4m` byte for byte.
+The separately composed 19-artifact research boot set is
+`.ios2731/sep-research/Ramdisk.jit-aks-start-endpoint-poll-return-trap.research/`,
+manifest SHA-256
+`18e46f0f3630408d6fefda89379ec7a8e81459523584422176ae21d7c3371e16`.
+All 19 artifacts match its manifest. Only `Kernelcache.img4` differs from
+the stalled A13 set; the source set's manifest SHA-256 was
+`a836206d94e7b6882dbf7c98bded313cf813c1a513f6e7ac5fcd34f878e45a06`.
+Private replay and composition receipts are in
+`.ios2731/sep-research/endpoint-poll-24C101-candidate/`.
+The active `.ios2731/Ramdisk/` remains the verified `boot-jit --serial`
+control, manifest SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
+No phone interaction, DFU transition, boot, restore, or provisioning was
+part of this host preparation.
+
+### Device test: endpoint poll returns from AKS start, but SKS remains absent
+
+The operator put the same `iPhone12,1` / `n104ap` / CPID `0x8030` / board
+`0x04` phone in usbliter8 pwnDFU. The host verified all 19 artifacts and
+staged the isolated JIT/A13 poll set, preserving the known-good control.
+`fw boot` finished its host commands with exit 0. The immutable Serialis
+segment begins at capture byte `3170358` and is saved privately at
+`.ios2731/sep-research/endpoint-poll-24C101-candidate/serialis-endpoint-poll-a13.snapshot-panic.raw`
+(152,559 bytes, SHA-256
+`90a1f492847e9cdefc95dfea7eb9265207d4ffe1b9ad6eb9018f3a8d7a08a763`).
+It reports `SEP accepted IMG4` at segment line 1669, then the calibrated
+`Break 0x0A13` panic at line 2552, with runtime PC
+`0xfffffff037661964`. The marker is at the first instruction following
+stock `BLRAA X8,X16`. This one-word perturbation therefore permits that
+call to return in this boot, unlike the unmodified stock-start A13 run.
+The marker is terminal, so it does not test later SEP behavior or prove the
+identity of the contended lock owner. The host restored and reverified all
+19 artifacts of the active control after upload.
+
+A non-terminal `boot-sep-endpoint-poll` set was then generated from the same
+clean raw kernel. Its 198 records independently replay to raw SHA-256
+`c6fe5d7b540b482106a97ead9b50d68c4bc4296d2c69afdea2fbccc7cde9d8eb`.
+Against the current 197-record `boot-sep-abi`/`boot-sep-port` baseline,
+only byte `0x2176d33` differs. The earlier
+`kernelcache.boot-sep.24C101.raw` predates the ABI port and is **not** the
+baseline for this comparison. The new signed IMG4 has SHA-256
+`96c688a2f601d40f65d5a9639de10e40e58e6d3a4bc2cf62edbef67287ac2222`
+and differs from the earlier ordinary-DeviceTree SEP isolation IMG4 only
+at payload byte `0x2176d77`; the embedded ticket matches the input ticket.
+The 19-artifact research set is
+`.ios2731/sep-research/Ramdisk.boot-sep-endpoint-poll.normal-dt.research/`,
+manifest SHA-256
+`b985872d04967c30238984721a2b2c7221c08ecc51bc03a3e40adc73c0ca4ddd`.
+It retains the ordinary DeviceTree and `withSep: true`. All artifact hashes
+match; only `Kernelcache.img4` differs from the prior SEP isolation set.
+
+The operator returned the phone to pwnDFU for that set. `fw boot` again
+completed host commands with exit 0. The immutable Serialis segment begins
+at capture byte `3322917`, saved privately at
+`.ios2731/sep-research/endpoint-poll-live-24C101-candidate/serialis-live-endpoint-poll.snapshot-panic.raw`
+(208,389 bytes, SHA-256
+`17879d2f4365e573e580775adf17f53083c3dda139e11e7cf10c7898f0a6f98d`).
+It reaches `tzinit` (line 2594), `backboardd` (line 2812), and
+`SpringBoard` (line 3022), past the previous early stall. It never
+enumerated as the target in `idevice_id`; an initial unscoped lockdown
+query reached a different connected iPhone and supplies no target evidence.
+The segment records 82 `sep_endpoint() failed to initialize` and 81
+`no sks endpoint to send to` lines, starting at lines 658 and 659 before
+`SEP accepted IMG4` at line 1611 and recurring afterward. At line 3335,
+selector 135 fails with `e00002d8`; line 3339 panics with
+`"Failed to initialize SEP" @AppleKeyStore.cpp:3296`. This is direct
+runtime evidence that polling permits boot progress while endpoint
+acquisition fails. It does **not** show a SEPOS request/reply or prove that
+an endpoint was ever published in this configuration. A zero-timeout poll
+is therefore a research discriminator, not a usable SEP fix.
+
+After another operator pwnDFU transition, the verified `boot-jit --serial`
+control boot reached `backboardd` without panic. Target-scoped lockdown
+returned `iPhone12,1`, iOS `27.3.1`, build `24C101`, and `Activated`.
+Its private recovery segment has SHA-256
+`ae0cc1abe873785bf9ea26a91d5b75a98036c2b8e041b7e56c04f15d70574fa4`.
+The active `.ios2731/Ramdisk/` again holds the known-good control, with
+all 19 artifact hashes verified and manifest SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
+No restore or provisioning ran in these tests.
+
+### A20: direct owner action stack at the lazy SKS wait
+
+The exact-24C101 research plan
+`boot-jit-aks-start-endpoint-wait-entry-trap` keeps the stock client
+`BLRAA`, the calibrated post-call A13, and the original unlimited SKS
+lookup. It replaces only `MOV X1,#-1` at clean raw `0x2176d30` with
+`BRK #0xA20` (`0xd4214400`), so the trap fires immediately before the
+service-wait call. The resolver locates this instruction by the unique
+executable sequence and `"sep-endpoint,sks"` reference under the complete
+clean-kernel SHA-256 guard. Two focused release tests passed with zero
+failures. All 136 bounded records independently replay to 68,091,904-byte
+raw SHA-256
+`6900e293a89f1cd0eaee2934f773b1bd8d07eaba06ea9ed187eb8db04c658d28`.
+The signed IMG4 SHA-256 is
+`70c9dcba350ce4c342c20b155c952c212de4a7ecc72422b44748c74d75f0b9d5`;
+its ticket matches the input ticket. Against the stalled stock-start A13
+IMG4, only the four payload bytes at `0x2176d74..0x2176d77` change. The
+isolated 19-artifact set is
+`.ios2731/sep-research/Ramdisk.jit-aks-start-endpoint-wait-entry-trap.research/`,
+manifest SHA-256
+`0f41bec2b0a5b1326a2b9ef6332d712e7e78281af80533e2647ccec013be2d43`.
+The active host `.ios2731/Ramdisk/` was returned to the verified control
+after upload and checked against its saved control copy.
+
+The operator put the same phone into usbliter8 pwnDFU for this single
+terminal boot. `fw boot` completed host commands with exit 0. The immutable
+41,970-byte Serialis segment starts at capture byte `3800696` and is saved
+at `.ios2731/sep-research/endpoint-wait-entry-24C101-candidate/serialis-A20.snapshot-panic.raw`,
+SHA-256
+`9e04895ee50c452662897b1bf87628dcbecc515aabadc45db08a97d31c787ac3`.
+At segment line 660, `Break 0x0A20` fires as designed at runtime PC
+`0xfffffff051316d30`, mapping through KernelCache slide `0x4819c000` to
+clean raw `0x2176d30`. SEP IMG4 acceptance and post-call A13 had not
+occurred. The panicked thread is tid 132 in PID 0 `kernel_task`.
+
+The panic backtrace directly places this thread in the provider action:
+
+| Clean raw return address | Call immediately before it | Meaning |
+| --- | --- | --- |
+| `0x2148d00` | `0x2148cfc` | Lazy accessor calls the SKS matching-service wait helper. |
+| `0x2147ca4` | `0x2147ca0` | SKS send/reply calls the lazy endpoint accessor. |
+| `0x39761ac` | `0x39761a8` | `IOCommandGate::runAction` invokes the provider action. |
+| `0x21438ac` | `0x21438a8` | AKS wrapper calls `runAction` on provider+`0x180`. |
+| `0x1f5f8fc`, `0x1f6f724` | Outer frames | These return addresses map into the AppleMobileFileIntegrity kext range printed by the same panic; their function names are unverified. |
+
+The full mapped stack is in
+`.ios2731/sep-research/endpoint-wait-entry-24C101-candidate/a20-device-observation.json`.
+Kuna on the clean kernel confirms that wrapper's gate is
+provider+`0x180`; its action `0x2147c4c` tails into send/reply
+`0x2147c68`, which calls the accessor before either of its later
+lock-releasing `commandSleep` sites. The accessor reads provider+`0x160`
+and can call `0x2176ce8(provider, provider+0x160)`. The wait helper builds
+the `"sep-endpoint,sks"` match and passes `-1` as its timeout. The
+`runAction` implementation calls `closeGate` before invoking the action;
+the service wait only releases its own recursive lock. **This proves the
+provider-gate action reaches the entry instruction that would select the
+unlimited SKS service wait on an untrapped boot.** Together with A19's
+measured client-site gate contention and the A13 poll return, this is a
+testable causal explanation for the initial start stall, not a direct
+capture of both threads sleeping simultaneously. It does not capture the stock
+client's exact sleeping PC, prove when the SKS endpoint would be published,
+or establish a SEPOS reply. A1E would now add only the PID already observed
+here and needs no device boot.
+
+Host tracing of the endpoint publisher identifies a distinct, conditional
+path: `AppleSEPDiscovery::_init` at unslid
+`0xfffffff0091863f4` registers the message-`0xfd` callback
+`0xfffffff00918645c`; its opcode-1 OOL advertisement branch calls
+`0xfffffff009186800`, then `0xfffffff009185bd8` to create an endpoint nub.
+The publisher at `0xfffffff009185c98` constructs the
+`sep-endpoint,...` name, attaches the nub, and calls its registration
+method. The virtual method labels are inferred from their use and slot
+positions; the registration call chain is static instruction evidence.
+`AppleSEPManager::start: control endpoints created` in serial precedes the
+first missing-SKS error and does not assert that the SKS nub was advertised
+or registered. No observed advertisement or SEPOS request/reply resolves
+why SKS remains absent in the non-terminal poll boot.
+
+### Control recovery after A20
+
+After the operator returned the phone to usbliter8 pwnDFU, the already
+restored `.ios2731/Ramdisk/` `boot-jit --serial` control was uploaded with
+`fw boot --work-dir .ios2731 --board n104ap`; host commands exited 0.
+Target-scoped lockdown returned `iPhone12,1`, iOS `27.3.1`, build `24C101`,
+and `Activated`. The private 225,207-byte Serialis segment begins at capture
+byte `3842666` and is saved at
+`.ios2731/sep-research/endpoint-wait-entry-24C101-candidate/serialis-control-after-A20.snapshot-success.raw`,
+SHA-256
+`3c0f6ba91e2ceeb46218155816851831053055bbc7bd473a18c0a5d6d18b0264`.
+It contains `backboardd` and `lockdownd` with no panic. All 19 active
+control artifact hashes and its metadata matched the saved verified control
+copy; the control manifest SHA-256 is
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
+No erase, restore, or provisioning ran.
+
+### Post-IMG4 host boundary
+
+Kuna on the clean `AppleSEPManager` fileset resolves the bootstrap path at
+unslid `0xfffffff0091a6b78`. It writes a `sep-booted` property, calls
+`0xfffffff00919da24` to initiate bootstrap, then logs
+`AppleSEPManager starting trace boot timer` and arms a 10,000-unit timer.
+The non-terminal poll boot records `SEP accepted IMG4` followed by that
+timer log, but no positive `AppleSEPDiscovery` OOL advertisement or SKS nub
+registration. This establishes that the AP reached post-IMG4 bootstrap
+initiation; it does **not** establish SEPOS readiness or explain why the
+`sep-endpoint,sks` advertisement has not been observed. The publisher
+path has no explicit AKS provider-gate acquisition in the decompiled slice,
+so a gate dependency in another path remains an inference, not a verified
+deadlock edge. Until endpoint publication is demonstrated, the guarded
+zero-timeout poll cannot be promoted to a live-SEP fix.
+
+### Discovery advertisement boundary and A21 direct probe: host verified
+
+The `AppleSEPBooter` handler at unslid `0xfffffff00919ce44` treats boot
+response opcode `0x6a` as `SEP accepted IMG4` and stores state `0x65` at
+Booter+`0xb2`. That log is a boot-protocol acknowledgement, distinct from
+the runtime `AppleSEPDiscovery` endpoint advertisement. The Booter path
+logs `SEP booting` after sending the boot command at
+`0xfffffff00919da24`. Neither line by itself proves SEPOS sent a runtime
+message.
+
+Kuna on the clean `AppleSEPManager` fileset shows `AppleSEPManager::start`
+constructing discovery at `0xfffffff0091a4f68`. Discovery initialization
+registers callback `0xfffffff00918645c` for message type `0xfd` at
+`0xfffffff009186428..0xfffffff009186440`; its registration arguments are
+X0=discovery object, X1=manager, X2=callback owner, X3=signed callback,
+X4=0, W5=`0xfd`. The callback obtains its own attached workloop through
+vtable+`0xc8`; the returned workloop's vtable+`0x98` checks whether
+`TPIDR_EL1` owns that workloop gate. It then requires message byte 0 to be
+`0xfd`. Opcode 0 records ID at byte 3 and the four-byte endpoint name at
+bytes 4..7; opcode 1 matches the ID, records OOL sizes, and calls
+`0xfffffff009186800` -> `0xfffffff009185bd8` -> publisher
+`0xfffffff009185c98`. The publisher builds `sep-endpoint,<name>`, attaches
+the nub, and calls `registerService` through vtable+`0x2a0` at
+`0xfffffff009185d90` (resolved kernel target
+`0xfffffff00a9392f8`). There is no explicit acquisition of the AKS
+provider+`0x180` gate in this bounded callback-to-publisher slice.
+An indirect IOKit registration dependency remains unproved.
+
+The opt-in `boot-sep-endpoint-poll-discovery-name-trap` plan combines the
+previous live-SEP diagnostic poll with a terminal `BRK #0xA21` at clean raw
+`0x21824e0`, replacing `ADD X11,X19,#0xa9` only after the callback has
+validated nonnull message, its gate, type `0xfd`, and opcode 0. At the
+trap, W8 is the advertised endpoint ID and W9 its four-byte little-endian
+name. The resolver requires the complete clean 24C101 n104ap SHA-256, a
+unique executable decoder sequence, and exact ID/name-load preimages. The
+focused release test passed with the clean raw fixture: 1 test, 0 failures.
+All 199 records independently replay to raw SHA-256
+`33926311db166c4eea42cb89654764aa41d9ef3b345d26126caa2dfe50a923ce`;
+against the tested live poll, only raw `0x21824e0..0x21824e3` differs.
+
+The corrected `rkrn` signed IMG4 SHA-256 is
+`5852b77aaaa2bb4a2b9e1f9012b3bbd07edb427b943a61524f72221c2ce2692d`,
+and only container bytes `0x2182524..0x2182527` differ from the prior
+poll IMG4. Its embedded ticket matches the input byte for byte. A first
+container made with the default `krnl` type failed the comparison and was
+not staged. The isolated 19-artifact set is
+`.ios2731/sep-research/Ramdisk.boot-sep-endpoint-poll-discovery-name-trap.normal-dt.research/`,
+manifest SHA-256
+`434d0d3c85b5a296743cf2a18765d444cb61835fb69520089bc59bb9fe305293`.
+Only its kernel IMG4 differs from the prior device-tested poll set;
+`withSep: true` and the ordinary DeviceTree remain. All hashes match.
+The active `.ios2731/Ramdisk/` still holds the verified control, manifest
+SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
+No device action was part of this preparation. A21 would capture the
+**first** valid name advertisement, which could be non-SKS; an absent A21
+marker in one boot would only bound the observed path and interval.
+
+### A21 device boot: no discovery advertisement before SEP panic
+
+After the user put the same n104ap iPhone 11 into usbliter8 pwnDFU, the
+19-artifact A21 set above was staged and rechecked. `fw boot` completed its
+host-side upload and bootx commands with exit 0. The active host
+`.ios2731/Ramdisk/` was then returned to the 19-artifact verified control,
+manifest SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
+The terminal A21 set is preserved privately at
+`.ios2731/sep-research/Ramdisk.A21.device-tested/`.
+
+The immutable Serialis segment is
+`.ios2731/sep-research/discovery-name-24C101-candidate/serialis-A21.snapshot-panic.raw`,
+214,155 bytes, SHA-256
+`2adae7ee50d95cffa329b816ff51e2ee45e2f39f8f89de0753885db712c3a915`.
+It records `SEP accepted IMG4` at snapshot byte offset 96,966 and the manager
+trace timer at 96,985. It has 107 `sep_endpoint() failed to initialize`
+occurrences, 106 `no sks endpoint to send to` occurrences, and the
+`Failed to initialize SEP` panic at snapshot byte offset 208,138
+(`AppleKeyStore.cpp:3296`), with no `Break 0x0A21`. The latter is a bounded negative result:
+no opcode-0 name advertisement reached the trap after the Discovery callback's
+nonnull, own-workloop-gate, and type checks before the panic. It does not
+prove that no other SEP mailbox message arrived or that no later
+advertisement would have occurred.
+
+Kuna tracing now shows the incoming route before Discovery. Manager start
+registers mailbox callback `0xfffffff0091a5b44` via the processor's
+vtable+`0x560`. That callback reads a mailbox word through vtable+`0x5a8`;
+a nonzero return skips dispatch. When manager+`0xdc` equals 4, the callback
+diverts all words to a Booter-associated hex logger using manager+`0xe8`
+before selecting Discovery at
+manager+`0xf0`. Otherwise a null Discovery pointer takes an error path;
+its enqueue method can reject a full 32-slot ring, and its work method
+returns without dequeuing if endpoint+`0x28` bit 0 is clear. These are
+instruction-backed static alternatives, not observed causes of the A21
+result. The live post-IMG4 mailbox sequence remains unobserved.
+
+The `SEP accepted IMG4` line is a positive calibration for the receive
+path. `AppleSEPBooter` registered callback `0xfffffff00919ce44` for byte-0
+endpoint `0xff`; this callback checks opcode byte 2 and emits that line for
+`0x6a`. The manager dispatcher sends the word to Booter+`0xe8` while
+manager+`0xdc` is not 4; mode 4 instead calls a hex logger that cannot emit
+the line. Thus the A21 boot received and processed at least that one normal
+`0xff/0x6a` word. It does not prove that manager mode stayed non-4 or that
+any `0xfd` word arrived later.
+
+After the user's pwnDFU transition, the verified 19-artifact control boot
+completed host-side upload and recovered target-scoped lockdown:
+`iPhone12,1`, `27.3.1`, `24C101`, `Activated`. The immutable private recovery
+segment at
+`.ios2731/sep-research/discovery-name-24C101-candidate/serialis-control-after-A21.snapshot-success.raw`
+is 252,373 bytes, SHA-256
+`2c3bd6024adcd603ecafc8fef986d3ff93816783b5345b92927fe6318f0cb746`.
+It contains `backboardd` and `lockdownd`, with no `panic(` or SEP panic.
+The active control manifest remains SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`;
+all 19 hashes were rechecked after recovery.
+
+### A22/A23 mailbox routing probe: host verified, unbooted
+
+The manager receive callback loads its routing state from manager+`0xdc` at
+`0xfffffff0091a5c9c`. A state-4 word goes to a Booter-associated hex logger
+before the endpoint-byte dispatch. In normal mode, `CMP W0,#0xfd` at
+`0xfffffff0091a5cd0` branches to the Discovery pointer load at
+`0xfffffff0091a5d28`; `0xff` words use the Booter endpoint. A normal-mode
+`0xff` word with byte 2 `0xff` passes comparisons at
+`0xfffffff0091a5cd8..0xfffffff0091a5cec` and stores state 4 at
+`0xfffffff0091a5cf4`. The only direct constant-4 store found in the
+bounded manager text is this instruction. These instruction paths explain
+why a `0xff/0x6a` IMG4 acknowledgement can coexist with a later missing
+Discovery advertisement, but do not show that the mode-4 path occurred.
+
+The opt-in `boot-sep-endpoint-poll-mailbox-routing-traps` plan retains the
+stock AKS start call and tested diagnostic poll. At raw `0x21a1cf0`, it
+replaces `MOV W8,#4` with `LDR X0,[SP,#0x28]`; `BRK #0xA22` replaces the
+following mode-4 store at raw `0x21a1cf4`. At raw `0x21a1d28`, the same
+load replaces the Discovery pointer load; `BRK #0xA23` replaces the
+following `CBNZ` at raw `0x21a1d2c`. The full 64-bit received word is in
+X0 at either panic. Both traps terminate before the original state mutation
+or enqueue. A22 means the `0xff/0xff` mode switch was about to occur; A23
+means a raw `0xfd` word reached normal Discovery selection, without yet
+proving the Discovery pointer, queue, workloop callback, or SKS publication.
+The normal `0xff/0x6a` acknowledgement reaches neither site.
+
+The focused exact-24C101 release test passed: one test, zero failures. It
+checks all four preimages, both BRK words, the X0 loads, retained stock
+AKS call, diagnostic poll, and mismatch refusal. All 202 records
+independently replay to raw SHA-256
+`d34678442446821eb1a539a02c7b696929a3886a2007698136603c408bab690d`;
+only 14 bytes in the four routing words differ from the prior tested poll
+raw image. The ticket-bearing `rkrn` IMG4 SHA-256 is
+`d2ff09a06c977c4b1f2282b895888a8a1c849cdc606a2a7b3ba80d30314d28fd`;
+its ticket matches the input and the same 14 bytes at container offset
+`+0x44` are its only differences from the tested poll IMG4. The isolated
+19-artifact set is
+`.ios2731/sep-research/Ramdisk.boot-sep-endpoint-poll-mailbox-routing-traps.normal-dt.research/`,
+manifest SHA-256
+`0cc6c90eb3a7d27146baa66fa0570dfe8bd18b1ff555b853d298f759a5a95c1a`.
+Only `Kernelcache.img4` differs from the device-tested poll set. The active
+`.ios2731/Ramdisk/` remains the verified control; no device action was part
+of this host preparation.
+
+### A22/A23 device boot: no mailbox routing trap before SEP panic
+
+After the user's pwnDFU transition, the exact 19-artifact routing-probe set
+above was staged and rechecked. `fw boot` completed upload and bootx with
+host exit 0. The active host `.ios2731/Ramdisk/` was returned to the verified
+control immediately after upload; the diagnostic staged copy is preserved at
+`.ios2731/sep-research/Ramdisk.A22-A23.device-tested/`. The immutable private
+segment at
+`.ios2731/sep-research/mailbox-routing-24C101-candidate/serialis-A22-A23.snapshot-panic.raw`
+is 202,082 bytes, SHA-256
+`06feb47319d14afc0be7b34b506c935a40523985e2fbf68a842d2c8c7c110567`.
+Neither `Break 0x0A22` nor `Break 0x0A23` appears. It has one `SEP accepted
+IMG4`, one manager trace timer, 89 `sep_endpoint() failed to initialize`,
+88 `no sks endpoint to send to`, and one `Failed to initialize SEP` panic.
+
+The boot records SEP status 1/2, accepted Tz0, `SEP booting`, and accepted
+IMG4. It also reaches `backboardd` and `SpringBoard` before the AP panic,
+consistent with the retained diagnostic endpoint poll allowing AKS start to
+return. The IMG4 acknowledgement proves normal receive, `0xff/0x6a` routing, and
+Booter callback for that message. No terminal hit means that neither the
+targeted `0xff/0xff` state-4 store nor the normal `0xfd` Discovery selection
+site executed before the AP panic in this boot. It does not show whether
+SEPOS sent an advertisement that was lost before the manager callback,
+whether the mailbox read later failed, or whether SEPOS never generated one.
+It also does not establish a SEPOS request/reply or a usable SKS endpoint.
+
+After the user's next pwnDFU transition, the verified control boot again
+completed host upload. Target-scoped lockdown returned `iPhone12,1`,
+`27.3.1`, `24C101`, `Activated`. The private recovery segment at
+`.ios2731/sep-research/mailbox-routing-24C101-candidate/serialis-control-after-A22-A23.snapshot-success.raw`
+is 241,256 bytes, SHA-256
+`4040aa8dcebf549eaeb8cafc9514abc391e254cb9660fb5247dcfdb4293583fa`.
+It contains `backboardd` and `lockdownd`, with no panic. The active control
+manifest remains SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`;
+all 19 artifacts were rechecked after recovery.
+
+### Post-IMG4 readiness: host call path and current limit
+
+The clean Booter callback at unslid `0xfffffff00919ce44` receives a queued
+endpoint-`0xff` word. It extracts opcode byte 2 and compares it with `0x6a`
+at `0xfffffff00919cefc` (raw `0x2198efc`). On that acknowledgement it clears
+Booter+`0xa9` at `0xfffffff00919cf1c`, stores response `0x65` at
+`0xfffffff00919d084`, and wakes the command gate. `bootSEP` waits on the
+same flag through `0xfffffff00919d4dc`; its call at
+`0xfffffff00919e2d0` returns success when the flag clears. Manager
+bootstrap sets manager+`0xdc` to 5 at `0xfffffff0091a6de8` (raw
+`0x21a2de8`), calls `bootSEP` at `0xfffffff0091a6e60`, and logs the trace
+timer at `0xfffffff0091a6e78` **before** checking the return at
+`0xfffffff0091a6ea4`. A nonzero return sets state 11 and logs bootstrap
+failure. The observed IMG4 line plus absent failure log make a successful
+AP `bootSEP` return likely; the timer line alone does not prove it.
+
+A separate controller callback at unslid `0xfffffff00919b37c`, registered
+at `0xfffffff00919b2fc..0xfffffff00919b320`, accepts endpoint byte 0,
+tag byte 0, and opcode byte 2 `0x15` (`CMP` at `0xfffffff00919b4f4`). It
+dispatches manager OS-active action `0xfffffff0091a8d9c` through the
+manager command gate. In state 5 with manager+`0xc8` equal to 2, the action
+can store state 7/8 at `0xfffffff0091a8ee4` (raw `0x21a4ee4`), log
+`SEP/OS is alive`, and cancel the boot timer. The A22/A23 serial snapshot
+contains no `SEP/OS is alive` line. This is a distinct positive readiness
+milestone absent from the capture, but the normal manager mailbox route
+accepts `0xfd` in any state other than 4. No instruction in that route makes
+opcode `0x15` a proven prerequisite for a Discovery advertisement.
+
+The active `KernelSEPSilenceResolver` replaces the manager boot-timeout
+callback at raw `0x21a1a60/64` with `MOV X0,#0; RET`. The original callback,
+registered at unslid `0xfffffff0091a50cc..0xfffffff0091a50e8`, returns
+normally in state 7/8 but checks state 5/6 and reaches the
+`SEP/OS failed to %s at stage %d` failure path. The stub can mask that
+failure report and leaves the state unchanged; it cannot itself block a
+normally delivered `0xfd` from the Discovery route. The separate
+`notify-active` NOP at raw `0x21a4ffc` / unslid `0xfffffff0091a8ffc`
+skips a failure branch after the OS-active state store, not the readiness
+message path. Restoring failure reporting would be a diagnostic change,
+not a demonstrated way to create an SKS endpoint.
+
+The current runtime boundary is therefore post-IMG4, before an observed
+SEPOS-alive notification or raw `0xfd` Discovery route. It is not yet
+possible to choose a guarded production fix that preserves endpoint
+acquisition and demonstrates native SEP. Avoid another device boot based
+only on an absent log; first identify a specific boot/transport condition
+or a direct failure artifact from the host path.
+
+### XS fork comparison and the DeviceTree actually tested: host evidence
+
+The sibling `../untethered-xs-liter8` fork targets A12 `d331pap`/`22H390`
+for its reported live-SEP run, not this A13 `n104ap`/`24C101` kernel. Its
+`--with-sep` source selects `boot-sep` and `devicetree-normal-sep`; that
+DeviceTree plan omits `/product/boot-ios-diagnostics=1` while retaining
+`no-effaceable-storage` and `ephemeral-storage`. The fork relates the omitted
+property to later `DCBAASigner` BAA signing. Its README shows
+`--fresh-ticket` in an example, but the option defaults off, the saved run
+record does not state the executed command, and no raw XS `0xfd` or
+`SEP/OS is alive` trace is preserved in the tracked run notes. Neither the
+DeviceTree nor fresh-ticket explanation can be promoted to a proven cause
+of this phone's missing advertisement by citing the fork.
+
+There is a concrete discrepancy in *our tested artifact*. The A22/A23
+receipt lists only `Kernelcache.img4` as changed, and its `DeviceTree.img4`
+SHA-256 is identical to the active SEP-less control (`fac4066a75671c2a5b8295b3709f8dc3f32c01e1c047756c1629ce190aba4f50`).
+The embedded A22/A23 IM4P is 235,018 bytes and contains
+`boot-ios-diagnostics`; the clean-input `normal-sep` result is 234,978 bytes
+and omits it. The latter was rebuilt with the release CLI from the exact
+24C101 n104ap IPSW DeviceTree and byte-matches the earlier prepared
+`DeviceTree.normal-sep.24C101.im4p`. Thus the `normal-dt` research labels
+did **not** mean the XS-style `normal-sep` DeviceTree was device-tested.
+The property is a real host-artifact mismatch, but its documented BAA effect
+is downstream of the missing early SEP mailbox messages. iBoot also has a
+conditional path at raw `0x23de0..0x23e0c` that can add the property when
+its diagnostics flag getter at `0xe7d54` is set; that flag was not measured
+in the boot.
+
+The saved ticket and SEP payload have a tighter host check. The staged SEP
+IM4P differs from the IPSW SEP IM4P only at bytes `0x0d..0x10`, the intended
+`sepi` to `rsep` FourCC retype. The ticket's `sepi` digest matches the IPSW
+IM4P, its `rsep` digest matches the staged IM4P, and its SEP nonce matches
+the nonce logged during the successful restore. The staged SEP IMG4 embeds
+that same ticket. No saved A22/A23 pwnDFU SEP nonce exists, so this does
+**not** establish ticket freshness for the later boot. The XS fresh-ticket
+path queries AP nonce, optional SEP nonce, and ECID before iBEC, but its
+post-iBEC remint and pre-boot check compare only AP nonce; fresh signing
+is optional there too.
+
+Four archived `MODE: DFU`/`PWND: usbliter8` identity captures from the
+initial Dec 27 device work (`pwndfu-query.raw`, `control-pwndfu-query.raw`,
+`isolation-pwndfu-query.raw`, `recovery-control-pwndfu-query.raw` under
+`.ios2731/sep-research/`) each contain a 20-byte `SNON` and an AP `NONC`.
+The four SEP nonces are all distinct; **none matches the SEP nonce embedded
+in the saved ticket**. The four AP nonces are also distinct; none matches
+the ticket metadata's AP nonce. The first query was recorded before the
+initial live-SEP upload in the Dec 27 run note, and its `SEP.img4` is
+byte-identical to A22/A23's. The ticket was therefore stale relative to
+that observed pwnDFU session. This is a concrete candidate for a SEP
+firmware-start failure, not proof that SEP rejected the image: the Booter
+still logged IMG4 acceptance, and A22/A23's own live nonce was not saved.
+The raw identity values remain in ignored private files and are not
+reproduced here.
+
+For a bounded fresh-signing follow-up, the fork's TSS request builder was
+run offline against this checkout's exact `BuildManifest.plist` and
+`.ios2731/context.json`, using synthetic nonce and ECID values. It selected
+one n104ap Erase identity and produced 53 component entries, including
+`RestoreSEP`, with the `SepNonce` wire key. This validates host request
+construction only: no TSS request was sent, no fresh ticket was obtained,
+and no artifact was signed with a new ticket.
+
+An isolated host-only A22/A23 set with the correctly rebuilt `normal-sep`
+DeviceTree is at
+`.ios2731/sep-research/Ramdisk.A22-A23.correct-normal-sep.unbooted/`.
+Its manifest SHA-256 is
+`964f6fba162bdcff2ca0604c1ee6dbd1e7ad688ffe13ff85694be11cd20fecff`.
+The embedded IM4P and IM4M were extracted and compared byte-for-byte with
+the rebuilt DeviceTree and saved ticket. All 19 manifest entries verify;
+relative to the A22/A23 source set, only `DeviceTree.img4` and its manifest
+change. Relative to the active control, only the kernel and DeviceTree
+change. **No device boot used this corrected set.** It still embeds the
+saved ticket; do not boot it if a live nonce differs. The live pwnDFU
+comparison below found such a mismatch. A subsequent route trap can test
+whether `0xfd` reaches normal Discovery routing after the remaining host
+chain differences are addressed. These device actions require the operator's
+exact direction.
+
+### Fresh SEP ticket on the original A22/A23 route probe: device tested
+
+The operator authorized one diagnostic boot after a read-only pwnDFU query
+matched the expected ECID, CPID `0x8030`, and usbliter8 transport.
+That query's AP and SEP nonces both differed from the saved restore ticket;
+neither raw value was printed or saved in this note. A private, exact-build
+research harness at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh_sep_ticket_probe.py`
+kept the A22/A23 kernel and the previously tested DeviceTree. It uploaded
+the existing iBSS/iBEC, queried both nonces after iBEC, and used the XS
+fork's TSS request builder with the uniquely selected 24C101 n104ap Erase
+identity. The new ticket was checked for matching ECID, AP nonce, SEP nonce,
+`rsep` digest, and BuildManifest verification. **Only `SEP.img4` was
+re-signed** in an isolated 19-artifact set; its IM4P and IM4M round-tripped
+byte-for-byte. Both nonces remained stable immediately before `bootx`, and
+the host boot command exited 0. The active `.ios2731/Ramdisk` control was
+not replaced.
+
+The immutable 229,922-byte Serialis segment is
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-ticket-A22-A23.serialis.snapshot-panic.raw`,
+SHA-256
+`a0cc14a862ae5e574ef9c3416ddf9849563b45f26101f321c0a864c78c37ec32`.
+It contains one `SEP accepted IMG4`, zero `SEP/OS is alive`, zero
+`Break 0x0A22`/`Break 0x0A23`, 121 endpoint-initialization failures,
+120 `no sks endpoint to send to` errors, and one `Failed to initialize SEP`
+panic. This directly shows that **a fresh nonce-bound ticket embedded in
+SEP.img4 alone did not produce an observed normal `0xfd` route** in this
+boot. It does not test a wholly fresh-signed boot chain, and it retains
+the control DeviceTree with `boot-ios-diagnostics`; the corrected
+`normal-sep` set above remains unbooted. The exact SEP-side failure and
+whether either remaining difference matters are still unproved. The staging
+directory retains its pre-run `.unbooted` name for provenance, although this
+specific fresh-SEP-ticket set was device-tested.
+
+The control segment captured after the fresh-ticket probe also contains one
+`SEP booting`, one `SEP accepted IMG4`, and one AP trace-timer line, but no
+`SEP/OS is alive`
+line. It has the same two `(mapper-sep)` DART VM-space errors as both A22/A23
+panic segments. Thus neither the Booter acknowledgement nor that DART error
+distinguishes the failing live-SEP run from a successful SEP-less control.
+The control does not exercise stock AKS endpoint operations, so its lack of
+an alive line is not a direct measurement of a live SEPOS reply. The XS
+fork's optional fresh-ticket workflow signs all unsent normal-boot IMG4
+members; its post-iBEC remint and final check compare AP nonce only. Our
+experiment checked both nonces but refreshed only SEP.img4. It therefore
+cannot certify the fork's whole-chain result or attribute the absent `0xfd`
+to any one of the remaining old-ticket IMG4 members.
+
+A host-only digest audit extracted the A22/A23 IM4P from each uploaded IMG4
+under the private `ticket-audit/` directory and used `ipsw img4 im4p info
+--json` for the actual type rather than assuming a fixed DER header offset.
+The saved and freshly minted IM4M both match the SHA-384 IM4P digest for
+all twelve unmodified firmware members checked: ANE, AOP, AVE, GFX, ISP,
+PMP, RestoreLogo, RestoreTrustCache, SEP (`rsep`), SIO, SPTM, and WCH. Both
+tickets instead differ from the patched iBEC, DeviceTree, TXM, and kernelcache
+digests. Those four are intentionally modified after the stock manifest
+digest selection. The result rules out a wrong `rsep` payload digest in the
+fresh ticket, but does not establish which image checks iBoot bypassed or
+whether the SEP firmware completed its own startup.
+
+For the next direct comparison, the corrected `normal-sep` A22/A23 set was
+used as a host-only source. All 15 IMG4 members sent after iBEC were
+extracted, then recreated with the saved ticket; **each recreated container
+matched its source byte-for-byte**. The private
+`full_chain_normal_sep_probe.py --preflight` checks the exact source manifest
+SHA-256 above, all 19 artifact hashes, the corrected DeviceTree and SEP
+IM4P hashes, all 15 old-ticket roundtrips, the twelve unmodified IM4P digests,
+and the unique n104ap Erase identity. It passed, as did Python compilation.
+Three host-only negative checks independently changed the expected source
+manifest, DeviceTree IM4P, and SEP IM4P hashes in memory; each preflight
+rejected the change without modifying the files.
+At this host checkpoint the script's `--boot` path was unrun. The later
+operator-directed run below loaded the existing iBSS/iBEC, minted after iBEC
+for both live nonces, signed and round-tripped all 15 unsent IMG4 members,
+checked both nonces before `bootx`, and ran A22/A23 with the corrected
+DeviceTree. The already running iBEC retained its old ticket, as in a
+post-iBEC XS remint; this probe does not reproduce every XS fresh-ticket
+step. No phone action was taken in this host preflight.
+
+After the operator returned the phone to pwnDFU, the unchanged active
+`.ios2731/Ramdisk` manifest SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`
+and all 19 artifact hashes passed before and after the verified control
+boot. `fw boot --work-dir .ios2731 --board n104ap --python .venv/bin/python3`
+completed host upload and `bootx` with exit 0. Target-scoped lockdown,
+selected by the saved ECID because two devices were connected, returned
+`iPhone12,1`, `27.3.1`,
+`24C101`, and `Activated`. The 250,204-byte private control serial segment
+at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-ticket-control-after-panic.serialis.snapshot-success.raw`
+has SHA-256
+`760589af2720cc0a89cfd054dea524af43577e9fe1fc226715f70870ba5f4da7`
+and no `panic(` marker. The normal boot and verified control are restored.
+
+### Full post-iBEC fresh ticket plus normal-sep DeviceTree: iBoot rejected DT
+
+The operator directed one boot of the host-verified probe above on the same
+24C101 n104ap phone. The script verified the exact-build input, uploaded
+the existing iBSS and old-ticket iBEC, read both live nonces after iBEC,
+obtained a TSS ticket checked for ECID, both nonces and the `rsep` digest,
+and re-signed all 15 unsent IMG4 containers. Each new container round-tripped
+its original IM4P and the new IM4M. All 19 isolated artifact hashes passed,
+and the AP and SEP nonces remained stable immediately before `bootx`. The
+host command exited 0; that status reports transport completion only.
+
+The immutable 6,994-byte serial segment is
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/full-chain-normal-sep.serialis.snapshot-iboot-dt-rejected.raw`,
+SHA-256
+`4933c17580c4c44976ec8c579ca6cb8fd44d08587d597ec6191ae45b95b6c7c1`.
+iBEC printed **`Device Tree image not valid` once** at decoded line 251,
+then remained at its recovery prompt. There was no kernel output, A22/A23
+trap, `SEP accepted IMG4`, or SEP panic. The 19-artifact isolated set has
+manifest SHA-256
+`89365b70460fa40664e1c296d9e8b6d5a1f6edf4dc56abe67f444dbfb11757bd`.
+This boot therefore cannot answer whether a wholly fresh-signed later chain
+would restore the missing `0xfd` message; it failed earlier at iBEC's DT
+acceptance boundary. The old-ticket corrected DT set itself remains unbooted.
+
+Host tracing of the exact 24C101 patched iBEC raw image found the sole
+`Device Tree image not valid` string at raw `0x13af01`, loaded by the
+ADRP/ADD at `0xa6244/0xa6248`. The DT loader places type `rdtr` at
+`0xa6130..0xa6138`, calls the image-validation wrapper at `0xa61a4` ->
+`0x699cc`, and branches to that error string when W0 is nonzero at
+`0xa61a8`. Kuna further traces `0x699cc` -> `0x6983c`: it first calls
+`0x68f2c` to obtain an IMG4 object, then (when nonnull) calls `0x68b70`
+and returns `-1` for either a null object or a negative evaluation result.
+The serial does not expose which one occurred. The later call at `0xa61c4`
+that consumes the validated image was not reached on the error branch.
+The patched iBEC and the companion iBoot
+raw image have identical bytes across `0xa6040..0xa6260`; the iBEC's
+69 changed bytes lie elsewhere. This supports an IMG4 parse/evaluation
+failure before DeviceTree properties are processed. **The specific failed check is
+unproved.** The newly signed DT differs from the earlier booted DT in both
+its IM4P (the `normal-sep` property composition) and its IM4M (live nonces);
+the old-ticket iBEC is a third relevant condition. No single cause can be
+assigned from this combined run. The saved and fresh tickets have the same
+image-digest entries; their IM4M differences are AP nonce, SEP nonce,
+`srvn`, and signature.
+The XS fork's `scripts/device_boot.py` signs iBEC before sending it
+(`sign_normal_set` in the fresh normal path), then remints the unsent members
+if AP nonce changes after iBEC. This probe minted only after the existing
+iBEC had already started, so it does not test that XS pre-iBEC ticket step.
+
+After the operator returned the phone to pwnDFU, the unchanged active
+`.ios2731/Ramdisk` control manifest and all 19 artifacts passed hash
+verification before and after `fw boot`. Host upload/`bootx` exited 0;
+target-scoped lockdown returned `iPhone12,1`, `27.3.1`, `24C101`, and
+`Activated`. The private 242,841-byte control serial segment at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/full-chain-control.serialis.snapshot-success.raw`
+has SHA-256
+`c36b480ae802dc6055545a68458520f3447d26fe9c0d329dfbee6908367a7dda`,
+one `lockdownd`, and no `panic(` or DT rejection. The phone is back on the
+verified normal control boot. No erase, restore, or provisioning ran.
+
+### Host-only XS pre-iBEC signing follow-up: prepared, not booted
+
+The XS fork's `scripts/device_boot.py` `sign_normal_set` signs iBEC while
+iBSS recovery is active, then uploads iBEC. After iBEC re-enumerates, its
+`remint_normal_set` signs the remaining members if the AP nonce changed.
+Our earlier full-chain probe retained old-ticket iBEC; its DT rejection
+therefore did not exercise this XS step. The private
+`pre_ibec_fresh_original_dt_probe.py` under
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/` prepares the direct
+follow-up with the original A22/A23 DeviceTree, whose earlier boot reached
+the kernel. It checks **both** AP and SEP nonces after iBEC and re-mints the
+15 unsent members if either changed. It leaves `.ios2731/Ramdisk` untouched.
+
+The source manifest SHA-256 is
+`0cc6c90eb3a7d27146baa66fa0570dfe8bd18b1ff555b853d298f759a5a95c1a`.
+The original iBEC and DeviceTree IM4Ps have SHA-256
+`e2d937d0bdfb03c8bd6d50b67865ed0b546be861bfdede038426c7d1079da4d4`
+and `b0ad385d0110666434a20d38d706a38bdc8e553bed1a93589d2eb3e53a292662`.
+All 16 IMG4 members round-tripped byte-for-byte with the saved ticket.
+The guarded `--preflight` passed the exact source, all 19 artifact hashes,
+both IM4Ps, unique n104ap Erase identity, 12 unmodified member digests,
+and unchanged verified control. Four injected wrong-hash negatives were
+rejected. Python compilation passed. An isolated offline `sign_members`
+smoke test signed and extracted all 16 with the saved ticket; every output
+was byte-identical to the source and its manifest hash remained the source
+hash above. The installed Liter8 CLI has no XS `img4 assert-nonce` command;
+this probe instead checks the fresh IM4M's ECID and both nonce fields, then
+round-trips each new IMG4 to verify that it embeds that exact IM4M.
+
+Focused Kuna on the exact patched iBEC's `0x68b70` evaluation routine found
+that it dispatches into a larger IMG4 payload evaluator at `0x20bd0` after
+object and tag checks. This narrows the rejected DT to the IMG4 evaluation
+path, but the serial does not expose its return code or failed subcheck.
+The full evaluator decompilation is retained privately in
+`iboot-dt-rejection/ibec-img4-payload-evaluate.kuna.txt`; no failed digest,
+nonce, signature, or DT property check has been individually proved.
+
+No phone action was taken during that host preflight. The operator later
+directed the exact diagnostic boot and recovery, recorded next.
+
+### Pre-iBEC fresh-ticket boot: new ticket-hash Preboot path lacks SEP file
+
+On the same 24C101 n104ap phone, the guarded probe used the original A22/A23
+DeviceTree, uploaded iBSS, acquired both nonces in iBSS recovery, minted an
+Apple TSS ticket checked against ECID, both nonces and `rsep`, and signed
+and round-tripped all 16 IMG4 members including iBEC before uploading it.
+Both AP and SEP nonces were unchanged after iBEC and immediately before
+`bootx`; all 19 isolated artifact hashes passed. The candidate manifest
+SHA-256 is
+`7997080c2d444cc99fcd8e7bb07442ed52b07fc89f0c7697b04e99d11112b763`.
+Host transport exited 0, which is not a device success claim.
+
+The immutable 97,315-byte serial segment at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/pre-ibec-fresh-original-dt.serialis.snapshot-seputil-panic.raw`
+has SHA-256
+`da626fa306c5505bbbabe9b6a7eb47274175b182ad4ea375178490e057cbcc67`.
+It reached the kernel, mounted Preboot, and logged the same visible boot
+arguments as the earlier SEP-only fresh-ticket boot. It did not print
+`Device Tree image not valid`, `SEP accepted IMG4`, `SEP/OS is alive`, or
+hit A22/A23. Instead, `init_data_protection` failed to open
+`/private/preboot/<ticket-hash>/usr/standalone/firmware/sep-firmware.img4`
+with ENOENT; `seputil[6]` exited with status 5 and triggered one panic.
+The 96-hex directory in that exact serial path equals **SHA-384 of the
+fresh pre-iBEC IM4M byte-for-byte**. It does not equal SHA-384 of the saved
+restore IM4M. Conversely, the prior SEP-only fresh-ticket and successful
+control serials both reference the saved IM4M's SHA-384 Preboot directory
+six times each, and never the new hash. The fresh-ticket path is therefore
+the concrete cause of this `seputil` ENOENT; the specific device-side
+selection instruction was not traced. The XS fork's `--fresh-ticket`
+`device_boot.py` signs the chain but contains no matching Preboot directory
+provisioning step. Its 22H390 `--with-sep` report does not establish that
+the optional fresh-ticket path survived this Preboot handoff on A13.
+The original DeviceTree's `/chosen/boot-manifest-hash` field is a 48-byte
+zero placeholder in the IM4P, consistent with a boot-time ticket hash being
+installed later. No DT-property override is assumed from that observation.
+The provisioned Preboot `sep-firmware.img4` copy at
+`.ios2731/device-runtime/workflow/dev_sep.img4` is a `sepi` IM4P, not the
+uploaded `rsep` IM4P. It matches its own extracted ticket's `sepi` digest,
+but differs from the exact 24C101 IPSW `sepi` IM4P and does **not** match
+the new ticket's `sepi` digest. The IPSW `sepi` and boot-upload `rsep` IM4Ps
+have the same length and differ only in the four type bytes at offsets
+`13..16`; the encrypted firmware payload is byte-identical. This means
+blindly copying the old Preboot IMG4 or the uploaded `rsep` into the new
+hash directory would not be a verified fix. Why the provisioned on-disk
+`sepi` differs from this exact IPSW source remains open; the archived
+provisioning flow did find exactly one Preboot SEP image at that time.
+An isolated host-built `sepi` IMG4 now lives at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/preboot-sepi-correction-24C101/sep-firmware.img4`,
+SHA-256
+`59a66649d8f1d5041f78600dcbdd0d82b7bbf03d4762457f5c34ff0609a82dd7`.
+It uses the exact 24C101 IPSW `sepi` IM4P and saved restore IM4M. The
+IM4P's SHA-384 matches that ticket's `sepi` digest; the IM4M passed
+BuildManifest verification; both embedded components round-tripped
+byte-for-byte. This is a **host candidate only**. The provisioned on-disk
+`sepi` is internally consistent with its *own different* IM4M, so the
+payload mismatch alone does not prove an invalid on-device image or the
+cause of the missing `0xfd` message. Its current device-side hash and the
+seputil-to-Booter image path were unverified at this host checkpoint. The
+read-only device check below resolves the current file hash.
+The archived Preboot IM4M has the same ECID, chip and board as the saved
+24C101 restore ticket, but different AP/SEP nonces and different `sepi` and
+`rsep` digests. It fails verification against the exact 24C101
+BuildManifest, while the saved restore IM4M passes. The provisioning script
+found exactly one `sep-firmware.img4` anywhere under mounted Preboot and
+copied it; it did **not** record the source subdirectory. Therefore this
+archived file cannot yet be assigned to the saved ticket-hash directory or
+treated as the current file from this archived copy alone.
+
+This boot cannot answer the earlier missing normal `0xfd` message: that
+earlier SEP-only fresh-ticket run reached `SEP accepted IMG4` and later
+panicked on missing SKS, whereas the fully fresh-signed run stopped before
+that milestone. The pre-iBEC ticket and original DT also changed together
+relative to the corrected-DT/old-iBEC rejection, so neither change alone
+is proved to have cleared it.
+
+After the operator returned the phone to pwnDFU, the unchanged active
+`.ios2731/Ramdisk` control manifest and all 19 members passed hash checks
+before and after `fw boot`. Host upload and `bootx` exited 0; target-scoped
+lockdown returned `iPhone12,1`, `27.3.1`, `24C101`, `Activated`. The private
+241,486-byte recovery serial at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/pre-ibec-fresh-original-dt-control.serialis.snapshot-success.raw`
+has SHA-256
+`a4ded33dd66c8aa3c30a60bc9eee7ced2a9643bca053a45730a4bb79cbfd5edd`,
+one `lockdownd`, and no `panic(` or DT rejection. No erase, restore,
+provisioning, or Preboot write ran.
+
+### Read-only Preboot lineage check: saved path is already exact 24C101
+
+With the operator's separate authorization, a target-scoped SSH connection
+selected the normally booted 24C101 n104ap phone by its saved ECID and
+checked only the saved and fresh ticket-hash firmware paths. The private
+boolean/hash observation is
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/preboot-readonly-check.json`.
+The saved-ticket SHA-384 directory exists, and its
+`usr/standalone/firmware/sep-firmware.img4` is 6,990,509 bytes. Its SHA-256
+**equals** the host-built exact 24C101 `sepi` IMG4 above,
+`59a66649d8f1d5041f78600dcbdd0d82b7bbf03d4762457f5c34ff0609a82dd7`.
+It does **not** equal the archived `dev_sep.img4` copied by the earlier
+provisioning run. The fresh-ticket SHA-384 firmware directory and its SEP
+file are absent. No remote file was changed.
+
+The archived `sepi` mismatch is not a current saved-path defect: that path
+contains the exact IPSW `sepi` plus the saved ticket. No archived readback
+proves its bytes at the time of the earlier A22/A23 boot, so this does not
+settle that boot's missing `0xfd`. It confirms the
+fresh-chain `seputil` ENOENT at the directory level. The reason for the
+earlier missing mailbox advertisement remains upstream of the observed
+Discovery route; no new SEP boot is justified by this inventory alone.
+Host parsing of both A22/A23 DeviceTree IM4Ps with `ipsw dtree --json`
+found exactly one structural difference: `normal-sep` removes
+`/product/boot-ios-diagnostics`. The clean 24C101 kernelcache has no
+literal `boot-ios-diagnostics` string, while its early SEP paths do refer
+to `sepfw-load-at-boot` and `boot-manifest-hash`. This does not exclude a
+userland or indirect property reader, but supplies no positive mechanism
+by which the corrected DT alone would generate the absent early mailbox
+`0xfd`. Keep that old-ticket DT set unbooted unless a direct reason to test
+this property emerges.
+
+### Post-IMG4 runtime-message boundary: additional host trace
+
+Clean-kernel instruction windows and the exact A22/A23 kernel comparison are
+saved under `.ios2731/sep-research/sep-live-boundary-24C101/`. The tested
+kernel leaves the EP0 controller at unslid
+`0xfffffff00919b22c..19b700` byte-identical to stock. Its manager receive
+callback `0xfffffff0091a5b44..1a5e50` differs only at the A22/A23 trap
+sites. The OS-active function differs only at the later `notify-active` NOP
+(`0xfffffff0091a8ffc`), after its readiness-state store and alive log.
+
+The manager receive callback reads words through processor vtable+`0x5a8`
+(`0xfffffff0091a5bd0..1a5bf0`); a zero return means a word was read. The
+special EP0 `0x15`/`0x0f` wake flag at manager+`0x1a1` starts as 1 because
+the constructor stores `0x01ff` at manager+`0x1a0`
+(`0xfffffff0091a46b0..1a46b4`). It is cleared in a separate state-9
+handshake (`0xfffffff0091a89c4`). Therefore the first normal-boot `0x15`
+would pass to the EP0 controller, rather than being consumed by this early
+wake case. The EP0 controller's `0x15` branch at
+`0xfffffff00919b4f4..19b4f8` reaches the manager OS-active action via
+`0xfffffff0091aa348..1aa3cc`. The observed `power state 0 -> 2` corresponds
+to storing manager+`0xc8`=2 at `0xfffffff0091a9e80`; bootstrap stores
+manager+`0xdc`=5 at `0xfffffff0091a6de8`. In that state/power combination,
+the OS-active action stores state 8 and logs `SEP/OS is alive`
+(`0xfffffff0091a8ee4..1a8f00`). The values are instruction/serial
+inferences, not direct field readbacks at message time. No such log appears
+in the A22/A23 or fresh-SEP-ticket captures.
+
+A raw `0xfd` word in normal manager mode would reach the A23 trap before
+the Discovery pointer null check or enqueue. The inspected manager route's
+literal transition to mode 4 is the `0xff/0xff` store at
+`0xfffffff0091a5cf4`, replaced by A22; neither trap fired. Thus there is
+no observed AP dispatch branch explaining both absent runtime messages.
+The Booter `0xff/0x6a` IMG4 ACK proves the receive path handled a boot
+word, and its ACK/shmbuf-wait path has no local receive-callback teardown.
+It does not prove continuous post-ACK transport. The A22/A23 panic calendar
+is 07:21:46 UTC, about 12 seconds after the IMG4 ACK near the 07:21:34
+launchd line; the trace boot timer finished before panic.
+
+The observed `AppleSEPFirmware::_copyInData` comes from the descriptor-fed
+`AppleSEPManager::setFirmwareBytes` path at `0xfffffff0091a6930` through
+constructor `0xfffffff009193148`, not solely the `sepfw-loaded` preload
+path. The earlier `SEP status: 1/2` lines are Booter mailbox replies:
+the callback loads the incoming word from X2 at `0xfffffff00919ce5c`,
+extracts opcode byte 2 at `0xfffffff00919ce84`, then stores/logs the
+status payload at `0xfffffff00919cff4..19d010`. They are not an
+independent post-ACK hardware-status read. The active power-notification
+entry stub is also not the early cause:
+the stock callback passes a zero count to `0xfffffff0091ad080`, whose
+zero-count path returns immediately, and both return zero. The XS fork's
+`normal-sep` omission of `boot-ios-diagnostics` is documented there for a
+later BAA signing effect; no host instruction yet ties it to early `0x15`
+or `0xfd`.
+
+**Bounded conclusion:** no runtime SEPOS message was observed at the AP
+manager before panic. The strongest inference is that no EP0 `0x15` was
+delivered in the expected boot state; A22/A23 directly exclude their
+targeted `0xff/0xff` and normally routed `0xfd` sites. Whether SEPOS failed
+to execute or post-ACK mailbox transport stopped remains unproved. A useful
+next device test must capture post-ACK raw processor receive results/words
+and manager state/power together, plus an independent SEP-side execution
+signal to distinguish SEPOS failure from transport failure. No phone
+operation was performed for this host trace.
+
+### Exact 24C101 boot-time `sepi` load path
+
+Host disassembly of the exact 24C101 `seputil` and clean kernel closes the
+runtime-firmware provenance gap. Launchd's `data-protection` task invokes
+`/usr/libexec/init_data_protection`, a symlink to `seputil` (SHA-256
+`c48486343ab1cce24a46aff081b7da97b9f180ff16d275210d840bd1543c15ee`).
+Its `init_data_protection` branch at `0x100001d58..1d6c` tests
+`/chosen/sepfw-load-at-boot` at `0x100002fe4..2ff0`. This property was 1
+in the A22/A23 serial. It calls `lookupPathForPersonalizedData(5)` at
+`0x100003314..320`, reads that path at `0x100003340..358` through
+`0x100008634` (`open`/`fstat`/`read`), and passes the file buffer to
+`IOConnectCallMethod` selector 6 with four scalar inputs at
+`0x100003774..7a4` and `0x100008a70..aa0`.
+
+The clean kernel's `AppleSEPUserClient` dispatch table has 24-byte entries
+from raw `0xeee888`. Entry 6 at `0xeee918` targets unslid
+`0xfffffff00919486c` (`DispatchUserClientLoadFirmware`), with four scalar
+inputs and a variable structure. That method requires the structure input
+descriptor and calls `AppleSEPManager::setFirmwareBytes` at
+`0xfffffff009194884..48a0`. The manager constructs firmware from that
+descriptor at `0xfffffff0091a6a10..a34`, then bootstraps. This directly
+connects the Preboot file to the observed `_copyInData` and Booter messages.
+The full instruction and ABI trace is in the private
+`sep-live-boundary-24C101/README.md`.
+
+The fresh `SEP.img4` experiment changed only uploaded `rsep`, not this
+Preboot `sepi` input. Its fresh ticket and stable post-iBEC nonces therefore
+do **not** rule out a stale runtime `sepi` ticket as the missing-message
+cause. The full fresh-chain experiment selected a new ticket-hash Preboot
+directory without `sep-firmware.img4`, so `seputil` exited before the Booter
+boundary. The saved path currently contains an exact 24C101 `sepi` signed
+with the saved ticket, but its bytes during A22/A23 were not read back and
+that boot's SEP nonce was not recorded. A stale runtime ticket is a
+**candidate**, not a proved SEP rejection. The next useful boot must
+provide a current-nonce `sepi` in the fresh ticket's selected Preboot path
+*during the same boot* or capture a direct SEP rejection/PC trace. Merely
+repeating fresh `rsep`, A22/A23, or the missing-file full chain does not
+answer why `0xfd` is absent.
+
+The exact iBoot raw image has a separate `sepi` preload state: the
+`rsepfirmware` handler evaluates `rsep` at `0xcb39c..b53c`, while the
+`sepi` setup calls `0xca2cc` with type `sepi` and populates the preload
+global at `0xca49c..4a8`. The kernel tests `sepfw-loaded` before constructing
+a preloaded firmware object at `0xfffffff0091a536c..398`. The tested
+`_copyInData` path came from `seputil` instead. Host evidence does not show
+that the uploaded `rsep` is a valid preload buffer; setting
+`sepfw-loaded=1` by itself is not a justified device test.
+
+### Direct generic `firmware` upload of fresh `sepi`: no preload
+
+The operator authorized one direct diagnostic boot on the same 24C101
+`n104ap` phone and supplied usbliter8 pwnDFU. The isolated
+`fresh_sepi_generic_probe.py` passed exact-build host preflight, minted a
+ticket in iBSS that bound the live ECID, AP nonce and SEP nonce, signed and
+round-tripped all 16 chain members including iBEC and the exact IPSW `sepi`,
+and observed unchanged nonces after iBEC. It uploaded the `sepi` IMG4 with
+iBoot's generic `firmware` command before the ordinary DeviceTree, `rsep`,
+kernel and `bootx` sequence. Host upload and `bootx` exited 0.
+
+The immutable 96,795-byte serial segment at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-generic.serialis.snapshot-seputil-panic.raw`
+has SHA-256
+`ed4f58b7a312614febf9fe7ac2eebca49a1c9c488575d3cbf8ee295b1d3f0d80`.
+At logical line 1521, `init_data_protection` reported ENOENT for
+`sep-firmware.img4` under a directory that exactly equals SHA-384 of this
+boot's fresh IM4M. At line 1525, `seputil[6]` exited with status 5 and
+triggered panic. There is no `SEP accepted IMG4`, `SEP/OS is alive`, or A23
+hit before that panic. This directly disproves generic upload *alone* as a
+usable `sepi` preload for this boot; it does not establish what happened
+after IMG4 acceptance in the earlier saved-path runs.
+
+After the operator's next pwnDFU transition, the unchanged verified
+`.ios2731/Ramdisk` manifest and all 19 members passed hashes. The
+235,980-byte control serial snapshot at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-generic-control.serialis.snapshot-success.raw`
+has SHA-256
+`f9b83d1d0baf4db145e135d4acd5be0ee38fa5a6591f9c3f03a849d7be24dc59`.
+It reached early boot completion, `backboardd`, and `lockdownd` with no
+`panic(`. No erase or Preboot write ran.
+
+Host disassembly initially suggested a narrower preload candidate. Exact iBEC raw
+`0x5608..5620` registers `sepfw-path` with default
+`/usr/standalone/firmware/sep-firmware.img4`; the boot path reads that key
+at `0x1900..1920` and invokes the `sepi` setup at `0x1a50` if no preload
+exists. The image also references `/boot/iboot_firmware` at `0x6174`.
+The private `fresh_sepi_ibec_path_probe.py` changes only the default-value
+pointer instruction at `0x5614` and end-pointer instruction at `0x561c` in
+an isolated iBEC IM4P. The changed IM4P differs in only those two
+instructions and an old-ticket host IMG4 roundtrip passed. Independent
+call-graph review then **invalidated this route before device boot**:
+`sepfw-path` is read only by the on-disk boot function at raw `0x1838`.
+Recovery `bootx` enters at `0x5dd8`, handles `/boot/iboot_firmware` at
+`0x6174`, `/boot/sep-firmware` at `0x61a4` and `/boot/kernelcache` at
+`0x6264`, and has no direct call to `sub_caed8`/`sub_cac70` or the
+`sub_ca2cc` preload writer. The private candidate's `--boot` action is
+disabled. Its IMG4 roundtrip is a host artifact, not a usable SEP fix.
+
+The next isolated host candidate targets the recovery path actually used by
+`bootx`. At raw `0x61a4..61bc`, recovery iBEC prepares the four path
+arguments for `/boot/sep-firmware` and calls `sub_cb21c`. The
+`fresh_sepi_rsep_preload_probe.py` candidate changes only the BL at raw
+`0x61bc`, from `18 14 03 94` (`sub_cb21c`) to `ad 12 03 94`
+(`sub_cac70`). The unchanged caller ABI supplies the path quartet and tests
+the return at `0x61c4`. `sub_cac70` calls `sub_ca2cc` with `sepi`; on
+success, that helper writes the globals tested by `sub_c9e10` and used
+to publish `sepfw-loaded` at `0x2ae64..2ae98`.
+
+The stock `rsepfirmware` upload path's W4=`rsep` value at `0xcb46c..470`
+is an allowlist input to `sub_ca4c0`, which admits `rsep`, `sepi`, and
+`stg1` at `0xca4e4..508`; X4 is overwritten before its later range check.
+The later `sub_ca624` receives a parsed-object pointer, not that FourCC.
+Thus the checked instruction path has no proven `sepi` type rejection.
+The script uses the exact 24C101 `sepi` IM4P and asserts its SHA-384 matches
+the fresh ticket's `sepi` DGST. It captures the `rsepfirmware` host command
+output privately and refuses `bootx` on a nonzero exit or explicit error.
+Exact iBEC input hashes, the one-instruction delta, host IMG4 roundtrip,
+19-member control hashes, Python syntax, and `git diff --check` passed.
+**At this host checkpoint the route had not yet been device-booted.**
+
+### One-BL recovery `sepi` preload attempt: file load remained active
+
+The operator supplied the same phone in usbliter8 pwnDFU and directed one
+diagnostic boot of the guarded candidate above. The exact-build host
+preflight passed. In iBSS, the script requested a fresh ticket for the
+observed ECID and both AP/SEP nonces; 16 chain IMG4 members and the exact
+24C101 `sepi` were signed and round-tripped. The iBEC IM4P changed only
+the one BL at raw `0x61bc`. AP and SEP nonces stayed stable after iBEC.
+The script uploaded `sepi` through `rsepfirmware`, whose host command
+returned 0 with empty stdout and stderr, then uploaded the kernel and sent
+`bootx`; host upload/boot commands exited 0. Empty command output is not a
+device-side acceptance acknowledgement.
+
+The immutable 97,833-byte Serialis segment at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-rsep-preload.serialis.snapshot-seputil-panic.raw`
+has SHA-256
+`4ff41d72d3ba32ab0dc3604ffcc99590798500c0065d9a1de91b50dfe98b6ef1`.
+At logical line 1597, `init_data_protection` reported ENOENT for the
+fresh-ticket SHA-384 Preboot directory's `sep-firmware.img4`; at line 1601,
+`seputil[6]` exited with status 5 and triggered a panic. There was no
+`SEP accepted IMG4`, `SEP/OS is alive`, or A23 marker. Exact 24C101
+`seputil` instructions set W21 from the `sepfw-loaded` property at
+`0x100002b28..2b38`, then `TBNZ W21,#0` at `0x100003310` skips the
+Preboot lookup. Since the lookup ran, the property was absent or zero
+in this boot. The device evidence does not yet say whether the modified
+iBEC call failed to populate preload state, or populated it without a
+kernel-visible property. The one-BL change is **not a SEP fix**.
+
+After the operator returned the phone to pwnDFU, the verified
+`.ios2731/Ramdisk` control manifest and all 19 members passed hashes.
+The 217,573-byte recovery serial at
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-rsep-preload-control.serialis.snapshot-success.raw`
+has SHA-256
+`212f48ed34759e7a9c37934958f39ba832daedc350e62d1007950641c46c727c`.
+It reached early boot completion, `backboardd`, and `lockdownd` with no
+`panic(`. No erase or Preboot write ran.
+
+The host review corrected two hypotheses before this boot. First,
+redirecting the on-disk `sepfw-path` default was rejected because recovery
+`bootx` never reads that property. Second, an intermediate reading of
+`sub_ca4c0` mistakenly called the `rsep` W4 argument an expected IMG4
+type. Instruction-level tracing showed it is an allowlist input and is
+overwritten before the later range check. The corrected statement is only
+that the checked path contains no proven `sepi` type rejection; runtime
+acceptance was not established by the empty command response. These
+corrections are retained to avoid repeating either false lead.
+
+The subsequent exact-iBEC call-path review narrows the latest failure.
+Recovery `bootx` tests W0 from the patched BL at `0x61c4`; nonzero goes
+through `0x634c` and `0x6378` to the error/retry path at `0x6004`, rather
+than advancing to DeviceTree and kernel. `sub_cac70` calls the `sepi`
+loader `sub_ca2cc` at `0xcadac..0xcadc8` and returns success only if that
+loader succeeds. On success, `sub_ca2cc` writes preload globals at
+`0x2878d0..0x2878f0` (`0xca49c..0xca4a8`); the latter receives the nonzero
+constant `0x2000000` from `sub_e5370`. The staged iBEC IM4P contains
+the intended patched BL bytes `ad 12 03 94` at raw `0x61bc`. Later,
+`bootx` calls `sub_f58` at `0x62e4`; its DeviceTree path reaches
+`sub_2adb8`, which consults those
+globals through `sub_c9e10` and builds `sepfw-loaded` at
+`0x2ae64..2aeb4`. **Inference:** if the modified iBEC was the executing
+image, reaching the kernel means the patched loader returned zero. The
+remaining gap is between that apparent success and the property read by
+`seputil`, not a demonstrated `rsep` type gate. The current serial does not
+show W0, the globals, the exported DeviceTree, or the executing iBEC bytes.
+
+### Decision ledger after the two fresh-`sepi` boots
+
+| Idea or claim | Evidence and correction | Status |
+| --- | --- | --- |
+| A fresh ticket for uploaded `rsep` would restore Discovery | The SEP-only fresh-ticket A22/A23 boot still reached Booter acceptance without A22/A23 or SEPOS-alive, then lacked SKS. It did not refresh boot-time `sepi`. | Disproved as a sufficient fix; original missing `0xfd` unresolved. |
+| A fully fresh chain would test that same late failure | With the original DeviceTree and pre-iBEC signing, it reached `seputil` but stopped at ENOENT for the fresh IM4M-hash Preboot file. | Incorrect test premise; no SEP IMG4 acceptance in this boot. |
+| The saved Preboot `sepi` was an older mismatched provisioning copy | Read-only inspection found exact 24C101 `sepi` signed with the saved ticket at the saved-ticket path. The older archived copy is separate. Earlier A22/A23 boot-time bytes were not captured. | Incorrect attribution; earlier file bytes unproved. |
+| Generic `firmware` upload would preload fresh `sepi` | The live-nonce boot still made `seputil` read the absent Preboot file and panic. | Device-disproved as a sufficient preload. |
+| Redirecting iBEC's `sepfw-path` default would affect recovery `bootx` | That property is used by the on-disk boot function, outside recovery `bootx`. The candidate was disabled before boot. | Host-disproved for this boot path. |
+| `rsepfirmware` necessarily rejects `sepi` by its W4 type | `sub_ca4c0` admits `rsep`, `sepi`, and `stg1`; W4 is overwritten before the later range check. Empty command output does not establish device acceptance. | Incorrect static type claim; runtime acceptance unresolved. |
+| One recovery BL redirect would publish a usable preload | The boot reached `seputil`, which took the absent/zero `sepfw-loaded` branch and hit the same missing file. | Device-disproved as a sufficient fix; state/export gap unresolved. |
+
+The latest control boot reached `backboardd` and `lockdownd` without panic.
+Neither fresh-`sepi` boot reached `SEP accepted IMG4`, so neither answers
+whether the earlier accepted-IMG4 boot lacked SEPOS execution or lost a
+runtime message after the ACK. A guarded capture at `sub_2adb8`, the actual
+property builder, is the smallest one-boot discriminator: if it is not
+reached, the expected export path was bypassed; if reached, the two
+preload globals can be checked at the point of publication. A later
+post-ACK test should capture raw receive words before manager routing
+alongside current-boot SEP trace data.
+
+### Repository checkpoint and verification limit
+
+The opt-in A20/A21/A22/A23 and endpoint-poll research resolvers remain
+guarded to the exact clean 24C101 n104ap raw kernel. No production SEP
+support claim follows from them. A focused Xcode Swift release build
+completed. Of 17 selected exact-firmware resolver tests, the first 12
+passed; the run was stopped while the thirteenth was executing at the
+operator's direction to prioritize research. This is a partial test run,
+not a full-suite pass. An earlier attempt using the host's `swiftly`
+Swift 6.2 stopped at dependency-plugin compilation with an unsupported
+`-target-arch-variant` argument, before compiling Liter8. The diagnostic
+scripts, signed IMG4s, tickets, and serial captures remain in the private
+`.ios2731` workspace; only their evidence paths and hashes enter Git.
