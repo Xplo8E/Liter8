@@ -2550,6 +2550,37 @@ failure solely to `rsep` versus `sepi` tagging or to Preboot without a
 new verifier artifact. This boot again cannot explain the older
 post-IMG4 missing `0xfd` message.
 
+The host callsite comparison explains why the one-BL redirect was an
+incomplete substitute for normal preload. The on-disk boot path resolves
+`sepfw-path` at `0x1900..1920`, prepares a file-backed descriptor through
+`sub_c09d8` at `0x1968` and `sub_e5350` at `0x1998`, then passes its
+descriptor quartet to full wrapper `sub_caed8` at `0x1a50`. Recovery
+`bootx` instead passes the `/boot/sep-firmware` key and table quartet at
+`0x61a4..61bc` to stock `sub_cb21c`; our one-BL experiments called the
+narrower `sub_cac70` with that recovery provider. The X0–X3 layout is
+compatible, but the provider and wrapper setup differ. `sub_caed8` is
+not a safe one-BL replacement because it expects additional X4–X7 and
+stack setup. `sub_ca2cc` can return zero after storing a nonzero pointer
+and a zero verifier-selected size; the exact reason this recovery
+descriptor selects zero is not proved by the current serial or host
+disassembly. A direct size branch at `0xca4a8` is possible, but would
+only verify that value, not deliver firmware or resolve `0xfd`.
+
+The exact clean-kernel consumer makes a property-only patch unsafe.
+`AppleSEPManager::start` looks up `sepfw-loaded` at
+`0xfffffff0091a536c..5388`; when present it constructs
+`AppleSEPFirmware` with manager+`0x180` at `0x91a538c..5398`. That input
+comes separately from `AppleA7IOPNub`+`0x90` at `0x91a4a30..4a38`, and
+the firmware constructor stores it at firmware+`0xb0` (`0x91932a8`).
+`sub_2ba04` also transfers its 0x28-byte preload descriptor through
+`sub_cbf80` only when the same nonzero pointer and size check succeeds
+at iBoot raw `0x2bb04..2bb50`. Stock `rsepfirmware` at
+`0xcb39c..cb53c` does not directly call the `sepi` global writer
+`sub_ca2cc`. A forced `sepfw-loaded` bit would make the kernel take a
+preload path without evidence of a valid descriptor or its backing
+bytes. The separate `sepfw-booted` property read at kernel
+`0x91a6e28..e44` is not evidence of this preload.
+
 After the operator returned the phone to usbliter8 pwnDFU, the unchanged
 `.ios2731/Ramdisk` manifest and all 19 members passed hash checks. The
 control `fw boot` host commands exited 0. Direct Serialis reading from

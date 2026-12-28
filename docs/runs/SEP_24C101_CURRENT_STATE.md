@@ -411,6 +411,13 @@ carrier omission was real, but correcting it alone was insufficient.
 The source `rsep` and `sepi` IM4Ps have identical encrypted payloads and
 only a four-byte type-tag difference. The deeper verifier outcome and
 actual preload-global values remain unmeasured.
+The kernel's `sepfw-loaded` path constructs `AppleSEPFirmware` from a
+descriptor obtained through `AppleA7IOPNub`; the stock `rsepfirmware`
+handler does not directly populate the iBoot `sepi` preload globals.
+Forcing that DeviceTree property without valid backing bytes is not a
+supported fix. Recovery's one-BL `sub_cac70` redirect also lacks the
+file-backed descriptor and fuller wrapper used by the on-disk
+`sepfw-path` boot route.
 
 The tail of the *preceding* `.ios2731/Ramdisk` control boot was also
 captured: after initial userspace boot, SEP endpoint `0x78617273` timed
