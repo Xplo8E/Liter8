@@ -2783,3 +2783,48 @@ terminal `BRK` guarded to a *new* callback invocation after the `0x6a`
 ACK, or defer telemetry to a context where interrupts are enabled. A
 trap on manager state 5 alone is insufficient because state 5 precedes
 the ACK. No candidate replacement has been device-booted yet.
+
+### A24 post-ACK first-read trap: host verified, unbooted
+
+The replacement avoids callback I/O. It starts from the device-tested
+A22/A23 raw kernel, SHA-256
+`d34678442446821eb1a539a02c7b696929a3886a2007698136603c408bab690d`,
+and produces exact-24C101 `n104ap` raw SHA-256
+`72a2d7b056954bb3f88f64c8187d61ae647f3a98d42ba724823e24cb4d7f71b3`.
+The guarded builder and exact preimage record are private at
+`.ios2731/sep-research/sep-live-boundary-24C101/post-ack-probe/`.
+
+At callback entry raw `0x21a1b70`, the original
+`LDR X0,[X0,#0x88]` is replaced by a branch to a 72-byte cave in the
+already stubbed, unreachable `didTimeout` body at raw `0x21a1a68..ab0`.
+The cave null-checks manager+`0xe8` (Booter), samples its +`0xb2`
+halfword, and stores whether it equals `0x65` in unused callback
+`[SP,#8]`. It replays the original load and returns to `0x21a1b74`.
+The `0x6a` IMG4 ACK itself stores `0x65` at Booter+`0xb2`, so the
+callback invocation processing the ACK sampled its prior state and
+cannot trip this guard during its later drain loop. The observed A22/A23
+pre-ACK status sequence was 1/2, not `0x65`; payload-derived Booter
+status writes make this guard a build-and-sequence-specific inference,
+not a universal last-opcode proof.
+
+At first read return raw `0x21a1bf4`, the original
+`LDR X8,[SP,#0x10]` branches to the cave's second half. If the entry
+flag is zero it replays the load and resumes. If one, `BRK #0xA24`
+captures `W0`=reader return, `X1`=output slot, `X2`=manager, and
+`W3`=current Booter status. Only `W0=0` makes `X1` a newly fetched
+word; on error it may be the initial `0xAA` sentinel. An absent A24
+could mean no new callback, a blocked first read, or a changed Booter
+status; it cannot alone prove SEPOS silence. The authenticated read
+`BLRAA`, callback setup, ACK handling, A22/A23 traps, and dispatch
+remain byte-identical. Independent whole-file comparison found only
+the two hook words and 72 cave bytes touched (74 bytes actually differ).
+
+The isolated signed 19-artifact set is
+`.ios2731/sep-research/Ramdisk.A24.post-ack-manager-first-read.host-preflight/`,
+manifest SHA-256
+`ed443ea34b33edeb49f3962079503a47b397ec1abb08d197962694ef15ec6fcf`.
+All hashes match; only `Kernelcache.img4` differs from A22/A23. Its
+embedded IM4M exactly matches the saved `.ios2731` ticket, and the
+IMG4 contains one A24 BRK and none of the failed serial logger format.
+The active `.ios2731/Ramdisk/` remains the verified control. **A24 has
+not been device-booted at this checkpoint.**
