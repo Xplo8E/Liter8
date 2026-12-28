@@ -2838,7 +2838,16 @@ panic. The private guarded A25 builder at
 starts from the same device-tested A22/A23 raw SHA-256 and produces raw
 SHA-256
 `6cd80e9e42b5541d1888a511435e08695beff883aa6106019702eeea8a55e889`.
-It has **not** been packaged, staged, or booted.
+The isolated 19-artifact set is
+`.ios2731/sep-research/Ramdisk.A25.timeout-v4-outbox.host-preflight/`,
+manifest SHA-256
+`22542732cf2ccb99a3c5fc0e4f92aab5f9d4a0cd5d298bec3361417631f0d75a`.
+All 19 member hashes match. Only `Kernelcache.img4` differs from the
+device-tested A22/A23 set; its SHA-256 is
+`60baa8b405c2a774ece248d97746230daa14ecf61cee3d7fe350fbdb15a87b17`.
+The active `.ios2731/Ramdisk/` remains the verified control, manifest
+SHA-256 `190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
+A25 has **not** been staged or booted.
 
 One hook at raw `0x21a1b24` replaces `MOV X0,X19` with a branch after
 the manager+`0x100` timer callback rearms its 10,000-ms timer. The
