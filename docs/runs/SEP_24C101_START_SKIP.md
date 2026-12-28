@@ -2592,3 +2592,51 @@ It reached `SEP accepted IMG4`, early boot, `backboardd`, and
 `lockdownd`; no `SEP/OS is alive` or `panic(` appears at this
 checkpoint. This is initial userspace progress, not durable SEP recovery.
 No erase or Preboot write ran.
+
+### Post-IMG4 mailbox read boundary: host-only V4 trace
+
+The exact `n104ap` DeviceTree `/arm-io/sep` compatible list includes
+`iop,t8015`, and the 24C101 kernel's IOKit personality maps that name to
+`AppleA7IOPV4`. This establishes the expected concrete processor class;
+the class pointer was not read back on the phone. The clean kernel raw
+SHA-256 is `4de366457c5757ce7e930137def009b6cc33b821672081187e0d721e90c446d1`.
+The V4 windows below are byte-identical in the device-tested A22/A23 raw
+kernel, SHA-256
+`d34678442446821eb1a539a02c7b696929a3886a2007698136603c408bab690d`.
+
+At `AppleSEPManager` receive callback
+`0xfffffff0091a5bd0..0xfffffff0091a5bf0`, the processor vtable `+0x5a8`
+call uses `X0=processor`, `W1=0`, `X2=&8-byte mailbox word`, `W3=0`.
+`CBNZ W0` at `0xfffffff0091a5bfc` skips manager dispatch on a read error.
+The V4 `+0x5a8` target is `0xfffffff00827d688` (raw `0x1279688`): its
+`0x827d69c..0x827d6cc` wrapper moves the word output pointer to `X1`,
+sets a one-word count at `[FP-4]`, and calls V4 `+0x5d8` at
+`0xfffffff00827d6f8` (raw `0x12796f8`). These are the ABI path before
+any `0xfd` Discovery decision.
+
+The V4 reader's raw `0x1279794` sets MMIO offset `0x810c` and calls
+vtable `+0x668`; raw `0x12797b4` masks the returned status with
+`0xF00000`. The `CMP`/`CCMP`/`B.NE` at `0x12797b8..0x12797c4` requires
+pending bits and a nonzero count. Otherwise it returns `0xE00002D8` at
+`0x12797c8..0x12797d0` before fetching a mailbox word. The pending path
+calls V4 `+0x658` at `0xfffffff00827d870` (raw `0x1279870`): raw
+`0x1279874..0x1279884` loads the MMIO mapping from `[X0,#0x100]`, adds
+`0x8830`, reads two 64-bit words with `LDP`, and writes them to that
+reader's entry buffer. The raw offset is `0x1279870`, **not**
+`0x127d870`; the raw kernel's VA-to-file mapping includes a `0x4000`
+difference.
+
+The A22/A23 boot saw the `0xff/0x6a` IMG4 ACK through this receive chain,
+but no later normal `0xfd` route or `SEP/OS is alive` event. The static V4
+trace gives a concrete earlier place where a post-ACK message can stop:
+no callback, a `0x810c` no-pending return, or a fetched word that fails
+later routing. **No post-ACK callback count, status value, return value, or
+raw word has been measured.** This does not yet choose between SEPOS not
+executing/announcing and an AP transport failure. Manager state 5 is set
+before the ACK, so a terminal trap gated only on state 5 could catch an
+earlier Booter reply. V4's `IDLE_STATUS` at MMIO `0x8000` is another
+readable register, but its bits are not established as SEPOS execution
+evidence. The next useful discriminator is bounded nonterminal telemetry
+of callback entry, status `0x810c`, read return/word, and manager
+state/power in one boot, correlated to the IMG4 ACK. No phone action was
+taken for this host trace.

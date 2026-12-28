@@ -426,6 +426,13 @@ out and `AppleSEPManager::_setPowerState` panicked on
 this later failure and should not be read as long-term SEP stability.
 The current recovery control again reached early boot and `SEP accepted
 IMG4`; it has not shown `SEP/OS is alive` at the current checkpoint.
+Further host tracing resolves the expected n104ap processor to
+`AppleA7IOPV4` and places an MMIO `0x810c` pending-bit check before the
+manager can see any post-ACK `0x15` or `0xfd` word. The tested kernel did
+not change that V4 read path. No post-ACK status, return value, or raw word
+has been captured, so this identifies a direct measurement point, not the
+cause of SEPOS silence. The precise V4 call ABI and instruction offsets
+are in [the AKS run note](SEP_24C101_START_SKIP.md).
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 
