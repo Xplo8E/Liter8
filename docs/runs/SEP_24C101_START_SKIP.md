@@ -2692,3 +2692,32 @@ All artifact hashes match the manifest; only `Kernelcache.img4` differs from
 the device-tested A22/A23 set. The repacked IM4P and ticket-bearing IMG4
 were verified by Liter8. The active `.ios2731/Ramdisk/` remains the 19-member
 verified control at this checkpoint. **This diagnostic has not been booted.**
+
+### Post-ACK Booter path and SEP-silence countercheck: host only
+
+The exact Booter EP0 callback at `0xfffffff00919ce44` extracts opcode bits
+16..23. Its `0x6a` branch logs `SEP accepted IMG4`, clears booter+`0xa9`,
+stores `0x65` at booter+`0xb2`, and wakes the waiter through booter+`0x120`
+and +`0x108`. That acknowledgement is separate from the EP0 `0x15` route
+through controller `0xfffffff00919b4f4..b658` to manager action
+`0xfffffff0091aa348`. In state 5/power 2, that action stores manager state
+8 and logs `SEP/OS is alive` at `0xfffffff0091a8ee4..8f00`. A word with
+low byte `0xfd` takes the Discovery route at
+`0xfffffff0091a5cd0..d28`. All these messages depend on the earlier
+manager processor read; the Booter ACK does not prove SEPOS execution.
+
+The `boot-sep` SEP-silencing patches were checked as a possible AP-side
+cause. Clean paging-off at `0xfffffff0091a63f4..6444` conditionally logs
+an error, then calls `0xfffffff0091ad080` with zero count; that callee
+returns before any trace work. Its forced-success stub therefore omits a
+log and zero-count call on this path. The `didTimeout` entry stub at
+`0xfffffff0091a5a60..5a64` masks a later state-5/6 failure report, but
+does not alter receive routing. The `notify-active` NOP at
+`0xfffffff0091a8ffc` executes after the alive log; the two set-power
+NOPs at `0xfffffff0091aa074` and `0xfffffff0091aa0a4` are in the
+power-off path. The A22/A23 serial shows power 0->2 before the ACK and no
+paging-off line. These static paths do **not** establish a cause for both
+missing `0x15` and `0xfd`. If the next boot shows no post-ACK callback,
+that still will not alone distinguish absent SEPOS output from lost AP
+interrupt delivery; SEP-side status or timeout-time MMIO would then be
+the direct discriminator.
