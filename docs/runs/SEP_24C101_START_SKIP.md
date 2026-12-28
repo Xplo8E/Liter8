@@ -2828,3 +2828,39 @@ embedded IM4M exactly matches the saved `.ios2731` ticket, and the
 IMG4 contains one A24 BRK and none of the failed serial logger format.
 The active `.ios2731/Ramdisk/` remains the verified control. **A24 has
 not been device-booted at this checkpoint.**
+
+### A25 10-second outbox-status fallback: host only, unbooted
+
+If A24 has no post-ACK read return, the next direct question is whether
+the SEP outbox has a pending word before the observed ~12-second AKS
+panic. The private guarded A25 builder at
+`.ios2731/sep-research/sep-live-boundary-24C101/timeout-mmio-probe/`
+starts from the same device-tested A22/A23 raw SHA-256 and produces raw
+SHA-256
+`6cd80e9e42b5541d1888a511435e08695beff883aa6106019702eeea8a55e889`.
+It has **not** been packaged, staged, or booted.
+
+One hook at raw `0x21a1b24` replaces `MOV X0,X19` with a branch after
+the manager+`0x100` timer callback rearms its 10,000-ms timer. The
+124-byte cave at raw `0x21a1a68..ae4` lies in the body of the A22/A23
+stubbed `didTimeout` method. It requires manager state 5, actual power
+2, nonnull processor and Booter, Booter status `0x65`, and an
+authenticated processor vtable equal to one of the two exact V4
+tables. It also checks the V4 MMIO mapping pointer. Only then does it
+read one 32-bit word from mapping+`0x810c` (`OUTBOX_CTRL`) and execute
+`BRK #0xA25` with `W0`=raw status, `W1`=manager state,
+`W2`=Booter status, and `X3`=processor. Each failed guard replays
+`MOV X0,X19` and resumes the original timer path. There is no console
+call or MMIO write.
+
+The two statically resolved V4 `+0x668` methods both load the same
+mapping+offset; A25's read duplicates those instructions after the
+vtable guard. V4 receive requires `OUTBOX_CTRL & 0x00f00000` nonzero
+before fetching a word. A25 would measure that condition at the timer
+instant, not establish SEPOS execution. If it does not fire, timer
+scheduling, an earlier panic, or any failed guard remain possible.
+Independent comparison found only the one hook and cave touched (114
+bytes actually differ); the original `didTimeout` entry stub is
+unchanged. The exact preimages and disassembly are in the private
+builder and record. A24 remains the next device boot; A25 is a fallback
+only if its result leaves this question open.
