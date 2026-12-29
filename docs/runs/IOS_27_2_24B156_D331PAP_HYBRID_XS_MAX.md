@@ -64,4 +64,7 @@ remaining unverified subsystems are not established by this run.
 
 - Apple Music lossless fails with `-42650`.
 - Photos profile avatars render incorrectly.
-- Camera 2x can fall back to the wide lens.
+
+Camera 2x was verified fixed on device on 2026-12-29: with
+`teleExposureLimitsDisabled = true` in `D331p/AVCaptureSession.plist`, selecting
+2x and covering the top lens keeps the telephoto stream live.

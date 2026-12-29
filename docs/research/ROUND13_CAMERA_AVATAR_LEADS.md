@@ -3,7 +3,8 @@
 - **Date:** 2026-12-23
 - **Device:** iPhone11,6 (D331p), 24B156 userland on the 22H390 boot chain, RootHide.
 - **Evidence labels:** `[HW]` live device, `[LOG]` unified log, `[STATIC]` 24B156 shared cache, `[INFER]` reasoning only.
-- **State:** narrowed. No fix has been applied yet. The phone dropped off USB and Wi-Fi at about 22:00 during this session, so the discriminating tests below have not run.
+- **State:** camera fix verified on device 2026-12-29 (below); avatar lead still open.
+- **Update:** the phone dropped off USB and Wi-Fi at about 22:00 during the original session. Both leads resumed on 2026-12-29.
 
 ## 1. Camera: 2x falls back to the wide lens
 
@@ -41,6 +42,22 @@ The ivar layout comes from `-[BWBravoStreamSelector initWithStreamSelectionAttri
 1. Read the tele stream's `AEMaxGain`, `MinimumFocusDistanceFacingUp` and `MinimumFocusDistanceFacingDown` from inside `cameracaptured`.
 2. Alternatively, stage a reversible copy of the D331p plist with `teleExposureLimitsDisabled = true` and repeat the covered-lens 2x test.
 3. If the preview stays live with the top lens covered, cause 1 is confirmed. The fix then belongs in `scripts/hybrid_board_assets.py`, next to the Round 12 base-zoom override.
+
+### Verified (2026-12-29) `[HW]`
+
+- The fix (`5cf0fc3`, `scripts/hybrid_board_assets.py`) was deployed by replacing
+  `/mnt1/System/Library/PrivateFrameworks/CMCapture.framework/D331p/AVCaptureSession.plist`
+  over 22H390 SSHRD with the staged 12,155-byte file (sha256
+  `a909d5825fa2d496e43afebf0645d62f713eed1a031607a174d48ebd2d645e3c`), adding
+  `synchronizedStreamsSwitchOverParameters.teleExposureLimitsDisabled = true`
+  to `Back Dual Camera` and changing no other key. Original saved to Data.
+- `[HW]` Operator test in Camera: tap 2x, cover the top lens: the preview
+  stayed live the whole time (iPhone11,6, 24B156 userland on 22H390).
+- `[LOG]` `cameracaptured` 09:03:47-09:03:52: `BWBravoStreamSelector` switched
+  `PortTypeBack` -> `PortTypeBackTelephoto` (`reason 1`), primary stream
+  `BackTelephoto`, frames streamed (`BackTelephoto Camera`, ~13.5 fps). The
+  selector did not switch back to `PortTypeBack` while the top lens was
+  covered. Cause 1 confirmed.
 
 ## 2. Photos/Contacts avatar drawn top-left with green fill
 
