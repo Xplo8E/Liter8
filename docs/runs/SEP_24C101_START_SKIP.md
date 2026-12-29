@@ -3875,19 +3875,52 @@ policy from this host trace.
 The exact executed iBEC raw image (SHA-256
 `03ee9c27806341ec0f9ddbbc203ae4f6ea04f630ecc8d5ff65a737fe4760cbad`)
 has a sole `boot-manifest-hash` string xref at `0x248e0..248e4`.
-Its builder sets length `0x30` at `0x248d8` and calls `0x65748`
-at `0x249f8`. The latter is `mov w0,#0; ret` (bytes
-`00008052c0035fd6`), so the zero-result fallback at
-`0x24a08..24a20` is selected before a call to property builder
-`0xa4a40` at `0x24a54`. The stock 24C101 n104ap iBEC IM4P
-extracted to 2,565,768 raw bytes (SHA-256
+**Correction to the earlier call-path attribution:** its 48-byte
+builder starts at `0x248d8`; `0x24924` gates the property path, and
+`0x2493c -> 0x369e4` reads AP-side hardware
+`0x23b0b8000+0x30` when control bit 4 is set (`0x369f8`), copying
+12 32-bit words at `0x36a08..36a30`. `0x249a0..249c8` carries the
+48 bytes into the property builder. At `0x249cc` the code starts the
+next property, `trusted-boot-policy-measurement`. The call to the
+`mov w0,#0; ret` stub at `0x65748` and the zero-fill fallback at
+`0x24a08..24a20` belong to **that later property**, not
+`boot-manifest-hash`. The prior zero-hash inference from this stub was
+wrong. A separate iBEC path at `0x65a40..65a54` conditionally passes
+RAM buffer `0x27e990` to `0x36a4c`, which writes 48 bytes to the same
+AP hardware `+0x30` block and sets control bit 4. Its runtime execution
+is not established. A bounded producer trace found that `0x211cc..211e8`
+asks `0x117060` for 0x30 bytes from an Image4 validation context into
+`[SP+0x244, SP+0x274)`; `0x21a68..21a7c -> 0x654a4` copies those
+bytes to RAM `0x27e990` and sets global `0x27e850` bit 26.
+`0x659b0..65a54` tests that bit and passes the buffer to `0x36a4c`;
+the clear-bit arm passes null, zeroing the AP hardware 48 bytes and
+clearing control bit 4. `0x65288 -> 0x654a4` can also seed this RAM
+buffer from the prior AP hardware value. These are static producer and
+read paths. Which Image4 supplied the validation context, which arm
+executed in the fresh boot, and whether SEP's separate type-2 record
+mirrors this AP record remain unproved. Selected executed-image instructions:
+
+```text
+0x211e0  mov  w2, #0x30          ; Image4 validator output length
+0x211e4  bl   0x117060           ; output into stack buffer
+0x21a7c  bl   0x654a4            ; cache the 48 bytes in iBEC RAM
+0x654d0  orr  x8, x9, #0x4000000 ; mark RAM buffer valid
+0x65a34  tbnz x8, #26, 0x65a40  ; select buffer for hardware writer
+0x65a54  bl   0x36a4c            ; publish AP hardware record
+0x369f8  tbnz w9, #4, 0x36a04   ; read-side validity check
+0x36a18  ldr  w11, [x9], #4      ; 12 four-byte reads
+0x36a24  str  w11, [x0, x10]
+```
+
+The stock 24C101 n104ap iBEC IM4P extracted to 2,565,768 raw bytes (SHA-256
 `721514f40032af8dd9938b47dd395516d3e234ff8715b1ffb06c79ded4e00caa`);
 its `0x65748..4c` and `0x248d8..248e8` are byte-identical to the
-executed iBEC. Only 69 raw bytes differ overall. This fallback is
-therefore **not introduced by our iBEC patch**. Generic helper
-semantics and whether this builder executes during recovery `bootx`
-remain unproved; the on-disk DeviceTree zero value is not a runtime
-readback. This trace does not establish the fresh `0xe5` predicate.
+executed iBEC. Only 69 raw bytes differ overall. The iBEC branch and
+its AP hardware source are instruction facts; whether this builder
+executed during the failing recovery `bootx` or whether that AP register
+matches SEP's separate type-2 controller record is unproved. The
+on-disk DeviceTree zero value is only a template. This trace does not
+establish the fresh `0xe5` predicate.
 
 ### A28 earlier ROM wait predicates: host prepared
 
@@ -4258,20 +4291,24 @@ fresh boot's live validity flags remain unmeasured. A public
 [A18 Image4 analysis](https://amarioguy.github.io/2025/10/20/iboot_image4_validator.html)
 describes a previous-manifest-hash hardware check; applying that name
 to this T8030 record remains an inference. The exact executed iBSS and
-iBEC each have the same `boot-manifest-hash` DeviceTree builder and
-zero-result stub at raw `0x65748`; a bounded iBEC code scan found no
-direct construction of controller address `0x241480000` or presumed AP
-alias `0x41480000`. This neither identifies the record's producer nor
-excludes an indirect bootloader MMIO access. The on-disk DeviceTree's
-zero template is not a live record readback. This correction identifies
-the callback, but neither proves why fresh `0xe5` occurred nor locates
-the saved-ticket post-ACK stall. No phone action or SEP fix followed.
+iBEC each have the same `boot-manifest-hash` DeviceTree builder. As
+corrected above, that builder reads a 48-byte value from AP-side
+`0x23b0b8000+0x30` when a control bit is set. The previously associated
+zero-result stub at raw `0x65748` belongs to the following
+`trusted-boot-policy-measurement` property. A bounded iBEC code scan
+found no direct construction of the **separate SEP** controller address
+`0x241480000` or presumed AP alias `0x41480000`. The AP hardware value
+is not evidence of the SEP type-2 record's producer or live contents.
+The on-disk DeviceTree zero template is not a live readback; the later
+normal-control readback below measured a nonzero saved digest. The ROM
+callback identification still does not prove why fresh `0xe5` occurred
+or locate the saved-ticket post-ACK stall.
 
 The archived `.ios2731/Ramdisk/iBoot.raw` is byte-for-byte the stock
 iBEC raw image (SHA-256
 `721514f40032af8dd9938b47dd395516d3e234ff8715b1ffb06c79ded4e00caa`),
 not a distinct normal-iBoot implementation in this boot set. Its
-`0x23ab4..24b00` builder and `0x65748..6574f` stub are identical to
+`0x23ab4..24b00` builder and later trusted-policy stub are identical to
 the executed iBEC. It supplies no alternate manifest-hash producer.
 The pre-iBEC fresh-ticket runner uploads raw `iBSS.raw` first and mints
 the ticket only afterward; its 16 re-signed IMG4 members do not include
@@ -4350,7 +4387,7 @@ repeating an AP-side mode or descriptor probe would not locate the
 missing SEPOS alive/`0xfd` event. The separate fresh-ticket `0xe5`
 failure still requires its own mode-1 policy predicate evidence.
 
-### Normal-boot `/chosen` manifest-hash readback attempt
+### Normal-boot IORegistry query limit and lockdown manifest readback
 
 After the verified control boot, the user disconnected the other phone
 and authorized repeated use of the existing normal-boot SSH path. A
@@ -4362,11 +4399,85 @@ plist is saved privately as `descriptor-mode-24C101/live-dt.ioreg.raw`.
 It contains a `chosen` node, but that node has only tree metadata
 (`children`, `className`, `inheritance`, `name`, `regEntry`, `state`),
 not the `boot-manifest-hash` property. The separate
-`idevicediagnostics ioregentry chosen` query returned no data. The
+`idevicediagnostics ioregentry chosen` query returned no data; even its
+documented example entry `AppleARMPMUCharger` returned no data. The
 target-specific SSH forward was then closed. No device file or registry
 value was changed.
 
-This attempt did **not** read the live 48-byte boot-manifest value or
-the SEP controller's type-2 record. It neither proves an all-zero live
-value nor tests the fresh-ticket cached-record hypothesis. The saved
-post-ACK stall remains separate from that pre-ACK `0xe5` question.
+The separate target-scoped lockdown query
+`ideviceinfo -u <target> -k BootManifestHash` **did** return 64 base64
+characters decoding to 48 bytes. At the time of the query, exactly one
+USB device was attached; it reported `iPhone12,1`, `24C101`, and a
+`UniqueChipID` equal to the saved ticket's `ECID`. The decoded bytes
+matched SHA-384 of `.ios2731/apticket.im4m` exactly. They differed
+from SHA-384 of the earlier fresh pre-iBEC ticket, the older fresh
+SEP-only ticket, and the reissued saved-nonce ticket. The query printed
+only lengths and match/mismatch results, not ticket, nonce, or device
+identifiers. No boot or device write was needed.
+
+The user separately approved one temporary executable for a direct
+`IODeviceTree:/chosen` read. The tracked
+[`chosen_manifest_readback.c`](../../research/sep-24c101-probes/xs-fork-sep-lineage-24C101/chosen_manifest_readback.c)
+calls `IORegistryEntryFromPath`, then
+`IORegistryEntryCreateCFProperty("boot-manifest-hash")`, checks for
+48 bytes of `CFData`, and emits only those bytes to host-captured stdout.
+The 51,008-byte arm64 executable was built and ad-hoc signed on the host;
+its SHA-256 is
+`28807fb31ce829577b4043f2b2174340909eef20e54aa50c580d22a0baa754b9`.
+The first SSH preflight used a new forward port and stopped on the saved
+host-key check **before upload**. A preflight on the previously known
+port succeeded. On the exact ECID/model/build target, the host uploaded
+the binary to `/private/var/run/liter8-chosen-manifest-readback`, ran it
+once, and verified removal of that exact file. The program exited 0,
+emitted exactly 48 bytes, and had empty stderr. No reboot or SEP command
+ran. Private stdout, stderr, and comparison evidence are under
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/chosen-manifest-readback-preflight/`.
+
+**Direct runtime observation:** live `/chosen/boot-manifest-hash` was
+nonzero and byte-equal to both the lockdown `BootManifestHash` and
+SHA-384 of the saved IM4M. It differed from the three tested fresh or
+reissued ticket digests. A fresh read of the private
+`descriptor-mode-24C101/control.serialis.snapshot-userspace.raw`
+(246,230 bytes) counted one `SEP accepted IMG4`, no
+`SEP/OS is alive`, and no `0xfd`; `backboardd` and `lockdownd` appear.
+This refutes the proposed **zero live DeviceTree hash** explanation for
+this saved-ticket control boot's post-ACK silence, despite its zero
+on-disk DeviceTree placeholder. The earlier attribution of iBEC's
+zero-result branch to this property was wrong; it serves the next
+trusted-policy property. The readback is **not**
+the SEP controller's type-2 record, and it is from the current control
+boot, not the patched saved-ticket diagnostic or earlier fresh `0xe5`
+boot. The fresh policy predicate and saved post-ACK SEP-side wait remain
+unlocated.
+
+### Post-ACK `DGST` command-2 input: bounded ROM trace
+
+Further host-only tracing of the same Cebu B1 ROM narrowed the first
+known silent wait after the `0x68bc` IMG4 ACK. The following `0x11e8`
+control/MMIO check uses SEP RAM flag `0x242214202`, helpers
+`0x1034/0x1000/0xf64`, and SEP register `0x241040020`; its traced
+branches return or panic with `0xdf`/`0xe7`. There is no silent loop or
+manifest/nonce parse in that bounded body. At `0x6964..6968`, ROM passes
+its earlier `0xb1e8` policy result in `X1` to `0x6bb8`. The saved ACK
+proves the `0xe5` arm was avoided, but does **not** give the saved `X1`
+value.
+
+Parser `0x8f08..8f58` recognizes `DGST`, requires length `0x30` via
+`0x91e4`, sets descriptor `+0x6a=1`, copies 48 digest bytes to
+`+0x6b..+0x9a`, and marks validity at `+0x9b`. `0x6bb8` carries that
+field, validity and descriptor flag `+0xbc` to `0xa668`. Its
+`0xa6dc..a714` arm selects the first 32 `DGST` bytes only if validity
+is nonzero, `X1` is nonzero, and flag `+0xbc` bit 0 is clear; otherwise
+it supplies 32 zero bytes. A host decode of the saved and fresh IM4Ms
+found their `sepi` `DGST` fields both 48 bytes and byte-identical;
+the live selected arm and descriptor validity remain unmeasured. ROM
+writes the chosen 32 bytes to SEP
+`0x241100060..07c`, sets bit 0 at `0x241100040`, then at
+`0xa7a8..a7b4` starts command 2 and waits inside `0xb860` for the
+busy bit at SEP `0x241500004` to clear before checking completion
+`+0xc`. That no-timeout command-2 wait is a **candidate** location for
+the saved post-ACK silence. The ROM PC, selected `DGST`/zero arm, and
+busy bit were not captured. A28's guessed AP alias bus-faulted; no
+validated AP read of `0x241500004` exists. No post-ACK `snon` or IM4M
+SHA-384 comparison appeared in these bounded bodies, which does not
+exclude later checks. No device action or fix followed this trace.

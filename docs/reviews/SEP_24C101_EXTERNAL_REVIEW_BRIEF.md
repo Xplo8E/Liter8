@@ -31,10 +31,17 @@ Booter can report `SEP accepted IMG4`, yet there is no recorded
 `SEP/OS is alive` or normally routed `0xfd` before the SEP panic.
 The stock AKS start call blocks in the presence of the missing SKS
 endpoint. The exact SEP-side point where the saved-ticket boot stops
-**after the ACK is unproved**. No production SEP fix is justified yet.
+**after the ACK is unproved**. Host ROM tracing identifies a no-timeout
+command-2 busy-bit wait at `0xa7a8 -> 0xb860` as a concrete candidate;
+its live ROM PC and busy bit were not captured. No production SEP fix
+is justified yet.
 The verified SEP-less `.ios2731/Ramdisk` control boots normally; the
 phone was left in that control state after the latest recorded
-diagnostic recovery. Preparing this brief involved no device action.
+diagnostic recovery. A later approved read-only normal-boot IORegistry
+lookup used one temporary executable, which was removed; it did not
+reboot or issue a SEP command. Its live `/chosen/boot-manifest-hash`
+matched the saved IM4M digest, so a zero live hash cannot explain the
+control boot's missing readiness messages.
 
 The normal route and the research carrier supply **different IMG4s** to
 the ROM. On the normal route the host uploads `rsep` to iBEC, while
@@ -235,3 +242,36 @@ SEPOS began executing. Resolving fresh
 48-byte equality from a validated SEP-side trace; resolving saved
 post-ACK silence needs a ROM PC or validated progress source. The
 diagnostic and control boot records are in the [direct run entry](../runs/SEP_24C101_START_SKIP.md#direct-saved-carrier-sepfw-descriptor-and-opcode-6-mode-capture).
+
+A later read-only lockdown query on the verified control boot returned a
+48-byte `BootManifestHash` exactly equal to SHA-384 of the saved IM4M,
+and unequal to the tested fresh and reissued IM4Ms. The device's ECID,
+model, and build were checked before comparison. After diagnostics relay
+omitted `/chosen` properties, an approved temporary IORegistry reader
+measured the live `/chosen/boot-manifest-hash` directly. Its 48 bytes
+were nonzero and matched both lockdown and the saved IM4M digest. The
+temporary device file was removed. **A zero live DeviceTree hash cannot
+explain the control boot's missing post-ACK SEPOS messages.** The
+patched diagnostic boot's live property was not read. These AP
+readbacks also do not measure the SEP controller's cached type-2 record
+during the earlier fresh `0xe5` boot, so neither failure is fully
+explained. [Readback record](../runs/SEP_24C101_START_SKIP.md#normal-boot-ioregistry-query-limit-and-lockdown-manifest-readback).
+
+The exact iBEC manifest builder at raw `0x248d8..249c8` can read 48
+bytes from AP hardware `0x23b0b8000+0x30`. An Image4 validator output
+can reach the same hardware through
+`0x211cc..211e8 -> 0x654a4 -> 0x36a4c`; the RAM buffer can also be
+seeded from the prior AP hardware value. The earlier report's
+`0x65748` zero-result stub was misattributed: it serves the following
+`trusted-boot-policy-measurement` property. No runtime capture shows
+which iBEC writer arm ran during fresh `0xe5`, and no AP-to-SEP type-2
+record equivalence is proved. [Corrected iBEC trace](../runs/SEP_24C101_START_SKIP.md#fresh-0xe5-mode-1-policy-comparison-host-trace).
+
+On the saved-ticket post-ACK path, ROM `0x6bb8 -> 0xa668` can supply the
+first 32 bytes of a parsed 48-byte `DGST` to command 2 when validity,
+policy result, and a descriptor flag allow it; otherwise it supplies
+zeros. The saved and fresh tickets' `sepi` `DGST` values are identical,
+but the live selected arm is unknown. `0xa7a8 -> 0xb860` waits without
+a timeout for command 2's busy bit to clear. No validated AP read of
+that register or live ROM PC exists. This narrows the next direct
+measurement; it does not establish a cause. [Post-ACK ROM trace](../runs/SEP_24C101_START_SKIP.md#post-ack-dgst-command-2-input-bounded-rom-trace).

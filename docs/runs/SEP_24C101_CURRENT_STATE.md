@@ -23,6 +23,18 @@ mode-4 transition before the panic, despite Booter's IMG4 acknowledgement.
 The serial also lacks the separate `SEP/OS is alive` milestone. The active
 SEP plan stubs the manager boot-timeout callback, so a failed-ready report
 can be hidden; that stub does not produce the missing advertisement.
+In the later verified control boot, a direct read of live
+`/chosen/boot-manifest-hash` matched the saved IM4M SHA-384 and was
+nonzero, while the Serialis segment still had IMG4 ACK without alive or
+`0xfd`. This rules out a zero live DeviceTree hash for that control
+boot, but does not reveal SEP's internal wait or cached record.
+A bounded ROM trace now identifies command 2 at `0xa7a8 -> 0xb860`
+as the first explicit no-timeout wait found after the ACK. It can use
+the first 32 bytes of a parsed 48-byte `DGST` or zeros, depending on
+uncaptured validity and policy flags. The saved and fresh ticket `sepi`
+`DGST` values are byte-identical. No runtime ROM PC, selected input,
+or command busy bit was captured, so command 2 is a candidate, not the
+demonstrated cause. [Instruction trace](SEP_24C101_START_SKIP.md#post-ack-dgst-command-2-input-bounded-rom-trace).
 The A22/A23 research set inherited the SEP-less control DeviceTree rather
 than the fork's `normal-sep` variant. The old-ticket corrected set is
 host-verified but unbooted. A later fully re-signed post-iBEC attempt with
@@ -674,10 +686,10 @@ policy comparison separately involves an IM4M-derived 48-byte
 validator output and a hardware-record-derived 48-byte value with
 unknown semantic identity. The callback algorithm is identified below
 as SHA-384; their live equality is unproved. This does not explain the
-saved-ticket post-ACK silence. The executed iBEC's zero-result
-`boot-manifest-hash` branch is byte-identical in stock iBEC at its
-guard and string-reference sites, so that branch is not a newly
-introduced patch defect. See
+saved-ticket post-ACK silence. **Correction:** the iBEC zero-result
+stub previously assigned to `boot-manifest-hash` belongs to the next
+`trusted-boot-policy-measurement` property. The actual manifest-hash
+builder conditionally reads 48 bytes from AP-side hardware. See
 [the fresh-ticket policy trace](SEP_24C101_START_SKIP.md#fresh-0xe5-mode-1-policy-comparison-host-trace)
 and [the A28 device result](SEP_24C101_START_SKIP.md#a28-device-result-candidate-ap-alias-bus-errors-on-first-read).
 
@@ -729,10 +741,19 @@ flags remain unmeasured. The
 optional `PEOR`/`SECE` tag checks are not a demonstrated cause in the
 decoded saved or fresh diagnostic tickets. See [the validator trace](SEP_24C101_START_SKIP.md#fresh-0xe5-w24-validator-bounded-host-trace)
 and [the callback correction](SEP_24C101_START_SKIP.md#correction-copied-rom-callback-computes-a-48-byte-sha-384-digest).
-The exact iBSS/iBEC DeviceTree builder uses a byte-identical zero-result
-`boot-manifest-hash` stub, and no direct iBEC construction of the
-controller record address was found. The record producer, value, and
-connection to the saved-ticket post-ACK stall remain unproved.
+The exact iBSS/iBEC DeviceTree builder conditionally reads the 48-byte
+AP-side `0x23b0b8000+0x30` record, whereas its zero-result stub serves
+the following trusted-policy property. A separate iBEC helper can write
+that AP record from RAM `0x27e990`. The bounded producer is an Image4
+validator output: `0x211cc..211e8 -> 0x21a68..21a7c -> 0x654a4`
+copies 48 bytes there and sets a validity bit, then
+`0x659b0..65a54 -> 0x36a4c` can publish them to AP hardware. Another
+path can seed that RAM from the prior AP hardware value. Execution of
+these paths during the fresh failure, the selected Image4 context,
+and the value then published remain unmeasured. No direct iBEC
+construction of the SEP controller's `0x241480000` record address was
+found. Its producer, value, and connection to the saved-ticket post-ACK stall
+remain unproved.
 The archived `iBoot.raw` is the stock iBEC raw image, not a separate
 normal-iBoot manifest producer. The pre-iBEC fresh-ticket runner mints
 its ticket after uploading raw iBSS; whether that affects the controller
@@ -741,12 +762,27 @@ record is unproved.
 A host follow-up checked the independent iOS 14 T8030 emulator report
 and the boot-mode hypothesis. A13 and the XS fork share the recovery
 iBEC plus `rdtr`/`rkrn` packaging pattern; tags alone do not identify
-an A13-only mistake. The final opcode-6 byte and five-word `SEPFW`
-descriptor remain uncaptured. Both tested tickets lack `AMNM`, so the
-mode-1 48-byte comparison is a candidate for fresh `0xe5`, but the
+an A13-only mistake. A later guarded saved-ticket boot captured the
+genuine iBEC `SEPFW` five-word tuple with a nonzero `0x6aaaad` byte
+count, exactly the uploaded IMG4 size. Its kernel trapped before the
+opcode-6 send and captured the final mode byte `0x00`. These are
+AP-side boundary values, not a post-ACK SEP progress measurement.
+Both tested tickets lack `AMNM`, so the mode-1 48-byte comparison is a
+candidate for fresh `0xe5`, but the
 parser flag and cached-record validity remain alternatives. The
 independent report and direct discriminator are in the
 [external review brief](../reviews/SEP_24C101_EXTERNAL_REVIEW_BRIEF.md#host-follow-up-to-independent-mode-assessment).
+The subsequent verified control boot's lockdown `BootManifestHash`
+decoded to 48 bytes and exactly matched SHA-384 of the saved IM4M;
+it differed from the tested fresh and reissued IM4Ms. This identifies
+the current AP-visible manifest hash. A later approved, temporary
+read-only IORegistry reader directly measured the live 48-byte
+`/chosen/boot-manifest-hash`: it was nonzero and exactly matched the
+lockdown value and saved IM4M SHA-384. This disproves a zero live
+DeviceTree hash as the cause of the saved-ticket control boot's
+post-ACK silence. Neither readback measures the SEP controller's
+type-2 record or the fresh run's earlier state. The failed diagnostics
+relay query and successful direct read are in [the run note](SEP_24C101_START_SKIP.md#normal-boot-ioregistry-query-limit-and-lockdown-manifest-readback).
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
