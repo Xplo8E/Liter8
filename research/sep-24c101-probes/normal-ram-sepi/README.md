@@ -91,5 +91,5 @@ The 184,540-byte private
 SHA-256 `4b14867a24c024611bf9403684afe473b2371e4bf3bd3876eec64dff9b0b2a19`,
 one `SEP accepted IMG4`, and no `panic(` marker in that snapshot. No
 erase or Preboot write occurred. The approved named Data file was absent
-after the first reboot; its state after the final control boot was not
-checked.
+after the first reboot. An operator-approved SSH check after the final
+control boot also found it absent; `cleanup_normal.zsh` made no write.

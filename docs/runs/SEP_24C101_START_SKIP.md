@@ -3375,5 +3375,7 @@ SHA-256
 `4b14867a24c024611bf9403684afe473b2371e4bf3bd3876eec64dff9b0b2a19`,
 contains `backboardd`, `lockdownd`, and one `SEP accepted IMG4`, with no
 panic in the captured segment. No erase or Preboot write occurred. The
+operator-approved SSH cleanup check found the exact diagnostic Data file
+already absent after this control reboot and made no device write. The
 script and exact guard/replay details are in
 [`normal-ram-sepi/README.md`](../../research/sep-24c101-probes/normal-ram-sepi/README.md).
