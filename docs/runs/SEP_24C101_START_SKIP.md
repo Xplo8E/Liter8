@@ -4277,3 +4277,75 @@ The pre-iBEC fresh-ticket runner uploads raw `iBSS.raw` first and mints
 the ticket only afterward; its 16 re-signed IMG4 members do not include
 that raw first stage. This is a manifest-continuity confounder, **not**
 proof that the first stage set the ROM's type-2 record or caused `0xe5`.
+
+### Direct saved-carrier `SEPFW` descriptor and opcode-6 mode capture
+
+The user put the 24C101 n104ap phone in usbliter8 pwnDFU for one
+saved-ticket, genuine-`SEPFW`-writer diagnostic. The isolated tracked
+probe is
+[`sepfw_descriptor_mode_probe.py`](../../research/sep-24c101-probes/xs-fork-sep-lineage-24C101/sepfw_descriptor_mode_probe.py)
+with its
+[`iBEC hook`](../../research/sep-24c101-probes/xs-fork-sep-lineage-24C101/sepfw_descriptor_mode_hook.S).
+Its private build record and Serialis segment are under
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/descriptor-mode-24C101/`.
+The hook branches from the real writer's successful five-word store at
+iBEC raw `0xca4ac` to unused RX `0xd1380`, prints through returning
+formatter `0xac3d4`, preserves the signed LR and original SP, restores
+`W0=0`, and branches to the original writer epilogue. The kernel patch
+replaces only raw `0x219a178..17c` with
+`LDRB W8,[SP,#0x43]; BRK #0xa29`, after the final opcode-6 byte is
+assembled and **before** the send. The exact source hashes, old bytes,
+zero cave, signing roundtrip, and boot-set manifest passed host preflight.
+
+**Runtime observation:** Serialis printed one writer line with the five
+words, in the writer's `X23,X24,X25,X26,X9` order:
+
+```text
+L8SEPFW fffffc01130d8000 fffffc01130d8000 fffffc01150d8000 000000019c167cc8 00000000006aaaad
+```
+
+The fifth word `0x6aaaad` is **6,990,509 bytes**, exactly the uploaded
+`SEPPreload.img4` length in this run. The first-to-third address span is
+`0x2000000` bytes. Thus the earlier conditional **zero-size** explanation
+for a successful genuine-writer carrier is disproved here. A bounded
+consumer trace also found coherent sizing: iBEC raw `0xc9db0 -> 0xcba5c`
+copies the 0x28-byte tuple to `0x2ba04`; `0x2baa4..ac` rounds the
+captured fifth word up to `0x6ac000` for allocation, while
+`0x2bb20..4c -> 0xcbf80` uses the exact `0x6aaaad` byte count for
+the copy. At `0x2bb54..70`, the `SEPFW` DeviceTree property builder
+receives the destination address and **rounded** length. The fourth
+word is an opaque allocator/provider field; its different address
+range alone is not an ABI error. This is an instruction-level size
+trace, not a runtime payload hash or kernel copy verification. The kernel
+reached the targeted `#0xa29` trap at unslid raw `0x219a17c`; its saved
+`X19` firmware object was nonnull and `X8=0`. `X8` is the byte just read
+from the pending packet's `[SP+0x43]`, so the final opcode-6 mode byte
+was `0x00` in this run. The Cebu B1 ROM's static `0x9c90..9ca4`
+dispatch maps byte zero to mode 1, the `sepi` parse. The conditional
+handshake nibble did not change this packet byte. This confirms the AP
+handoff inputs at the writer and packet-assembly boundaries, **not**
+the SEP ROM's receipt or execution of the packet: the deliberate trap
+stopped this boot before that send. The earlier untrapped saved-carrier
+run supplied the `SEP accepted IMG4` ACK and later silence, so the
+post-ACK stall still has no measured ROM PC or Boot Monitor progress.
+
+One host-analysis correction matters for future probes: the automatic
+kernel firmware object's `+0xb0` points to a C++ object used by
+`_copyInData` (`0x218f50c..56c`), not to this raw five-word tuple.
+Reading five qwords from that pointer would mislabel object metadata
+as a descriptor. The actual tuple capture came from the iBEC writer.
+The first assembler attempt emitted a Mach-O container where raw cave
+bytes were expected; the host layout guard rejected it before boot.
+The corrected ELF extraction passed preflight, and the rejected host
+object was retained privately as `descriptor-hook.failed-macho.*`.
+
+The diagnostic ended in its planned `#0xa29` panic. After the user's
+pwnDFU transition, the verified 19-member `.ios2731/Ramdisk` control
+manifest and each artifact hash passed before upload. The control
+`fw boot` exited zero; its private Serialis userspace snapshot has
+`BSD root:` and userspace activity with no `panic(cpu` in that captured
+segment. No erase or Preboot write occurred. The next saved-route
+discriminator is a **validated post-ACK SEP progress source or ROM PC**;
+repeating an AP-side mode or descriptor probe would not locate the
+missing SEPOS alive/`0xfd` event. The separate fresh-ticket `0xe5`
+failure still requires its own mode-1 policy predicate evidence.

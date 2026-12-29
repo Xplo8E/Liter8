@@ -125,6 +125,7 @@ word through another or blocked transport path. The separate
 | Path or idea | Observation | Conclusion and limit |
 | --- | --- | --- |
 | Saved-ticket `sepi` with a genuine iBEC `SEPFW` writer carrier | ROM sent IMG4 ACK, then the AP reached userspace and panicked on missing SKS. No ROM panic, alive, or `0xfd` was captured. The saved AP and SEP nonces differed from live values. | This reproduces the **post-ACK silence** even with a real `SEPFW` descriptor writer. An ACK does not prove nonce agreement or firmware execution. [Carrier A/B](../runs/SEP_24C101_START_SKIP.md#genuine-sepfw-writer-carrier-four-direct-boots). |
+| Direct saved-carrier descriptor and opcode-6 capture | iBEC's genuine writer printed its five words: `fffffc01130d8000`, `fffffc01130d8000`, `fffffc01150d8000`, `000000019c167cc8`, `00000000006aaaad`. The final size equals the uploaded 6,990,509-byte `sepi` IMG4; iBEC uses that exact count for copying and rounds to `0x6ac000` for DeviceTree publication. A terminal kernel trap after packet assembly found a nonnull firmware object and mode byte `0x00`. | The writer did not leave a zero-size descriptor, its size flow is coherent, and the conditional handshake did not change the pending packet from ROM mode 1 in this run. The trap deliberately occurred **before send**, so this boot cannot locate the separate post-ACK stall. [Direct capture](../runs/SEP_24C101_START_SKIP.md#direct-saved-carrier-sepfw-descriptor-and-opcode-6-mode-capture). |
 | Fresh, live-nonce `sepi`, manually loaded or through the genuine carrier | ROM panic buffer decoded status `0xe5`, return offsets `0x67c0, 0xa154, 0x67c0, 0xa154, 0x6db4, 0x3b80`; no ACK. Both restore and normal-mode manual loads reproduced it; the genuine carrier did too. | A **different, pre-ACK** image-policy failure. At B1 raw `0x67b4`, captured state implies policy enable `W23=1`, result `W24=0`; parser failure and later policy rejection remain separate possibilities. Exact failed predicate, including any nonce or manifest comparison, is unproved. [ROM panic and branch](../runs/SEP_24C101_START_SKIP.md#genuine-sepfw-writer-carrier-four-direct-boots). |
 | Fresh-signed IMG4 set through normal `seputil` auto-load | Raw iBSS was uploaded first; the remaining 16 IMG4 members were signed to a fresh ticket. iBEC and kernel started, then `seputil` opened a Preboot path named by SHA-384 of that IM4M and received ENOENT for `sep-firmware.img4`. A later read-only check found the saved-ticket directory contains the exact 24C101 `sepi` IMG4, while the fresh directory is absent. | The early ENOENT is explained, but this boot never tested the post-ACK silence. Generic iBoot `firmware` upload and a one-call preload redirect did not make `sepfw-loaded` visible to the kernel. Blindly copying the saved file would mismatch the fresh ticket. Whether the raw iBSS stage affects later manifest-continuity state is unproved. [Preboot result](../runs/SEP_24C101_START_SKIP.md#pre-ibec-fresh-ticket-boot-new-ticket-hash-preboot-path-lacks-sep-file), [read-only lineage](../runs/SEP_24C101_START_SKIP.md#read-only-preboot-lineage-check-saved-path-is-already-exact-24c101). |
 | Fresh ticket for uploaded `rsep` alone | AP and SEP nonces were checked stable around the upload; `SEP.img4` was re-signed. A22/A23 still saw no normal `0xfd`, and the missing-SKS panic followed. | A stale signature on the uploaded `rsep` **alone** does not explain that boot. The separate Preboot `sepi` and the rest of the chain were not refreshed. [A22/A23 fresh SEP](../runs/SEP_24C101_START_SKIP.md#fresh-sep-ticket-on-the-original-a22a23-route-probe-device-tested). |
@@ -172,18 +173,19 @@ unrecognized option before any SEP command. [iBEC correction](../runs/SEP_24C101
    comparison, which stage writes/locks it, and does the captured
    `W23=1, W24=0` actually arise from that comparison? A similar A18
    previous-manifest mechanism is only an analogy, not T8030 proof.
-3. On the saved-ticket ACK path, do the real iBEC `SEPFW` descriptor,
-   Booter opcode-6 mode byte, payload address/length, and ROM handoff
-   meet their exact ABI? Which single runtime capture would prove or
-   refute a mismatch without another indirect boot?
+3. Given the captured nonzero `SEPFW` tuple and opcode-6 mode byte
+   `0x00`, does the kernel's `SEPFW` copy preserve the payload and length
+   through the actual ROM handoff? Which validated SEP-side progress
+   source or ROM PC can locate the stall *after* the earlier IMG4 ACK?
 4. Is there an exact-build, guarded change that can make SEPOS send
    alive and `0xfd` while retaining stock AKS start? A bounded SKS
    endpoint wait alone does not satisfy this criterion.
 
-The next device experiment should have one predeclared discriminator
-for the saved-ticket post-ACK stage, plus the verified
-`.ios2731/Ramdisk` control recovery. No new phone action was performed
-to prepare this document. Private Serialis segments, IMG4s and ticket
+The next device experiment needs a validated discriminator **after**
+the saved-ticket IMG4 ACK, plus the verified `.ios2731/Ramdisk`
+control recovery. The descriptor/mode diagnostic ended in a designed
+kernel trap; the subsequent verified control boot reached userspace.
+Private Serialis segments, IMG4s and ticket
 material remain outside Git and should be provided separately only
 through the operator's chosen channel.
 
@@ -203,8 +205,8 @@ A13-only packaging error. On A13, a normal-root manual `sepi` load
 reproduced the restore-load `0xe5`, so a restore root or extra RAM disk
 is not necessary for that failure. Recovery iBEC context remains a
 shared, untested influence. The exact kernel initializes the firmware
-object's mode to zero, but a conditional handshake nibble can change
-the final opcode-6 byte. It was not captured. The fresh `0xe5` and
+object's mode to zero. The direct saved-carrier trap found the final
+opcode-6 byte still `0x00` after the conditional handshake. The fresh `0xe5` and
 saved ACK both passed ROM's initial `sepi`/`rsep` type selection, which
 argues against a simple mode/FourCC mismatch in those boots.
 [A13 builder](../../scripts/boot_artifacts.py#L223),
@@ -225,10 +227,11 @@ or unequal digests. No live record or ROM branch outcome was captured.
 [Apple's Boot Monitor description](https://support.apple.com/en-ca/guide/security/sec59b0b31ff/1/web/1)
 places an additional ROM-to-Boot-Monitor reset before A13 SEPOS runs.
 The published [SEP-TBM v2 `ucer/ucon` description](https://www.hexacon.fr/slides/inside_secure_enclave_processor_in_2025.pdf#page=27)
-is for A17 and later and supplies no A13 fix. A single guarded runtime
-capture of the `SEPFW` five-word property and final opcode-6 byte would
-settle the AP handoff inputs. If those are correct, resolving fresh
+is for A17 and later and supplies no A13 fix. The guarded iBEC writer
+and kernel packet capture settled the descriptor size and mode byte
+at their AP-side boundaries, but not the ROM's post-ACK PC or whether
+SEPOS began executing. Resolving fresh
 `0xe5` needs the parser flag, `b1e8` outcome, record validity, and
 48-byte equality from a validated SEP-side trace; resolving saved
-post-ACK silence needs a ROM PC or validated progress source. No phone
-action was taken for this follow-up.
+post-ACK silence needs a ROM PC or validated progress source. The
+diagnostic and control boot records are in the [direct run entry](../runs/SEP_24C101_START_SKIP.md#direct-saved-carrier-sepfw-descriptor-and-opcode-6-mode-capture).
