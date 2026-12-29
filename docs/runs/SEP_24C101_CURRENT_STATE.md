@@ -699,6 +699,9 @@ its contents are unavailable in the ROM image. Separately, the exact
 AP SEP mapping does not provide a verified read of the earlier ROM
 command-2 busy register. These corrections narrow the host evidence
 but do not locate the saved-ticket post-ACK stall or justify a SEP fix.
+A stock-chain A/B was considered, not booted: the fresh-ticket route
+would encounter the already measured absent Preboot SEP file, while
+the saved-ticket stock iBEC outcome and serial visibility are unknown.
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).

@@ -3859,10 +3859,10 @@ The opposite side of this possible comparison is now traced to IM4M
 input, not just an opaque validator state. `0x104c8..10528` identifies
 the `IM4M`; `0x11168..1116c` saves its pointer and length in state
 `+0x18/+0x20`. At `0x11240..11254`, an indirect callback read from
-SEP RAM `0x242214198` receives that pointer/length and an output
+SEP RAM `0x2214198` receives that pointer/length and an output
 buffer at state `+0x148`, with requested output length at most 48.
 `0x10aa8` and `0x89b4..89e8` carry the output to descriptor `+0x39`.
-The callback target and algorithm are not in the extracted ROM. The
+The callback target and algorithm have not been identified. The
 actual A27 on-disk DeviceTree's 48-byte `boot-manifest-hash` is all
 zero; iBoot may populate it later, so that template is not the live
 comparison value. Saved and fresh IM4Ms have identical image entries
@@ -4078,6 +4078,12 @@ read through a SEP-side controller, not embedded in the extracted ROM:
 contents nor the callback output compared with it were captured, so
 the precise fresh-ticket `0xe5` predicate remains unproved.
 
+Address correction: ROM `0x86cc` is `ADRP X3,0x2214000`, `0x86d0`
+adds `0x198`, and `0x86e0` passes that table to the validator.
+`0x111fc..0x11200` loads the callback through the table. The earlier
+`0x242214198` was a transcription error, not another observed table.
+The writer and callback target remain unidentified.
+
 For the saved-ticket post-ACK path, stock `AppleA7IOPV4` maps the
 DeviceTree SEP window `0x42400000..0x4240ffff` as memory index zero
 (`0x127b824..0x127b85c`) and reads offsets from that mapped base
@@ -4089,3 +4095,21 @@ A28's first read of another inferred alias bus-faulted. Neither
 the command-2 wait nor a later handoff wait has been observed as the
 ROM's live PC. No guarded production SEP fix follows from these
 host traces, and no phone action was taken in this host pass.
+
+### Stock-chain A/B considered, not booted
+
+The XS fork and this checkout both upload the BuildManifest `SEP` image
+as `rsep` through recovery `rsepfirmware` after DeviceTree; the fork
+supplies no missing host upload stage. A stock 24C101 iBEC/kernel/DT
+boot with a **fresh** ticket would still use the stock `rsepfirmware`
+route, which publishes `uStuff`, not `SEPFW`. The earlier fresh-ticket
+boot reached a measured `seputil` ENOENT because its ticket-hash
+Preboot SEP file was absent. Without adding that file, a fresh stock
+boot is unlikely to reach the post-ACK question. A **saved** ticket
+has an existing Preboot file but measured live AP and SEP nonces
+differed. Whether unpatched stock iBEC would reject it, and at what
+stage, is unknown; the patched parser return alone does not prove a
+stock nonce-policy outcome. Stock iBEC also lacks the `serial=3`
+boot-argument edit, so UART visibility is uncertain. This A/B would
+not be a decisive next boot under the current no-Preboot-write setup.
+It was only evaluated on the host; no boot set or phone state changed.
