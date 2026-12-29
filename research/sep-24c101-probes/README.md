@@ -34,6 +34,8 @@ different evidence levels.
 | `fresh_sepi_preload_gate_probe.py` | Host-only gate override idea; `--boot` is disabled because forcing the property without a descriptor is unsafe. |
 | `fresh_rsep_carrier_preload_probe.py` | Fresh `rsep` carrier and one-BL redirect still took the Preboot failure path. The redirect's input ABI is wrong; stock `rsep` exports `uStuff`, not `SEPFW`. |
 | `fresh_sepi_sepfw_writer_probe.py` | A guarded recovery upload branch calls the real `SEPFW` writer with the parsed `sepi` and its five stack arguments. Fresh-ticket A22 caught a pre-ACK ROM panic header; its nonterminal variant hit Booter's send-failure panic; a one-instruction error-branch variant captured ROM status `0xe5`. The saved-ticket comparison with the same carrier reached IMG4 ACK, then later failed to initialize SEP without alive or `0xfd`. |
+| `saved_nonce_tss_compare.py` | Host-only Apple TSS request using the saved ticket's AP/SEP nonce pair. The reissued ticket keeps those nonces, 47 image entries, and certificate chain, while `srvc`, `srvn`, and signature differ. Private ticket and comparison report remain under `.ios2731`. |
+| `reissued_saved_nonce_sepfw_probe.py` | The host-verified 19-member set was booted once with the reissued saved-nonce ticket and genuine writer carrier. The live nonces differed from the ticket; Booter timed out before ROM IMG4 ACK, without a decoded ROM panic or alive/`0xfd`. The verified control was restored. Different live state across boots prevents attributing the outcome to one ticket field. |
 
 The one-BL scripts are retained to show what was actually tested and why the
 negative results do not disprove the stock on-disk `sepi` preload route.

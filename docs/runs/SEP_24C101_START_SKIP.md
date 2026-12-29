@@ -3576,7 +3576,7 @@ the separate `0xe5` site at `0x4e44..4e4c`. This proves policy
 `W23=1` and result `W24=0` at `0x66e0 -> 0x6720 -> 0x6770 -> 0x67b4`.
 `W24=0` arises either when parser flag `+0xc0` is clear (`0x65d4`,
 `0x6620`), or when `0xb1e8` returns zero after it is set. In mode 2,
-`0xb1e8` compares parsed `nons` with two ROM nonce sources at
+`0xb1e8` compares parsed `snon` with two ROM nonce sources at
 `0x2214788` and `0x2214211`; other platform checks can fail too.
 The saved ACK with the same carrier implies nonzero `W24` **if**
 `W23` remained 1, but the saved live policy value was not captured.
@@ -3616,3 +3616,76 @@ SHA-256 `d47819489b79a821d697708e0a8a702c39a95140aa11765586c71c62921da60e`.
 It contains one `SEP accepted IMG4`, `backboardd`, and `lockdownd`, with
 no `panic(` or `iBoot Panic` at that checkpoint. The phone was left in
 the verified normal control boot. No erase or Preboot write ran.
+
+### Reissued saved-nonce ticket: host comparison and ROM ACK timeout
+
+The field shown as `nons` in earlier little-endian disassembly is the
+big-endian IM4M FourCC **`snon`**: Cebu B1 ROM `0x8ce0..8e48` parses it
+to output `+0x9c/+0x9d`. `0x11184` returns validation status in `W25`.
+On success, `0x8728 -> 0x8780 -> 0x87c8` sets output `+0xc0=1`.
+On failure, `0x9124` clears that flag at `0x914c`, and the caller's
+`0x65d4 -> 0x6620` sets `W24=0`. Even with the flag set, the later
+`0x66a8` call to `0xb1e8` can independently return zero from platform
+or SEP-nonce checks. The captured fresh `0xe5` therefore does **not**
+identify which of those two paths ran. `ipsw img4 im4m verify` passed
+for both original saved and fresh tickets against the exact
+BuildManifest; that host verifier does not model this ROM policy.
+
+The tracked host-only
+[`saved_nonce_tss_compare.py`](../../research/sep-24c101-probes/xs-fork-sep-lineage-24C101/saved_nonce_tss_compare.py)
+requested a new Apple TSS ticket using the saved ticket's exact
+`BNCH`/`snon` pair, the exact n104ap erase identity, and the same ECID,
+without querying the phone. No nonce value was printed. The TSS reply
+SHA-256 is `693725db6777014c2438162e3ebe4b91cadff683f46a25aaff267b7a1c8f8d00`.
+Both nonce fields, all 47 image entries, certificate chain, and other
+static fields equal the saved ticket. Only `srvc`, `srvn`, and signature
+changed. The new `srvc` equals the earlier live-nonce fresh ticket's
+value; `srvn` differs across the three requests. The private report and
+ticket are under `.ios2731/sep-research/xs-fork-sep-lineage-24C101/saved-nonce-tss-comparison/`.
+The first report code accidentally compared a nonexistent `certificates`
+JSON key; its broader other-top-level comparison still covered the
+certificate chain. The code and private report were corrected to check
+the actual `certificate_chain` key explicitly, which also matched.
+
+The guarded
+[`reissued_saved_nonce_sepfw_probe.py`](../../research/sep-24c101-probes/xs-fork-sep-lineage-24C101/reissued_saved_nonce_sepfw_probe.py)
+host-prepared all 16 signed IMG4 members, preserving the three raw
+members, on the same real `SEPFW` writer carrier and nonterminal
+Booter error-continuation kernel. The isolated 19-member manifest SHA-256
+is `beac2c1c13a92418010d43bb1a3552fc170b1123edda6f906332e8c1c6897911`;
+all member hashes and IMG4 roundtrips passed. Its patched iBEC IM4P
+and kernel IM4P match the prior device-tested hashes
+`8091cf55b98be5149aced70b7741840a206999d750339e8783e5bc6ad74c8895`
+and `3e4ff9fbb3f6f1691feb50bae473ac484b5054adb73b2e0975aee457c45734c5`.
+The operator supplied usbliter8 pwnDFU for one boot. The exact
+`DFU/PWND/CPID 0x8030/BDID 4/ECID` guard and all prepared member
+hashes passed. Both saved/reissued ticket nonces mismatched the live AP
+and SEP nonces, which stayed stable after iBEC and before `bootx`.
+`bootx` exited 0. Direct Serialis capture from absolute byte
+`12791235` produced the 108,809-byte private segment
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/reissued-saved-nonce-sepfw-state/serialis.diagnostic.raw`,
+SHA-256 `b4ed195a41bfb095a67d131e22533b216c62c386d911c4f3a898bf14351208c1`.
+SEP status 1, TZ0 acceptance, status 2, and `SEP booting` occurred, as
+in the earlier boot setup. There was no IMG4 ACK or ROM panic buffer.
+The kernel logged `AppleSEP:WARNING: SEP ROM timeout - no response`
+and panicked `SEP Boot Failure: ROM failed to ack Boot with:
+0xe00002d6` at `AppleSEPBooter.cpp:572`. No alive or `0xfd` was
+recorded. This is an **AP-observed ACK timeout**, not a decoded ROM
+status or proof of a particular ROM branch. ROM silence could also
+mean it stalled while reporting a failure.
+
+After the operator returned the phone to pwnDFU, the unchanged verified
+19-member `.ios2731/Ramdisk` control passed the target and member-hash
+guards; `fw boot` exited 0. Direct Serialis capture from absolute byte
+`12900044` produced the 219,527-byte private control segment
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/reissued-saved-nonce-sepfw-state/control-after-panic/control.serialis.snapshot.raw`,
+SHA-256 `34c20471a7b9dd0d004ab2eb8ca7ecbb0082a386b10784d47cac6401c12f3209`.
+It contains IMG4 ACK, `backboardd`, and `lockdownd`, and no panic at
+that checkpoint. The phone was left in normal control boot. No erase
+or Preboot write ran.
+
+The original saved ticket ACK, fresh live-nonce `0xe5`, and reissued
+saved-nonce ACK timeout are three observed outcomes, but the boots had
+different live hardware nonce/state. The reissue does **not** isolate
+`srvc`, `srvn`, signature, or nonce policy as the cause, and it does not
+answer why the original post-ACK boot lacked alive or `0xfd`.

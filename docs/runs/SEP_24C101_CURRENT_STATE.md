@@ -601,6 +601,24 @@ After the operator returned the phone to pwnDFU, the unchanged verified
 19-member `.ios2731/Ramdisk` control boot reached `SEP accepted IMG4`,
 `backboardd`, and `lockdownd` without panic in the captured Serialis
 segment. The phone was left in that normal control boot.
+Host ROM tracing corrected the parsed nonce field label from `nons` to
+`snon` and found two ways to reach the fresh `0xe5`: failed generic
+manifest validation clears the parser flag, or a successful validation
+is followed by a false platform/SEP-nonce policy result. A host-only
+Apple TSS request reissued the **saved** AP/SEP nonce pair: the new
+ticket has the same 47 image entries and certificate chain, but changes
+only `srvc`, `srvn`, and signature. A 19-member boot set using that
+ticket and the same genuine carrier was hash-verified and booted once.
+Both ticket nonces mismatched the stable live AP/SEP pair. Unlike the
+earlier saved-ticket ACK and fresh-ticket `0xe5`, this boot timed out
+waiting for the ROM ACK (`0xe00002d6`); no ROM panic buffer, alive
+marker, or `0xfd` was captured. The reissued ticket differs from the
+saved one only in `srvc`, `srvn`, and signature, but those runs also had
+different live device state. Their distinct outcomes do not isolate a
+ticket field or establish a third ROM policy branch. The unchanged
+verified control boot was restored afterward and reached `backboardd`
+and `lockdownd` without panic in its captured segment. The cause of the
+original saved-ticket post-ACK SEPOS silence still needs direct evidence.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 
