@@ -86,7 +86,7 @@ Investigation notes from hybrid iOS 27 bring-up, RootHide integration and device
 - [ROUND9_PHOTOS_AVATAR_CORRUPT](ROUND9_PHOTOS_AVATAR_CORRUPT.md)
 - [ROUND9_PHOTOS_LOCK_WALLPAPER_BLACK](ROUND9_PHOTOS_LOCK_WALLPAPER_BLACK.md)
 
-## Network, wireless, location and cellular (10)
+## Network, wireless, location and cellular (11)
 
 - [hybrid27 round3-network](2026-12-19-hybrid27-round3-network.md)
 - [hybrid27 round4-network](2026-12-19-hybrid27-round4-network.md)
@@ -98,6 +98,7 @@ Investigation notes from hybrid iOS 27 bring-up, RootHide integration and device
 - [hybrid27 round7-powerd-cellular-daemons](2026-12-19-hybrid27-round7-powerd-cellular-daemons.md)
 - [hybrid27 round7-weather-map-moon-metal](2026-12-19-hybrid27-round7-weather-map-moon-metal.md)
 - [hybrid27 wifi-bluetooth](2026-12-19-hybrid27-wifi-bluetooth.md)
+- [ROUND16_WIFI_AUTOJOIN_PPM](ROUND16_WIFI_AUTOJOIN_PPM.md)
 
 ## UI, Settings and SpringBoard (9)
 

@@ -78,3 +78,13 @@ remaining unverified subsystems are not established by this run.
   [ROUND15_FAIRPLAY_AOCP_QUERY](../research/ROUND15_FAIRPLAY_AOCP_QUERY.md).
   Repeat boot, offline downloads, video DRM, and AirPlay remain unverified on
   this build.
+- **Wi-Fi auto-join:** verified on the first clean boot of the `2,396`-record
+  `boot-hybrid-sep` set (`Kernelcache.im4p` `c7201323…`) with
+  `KernelHybridPPMResolver` bridging `24B156` legacy `libPPM` selector `12` to
+  `22H390` `sMethods[12]` (`en0` auto-joined without opening Settings,
+  `lastAutoJoined=2026-12-29 16:44:17 UTC`, `WiFiNetworkIsAutoJoined=True`, `0`
+  `autoJoinNotAllowedReason` / `admissionCheck failed` hits). See
+  [ROUND16_WIFI_AUTOJOIN_PPM](../research/ROUND16_WIFI_AUTOJOIN_PPM.md), which
+  also records the separate stored-DDI `launchd` Jetsam overlay abort
+  (`ddi-bak-20261229233924`). Repeat boot, wake/unlock auto-join, and media
+  regression checks remain unverified on `c7201323…`.
