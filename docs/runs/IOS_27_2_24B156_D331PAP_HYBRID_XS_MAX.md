@@ -88,3 +88,29 @@ remaining unverified subsystems are not established by this run.
   also records the separate stored-DDI `launchd` Jetsam overlay abort
   (`ddi-bak-20261229233924`). Repeat boot, wake/unlock auto-join, and media
   regression checks remain unverified on `c7201323…`.
+
+## Verified follow-up fixes (2026-12-30)
+
+- **`D431` jetsam product type:** replaced `"iPhone12,5"` with `"D431"` in
+  `device/launchdhook/lhook.c` and `device/hybrid27fix/l8hybrid27.c` and
+  deployed both universal dylibs over SSHRD (`/mnt1/usr/lib/lhook`
+  `3a5928ca…`, `/mnt1/usr/lib/l8hybrid27.dylib` `08559648…`, clean unmount).
+  Live `launchctl print` confirmed `com.apple.jetsamproperties.D431.plist` is
+  now active (`mobileassetd` `140 / 80 MB / 30 MB`, `assetsubscriptiond`
+  `40 / 10 MB / 8 MB`, `cameracaptured` `140 / 1900 MB / 50 MB`, `audiomxd`
+  `140 / 200 MB / 65 MB`, `SpringBoard` `160 / 500 MB / 500 MB`, `wifid`
+  `140 / 21 MB / 15 MB`, `OSLogRateLimit => 64`), with `0` `ABORT`/`SIGNAL`
+  lines across all 40 heartbeats and Wi-Fi auto-join intact. Re-testing with
+  stored `ddi-bak-20261229233924` restored remains pending.
+- **Rear camera switching (`1x <-> 2x`):** live `idevicesyslog` measured
+  `459 ms` on Switch 1 only (stock `BWBravoStreamSelector` slave-rate elevation
+  from `3` to `7` fps) and `< 1 ms` on Switches 2–6; no override added.
+- **Early-boot domestic passcode:** `lhook.c` now directly `dlopen`s
+  `l8localauth.dylib` for `SpringBoard`, `LocalAuthenticationUIService`, and
+  `coreauthd` (including via `xpcproxy`) before `.lhook_enabled` matches the
+  current boot session. Verified on hardware while `.lhook_enabled` still held
+  the prior boot UUID (`A94E19EA…` vs `A245302C…`, `SpringBoard` pid `40`,
+  `coreauthd` pid `133`): the domestic passcode prompt appeared immediately and
+  worked, after which `l8boot` updated `.lhook_enabled` and restarted
+  `SpringBoard` (`4431`) and `coreauthd` (`4440`). See
+  [ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH](../research/ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH.md).

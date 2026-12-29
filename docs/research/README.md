@@ -112,7 +112,7 @@ Investigation notes from hybrid iOS 27 bring-up, RootHide integration and device
 - [ROUND11_SPRINGBOARD_CMWAKE](ROUND11_SPRINGBOARD_CMWAKE.md)
 - [ROUND12_SETTINGS_ROWS_JETSAM](ROUND12_SETTINGS_ROWS_JETSAM.md)
 
-## System, files, apps, usability and audits (39)
+## System, files, apps, usability and audits (40)
 
 - [hybrid27 latent-bugs](2026-12-19-hybrid27-latent-bugs.md)
 - [hybrid27 round3-latent-bugs](2026-12-19-hybrid27-round3-latent-bugs.md)
@@ -140,6 +140,7 @@ Investigation notes from hybrid iOS 27 bring-up, RootHide integration and device
 - [ROUND10_SU_PASSWD_REGRESSION](ROUND10_SU_PASSWD_REGRESSION.md)
 - [ROUND11_DASH_XRASH_SHSHD](ROUND11_DASH_XRASH_SHSHD.md)
 - [ROUND12_UNITY_NC_FREEZE](ROUND12_UNITY_NC_FREEZE.md)
+- [ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH](ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH.md)
 - [ROUND8_DEVICE_HUNT_APPS](ROUND8_DEVICE_HUNT_APPS.md)
 - [ROUND8_DISCORD](ROUND8_DISCORD.md)
 - [ROUND8_FRAME_AND_SLICES](ROUND8_FRAME_AND_SLICES.md)

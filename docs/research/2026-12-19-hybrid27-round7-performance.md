@@ -128,6 +128,8 @@ The device is **not** thermally throttled (`Temperature = 31.79 °C`, `VirtualTe
 - **JetsamEvent logs:** Only **1** `JetsamEvent` exists (`JetsamEvent-2026-12-17-104637.ips`, from pre-hybrid `22H390`, `largestProcess: kernel_task`). Zero `JetsamEvent` files were written during the Dec 19 hybrid `24B156` boots — yet **`228`** launchd jobs carry last exit `-9`. This indicates heavy background/idle Jetsam exit churn (`EnablePressuredExit` / low `InactiveHardMemoryLimit: 6 MB` default) rather than single catastrophic OOM panics.
 
 ### JetsamProperties Selection: `D331p` (`22H390`) vs `D431` (`24B156`, active)
+> **Correction (2026-12-30):** Live `launchctl print` later showed `"iPhone12,5"` did **not** load `D431.plist` because `24B156` `/sbin/launchd` formats `com.apple.jetsamproperties.%s.plist` directly from the token; daemons ran at priority `30` with `(unlimited)` limits until `"iPhone12,5"` was replaced with `"D431"` in Round 17. See [ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH](ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH.md).
+
 On device, `/System/Library/LaunchDaemons/` contains `D321`/`D331`/`D331p` (iOS `18.7.12`, ~120.9 KB each, backed up as `.liter8-hybrid27-orig`) and `D421`/`D431` (iOS `27.2.1`, ~129.7 KB each). Because `<jbroot>/.liter8-hybrid27-product` does **not** exist on device, `lhook.c:1207` and `l8hybrid27.c:108` synthesize `hw.jetsam_properties_product_type = "iPhone12,5"`, selecting **`com.apple.jetsamproperties.D431.plist`** (4 GB A13 iPhone 11 Pro Max, iOS 27.2.1). *(Note: `sysctl` from an uninjected SSH shell reports `unknown oid`, which is expected since only `launchd` and injected processes see the interposer.)*
 
 Direct `plistlib` diff of `D331p.plist` vs `D431.plist`:
