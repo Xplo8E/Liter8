@@ -581,6 +581,11 @@ reentrancy or a stalled send may hide that header. The original A22/A23
 boot did not trap on that word. The remaining original-path possibilities include
 a silent ROM MMIO wait, failure around handoff, and SEPOS startup or AP
 receive failure. No one has yet measured which occurred on this phone.
+An attempted host-only same-boot carrier shortcut was rejected: the
+`rsepfirmware` handler's `uStuff` descriptor is not the separately
+allocated `SEPFW` payload. Moving it would assert a preload without
+proving its bytes or ownership. A direct fresh-ticket automatic-path
+boot still lacks a verified carrier; no new device boot was run.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

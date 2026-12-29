@@ -3479,3 +3479,36 @@ Raw offset and instruction checks (`r2 -n -a arm -b 64`) are:
 
 This is instruction and call-order evidence, not runtime proof that the
 post-ACK callees returned in the original device boot.
+
+One possible progress latch is **not ready for a device probe**:
+`0xa6a0..a6a8` constructs SEP-side address `0x241100040`, and
+`0xa760..a768` sets bit 0 after copying descriptor words. The exact
+normal DeviceTree's AP `sep` node instead declares `reg` at
+`0x42400000` (size `0x10000`). No AP mapping or unambiguous reset
+semantics for `0x241100040` has been established. Reading an assumed
+alias would give another indirect or unsafe result, not a post-ACK
+execution proof.
+
+### Rejected same-boot `rsepfirmware` descriptor alias
+
+A host-only candidate proposed moving the `rsepfirmware` upload's 0x28-byte
+`uStuff` descriptor into the `SEPFW` global after uploading fresh signed
+`sepi`. The first offset check used standalone `iBoot.raw`; verification
+against the **executed** `.ios2731/Ramdisk/iBEC.img4` IM4P payload
+(SHA-256 `03ee9c27806341ec0f9ddbbc203ae4f6ea04f630ecc8d5ff65a737fe4760cbad`)
+found the same callsite and globals. The `rsepfirmware` allowlist at
+`0xca4e4..ca508` includes `sepi`; changing its `rsep` input type would
+be unnecessary. At `0xcb56c` (bytes `2efcff97`), the handler calls
+`0xca624`, which publishes the `uStuff` tuple at `0x287920`.
+
+The alias is **rejected and unbooted**. The real `SEPFW` writer
+`0xca2cc` itself calls `0xca624` at `0xca37c`, then independently
+allocates/copies a second payload into the five-word descriptor at
+`0x2878d0..2878f0` (`0xca49c..ca4a8`). Equal descriptor sizes do not
+prove equivalent payloads. The real writer also requires 13 ABI
+arguments, including provider context in `X4`-`X7`, a live `X27`
+set by `0xcaed8` at `0xcaf08`, and five stack arguments. Recovery
+`bootx` lacks that setup. A one-call wrapper could falsely declare a
+nonzero `SEPFW` payload with the wrong bytes and ownership. The
+zero code span at `0xd1328..d17ff` does not resolve this ABI or data
+flow gap. No code was patched and no phone action followed this idea.
