@@ -79,3 +79,35 @@ Back up `/private/var/mobile/Library/AddressBook/AddressBookImages.sqlitedb*`, c
 ### Next step (operator approved 2026-12-29)
 
 Restart `lskdd` (operator approved), run `l8-debugserver16 --waitfor=lskdd` + `skipcall` (both already in jbroot) while tapping a lossless track in Music to capture the failing selector `0x12` request/response (and check whether the `86b50be` shim at `0xe49cc8` ran cleanly on a preceding `0xf4272de7756d1401` call before another unguarded opcode missed). No speculative FairPlay patch was written.
+
+## Addendum (2026-12-29): execution results
+
+### Avatar: resolved on device
+
+- Backed up `AddressBookImages.sqlitedb{,-wal,-shm}` to Data
+  `/private/var/root/Library/Liter8/r14-ab-bak-20261229/`.
+- Deleted the two `ABThumbnailImage` rows with `format=0`; the remaining two
+  `format=5` rows and the full-size rows were untouched (`integrity_check = ok`).
+- Contacts did not regenerate the deleted rows by opening alone; the avatar
+  went blank. The operator re-saved the contact photo in Contacts, after which
+  the Photos profile avatar rendered correctly. No repository change needed.
+
+### Apple Music lossless: live selector-0x12 capture with tunnel material
+
+- A second live capture (`l8-debugserver16 --waitfor=lskdd` + `skipcall` +
+  hardware breakpoint on `IOConnectCallStructMethod`) recorded **2,034
+  selector-0x12 calls** in one lskdd process, together with the `sel 0x6`
+  buffers: 37-byte request input and 41-byte response (`ucSetSecureTunnel`).
+- **Every failing call is an 80-byte `SendFPMessage` returning `-42650`
+  (436 times).** No other request size failed in this session; 48-byte and
+  64-byte calls all succeeded (the 48-byte guarded create-handle path returns
+  `(36,48)`).
+- The startup 80-byte call succeeds (`(69,80)`). Even with the captured 37/41
+  tunnel material injected into the `k22` emulator, the first 80-byte message
+  decrypts to a valid k22 opcode; subsequent messages do not match a stateless
+  decrypt, indicating the session key/state rotates after a message (the kext
+  invokes a kernel random-fill helper during response construction and updates
+  two 37/41-byte state regions). Identifying the failing 80-byte opcode needs
+  either correct state-rotation emulation or a different discriminator.
+- Raw captures and tunnel material remain transient under `/tmp/r15` (never
+  committed).
