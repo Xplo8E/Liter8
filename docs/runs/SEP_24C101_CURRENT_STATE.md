@@ -513,7 +513,9 @@ the first attempt before the load. The corrected same-boot command printed
 `SEP ROM boot panic` in `kernel_task`. The exact restore kernel's manager
 receive branch at raw `0x21a1cb0` selected its state-4 ROM-panic-buffer
 handler, which reached `SEPROMPanicBuffer.cpp:71`. No alive or `0xfd`
-message was observed in that run. This directly places a failure before
+message was observed in that run. The receive counter reached its expected
+ROM-panic-buffer length, so SEP-origin mailbox words reached the AP in this
+restore boot. This directly places a failure before
 SEPOS advertisement in the freshly signed **restore-mode** load. It does
 not establish that the earlier normal-mode saved-ticket run has the same
 cause. The unchanged 19-member normal control was then booted and reached

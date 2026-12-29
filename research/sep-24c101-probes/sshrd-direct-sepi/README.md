@@ -74,7 +74,9 @@ calls its ROM-panic-buffer handler at clean restore-kernel raw `0x219e7a0`;
 that calls `0x21afbcc`, which reaches the formatter at `0x21c692c` and
 the `SEPROMPanicBuffer.cpp:71` panic. The ROM panic is a direct failure
 in this restore-mode, freshly signed load, before the expected alive and
-Discovery messages. It does **not** prove that the earlier normal-mode
+Discovery messages. Its counter reached the expected ROM-panic-buffer
+word count, proving SEP-origin messages reached the AP in this boot.
+It does **not** prove that the earlier normal-mode
 saved-ticket boot failed for the same reason: that run reached Booter's
 IMG4 ACK but emitted no ROM-panic log, and its exact runtime `sepi`/nonce
 pair was not recorded.

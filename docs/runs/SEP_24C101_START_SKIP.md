@@ -3230,6 +3230,12 @@ its LR `0x21afc74` follows the call to raw `0x21c692c`, whose formatter
 reaches `SEPROMPanicBuffer.cpp:71` at raw `0x21c29a0`. These bytes were
 checked in the exact restore kernel extracted from the boot set and match
 the corresponding AppleSEPManager call-site bytes in the earlier normal image.
+At raw `0x21afc4c..c70`, the handler increments its received-word count
+at buffer+`0x10`, compares it with the expected count at buffer+`0x08`,
+and takes the formatter branch when equal. The observed LR `0x21afc74`
+therefore records a completed ROM-panic-buffer receive, not only a
+timeout with no mailbox input. The words themselves are preserved in
+the private panic segment but have no decoded rejection reason yet.
 This is a ROM-panic-buffer handling path, not a seputil error return.
 The panic blob is opaque here; it does not reveal a specific SEP ROM
 rejection code. **Inference:** this freshly signed restore-mode load
