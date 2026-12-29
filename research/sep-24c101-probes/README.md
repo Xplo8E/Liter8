@@ -1,17 +1,19 @@
 # 24C101 n104ap SEP research probe source
 
 This directory tracks the Python source used for the private `.ios2731/sep-research/`
-experiments. The 17 `.py` files are byte-for-byte snapshots of the ignored
-sources. The actual firmware, tickets, signed boot sets, device identifiers,
-and raw Serialis logs remain private. The outcomes and hashes are in
+experiments. The original 17 `.py` files are byte-for-byte snapshots of the
+ignored sources; `fresh_sepi_sepfw_writer_probe.py` is a new tracked probe
+that points to those same private inputs. The actual firmware, tickets,
+signed boot sets, device identifiers, and raw Serialis logs remain private.
+The outcomes and hashes are in
 [the AKS run note](../../docs/runs/SEP_24C101_START_SKIP.md) and
 [the current state](../../docs/runs/SEP_24C101_CURRENT_STATE.md).
 
-The scripts use their original `.ios2731/sep-research/` directory layout to
-locate private inputs and place generated output. Copy a selected source back
-to the corresponding ignored path, preserving the relative directory layout,
-before using it. Do not execute a tracked copy in place: its `__file__` based
-paths can resolve to the wrong root. These are exact-build research artifacts,
+The original snapshot scripts use their `.ios2731/sep-research/` directory
+layout to locate private inputs and place generated output. Copy a selected
+snapshot back to the corresponding ignored path before using it. The new
+`fresh_sepi_sepfw_writer_probe.py` explicitly binds its private paths and
+can run from this tracked location. These are exact-build research artifacts,
 not generic Liter8 workflow scripts or a validated SEP fix. In particular,
 `--boot` sends commands to the phone; host preflight and a device run are
 different evidence levels.
@@ -25,18 +27,21 @@ different evidence levels.
 | `pre_ibec_fresh_original_dt_probe.py` | Fresh pre-iBEC chain booted the kernel; `seputil` could not find `sep-firmware.img4` in the new ticket-hash Preboot directory. |
 | `fresh_sepi_generic_probe.py` | Generic `firmware` upload of `sepi` did not preload it; the same Preboot lookup failed. |
 | `fresh_sepi_ibec_path_probe.py` | Host-only iBEC path experiment; its `--boot` branch is disabled. |
-| `fresh_sepi_rsep_preload_probe.py` | One-BL recovery redirect with `sepi` sent as `rsepfirmware`; no preload property observed. The redirect bypasses required `X27` setup. |
+| `fresh_sepi_rsep_preload_probe.py` | One-BL recovery redirect with `sepi` sent as `rsepfirmware`; no preload property observed. The redirect passes a recovery property name where the callee expects an on-disk file path. |
 | `fresh_sepi_property_branch_probe.py` | Terminal branch discriminator; no positive `sepfw-loaded` branch observed. Inherits the flawed one-BL redirect. |
 | `fresh_sepi_property_setter_probe.py` | Terminal setter discriminator; setter not reached. Inherits the flawed one-BL redirect. |
 | `fresh_sepi_property_global_probe.py` | Terminal pointer/size discriminator; positive branch not reached. Inherits the flawed one-BL redirect. |
 | `fresh_sepi_preload_gate_probe.py` | Host-only gate override idea; `--boot` is disabled because forcing the property without a descriptor is unsafe. |
-| `fresh_rsep_carrier_preload_probe.py` | Fresh `rsep` carrier and one-BL redirect still took the Preboot failure path. The redirect bypasses required `X27` setup; stock `rsep` exports `uStuff`, not `SEPFW`. |
+| `fresh_rsep_carrier_preload_probe.py` | Fresh `rsep` carrier and one-BL redirect still took the Preboot failure path. The redirect's input ABI is wrong; stock `rsep` exports `uStuff`, not `SEPFW`. |
+| `fresh_sepi_sepfw_writer_probe.py` | A guarded recovery upload branch calls the real `SEPFW` writer with the parsed `sepi` and its five stack arguments. Fresh-ticket A22 caught a pre-ACK ROM panic header; its nonterminal variant hit Booter's send-failure panic; a one-instruction error-branch variant captured ROM status `0xe5`. The saved-ticket comparison with the same carrier reached IMG4 ACK, then later failed to initialize SEP without alive or `0xfd`. |
 
 The one-BL scripts are retained to show what was actually tested and why the
 negative results do not disprove the stock on-disk `sepi` preload route.
-They must not be reused as a candidate fix. Host tracing found that the real
-loader wrapper establishes `X27` from a writable path buffer; recovery
-`bootx` did not. A separate stock `rsepfirmware` handler publishes a 0x28-byte
+They must not be reused as a candidate fix. The earlier claim that the
+one-BL redirect failed because `X27` was unset was wrong: the callee sets
+`X27` itself at exact iBEC raw `0xcbab0`. The actual static ABI error is
+passing a recovery property name to a file-backed loader. A separate stock
+`rsepfirmware` handler publishes a 0x28-byte
 `uStuff` descriptor, while iBoot publishes `SEPFW` from separate globals and
 the kernel looks up both names separately. Aliasing the two would also cross
 distinct allocation lifetimes and signed FourCC digests.

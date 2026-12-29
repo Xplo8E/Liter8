@@ -475,13 +475,13 @@ fresh `irecovery -q` could not connect and USB showed a normal-mode
 iPhone, so no repeat control boot was run then. A24 and A25v2 were
 subsequently booted with separate phone-side control recoveries as
 recorded above.
-An additional exact iBEC trace corrected the earlier recovery one-BL
-preload premise: `sub_cac70` depends on live `X27`, which the genuine
-on-disk wrapper sets from a 0x200-byte path buffer but recovery
-`bootx` does not establish. The prior zero/absent `sepfw-loaded` result
-disproves that particular patch, not the stock wrapper or fresh
-`sepi` delivery. No runtime selected size or SEP-side rejection was
-captured, so the SEPOS root cause remains open.
+An additional exact iBEC trace initially blamed the failed recovery
+one-BL preload redirect on missing `X27`. That attribution was later
+corrected: `sub_cac70` sets `X27` itself at raw `0xcbab0`. The redirect
+still has the wrong input ABI because recovery passes a property name
+where the callee expects an on-disk file path. The prior zero/absent
+`sepfw-loaded` result disproves that particular patch, not the stock
+wrapper or fresh `sepi` delivery.
 The private probe scripts now have a byte-identical tracked source snapshot
 with per-probe outcomes in
 [`research/sep-24c101-probes/`](../../research/sep-24c101-probes/README.md).
@@ -567,9 +567,9 @@ arm. Whether that opcode was received in the manual runs is not recorded.
 The restore SSHRD DeviceTree was flag 1 yet its manual load also failed
 with `0xe5`, so the flag-0 arm is not necessary for this error. A
 one-instruction branch probe was built and verified on the host but left
-unbooted because its result could be ambiguous. The priority remains
-delivering fresh `sepi` to the original
-flag-1 automatic path within one nonce-bound boot.
+unbooted because its result could be ambiguous. A later guarded carrier
+delivered fresh `sepi` to the flag-1 boot path; its distinct ROM result is
+recorded below.
 Focused Cebu B1 ROM tracing now shows that the Booter's `0xff/0x6a`
 "SEP accepted IMG4" ACK is sent at ROM `0x68bc` **before** the ROM's
 cache/MMIO, descriptor, image mapping, and low-level handoff calls at
@@ -581,11 +581,26 @@ reentrancy or a stalled send may hide that header. The original A22/A23
 boot did not trap on that word. The remaining original-path possibilities include
 a silent ROM MMIO wait, failure around handoff, and SEPOS startup or AP
 receive failure. No one has yet measured which occurred on this phone.
-An attempted host-only same-boot carrier shortcut was rejected: the
-`rsepfirmware` handler's `uStuff` descriptor is not the separately
-allocated `SEPFW` payload. Moving it would assert a preload without
-proving its bytes or ownership. A direct fresh-ticket automatic-path
-boot still lacks a verified carrier; no new device boot was run.
+The host-only `uStuff` descriptor alias was correctly rejected:
+`SEPFW` has a separate allocation. A new guarded iBEC branch instead
+calls the stock `SEPFW` writer with the recovery upload handler's parsed
+`sepi` tuple and five stack arguments. Device testing reached the
+kernel's SEP boot path. The first A22 variant caught a pre-ACK
+`0x00ff00ff` ROM panic header. The nonterminal variant hit Booter's
+send-failure panic while the ROM panic was arriving. A one-instruction
+diagnostic continuation captured the complete ROM buffer: status
+`0xe5`, return offsets `0x67c0, 0xa154, 0x67c0, 0xa154, 0x6db4, 0x3b80`.
+This is the same exact ROM failure as both earlier manual fresh loads.
+The saved-ticket comparison used the same carrier and kernel, with both
+ticket nonces mismatching the live AP and SEP nonces. It reached
+`SEP accepted IMG4` and initial userspace, but never alive or `0xfd`
+and later panicked `Failed to initialize SEP`. Thus fresh ticketing is
+not a sufficient fix. The ticket-dependent ROM branch and the original
+saved-ticket post-ACK silence remain distinct unresolved stages.
+After the operator returned the phone to pwnDFU, the unchanged verified
+19-member `.ios2731/Ramdisk` control boot reached `SEP accepted IMG4`,
+`backboardd`, and `lockdownd` without panic in the captured Serialis
+segment. The phone was left in that normal control boot.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

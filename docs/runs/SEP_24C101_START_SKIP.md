@@ -2277,7 +2277,7 @@ show W0, the globals, the exported DeviceTree, or the executing iBEC bytes.
 | Generic `firmware` upload would preload fresh `sepi` | The live-nonce boot still made `seputil` read the absent Preboot file and panic. | Device-disproved as a sufficient preload. |
 | Redirecting iBEC's `sepfw-path` default would affect recovery `bootx` | That property is used by the on-disk boot function, outside recovery `bootx`. The candidate was disabled before boot. | Host-disproved for this boot path. |
 | `rsepfirmware` necessarily rejects `sepi` by its W4 type | `sub_ca4c0` admits `rsep`, `sepi`, and `stg1`; W4 is overwritten before the later range check. Empty command output does not establish device acceptance. | Incorrect static type claim; runtime acceptance unresolved. |
-| One recovery BL redirect would publish a usable preload | The boot reached `seputil`, which took the absent/zero `sepfw-loaded` branch and hit the same missing file. Later exact ABI tracing found the redirect skipped a required live `X27` setup; see the correction below. | Device-disproved as a sufficient patch, **not** a valid test of the stock preload wrapper. |
+| One recovery BL redirect would publish a usable preload | The boot reached `seputil`, which took the absent/zero `sepfw-loaded` branch and hit the same missing file. Later exact ABI tracing found that the redirected callee expects an on-disk file path, while recovery passes a property key. The earlier missing-`X27` claim was corrected below. | Device-disproved as a sufficient patch, **not** a valid test of the stock preload wrapper. |
 
 The latest control boot reached `backboardd` and `lockdownd` without panic.
 Neither fresh-`sepi` boot reached `SEP accepted IMG4`, so neither answers
@@ -3052,14 +3052,15 @@ shows this is **not** an ABI-equivalent call. Recovery `bootx` sets
 `X3=0x117cc8` at raw `0x61a4..61bc`. The genuine on-disk caller at
 `0x1a18..1a50` additionally builds a writable 0x200-byte scratch/path
 buffer and passes its start in `X4`/`X5`, end in `X6`, and the table in
-`X7` to wrapper `sub_caed8`. That wrapper copies `X4` into live `X27`
-at `0xcaf08` before calling `sub_cac70` at `0xcaf14`. The inner helper
-does not assign `X27` before placing it on `sub_ca2cc`'s stack at
-`0xcada0`; the value flows through `sub_ca4c0` and the IMG4 evaluation
-path. The one-BL recovery patch bypassed this setup, so its successful
-host `bootx` command and kernel progress cannot validate the stock
-on-disk preload ABI. The influence of the inherited recovery `X27` on
-the observed zero-size publication remains **unproved**.
+`X7` to wrapper `sub_caed8`. That wrapper copies `X4` into `X27` at
+`0xcaf08` before calling `sub_cac70` at `0xcaf14`. **Correction:** the
+earlier claim that the inner helper needs this inherited `X27` was wrong.
+Its `sub_11baa4` helper sets `X27` to the static table at `0xcbab0`
+before the writer call. The decisive ABI mismatch is earlier:
+`sub_cac70` passes its `X0..X3` to a file-backed read at `0xcad18`,
+where recovery supplied the `/boot/sep-firmware` property key rather
+than the on-disk `sepfw-path` file. The one-BL recovery result cannot
+validate the stock preload ABI.
 
 `sub_cac70` initializes its verifier-selected size output to zero at
 `0xcacb4..cacb8`. `sub_ca2cc` can return success after storing a
@@ -3070,11 +3071,10 @@ output without a nonzero check. **Conditional inference:** if the
 patched iBEC executed and this loader returned success in the earlier
 boot, the absent positive preload-global trap points more strongly to
 a zero size than a null pointer. No runtime value, parser arm, or
-`X27` was captured. A property-only `sepfw-loaded=1` change remains
-unsafe. A terminal trap just after the two global stores at raw
-`0xca4ac` could directly measure size (`X9`), allocation (`X23`),
-inherited `X27`, and global base (`X8`), but would diagnose this invalid
-call path rather than itself prove SEPOS recovery.
+`X27` was captured in that earlier boot. The proposed zero-size
+explanation was conditional and is not established. A property-only
+`sepfw-loaded=1` change remains unsafe. The genuine writer carrier
+documented below replaced this invalid call path.
 
 The probe source is now tracked under
 [`research/sep-24c101-probes/`](../../research/sep-24c101-probes/README.md),
@@ -3434,7 +3434,9 @@ can still take the flag-0 arm. More decisively, the earlier restore SSHRD
 manual `0xe5` run's exact DeviceTree had `sepfw-load-at-boot=1`.
 Therefore flag 0 is not necessary for the observed ROM error, and that
 one-site candidate is not a justified SEP fix. The direct unresolved
-test is fresh-signed `sepi` on the original flag-1 automatic-load path.
+test at this point was fresh-signed `sepi` on the original flag-1
+automatic-load path. The later genuine `SEPFW` writer carrier ran that
+comparison and captured its ROM result below.
 A proposed stock `seputil --rom status` query on the verified control was
 cancelled without execution after kernel RE showed selector 3 sends an
 active mailbox RPC and returns Booter's cached status. It would not
@@ -3506,9 +3508,111 @@ The alias is **rejected and unbooted**. The real `SEPFW` writer
 allocates/copies a second payload into the five-word descriptor at
 `0x2878d0..2878f0` (`0xca49c..ca4a8`). Equal descriptor sizes do not
 prove equivalent payloads. The real writer also requires 13 ABI
-arguments, including provider context in `X4`-`X7`, a live `X27`
-set by `0xcaed8` at `0xcaf08`, and five stack arguments. Recovery
-`bootx` lacks that setup. A one-call wrapper could falsely declare a
-nonzero `SEPFW` payload with the wrong bytes and ownership. The
+arguments, including provider context in `X4`-`X7` and five stack
+arguments. The earlier claim that a missing live `X27` caused the
+one-BL redirect to fail was wrong: `sub_cac70` sets `X27` itself at
+raw `0xcbab0`. Recovery `bootx` still passes a property name where
+that callee expects an on-disk file path. A one-call wrapper could falsely
+declare a nonzero `SEPFW` payload with the wrong bytes and ownership. The
 zero code span at `0xd1328..d17ff` does not resolve this ABI or data
 flow gap. No code was patched and no phone action followed this idea.
+
+### Genuine `SEPFW` writer carrier: four direct boots
+
+The rejected descriptor alias above remains rejected. A different guarded
+patch uses the **executed** 24C101 iBEC's real `rsepfirmware` success path.
+At raw `0xcb3cc`, the handler obtains the upload tuple in
+`X22,X19,X20,X21`; `0xcb430` parses IMG4 and `0xcb43c..cb440` loads
+its four output words into `X22,X24,X25,X26`. `0xcb438` computes the
+source end in `X23`. The type check at `0xcb480` precedes the call.
+The patch changes the `BL sub_ca624` at `0xcb56c` from `2efcff97` to
+`BL 0xd1328` (`6f170094`). A guarded 64-byte RX cave after a
+non-fallthrough branch places that parsed tuple in `X0..X3`, sets
+`W4='sepi'`, arranges the source and upload tuple in `X5..X7` plus
+the five stack arguments, then tail-branches to the real writer
+`0xca2cc`. The writer builds `uStuff` and independently allocates the
+five-word `SEPFW` descriptor at `0x2878d0..2878f0`; its result returns
+to the unchanged handler check at `0xcb570`. This is static ABI
+evidence, not a direct runtime dump of descriptor bytes.
+
+The tracked research source is
+[`fresh_sepi_sepfw_writer_probe.py`](../../research/sep-24c101-probes/xs-fork-sep-lineage-24C101/fresh_sepi_sepfw_writer_probe.py).
+Exact patched iBEC IM4P SHA-256:
+`8091cf55b98be5149aced70b7741840a206999d750339e8783e5bc6ad74c8895`.
+The signed image round-tripped and host disassembly resolved both branch
+targets. The nonterminal kernel is the previously device-tested endpoint
+poll image with exactly 14 A22/A23 bytes reversed. One diagnostic variant
+changed its Booter raw `0x219a2a8` from `CBZ W23,+0x20` (`17010034`)
+to `B +0x20` (`08000014`) to let ROM panic receipt finish after an
+early send failure. Its IM4P SHA-256 is
+`3e4ff9fbb3f6f1691feb50bae473ac484b5054adb73b2e0975aee457c45734c5`.
+This error-path change is a probe, not a fix.
+
+All four operator-directed boots used the same 24C101 n104ap phone,
+private isolated boot sets, exact ECID/chip/pwnDFU guards, and no erase
+or Preboot write. Fresh IMG4s were signed and round-tripped to the live
+AP/SEP nonces, and both were rechecked after iBEC. Serialis was read
+directly from its `capture.raw` file, starting at a recorded byte offset.
+The immutable segments below are under private
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/fresh-sepi-sepfw-writer-host-preflight/`.
+
+| Boot | Serialis bytes and SHA-256 | Device observation |
+| --- | --- | --- |
+| Fresh ticket, A22/A23 | `serialis.diagnostic.raw`: 45,153, `a2cb1313940e42ee77eb9b51f9e1c75bd776f6fbc27ba27ddf255c695da922f1` | `bootSEP` ran; A22 caught raw `0x00ff00ff` before IMG4 ACK. The designed trap prevented panic-buffer receipt. |
+| Fresh ticket, nonterminal kernel | `serialis.clean.raw`: 46,959, `fac86e7b46a121165f98149004b0f86e18b6a46093e1ed8b73b905b065722e5a` | Booter panicked `SEP boot message send failed` after the `0xfe` send failed while manager state 4 was receiving a ROM panic. |
+| Fresh ticket, Booter error continuation | `serialis.sendfail.raw`: 55,961, `557daac0d1f4620b31d0456eddec51e332cd169793b2fd923aae4d8ee1cea090` | Full `SEP ROM boot panic` decoded to **`0xe5`**, frames `0x67c0, 0xa154, 0x67c0, 0xa154, 0x6db4, 0x3b80`; no IMG4 ACK, alive, or `0xfd`. This exactly matches both earlier fresh manual-load panics. |
+| Saved ticket, same carrier and kernel | `serialis.saved.later.raw`: 206,964, `84d2559b1d2fc986645dd338981109ebdbf3cd2d4deec1e591e3db81359bb2ea` | Saved `BNCH` and `snon` both mismatched live AP/SEP nonce; both live values stayed stable after iBEC. Nevertheless ROM sent IMG4 ACK, userspace reached `backboardd`/`lockdownd`, then `Failed to initialize SEP` panicked. No ROM panic, alive, or `0xfd` was recorded. |
+
+The saved run printed `saved: fresh sepi signed` because it reused the
+generic signer's label. Its bytes used the saved IM4M; that label was
+wrong. The signed manifest diff changes only `BNCH`, `snon`, `srvc`,
+`srvn`, and signature; the image digest entries match. Apple's
+[ticket field documentation](https://apple-docs.everest.mt/docs/private-cloud-compute/appendix_uniqtags/)
+calls `srvn` a signing-service salt. No direct `srvc`/`srvn` test was
+found in this ROM image-policy branch.
+
+Decoded return `0x67c0` pins fresh `0xe5` to `0x67b4..67bc`, not
+the separate `0xe5` site at `0x4e44..4e4c`. This proves policy
+`W23=1` and result `W24=0` at `0x66e0 -> 0x6720 -> 0x6770 -> 0x67b4`.
+`W24=0` arises either when parser flag `+0xc0` is clear (`0x65d4`,
+`0x6620`), or when `0xb1e8` returns zero after it is set. In mode 2,
+`0xb1e8` compares parsed `nons` with two ROM nonce sources at
+`0x2214788` and `0x2214211`; other platform checks can fail too.
+The saved ACK with the same carrier implies nonzero `W24` **if**
+`W23` remained 1, but the saved live policy value was not captured.
+The fresh `0xe5` is a confirmed image-policy failure; exact nonce
+mismatch is a **candidate**, not a demonstrated root cause.
+
+The saved-ticket post-ACK silence is reproduced with the genuine
+carrier and still lacks a SEP execution-state measurement. The ACK
+proves generic manifest validation returned success, but comes before
+ROM setup and image handoff; it proves neither a live SEP nonce match
+nor SEPOS execution. The pre-ACK `0xe5` and post-ACK silence are
+separate failure stages and cannot be merged into one root-cause claim.
+
+Further bounded host tracing places the ACK send at Cebu B1 ROM raw
+`0x68bc`, followed by setup at `0x68f0` and `0x6968`, then image path
+`0x6b68 -> 0x3438 -> 0x3aa4 -> 0x2c68`. That path programs
+SEP-internal `0x241280000` registers. A possible progress bit at
+`0x241100040` has no verified AP-visible mapping or reset semantics.
+Booter's state byte `+0xb2=0x65` is set by the ACK itself; it is not
+proof of SEPOS execution. A nonterminal AP kdebug event at clean kernel
+raw `0x21a1c20..21a1c48` could record a received mailbox word, but
+*no* event would still conflate ROM wait, failed image handoff, and
+silent SEPOS. The A25v2 V4 outbox snapshot establishes only that no
+word was pending at its ten-second sample. Another such boot would not
+resolve this post-ACK state. The next direct discriminator needs a
+SEP-side trace or a validated AP-visible boot-progress register.
+
+After the saved-ticket diagnostic panic, the operator returned this
+phone to usbliter8 pwnDFU. The unchanged active control manifest SHA-256
+was `190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`;
+all 19 member hashes and the exact target guard passed before upload.
+`fw boot --work-dir .ios2731 --board n104ap --python .venv/bin/python3`
+exited 0 after `bootx`. Direct Serialis capture from absolute byte
+`12517938` produced the 237,033-byte private segment
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/saved-sepfw-control-after-panic/control.serialis.snapshot.raw`,
+SHA-256 `d47819489b79a821d697708e0a8a702c39a95140aa11765586c71c62921da60e`.
+It contains one `SEP accepted IMG4`, `backboardd`, and `lockdownd`, with
+no `panic(` or `iBoot Panic` at that checkpoint. The phone was left in
+the verified normal control boot. No erase or Preboot write ran.
