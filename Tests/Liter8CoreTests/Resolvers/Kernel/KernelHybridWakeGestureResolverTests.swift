@@ -187,8 +187,8 @@ final class KernelHybridWakeGestureResolverTests: XCTestCase {
         // Verify wired into KernelBootHybridSEPResolver with zero byte overlap against ALL siblings.
         let hybridRecords = try KernelBootHybridSEPResolver().resolve(in: image)
         // 2115 before Round 12 + 64 wake-gesture + 7 IOSurface signaled-only eviction
-        // + 15 inlined developer_mode_state byte checks.
-        XCTAssertEqual(hybridRecords.count, 2223)
+        // + 15 developer_mode_state + 22 FairPlay create + 97 FairPlay AOCP query.
+        XCTAssertEqual(hybridRecords.count, 2320)
         let ownIDs = Set(wgRecords.map(\.id))
         let hybridByID = Dictionary(uniqueKeysWithValues: hybridRecords.map { ($0.id, $0) })
         for rec in wgRecords {

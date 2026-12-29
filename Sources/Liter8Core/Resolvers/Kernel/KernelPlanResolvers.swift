@@ -205,6 +205,7 @@ public struct KernelBootHybridSEPResolver: Sendable {
             + KernelHybridWakeGestureResolver().resolve(in: image)
             + KernelHybridDeveloperModeResolver().resolve(in: image)
             + KernelHybridFairPlayCreateResolver().resolve(in: image)
+            + KernelHybridFairPlayAOCPQueryResolver().resolve(in: image)
             + KernelHybridVMFlagsResolver().resolve(in: image)
             + KernelHybridGPURoleResolver().resolve(in: image)
             + KernelHybridSandboxBuiltinProfileResolver().resolve(in: image)
