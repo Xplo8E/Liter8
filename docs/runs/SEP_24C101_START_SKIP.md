@@ -4229,12 +4229,32 @@ configuration, then calls `0xce1c` with the input pointer, length, and
 output. `0xce1c` initializes and finalizes a hash context and emits
 48 bytes; its initialization data includes the SHA-384 IV at ROM raw
 `0x123f8`. This identifies the algorithm as SHA-384 for the
-parser-provided manifest byte span. ROM `0xb2e8..b2f4` compares that
-digest with the cached 48-byte type-2 controller record using
+parser-provided manifest byte span. The parser table at raw
+`0x12930..0x1298f` assigns output `+0x20` to the context-0 IM4M
+wrapper with flags `0x1`; unlike the IM4P entry's flags `0x8`, this
+entry does not request the wrapper header. The generic parser's
+`0x10070..0x1008c` branch therefore stores the wrapper's **content**
+pointer and length. `0x1113c..1116c` carries that pair to validator
+state `+0x18/+0x20`, which the callback hashes. The content is the
+complete DER-encoded IM4M object, consistent with the saved and fresh
+Preboot paths being SHA-384 of their respective IM4M files. This is
+static ABI and parser evidence, not a readback of the live hash. A
+read-only host DER walk of the verified control `SEP.img4` found one
+context-0 wrapper whose 9,520-byte content equals
+`.ios2731/apticket.im4m` byte for byte; the SHA-384 digests match.
+
+ROM `0xb2e8..b2f4` compares that digest with the cached 48-byte type-2
+controller record using
 `0x9620 -> 0x5698` (zero on equality). The controller value and the
 fresh boot's live validity flags remain unmeasured. A public
 [A18 Image4 analysis](https://amarioguy.github.io/2025/10/20/iboot_image4_validator.html)
 describes a previous-manifest-hash hardware check; applying that name
-to this T8030 record remains an inference. This correction identifies
+to this T8030 record remains an inference. The exact executed iBSS and
+iBEC each have the same `boot-manifest-hash` DeviceTree builder and
+zero-result stub at raw `0x65748`; a bounded iBEC code scan found no
+direct construction of controller address `0x241480000` or presumed AP
+alias `0x41480000`. This neither identifies the record's producer nor
+excludes an indirect bootloader MMIO access. The on-disk DeviceTree's
+zero template is not a live record readback. This correction identifies
 the callback, but neither proves why fresh `0xe5` occurred nor locates
 the saved-ticket post-ACK stall. No phone action or SEP fix followed.
