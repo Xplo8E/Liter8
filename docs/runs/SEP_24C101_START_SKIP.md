@@ -4160,3 +4160,21 @@ containing the inferred AP counterpart `0x41280000` of the ROM's
 `0x241280000` block. The earlier A28 read of a different inferred
 alias bus-faulted. The MMIO words are not a validated AP progress
 source. No phone action or new boot set followed this host trace.
+
+### Fresh `0xe5` policy-enable input: ROM hardware flags
+
+The `0x67b4` `0xe5` branch requires `W23=1` after `W24=0`.
+`W23` is computed at `0x6138..6154`: it is 1 when either
+`sub_7c6c()` or `sub_7d48()` returns a set bit, otherwise it is
+`sub_8020() ^ 1`. These helpers read SEP RAM flags
+`0x2214722`, `0x2214720`, and `0x221472a`. ROM initialization at
+`0x79c8..7a08` sets `0x2214720` from the low 16 bits of hardware
+`0x23d2e8000` (`0xc2e9` versus `0x32b3`); `0x7a34..7a98`
+sets `0x2214722` from whether hardware `0x23d2bc404` equals
+`0xa050c030`. `0x7fa0..7fd4` can set `0x221472a` from other
+hardware-status helpers. The fresh panic proves `W23=1` in that run,
+but the saved-ticket ACK run did not capture these flags. The policy
+enable is therefore not directly selected by `BNCH`, `snon`, `srvc`,
+or `srvn` at this branch. Their influence on `W24` remains open; this
+trace does not identify the failed fresh-ticket predicate or the
+saved-ticket post-ACK stall.

@@ -714,6 +714,11 @@ so those zero values do not indicate a denied debugger gate. No ROM
 writer or ROM-PC format for `CPUT` was found; adding the boot argument
 alone would not identify the stall. The host-only instruction paths and
 trace limits are in [the post-ACK trace-source check](SEP_24C101_START_SKIP.md#post-ack-rom-writes-and-ap-trace-source-check-host-only).
+ROM `0x6138..6154` also shows that `W23`, the enable input for the
+fresh `0xe5` branch, comes from hardware-derived flags in SEP RAM.
+Its value was 1 in the fresh panic but was not captured in the saved
+ACK boot. This does not establish which `W24` predicate failed or why
+the saved boot went silent after ACK. See [the exact flag trace](SEP_24C101_START_SKIP.md#fresh-0xe5-policy-enable-input-rom-hardware-flags).
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
