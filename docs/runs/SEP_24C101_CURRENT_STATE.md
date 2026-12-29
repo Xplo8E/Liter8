@@ -570,6 +570,17 @@ one-instruction branch probe was built and verified on the host but left
 unbooted because its result could be ambiguous. The priority remains
 delivering fresh `sepi` to the original
 flag-1 automatic path within one nonce-bound boot.
+Focused Cebu B1 ROM tracing now shows that the Booter's `0xff/0x6a`
+"SEP accepted IMG4" ACK is sent at ROM `0x68bc` **before** the ROM's
+cache/MMIO, descriptor, image mapping, and low-level handoff calls at
+`0x68f0`, `0x6968`, and `0x6b68`. The ACK never established SEPOS
+execution. The bounded post-ACK callees show MMIO checks and panic
+paths, not an evident IM4M/SEP-nonce comparison. ROM panic writing
+on the first non-reentrant entry precedes its buffer with `0x00ff00ff`;
+reentrancy or a stalled send may hide that header. The original A22/A23
+boot did not trap on that word. The remaining original-path possibilities include
+a silent ROM MMIO wait, failure around handoff, and SEPOS startup or AP
+receive failure. No one has yet measured which occurred on this phone.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

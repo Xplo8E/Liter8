@@ -169,3 +169,26 @@ cancelled before execution. Exact kernel selector 3 sends an active
 mailbox RPC and waits for Booter's cached response; it is not an
 independent SEPOS execution or Discovery measurement. It could perturb
 the working control without resolving the original post-ACK gap.
+
+## Original property-1 IMG4 ACK boundary
+
+Focused Cebu B1 ROM tracing resolved what the original automatic boot's
+`SEP accepted IMG4` log actually proves. ROM `0x68bc` calls `0x9e94`,
+which emits `0xff/0x6a` through `0x9a04`; this is the Booter ACK. ROM
+then calls `0x11e8` at `0x68f0`, descriptor/MMIO setup `0x6bb8` at
+`0x6968`, and image/page-table setup `0x3438` at `0x6b68`.
+`0x3438` reaches `0x388c` and low-level handoff `0x2c68` later.
+**Therefore the ACK precedes SEPOS handoff.** It cannot establish that
+those calls completed or SEPOS executed.
+
+The bounded post-ACK `0x11e8` body checks cache/control MMIO and has
+ROM panic codes `0xdf` and `0xe7`; `0x6bb8 -> 0xa668` configures MMIO,
+waits, and has panic codes `0x22` and `0x3b`. These bodies do not visibly
+compare an IM4M or SEP nonce after the ACK. On its first non-reentrant
+entry, ROM's panic writer sends `0x00ff00ff` before its buffer; a
+reentrant entry or stalled mailbox send need not produce that AP-visible
+header. The original A22/A23 boot did not hit that trap. This excludes
+an *observed* transported ROM-panic header there,
+but not a silent MMIO wait, an unreported later failure, or SEPOS startup
+failure. A stale ticket remains unproved as the cause. The next useful
+probe must measure post-ACK ROM progress or SEP execution directly.

@@ -3439,3 +3439,43 @@ A proposed stock `seputil --rom status` query on the verified control was
 cancelled without execution after kernel RE showed selector 3 sends an
 active mailbox RPC and returns Booter's cached status. It would not
 independently measure post-ACK SEPOS execution or Discovery.
+
+### Original IMG4 ACK is before ROM handoff
+
+Focused Cebu B1 ROM call-path tracing found the `0xff/0x6a` sender:
+`0x68bc BL 0x9e94`, then `0x9e9c..9ea8 -> 0x9a04` places opcode
+`0x6a` on SEP endpoint `0xff`. This is the word logged by Booter as
+`SEP accepted IMG4`. The same ROM path subsequently calls
+`0x11e8` at `0x68f0`, `0x6bb8` at `0x6968`, and image setup `0x3438`
+at `0x6b68`; the latter reaches `0x388c` and low-level handoff
+`0x2c68`. **The ACK is before image handoff**, so the earlier ACK
+did not prove SEPOS ran. `0x11e8` performs cache/control MMIO checks
+with ROM panic codes `0xdf`/`0xe7`; `0x6bb8 -> 0xa668` copies parsed
+descriptor fields, configures MMIO, and has waits and `0x22`/`0x3b`
+panic paths. No direct IM4M/SEP-nonce comparison was identified in
+these bounded post-ACK bodies. On its first non-reentrant entry, the
+ROM panic writer sends header `0x00ff00ff` before its buffer; a reentrant
+entry or stalled mailbox send need not expose that header. The word
+would reach A22 if transported through the inspected normal manager
+route. The original A22/A23 device run hit neither trap. That excludes
+a captured ROM-panic header there,
+but does not rule out a silent wait, failed handoff, or SEPOS startup
+without AP-visible messages. Ticket staleness remains a hypothesis,
+not a demonstrated post-ACK cause.
+
+The disassembled input is the local 86,016-byte `AppleSEPROM-Cebu-B1`,
+SHA-256 `e3b11f624e3382a203c1f781b889b407554668936c86b0e2d41d229976317a1b`.
+Raw offset and instruction checks (`r2 -n -a arm -b 64`) are:
+
+| ROM offset | Bytes | Instruction | What it establishes |
+| --- | --- | --- | --- |
+| `0x68bc` | `760d0094` | `bl 0x9e94` | ACK sender is called. |
+| `0x9e9c` | `400d8052` | `mov w0, 0x6a` | Sender's opcode argument. |
+| `0x9ea8` | `d7feff97` | `bl 0x9a04` | Message builder is called. |
+| `0x9a24` | `e81f0032` | `mov w8, 0xff` | Builder sets endpoint `0xff`. |
+| `0x68f0` | `3eeaff97` | `bl 0x11e8` | Later cache/control work. |
+| `0x6968` | `94000094` | `bl 0x6bb8` | Later descriptor/MMIO work. |
+| `0x6b68` | `34f2ff97` | `bl 0x3438` | Later image setup/handoff path. |
+
+This is instruction and call-order evidence, not runtime proof that the
+post-ACK callees returned in the original device boot.
