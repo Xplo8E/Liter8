@@ -2885,7 +2885,7 @@ SEP` panic. It contains no A24 trap, no `SEP/OS is alive`, and no `0xfd`
 marker. The terminal trap's absence means no **qualifying first read
 return** was captured after the ACK. It does not establish that SEPOS
 failed to execute: a missing new callback, a read that did not return,
-or the Booter-status guard changing all remain possible. A25's timer
+or the Booter-status guard changing all remain possible. A25v2's timer
 MMIO read is the next direct discriminator after a verified control
 boot. The phone-side control boot is pending another pwnDFU transition;
 the host control set is already restored.
@@ -2901,7 +2901,7 @@ and `WFE` when it is nonzero (`0xa3a4c48..c64`). The matching V4
 `+0x628` releases/restores after the mailbox read. Thus a callback
 waiting for this lock could fail to reach A24's post-return trap, even
 with a pending outbox word. No runtime lock value or owner was captured,
-so contention is a **candidate**, not the finding. A25 deliberately
+so contention is a **candidate**, not the finding. A25 and A25v2 deliberately
 reads `OUTBOX_CTRL` through the checked MMIO mapping without this lock.
 
 ### A25 10-second outbox-status fallback: host only, unbooted
@@ -2946,5 +2946,48 @@ scheduling, an earlier panic, or any failed guard remain possible.
 Independent comparison found only the one hook and cave touched (114
 bytes actually differ); the original `didTimeout` entry stub is
 unchanged. The exact preimages and disassembly are in the private
-builder and record. A24 remains the next device boot; A25 is a fallback
-only if its result leaves this question open.
+builder and record. A25 was prepared as A24's fallback. A24 has since
+been booted without a trap; the guard-complete A25v2 below supersedes
+A25 as the next timer diagnostic.
+
+### A25v2 timer guard and lock snapshot: host verified, unbooted
+
+The private v2 builder and exact preimage record are under
+`.ios2731/sep-research/sep-live-boundary-24C101/timeout-mmio-probe/v2/`.
+It derives from the device-tested A22/A23 raw kernel and produces raw
+SHA-256
+`19ac1687212cae24c3c2a50bc4b5322368d3f78a09192e2ad619da019ece9189`.
+The same manager+`0x100` 10-second timer hook at raw `0x21a1b24`
+branches into the 124-byte dead `didTimeout` body. Unlike A25, **every
+path from this hook reaches `BRK #0xA26`**, including guard failures;
+there is no console I/O, MMIO write, or return to the timer callback.
+Kuna disassembly confirms all 31 cave instructions and branch targets.
+Whole-file comparison with the A22/A23 raw found only the hook and cave
+changed (120 bytes actually differ).
+
+At the trap, `W1` is 0 for a valid V4 MMIO snapshot, 1 for a null
+processor, 2 for a non-V4 vtable, 3 for a null V4 lock pointer, or 4
+for a null MMIO mapping. `W2` is Booter+`0xb2` or `0xffffffff` if
+Booter is absent; `W3` is manager state, `W4` actual power, and `X5`
+the processor pointer. Only with `W1=0`, `W0` is the raw
+`OUTBOX_CTRL` at mapping+`0x810c` and `X7` is the raw lock word at
+`*(processor+0xe0)`; `X8` is the mapping address plus `0x8000`, not
+the `IDLE_STATUS` value. The lock and MMIO reads require an authenticated
+vtable equal to one of the two exact V4 tables and nonnull pointers.
+A nonzero lock word at this timer instant does not identify its owner
+or prove why A24 did not return. A zero `W0 & 0x00f00000` says only
+that V4 saw no pending outbox bits then. An absent A26 trap would mean
+the callback did not reach the hook before another termination, or the
+candidate was not executing; no guard silently exits.
+
+The isolated 19-artifact set is
+`.ios2731/sep-research/sep-live-boundary-24C101/timeout-mmio-probe/v2/Ramdisk.A25v2.timer-guard-reasons.host-preflight/`,
+manifest SHA-256
+`30f562abfc51a350e478f2234edf2a65d3d22e1bbdadfd3e837c8709d325f9be`.
+All 19 members verify; only `Kernelcache.img4` differs from A25, SHA-256
+`ce9c00dfc5bdc6d972cac25eebd4f208febf134eaf4ec9a58b40195f7662f2ce`.
+The extracted IM4P payload matches the v2 raw and its embedded ticket
+matches `.ios2731/apticket.im4m`. The active control manifest remains
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
+A25v2 is more discriminating but deliberately terminal in any timer
+state. It has not been staged or device-booted.

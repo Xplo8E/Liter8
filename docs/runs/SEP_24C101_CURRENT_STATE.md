@@ -448,8 +448,11 @@ post-ACK read trap reached `SEP accepted IMG4` and the same later `seputil`
 panic, but did not trap. This leaves no captured qualifying post-ACK
 read return; it does not prove no callback or SEP execution failure. The
 host control set is restored and the phone-side control boot awaits a
-new pwnDFU transition. The separately packaged A25 10-second V4
-outbox snapshot remains host-verified and unbooted. Booter sends opcode `0x06`
+new pwnDFU transition. A25v2 is now host-verified and packaged separately:
+its 10-second manager timer trap always reports the guard reason, and
+on a valid V4 path captures `OUTBOX_CTRL` and the lock word. It is
+unbooted and is the next direct diagnostic after control recovery.
+Booter sends opcode `0x06`
 and the `0xfe` shared-buffer descriptor before the `0x6a` ACK. That ACK
 only clears its wait flag; the AP does not check SEP nonce or SEPOS-alive
 before returning success. It cannot establish SEP-side execution or rule
