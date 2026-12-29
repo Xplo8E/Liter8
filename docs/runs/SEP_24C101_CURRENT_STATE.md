@@ -444,9 +444,12 @@ are in [the AKS run note](SEP_24C101_START_SKIP.md).
 The first callback logger probe failed before the IMG4 ACK: synchronous
 serial output from interrupt-disabled context panicked in `seputil`. Its
 control boot subsequently reached initial userspace. The replacement A24
-post-ACK read trap and A25 10-second V4 outbox snapshot are host-verified
-and packaged separately, but neither has run on the phone. A24 is the next
-direct boot; A25 is conditional on its result. Booter sends opcode `0x06`
+post-ACK read trap reached `SEP accepted IMG4` and the same later `seputil`
+panic, but did not trap. This leaves no captured qualifying post-ACK
+read return; it does not prove no callback or SEP execution failure. The
+host control set is restored and the phone-side control boot awaits a
+new pwnDFU transition. The separately packaged A25 10-second V4
+outbox snapshot remains host-verified and unbooted. Booter sends opcode `0x06`
 and the `0xfe` shared-buffer descriptor before the `0x6a` ACK. That ACK
 only clears its wait flag; the AP does not check SEP nonce or SEPOS-alive
 before returning success. It cannot establish SEP-side execution or rule
@@ -457,8 +460,9 @@ was already completed and directly captured in Serialis at offset
 It reached `backboardd` and `lockdownd` without a panic in that snapshot.
 The later pwnDFU reply referred to this already completed recovery: a
 fresh `irecovery -q` could not connect and USB showed a normal-mode
-iPhone, so no repeat control boot was run. A24 is the next pending
-diagnostic, and no new diagnostic boot has run.
+iPhone, so no repeat control boot was run then. A24 was subsequently
+booted as recorded above; its own phone-side control recovery remains
+pending the operator's next pwnDFU transition.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

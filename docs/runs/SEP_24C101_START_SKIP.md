@@ -2824,7 +2824,7 @@ ACK, or defer telemetry to a context where interrupts are enabled. A
 trap on manager state 5 alone is insufficient because state 5 precedes
 the ACK. No candidate replacement has been device-booted yet.
 
-### A24 post-ACK first-read trap: host verified, unbooted
+### A24 post-ACK first-read trap: device-tested negative
 
 The replacement avoids callback I/O. It starts from the device-tested
 A22/A23 raw kernel, SHA-256
@@ -2867,7 +2867,42 @@ All hashes match; only `Kernelcache.img4` differs from A22/A23. Its
 embedded IM4M exactly matches the saved `.ios2731` ticket, and the
 IMG4 contains one A24 BRK and none of the failed serial logger format.
 The active `.ios2731/Ramdisk/` remains the verified control. **A24 has
-not been device-booted at this checkpoint.**
+now been device-booted.** The operator supplied usbliter8 pwnDFU;
+`irecovery -q` returned `CPID: 0x8030`, `BDID: 0x04`, and
+`PWND: usbliter8`. Both 19-member manifests passed hash checks before
+upload. The A24 `fw boot` host command exited 0, and the host restored
+the original `.ios2731/Ramdisk/` directory and reverified both
+manifests immediately afterward. No erase or Preboot write ran.
+
+Direct Serialis bytes from absolute offset `9048491` produced the
+private immutable snapshot
+`.ios2731/sep-research/sep-live-boundary-24C101/post-ack-probe/A24.serialis.snapshot-panic.raw`
+(229,481 bytes, SHA-256
+`999d047e70f520f06ad7cd9e79eb1c8715ab206f61781c239c572e8b5cfefb90`).
+It contains one `SEP booting`, one `Shmbuf for SEP`, one `SEP accepted
+IMG4`, 121 `no sks endpoint to send to`, and one `Failed to initialize
+SEP` panic. It contains no A24 trap, no `SEP/OS is alive`, and no `0xfd`
+marker. The terminal trap's absence means no **qualifying first read
+return** was captured after the ACK. It does not establish that SEPOS
+failed to execute: a missing new callback, a read that did not return,
+or the Booter-status guard changing all remain possible. A25's timer
+MMIO read is the next direct discriminator after a verified control
+boot. The phone-side control boot is pending another pwnDFU transition;
+the host control set is already restored.
+
+The blocked-read alternative has an exact instruction path. In clean
+24C101 V4 `+0x5d8`, the authenticated `+0x620` call at
+`0xfffffff00827d758..d770` precedes the `+0x668` read of
+`OUTBOX_CTRL` at `0x827d784..d79c`. V4 `+0x620` at
+`0xfffffff00827e058..e08c` loads processor+`0xe0` and calls
+`0x827e92c`; its resolved kernel target is
+`0xfffffff00a3a4c38`. That target uses `LDXR`/`CASA` on the lock word
+and `WFE` when it is nonzero (`0xa3a4c48..c64`). The matching V4
+`+0x628` releases/restores after the mailbox read. Thus a callback
+waiting for this lock could fail to reach A24's post-return trap, even
+with a pending outbox word. No runtime lock value or owner was captured,
+so contention is a **candidate**, not the finding. A25 deliberately
+reads `OUTBOX_CTRL` through the checked MMIO mapping without this lock.
 
 ### A25 10-second outbox-status fallback: host only, unbooted
 
