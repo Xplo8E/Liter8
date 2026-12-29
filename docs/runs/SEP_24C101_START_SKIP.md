@@ -3224,9 +3224,9 @@ and `0xfd`. The panic's AppleSEPManager section begins at runtime
 Mach-O file/VM base `0xfffffff007004000` maps the receive LR
 `0xfffffff04ce91cb4` to exact restore-kernel raw `0x21a1cb4`.
 At raw `0x21a1ca0..cb4`, manager+`0xdc` equals 4, then the receive path
-passes manager+`0xe8` and the incoming word to raw `0x219e7a0`.
+passes manager+`0xe8` and the incoming word to raw `0x219a7a0`.
 That reads the panic buffer at object+`0x1c0` and calls raw `0x21afbcc`;
-its LR `0x21afc74` follows the call to raw `0x21c692c`, whose formatter
+its LR `0x21afc74` follows the call to raw `0x21c292c`, whose formatter
 reaches `SEPROMPanicBuffer.cpp:71` at raw `0x21c29a0`. These bytes were
 checked in the exact restore kernel extracted from the boot set and match
 the corresponding AppleSEPManager call-site bytes in the earlier normal image.
@@ -3235,14 +3235,55 @@ at buffer+`0x10`, compares it with the expected count at buffer+`0x08`,
 and takes the formatter branch when equal. The observed LR `0x21afc74`
 therefore records a completed ROM-panic-buffer receive, not only a
 timeout with no mailbox input. The words themselves are preserved in
-the private panic segment but have no decoded rejection reason yet.
-This is a ROM-panic-buffer handling path, not a seputil error return.
-The panic blob is opaque here; it does not reveal a specific SEP ROM
-rejection code. **Inference:** this freshly signed restore-mode load
-fails before SEPOS can advertise `0xfd` or mark itself alive. It does
+the private panic segment. This is a ROM-panic-buffer handling path, not
+a seputil error return. The earlier `0x219e7a0` and `0x21c692c` targets
+were transcription errors: the exact `BL` bytes at raw `0x21a1cb0`
+(`bc e2 ff 97`) and `0x21afc70` (`2f 4b 00 94`) resolve to
+`0x219a7a0` and `0x21c292c`. **Inference:** this freshly signed
+restore-mode load fails before SEPOS can advertise `0xfd` or mark itself alive. It does
 not prove the earlier normal-mode saved-ticket silence has the same
 cause, because that earlier boot had no recorded ROM panic and its
 runtime `sepi`/nonce pair was not captured.
+
+The exact private panic segment was decoded with the public T8030 ROM
+format and key using
+[`decode_rom_panic.py`](../../research/sep-24c101-probes/sshrd-direct-sepi/decode_rom_panic.py).
+The 392-byte encoded panic has an eight-byte seed followed by 384 encrypted
+bytes. The checked decoder emits marker `0xff`, status `0xe5`, and six ROM
+return offsets relative to `0x240000000`:
+`0x67c0, 0xa154, 0x67c0, 0xa154, 0x6db4, 0x3b80`; the remaining 40
+qwords are zero. A wrong-key decode fails the shape guard, and reapplying
+the keystream reproduces the encoded bytes. The private panic blob is
+not committed.
+
+The public Cebu B1 ROM, SHA-256
+`e3b11f624e3382a203c1f781b889b407554668936c86b0e2d41d229976317a1b`,
+has `BL 0x5ed8` at `0xa150`, matching return `0xa154`. Public A0,
+SHA-256 `5ffcfb56f365994cf43b2da27a62b83cc71d4ad10893d9896599b64203f0d312`,
+has no call there. **Revision inference:** the captured ROM path is B1;
+the phone's ROM bytes were not dumped. In B1, `0x67b4..67bc` executes
+`MOV W0,#0xe5; MOV X1,X19; BL 0x5088`; `0x5088` writes the panic
+record and does not return. This explains the decoded `0x67c0` LR.
+
+The `0xe5` branch requires nonzero `W23` at `0x6770`. Its value comes
+from platform/config checks at `0x6138..6154`: `0x7c6c` and `0x7d48`
+read cached MMIO-derived flags; otherwise `W23` is the inverse of
+`0x8020`, which tests a ROM mode latch and another hardware predicate.
+The latch is set through mailbox opcode 9 with nonzero data
+(`0x9b7c..9ba0 -> 0x9c04 -> 0x7fa0`). The same path calls the ROM IMG4
+parser at `0x60f0`. Its output byte at `SP+0x120` starts zero and can be
+filled from an optional parsed field at `0x892c..8938`. The observed
+`0xe5` takes the zero-byte arm at `0x6448..644c`, first pass through
+`0x6620..6624`, and the nonzero-`W23` branch. A nonzero byte takes
+`0x924c`, whose success path bypasses `0xe5`.
+
+This identifies the **ROM branch that stopped the restore-mode boot**,
+but not which cached flag, latch, or hardware predicate failed, or why
+the parsed byte was zero. It is not a demonstrated ticket/nonce rejection.
+The earlier normal-mode boot did not record this panic and still needs a
+same-mode discriminator before this cause can be projected onto its
+missing `0xfd` message. The public decoder and ROM provenance are linked
+in the [direct-load research note](../../research/sep-24c101-probes/sshrd-direct-sepi/README.md).
 
 After the operator returned the phone to pwnDFU, the unchanged 19-member
 `.ios2731/Ramdisk` control boot completed. The private 249,519-byte

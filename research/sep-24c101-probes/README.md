@@ -67,3 +67,6 @@ device-tested: the remote shell reached the load line, then the restore
 kernel reported a `SEP ROM boot panic` before alive or `0xfd`. The original normal-boot
 silence remains a separate, unproved cause. The unchanged SEP-less
 control boot was restored afterward.
+The tracked panic decoder now identifies ROM status `0xe5` and a Cebu B1
+platform/config gate. The branch-level evidence, corrected restore-kernel
+call targets, and limits are in that directory's research note.

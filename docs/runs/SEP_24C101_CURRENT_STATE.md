@@ -522,6 +522,18 @@ cause. The unchanged 19-member normal control was then booted and reached
 `backboardd` and `lockdownd` without panic. No Preboot/Data write or erase
 occurred. Exact artifacts and the host correction are in
 [`sshrd-direct-sepi/README.md`](../../research/sep-24c101-probes/sshrd-direct-sepi/README.md).
+The exact ROM panic has since been decoded to status `0xe5` and return
+offsets `0x67c0, 0xa154, 0x67c0, 0xa154, 0x6db4, 0x3b80`. Public Cebu B1
+ROM instructions match the return sites; A0 does not match `0xa154` as a
+call return. In B1, `0x67b4..67bc` deliberately emits `0xe5` when the
+platform/config predicate `W23` is nonzero on the parser's zero-output
+arm. `W23` depends on cached MMIO flags and a ROM mailbox opcode-9 mode
+latch; the recorded panic does not identify the failing subcheck.
+This is **not** proof of a ticket/nonce rejection or of the earlier
+normal-mode `0xfd` root cause. The two previously reported restore-kernel
+call targets `0x219e7a0` and `0x21c692c` were transcription errors;
+their exact `BL` bytes resolve to `0x219a7a0` and `0x21c292c`. The
+tracked decoder and instruction evidence are in the linked research note.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

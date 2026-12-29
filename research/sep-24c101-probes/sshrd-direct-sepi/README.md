@@ -70,14 +70,53 @@ independently recorded. No `load-return` was observed. The post-run one-shot SSH
 passed host syntax inspection; that correction has not been device-run.
 
 The panic stack's AppleSEPManager receive branch has manager state 4 and
-calls its ROM-panic-buffer handler at clean restore-kernel raw `0x219e7a0`;
-that calls `0x21afbcc`, which reaches the formatter at `0x21c692c` and
-the `SEPROMPanicBuffer.cpp:71` panic. The ROM panic is a direct failure
-in this restore-mode, freshly signed load, before the expected alive and
+calls its ROM-panic-buffer handler at clean restore-kernel raw `0x219a7a0`;
+that calls `0x21afbcc`, which reaches the formatter at `0x21c292c` and
+the `SEPROMPanicBuffer.cpp:71` panic. The earlier notes reported both
+branch targets incorrectly (`0x219e7a0` and `0x21c692c`); the exact
+`BL` instruction bytes at `0x21a1cb0` and `0x21afc70` resolve to the
+corrected addresses. The ROM panic is a direct failure in this
+restore-mode, freshly signed load, before the expected alive and
 Discovery messages. Its counter reached the expected ROM-panic-buffer
 word count, proving SEP-origin messages reached the AP in this boot.
-It does **not** prove that the earlier normal-mode
-saved-ticket boot failed for the same reason: that run reached Booter's
+
+## Decoded ROM panic and bounded cause
+
+`decode_rom_panic.py` decodes this exact private Serialis segment using
+the [public T8030 panic format and key](https://github.com/Cryptiiiic/SEPROMPanicDecrypt)
+and checks the expected input SHA-256 and decoded shape. It reports status
+`0xe5` and ROM return offsets `0x67c0, 0xa154, 0x67c0, 0xa154, 0x6db4,
+0x3b80` from base `0x240000000`. A wrong-key check fails the shape guard;
+XOR round trip reproduces the ciphertext. The private panic bytes remain
+outside Git.
+
+The [public Cebu ROM collection](https://securerom.fun/) supplied
+`AppleSEPROM-Cebu-B1` (86,016 bytes, SHA-256
+`e3b11f624e3382a203c1f781b889b407554668936c86b0e2d41d229976317a1b`)
+and `AppleSEPROM-Cebu-A0` (262,144 bytes, SHA-256
+`5ffcfb56f365994cf43b2da27a62b83cc71d4ad10893d9896599b64203f0d312`).
+Both remain private host inputs. **Revision inference:** B1 has a `BL` at
+`0xa150` returning to the decoded `0xa154`, while A0 has no call there.
+The B1 mapping fits the other decoded returns; no phone ROM dump was taken.
+
+In B1, `0x67b4` sets `W0=0xe5` and `0x67bc` calls the nonreturning ROM
+panic writer `0x5088`, producing decoded LR `0x67c0`. `0x6770` reaches
+this branch when `W23` is nonzero. `W23` comes from the platform/config
+checks at `0x6138..6154`: cached MMIO-derived flags via `0x7c6c` and
+`0x7d48`, or the inverse of `0x8020`. The latter checks a mode latch
+set through ROM mailbox opcode 9 and a further hardware predicate. The
+panic does **not** identify which check had which runtime value.
+
+The same path first calls the ROM IMG4 parser at `0x60f0`. Its output
+byte `SP+0x120` starts zero; the nonzero arm would call `0x924c` and
+bypass the `0xe5` site on success. The observed `0xe5` instead implies
+the zero-output arm (`0x6448..644c`, `0x6620..6624`, `0x66e0`) and
+nonzero `W23`. That byte is copied from an optional parsed IMG4 field
+at `0x892c..8938`; its exact meaning and why it was zero here are not
+proved. In particular, `0xe5` is **not** an established ticket or nonce
+verification error. This is a direct cause for the SSHRD restore-mode ROM
+panic, not yet the cause of the earlier normal-mode post-ACK silence.
+The normal-mode saved-ticket run reached Booter's
 IMG4 ACK but emitted no ROM-panic log, and its exact runtime `sepi`/nonce
 pair was not recorded.
 
