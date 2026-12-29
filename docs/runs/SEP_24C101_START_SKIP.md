@@ -3319,3 +3319,61 @@ image. The separate `sepPanicCheck` timer stub masks a trace-count
 check, as the earlier `didTimeout`/timer analysis above established.
 Restoring that stub alone would be an indirect boot, so this run does
 not treat it as a verified cause or next phone test.
+
+### Fresh `sepi` on normal root: two direct manual-load boots
+
+The first isolated normal-root probe changed only the exact 24C101
+DeviceTree `/chosen/sepfw-load-at-boot` value from 1 to 0, signed the
+full chain and `sepi` to live AP and SEP nonces before iBEC, and rechecked
+both nonces after iBEC and before `bootx`. Its saved-ticket host bake
+checked a 20-member set with `sepi` embedded in an extra ramdisk. Serialis
+recorded `/chosen/sepfw-load-at-boot = 0x0` and `Skipping SEP firmware
+load`. SSH confirmed boot args without `rd=md0` and normal sealed root
+`/dev/disk1s1 on /`. The uploaded ramdisk did not appear as `/dev/md*` or
+a mounted volume, so the embedded file was inaccessible; its upload also
+caused some port logs to say `isBootedFromRamDisk(): YES`. The operator
+approved a single Data-backed file under `/private/var/run`. The host
+copied the fresh-signed 6,990,509-byte `sepi.img4`, verified phone-side
+SHA-256 `d0086d38a0fd1f450e9a1cae73bd9d8997a784052ac76dc18dd5ec2abf918d64`,
+then invoked stock `/usr/libexec/seputil --load` once. SSH printed
+`load-start` but disconnected without `load-return`. A22 fired by design
+with X0=`0x00ff00ff`, X8=`0xff`, at the manager's `0xff/0xff` mode-4
+entry before the original state store. Its 10,113-byte private Serialis
+segment has SHA-256
+`ff5f1acc2eaa1bfdeb600e957d4cb9d03a4ce431907b73605b987482790bc014`.
+This trap proves a SEP word reached the AP; it prevented the remaining
+ROM-panic-buffer receive and cannot itself identify the ROM error.
+
+The follow-up host guard extracted the earlier device-tested endpoint-poll
+kernel IM4P and confirmed that it differs from the A22/A23 IM4P in exactly
+14 bytes at the two trap sites. The new 19-member full chain used that
+non-terminal kernel, the same skip-auto-load DeviceTree edit, fresh live
+nonces, and **no extra ramdisk**. The first same-boot SSH helper attempt
+stopped before copying/loading because it expected the prior Data file;
+`/private/var/run` had no such file after the reboot. The helper was
+corrected to create it when absent, and then verified the new phone-side
+hash before exactly one stock `seputil --load`. Normal root and absence of
+`rd=md0` were checked again. SSH printed `load-start` and disconnected
+without `load-return`. The 11,667-byte private Serialis segment at
+`.ios2731/sep-research/normal-ram-sepi-24C101/normal-clean-kernel-state/serialis.manual-load.raw`,
+SHA-256
+`4f565637613c9aaf5e6b432dea0f65af17e81b733371e3740f7e7664b55f2a1b`,
+contains a full `SEP ROM boot panic` at `SEPROMPanicBuffer.cpp:71` and no
+prior IMG4 ACK, alive, or `0xfd`. The SHA-guarded decoder returned
+status `0xe5` and ROM return offsets
+`0x67c0, 0xa154, 0x67c0, 0xa154, 0x6db4, 0x3b80`, **identical** to the
+restore SSHRD direct-load panic. This rules out restore mode and the
+secondary ramdisk as necessary for `0xe5` in the manual-load path. It
+does not establish which ROM `W23` subcheck failed, or transfer the cause
+to the earlier flag-1 automatic-load run that reached IMG4 ACK.
+
+After the operator returned the phone to pwnDFU, the unchanged 19-member
+`.ios2731/Ramdisk` control was verified and booted. Its private
+184,540-byte snapshot at
+`.ios2731/sep-research/normal-ram-sepi-24C101/normal-clean-kernel-state/control-after-e5.serialis.snapshot.raw`,
+SHA-256
+`4b14867a24c024611bf9403684afe473b2371e4bf3bd3876eec64dff9b0b2a19`,
+contains `backboardd`, `lockdownd`, and one `SEP accepted IMG4`, with no
+panic in the captured segment. No erase or Preboot write occurred. The
+script and exact guard/replay details are in
+[`normal-ram-sepi/README.md`](../../research/sep-24c101-probes/normal-ram-sepi/README.md).

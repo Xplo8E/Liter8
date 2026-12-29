@@ -70,3 +70,14 @@ control boot was restored afterward.
 The tracked panic decoder now identifies ROM status `0xe5` and a Cebu B1
 platform/config gate. The branch-level evidence, corrected restore-kernel
 call targets, and limits are in that directory's research note.
+
+## Normal-root fresh `sepi` experiment
+
+[`normal-ram-sepi/`](normal-ram-sepi/README.md) tracks two fresh-ticket
+normal-root manual loads through stock `seputil` selector 6. The first
+confirmed the skip-auto-load DeviceTree branch and caught raw
+`0x00ff00ff` with the A22 terminal receive trap. The second omitted the
+secondary ramdisk and reversed A22/A23; it produced a full SEP ROM panic
+that decodes to the same `0xe5` and ROM stack as the restore SSHRD run.
+The exact W23 platform/config subcheck and the cause of the earlier
+saved-ticket automatic boot's missing alive/`0xfd` remain unproved.

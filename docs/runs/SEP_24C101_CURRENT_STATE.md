@@ -534,6 +534,26 @@ normal-mode `0xfd` root cause. The two previously reported restore-kernel
 call targets `0x219e7a0` and `0x21c692c` were transcription errors;
 their exact `BL` bytes resolve to `0x219a7a0` and `0x21c292c`. The
 tracked decoder and instruction evidence are in the linked research note.
+Two fresh-ticket manual `sepi` loads then tested the corresponding normal
+iOS root path. A four-byte DeviceTree edit set
+`/chosen/sepfw-load-at-boot=0`; Serialis confirmed that stock
+`data-protection` skipped its automatic load. The first boot uploaded a
+secondary RAM disk, but no `/dev/md*` appeared. A hash-verified, operator
+approved copy of `sepi` to one `/private/var/run` Data path reached stock
+`seputil --load` and fired the existing A22 terminal trap on raw SEP word
+`0x00ff00ff`, before the ROM panic payload. The cleaner follow-up omitted
+the RAM disk and reversed exactly the 14 A22/A23 trap bytes while keeping
+the tested endpoint poll. Its normal root, fresh-ticket manual load
+produced a full SEP ROM panic. The guarded decoder returned **the same
+`0xe5` and six ROM addresses** as the restore SSHRD run, before IMG4 ACK,
+alive, or `0xfd`. This establishes a ROM platform/config failure for the
+normal-root **manual-load** path, independently of restore mode and a stale
+ticket. The original saved-ticket automatic-load run had flag 1, reached
+IMG4 ACK, and recorded no ROM panic; its later silence is still a
+separate unresolved path. The subsequent verified control boot reached
+`backboardd` and `lockdownd` without panic in the captured Serialis
+segment. Exact boot files, hashes, mistakes, and limits are in
+[`normal-ram-sepi/README.md`](../../research/sep-24c101-probes/normal-ram-sepi/README.md).
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 
