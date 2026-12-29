@@ -672,9 +672,9 @@ checks returned, and no live value or ROM PC has been obtained.
 The fresh-ticket `0xe5`
 policy comparison separately involves an IM4M-derived 48-byte
 validator output and a hardware-record-derived 48-byte value with
-unknown semantic identity. Their live equality and the exact callback
-algorithm are unproved; this does not explain the saved-ticket
-post-ACK silence. The executed iBEC's zero-result
+unknown semantic identity. The callback algorithm is identified below
+as SHA-384; their live equality is unproved. This does not explain the
+saved-ticket post-ACK silence. The executed iBEC's zero-result
 `boot-manifest-hash` branch is byte-identical in stock iBEC at its
 guard and string-reference sites, so that branch is not a newly
 introduced patch defect. See
@@ -737,6 +737,16 @@ The archived `iBoot.raw` is the stock iBEC raw image, not a separate
 normal-iBoot manifest producer. The pre-iBEC fresh-ticket runner mints
 its ticket after uploading raw iBSS; whether that affects the controller
 record is unproved.
+
+A host follow-up checked the independent iOS 14 T8030 emulator report
+and the boot-mode hypothesis. A13 and the XS fork share the recovery
+iBEC plus `rdtr`/`rkrn` packaging pattern; tags alone do not identify
+an A13-only mistake. The final opcode-6 byte and five-word `SEPFW`
+descriptor remain uncaptured. Both tested tickets lack `AMNM`, so the
+mode-1 48-byte comparison is a candidate for fresh `0xe5`, but the
+parser flag and cached-record validity remain alternatives. The
+independent report and direct discriminator are in the
+[external review brief](../reviews/SEP_24C101_EXTERNAL_REVIEW_BRIEF.md#host-follow-up-to-independent-mode-assessment).
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).

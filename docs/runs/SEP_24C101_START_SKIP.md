@@ -4199,11 +4199,19 @@ descriptor flags when those tags are parsed, so the tag checks are not
 a demonstrated explanation for these two runs. This is a static
 inference; the live descriptor flags were not dumped.
 
-The mode-1 arm at `0xb2c8..b2f4` requires descriptor `+0xba=0`, a
-valid cached 48-byte record returned by `sub_1d24`, and descriptor
-`+0x38` set before `sub_9620` compares that record with descriptor
-bytes `+0x39..+0x68`. At `0x89b4..89e8`, the parser sets `+0x38`
+The mode-1 arm at `0xb2c8..b2f4` **skips this comparison** if
+descriptor `+0xba` is nonzero. Parser `0x8ff0..900c` sets that flag
+only for a nonzero `AMNM` value; neither inspected ticket contains
+`AMNM`. With `+0xba=0`, the arm requires a valid cached 48-byte
+record returned by `sub_1d24` and descriptor `+0x38` set before
+`sub_9620` compares that record with descriptor bytes `+0x39..+0x68`.
+At `0x89b4..89e8`, the parser sets `+0x38`
 and copies 48 bytes into `+0x39` after a successful validation path.
+At `0x9628..964c`, `sub_9620` panics with `0x79` if either operand's
+`+0x30` validity byte is zero. The observed `0xe5` therefore cannot be
+that validity panic. If the comparison ran, a nonzero result from
+`0x5698` caused the mode-1 failure; parser `+0xc0` clear or earlier
+`sub_b1e8` gates remain possible instead.
 At `0x1124c..11254`, the validator invokes an indirect callback with
 `BLR X8` and branches on its return. The callback table's initial
 target and the 48-byte output algorithm are now identified below;

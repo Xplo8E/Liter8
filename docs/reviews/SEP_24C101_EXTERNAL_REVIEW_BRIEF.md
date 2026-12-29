@@ -186,3 +186,49 @@ for the saved-ticket post-ACK stage, plus the verified
 to prepare this document. Private Serialis segments, IMG4s and ticket
 material remain outside Git and should be provided separately only
 through the operator's chosen channel.
+
+## Host follow-up to independent mode assessment
+
+An independent [historical T8030 emulator report](https://github.com/maxim-smirnov/mhi2-carplay-cluster/blob/main/docs/archive/internal-reference-2026-10-29/carplay-lab/IOS_VM_LAB.md#L117-L144)
+reports `0xe5` on its normal iOS 14 SEP route and a diagnostic RSEP
+selection that reached SEPOS. Its public ticket fixture is for
+`18A5351d`; the cited runtime logs are local to that lab. This is a
+reason to inspect mode-1 policy, not evidence that RSEP or a new ticket
+will fix this physical `24C101` phone.
+
+The A13 and XS host builders both wrap normal DeviceTree and KernelCache
+payloads as `rdtr` and `rkrn`, then use recovery iBEC,
+`rsepfirmware`, and `bootx`. These tags alone do not identify an
+A13-only packaging error. On A13, a normal-root manual `sepi` load
+reproduced the restore-load `0xe5`, so a restore root or extra RAM disk
+is not necessary for that failure. Recovery iBEC context remains a
+shared, untested influence. The exact kernel initializes the firmware
+object's mode to zero, but a conditional handshake nibble can change
+the final opcode-6 byte. It was not captured. The fresh `0xe5` and
+saved ACK both passed ROM's initial `sepi`/`rsep` type selection, which
+argues against a simple mode/FourCC mismatch in those boots.
+[A13 builder](../../scripts/boot_artifacts.py#L223),
+[XS builder](../../../untethered-xs-liter8/scripts/boot_artifacts.py#L447),
+[normal-root result](../runs/SEP_24C101_START_SKIP.md#fresh-sepi-on-normal-root-two-direct-manual-load-boots),
+[opcode-6 ABI](../runs/SEP_24C101_START_SKIP.md#reissued-saved-nonce-ticket-host-comparison-and-rom-ack-timeout).
+
+For mode 1, Cebu B1 ROM `0xb2c8..b2f4` skips the candidate 48-byte
+comparison only when descriptor `+0xba` is nonzero. Parser
+`0x8ff0..900c` sets that flag for a nonzero `AMNM` tag; direct host
+checks found `AMNM` absent from both tested tickets. If the comparison
+is reached, `0x9620` panics with status `0x79` for an invalid operand;
+otherwise `0x5698` returns zero on equality. The observed `0xe5` still
+allows an earlier parser `+0xc0` failure, an invalid cached record,
+or unequal digests. No live record or ROM branch outcome was captured.
+[Corrected instruction trace](../runs/SEP_24C101_START_SKIP.md#fresh-0xe5-w24-validator-bounded-host-trace).
+
+[Apple's Boot Monitor description](https://support.apple.com/en-ca/guide/security/sec59b0b31ff/1/web/1)
+places an additional ROM-to-Boot-Monitor reset before A13 SEPOS runs.
+The published [SEP-TBM v2 `ucer/ucon` description](https://www.hexacon.fr/slides/inside_secure_enclave_processor_in_2025.pdf#page=27)
+is for A17 and later and supplies no A13 fix. A single guarded runtime
+capture of the `SEPFW` five-word property and final opcode-6 byte would
+settle the AP handoff inputs. If those are correct, resolving fresh
+`0xe5` needs the parser flag, `b1e8` outcome, record validity, and
+48-byte equality from a validated SEP-side trace; resolving saved
+post-ACK silence needs a ROM PC or validated progress source. No phone
+action was taken for this follow-up.
