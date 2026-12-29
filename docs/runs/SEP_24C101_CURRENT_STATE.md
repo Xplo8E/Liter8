@@ -447,11 +447,20 @@ control boot subsequently reached initial userspace. The replacement A24
 post-ACK read trap reached `SEP accepted IMG4` and the same later `seputil`
 panic, but did not trap. This leaves no captured qualifying post-ACK
 read return; it does not prove no callback or SEP execution failure. The
-host control set is restored and the phone-side control boot awaits a
-new pwnDFU transition. A25v2 is now host-verified and packaged separately:
-its 10-second manager timer trap always reports the guard reason, and
-on a valid V4 path captures `OUTBOX_CTRL` and the lock word. It is
-unbooted and is the next direct diagnostic after control recovery.
+host control set was restored, and the phone-side control boot then
+reached initial userspace with `backboardd` and `lockdownd` and no
+panic in its 247,142-byte Serialis snapshot (SHA-256
+`44ab06246e3301d6827a08874791af2ee48aafba43b47d47cb7d9374555987ee`).
+A25v2 subsequently booted and fired its intended `BRK #0xA26` after
+the IMG4 ACK. The saved registers showed a valid V4 path, manager
+state 5, power 2, Booter status `0x65`, `OUTBOX_CTRL=0x00025501`
+with **no V4 pending bits**, and a zero V4 read-lock word at the
+ten-second timer instant. This weakens a persistent AP outbox backlog
+or lock hold as the missing-message cause; it does not prove SEPOS
+never executed or identify a nonce failure. The subsequent verified
+control boot reached initial userspace with no panic in its 228,336-byte
+Serialis snapshot (SHA-256
+`f8baa602f1ec04a202fe325cc677ac1f2ce68e38f63cdd7e02491cd11ff2a0b5`).
 Booter sends opcode `0x06`
 and the `0xfe` shared-buffer descriptor before the `0x6a` ACK. That ACK
 only clears its wait flag; the AP does not check SEP nonce or SEPOS-alive
@@ -463,9 +472,9 @@ was already completed and directly captured in Serialis at offset
 It reached `backboardd` and `lockdownd` without a panic in that snapshot.
 The later pwnDFU reply referred to this already completed recovery: a
 fresh `irecovery -q` could not connect and USB showed a normal-mode
-iPhone, so no repeat control boot was run then. A24 was subsequently
-booted as recorded above; its own phone-side control recovery remains
-pending the operator's next pwnDFU transition.
+iPhone, so no repeat control boot was run then. A24 and A25v2 were
+subsequently booted with separate phone-side control recoveries as
+recorded above.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

@@ -2887,8 +2887,7 @@ return** was captured after the ACK. It does not establish that SEPOS
 failed to execute: a missing new callback, a read that did not return,
 or the Booter-status guard changing all remain possible. A25v2's timer
 MMIO read is the next direct discriminator after a verified control
-boot. The phone-side control boot is pending another pwnDFU transition;
-the host control set is already restored.
+boot. The host control set was restored immediately after A24 upload.
 
 The blocked-read alternative has an exact instruction path. In clean
 24C101 V4 `+0x5d8`, the authenticated `+0x620` call at
@@ -2903,6 +2902,18 @@ waiting for this lock could fail to reach A24's post-return trap, even
 with a pending outbox word. No runtime lock value or owner was captured,
 so contention is a **candidate**, not the finding. A25 and A25v2 deliberately
 reads `OUTBOX_CTRL` through the checked MMIO mapping without this lock.
+
+After the operator supplied a new usbliter8 pwnDFU transition, the
+unchanged 19-member `.ios2731/Ramdisk/` control manifest and every
+member reverified. Its `fw boot` host command exited 0. Direct Serialis
+reading from absolute offset `9277972` produced the private immutable
+`.ios2731/sep-research/sep-live-boundary-24C101/post-ack-probe/A24.control-after-panic.serialis.snapshot-userspace.raw`
+(247,142 bytes, SHA-256
+`44ab06246e3301d6827a08874791af2ee48aafba43b47d47cb7d9374555987ee`).
+It contains one `SEP accepted IMG4`, `backboardd`, and `lockdownd`, with
+no `SEP/OS is alive` or panic marker at this checkpoint. This verifies
+initial userspace recovery, not durable SEP service. No erase or
+Preboot write ran.
 
 ### A25 10-second outbox-status fallback: host only, unbooted
 
@@ -2950,7 +2961,7 @@ builder and record. A25 was prepared as A24's fallback. A24 has since
 been booted without a trap; the guard-complete A25v2 below supersedes
 A25 as the next timer diagnostic.
 
-### A25v2 timer guard and lock snapshot: host verified, unbooted
+### A25v2 timer guard and lock snapshot: device-tested
 
 The private v2 builder and exact preimage record are under
 `.ios2731/sep-research/sep-live-boundary-24C101/timeout-mmio-probe/v2/`.
@@ -2990,4 +3001,44 @@ The extracted IM4P payload matches the v2 raw and its embedded ticket
 matches `.ios2731/apticket.im4m`. The active control manifest remains
 `190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
 A25v2 is more discriminating but deliberately terminal in any timer
-state. It has not been staged or device-booted.
+state. The operator supplied the same phone in usbliter8 pwnDFU;
+`irecovery -q` showed `CPID: 0x8030`, `BDID: 0x04`, and
+`PWND: usbliter8`. Both 19-member manifests and all members verified.
+The A25v2 `fw boot` host command exited 0, and the host immediately
+restored the unchanged `.ios2731/Ramdisk/` control directory and
+reverified both manifests. No erase or Preboot write ran.
+
+Direct Serialis reading from absolute offset `9534097` produced the
+private immutable
+`.ios2731/sep-research/sep-live-boundary-24C101/timeout-mmio-probe/v2/A25v2.serialis.snapshot-a26-panic.raw`
+(188,581 bytes, SHA-256
+`49cf121d418c95a34238dc8c78d6e80fcd149d0074ca324b0b7c115540fba328`).
+It has one `SEP booting`, `Shmbuf for SEP`, and `SEP accepted IMG4`,
+then `Break 0x0A26 instruction exception from kernel` before the
+earlier `seputil` panic. No `SEP/OS is alive` or `0xfd` marker appears.
+The panic PC `0xfffffff04aff9ae0` minus its recorded kernel slide
+`0x41e5c000` is unslid `0xfffffff0091a5ae0`, exactly the A26 `BRK`.
+After stripping PAC bits, the saved LR points back to the timer hook
+at unslid `0x91a5b24`.
+
+The captured registers were `W0=0x00025501`, `W1=0`, `W2=0x65`,
+`W3=5`, `W4=2`, and `X7=0`. `W1=0` proves the processor passed the
+exact V4 vtable and pointer guards at the hook. The V4 reader's
+required pending mask `0x00025501 & 0x00f00000` is **zero**; the lock
+word was also zero at this ten-second instant. This excludes a
+persistently pending V4 outbox word and a held V4 receive lock **at
+that instant**. It does not prove SEPOS never executed, identify an
+earlier or later transient, or establish a nonce failure. Together
+with A24's absent post-ACK return, it makes a continuing AP outbox
+backlog or lock hold a weaker explanation than SEP-side nonresponse.
+
+After another operator pwnDFU transition, the verified 19-member
+control set and exact device identity reverified. Its `fw boot` host
+command exited 0. Direct Serialis bytes from offset `9722678` produced
+the private immutable
+`.ios2731/sep-research/sep-live-boundary-24C101/timeout-mmio-probe/v2/A25v2.control-after-panic.serialis.snapshot-userspace.raw`
+(228,336 bytes, SHA-256
+`f8baa602f1ec04a202fe325cc677ac1f2ce68e38f63cdd7e02491cd11ff2a0b5`).
+It contains `SEP accepted IMG4`, `backboardd`, and `lockdownd` with no
+panic marker at this checkpoint. This verifies initial userspace
+recovery, not durable SEP service. No erase or Preboot write ran.
