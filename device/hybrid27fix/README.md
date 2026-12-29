@@ -22,7 +22,7 @@ any executable pages.
 - **Optional product override:** `/private/var/jb/.liter8-hybrid27-product`
   (root-owned regular file, non-group/other-writable, valid non-whitespace
   printable ASCII without `/` or `..`, bounded to `1..63` bytes after trailing
-  newline trimming; defaults to `"iPhone12,5"` on absence or validation
+  newline trimming; defaults to `"D431"` on absence or validation
   failure).
 - **Host-test-only overrides:** `LITER8_HYBRID27_MARKER_PATH`,
   `LITER8_HYBRID27_PRODUCT_PATH`, and `LITER8_HYBRID27_AVE_DONOR_PATH` exist
@@ -36,7 +36,7 @@ any executable pages.
      any `errno` other than `ENOENT`, returns the stock result untouched.
    - Only when the marker is active and stock returned `-1` with `errno == ENOENT`:
      - `"hw.jetsam_properties_product_type"` (read-only `newp == NULL`):
-       synthesizes `"iPhone12,5"` (or validated `.liter8-hybrid27-product`
+       synthesizes `"D431"` (or validated `.liter8-hybrid27-product`
        value) honoring POSIX `oldlenp == NULL` (`EINVAL`), `oldp == NULL` (size
        query), and short-buffer `ENOMEM` semantics.
      - `"hw.mempath"` (`CTLTYPE_STRING`, format `"A"`): `24A446` `/sbin/launchd`

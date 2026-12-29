@@ -18,9 +18,11 @@
  *      Calls stock sysctlbyname() first. Only if stock returns -1 with
  *      errno == ENOENT:
  *        - "hw.jetsam_properties_product_type" (read-only, newp == NULL):
- *          synthesizes "iPhone12,5" (or valid bounded <= 63-byte ASCII string
+ *          synthesizes "D431" (or valid bounded <= 63-byte ASCII string
  *          from <jbroot>/.liter8-hybrid27-product) honoring POSIX
  *          sysctlbyname size/buffer semantics.
+ *          24B156 /sbin/launchd formats com.apple.jetsamproperties.%s.plist
+ *          with this token directly (board product name, not hw.machine).
  *        - "hw.mempath":
  *          matches XNU CTLTYPE_STRING ("A") semantics verified in 24C69 XNU
  *          and 24A446 /sbin/launchd (which writes the selected JetsamProperties
@@ -106,7 +108,7 @@
 #endif
 #endif
 
-#define L8HYBRID27_DEFAULT_PRODUCT "iPhone12,5"
+#define L8HYBRID27_DEFAULT_PRODUCT "D431"
 #define L8HYBRID27_PRODUCT_MAX_LEN 63u
 #define L8HYBRID27_MEMPATH_MAX_LEN 1024u
 #define L8HYBRID27_JBROOT_CACHE_TTL_NS (60ULL * 1000000000ULL)
@@ -1720,22 +1722,22 @@ int main(void)
 
     len = 0;
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", NULL, &len, NULL, 0);
-    check("product_type size query (oldp == NULL) -> len 11",
-          rc == 0 && len == sizeof("iPhone12,5"));
+    check("product_type size query (oldp == NULL) -> len 5",
+          rc == 0 && len == sizeof("D431"));
 
     len = 4;
     memset(buf, 0x5A, sizeof(buf));
     errno = 0;
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
-    check("product_type short buffer -> ENOMEM + required len 11",
-          rc == -1 && errno == ENOMEM && len == sizeof("iPhone12,5"));
+    check("product_type short buffer -> ENOMEM + required len 5",
+          rc == -1 && errno == ENOMEM && len == sizeof("D431"));
 
     len = sizeof(buf);
     memset(buf, 0x5A, sizeof(buf));
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
-    check("product_type full buffer -> iPhone12,5 + NUL",
-          rc == 0 && len == sizeof("iPhone12,5") &&
-          memcmp(buf, "iPhone12,5\0", sizeof("iPhone12,5")) == 0);
+    check("product_type full buffer -> D431 + NUL",
+          rc == 0 && len == sizeof("D431") &&
+          memcmp(buf, "D431\0", sizeof("D431")) == 0);
 
     errno = 0;
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", NULL, NULL, wr_path, sizeof(wr_path));
@@ -1770,32 +1772,32 @@ int main(void)
     write_file_bytes(product_cfg, over64, 64, 0644);
     len = sizeof(buf);
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
-    check("64-byte oversized product override falls back to iPhone12,5",
-          rc == 0 && len == sizeof("iPhone12,5") && strcmp(buf, "iPhone12,5") == 0);
+    check("64-byte oversized product override falls back to D431",
+          rc == 0 && len == sizeof("D431") && strcmp(buf, "D431") == 0);
 
     write_file_bytes(product_cfg, "bad\x80str", 7, 0644);
     len = sizeof(buf);
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
-    check("non-ASCII product override falls back to iPhone12,5",
-          rc == 0 && strcmp(buf, "iPhone12,5") == 0);
+    check("non-ASCII product override falls back to D431",
+          rc == 0 && strcmp(buf, "D431") == 0);
 
     write_file_bytes(product_cfg, "bad\0str", 7, 0644);
     len = sizeof(buf);
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
-    check("embedded-NUL product override falls back to iPhone12,5",
-          rc == 0 && strcmp(buf, "iPhone12,5") == 0);
+    check("embedded-NUL product override falls back to D431",
+          rc == 0 && strcmp(buf, "D431") == 0);
 
     write_file_bytes(product_cfg, "../evil", 7, 0644);
     len = sizeof(buf);
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
-    check("path-traversal product override falls back to iPhone12,5",
-          rc == 0 && strcmp(buf, "iPhone12,5") == 0);
+    check("path-traversal product override falls back to D431",
+          rc == 0 && strcmp(buf, "D431") == 0);
 
     write_file_bytes(product_cfg, "N104", 4, 0666);
     len = sizeof(buf);
     rc = l8_sysctlbyname("hw.jetsam_properties_product_type", buf, &len, NULL, 0);
-    check("world-writable product override falls back to iPhone12,5",
-          rc == 0 && strcmp(buf, "iPhone12,5") == 0);
+    check("world-writable product override falls back to D431",
+          rc == 0 && strcmp(buf, "D431") == 0);
     unlink(product_cfg);
 
     /* 3e. Stock returns ENOENT for hw.mempath. */

@@ -78,12 +78,12 @@ class L8Hybrid27Tests(unittest.TestCase):
             "marker absent: hw.mempath read returns stock ENOENT",
             "marker absent: IOConnectCallScalarMethod does not retry 5->4",
             "stock succeeds: product_type untouched",
-            "product_type size query (oldp == NULL) -> len 11",
-            "product_type short buffer -> ENOMEM + required len 11",
-            "product_type full buffer -> iPhone12,5 + NUL",
+            "product_type size query (oldp == NULL) -> len 5",
+            "product_type short buffer -> ENOMEM + required len 5",
+            "product_type full buffer -> D431 + NUL",
             "custom product override N104 honored",
             "unchanged product override served from stat cache",
-            "64-byte oversized product override falls back to iPhone12,5",
+            "64-byte oversized product override falls back to D431",
             "hw.mempath read-only synthesizes \"1\" (CTLTYPE_STRING)",
             "hw.mempath write (24A446 launchd path) succeeds",
             "unrelated sysctl preserves ENOENT untouched",
@@ -149,7 +149,7 @@ class L8Hybrid27Tests(unittest.TestCase):
         self.assertIn('".liter8-hybrid27-product"', no_comments)
         self.assertNotIn('"/private/var/jb/.liter8-hybrid27"', no_comments)
         self.assertNotIn('"/private/var/jb/.liter8-hybrid27-product"', no_comments)
-        self.assertIn('"iPhone12,5"', no_comments)
+        self.assertIn('"D431"', no_comments)
         self.assertIn('"hw.jetsam_properties_product_type"', no_comments)
         self.assertIn('"hw.mempath"', no_comments)
         self.assertIn('"AppleKeyStore"', no_comments)
@@ -443,7 +443,7 @@ int main(int argc, char **argv)
         vlen = sizeof(val_buf);
         int rc = l8_sysctlbyname("hw.jetsam_properties_product_type", val_buf, &vlen, NULL, 0);
         dyn_check("sys pid1 marker works during ENOENT before Data mounts",
-                  rc == 0 && strcmp(val_buf, "iPhone12,5") == 0);
+                  rc == 0 && strcmp(val_buf, "D431") == 0);
         return g_dyn_failures ? 1 : 0;
     }
 

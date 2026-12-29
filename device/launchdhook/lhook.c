@@ -807,6 +807,22 @@ static const char *kHybrid27BootCritical[] = {
     NULL
 };
 
+/* Early-boot domestic passcode enforcement: before l8boot writes
+ * <jbroot>/.lhook_enabled (~67 s after launchd spawns SpringBoard), load ONLY
+ * l8localauth.dylib (self-contained: Foundation/CF/libobjc/libSystem.B) into
+ * its auth-critical targets whenever auto-enable + localauth markers and a
+ * valid 96-byte passcode DB are present. Never loads TweakLoader or ElleKit. */
+#ifndef LHOOK_PASSCODE_DB_LEGACY_PATH
+#define LHOOK_PASSCODE_DB_LEGACY_PATH "/var/mobile/Library/Preferences/com.liter8.passcode.db"
+#endif
+
+#define LHOOK_LOCALAUTH_REL "/usr/lib/TweakInject/l8localauth.dylib"
+#define LHOOK_PASSCODE_DB_REL "var/mobile/Library/Preferences/com.liter8.passcode.db"
+#define LHOOK_PC_RECORD_SIZE 96u
+#define LHOOK_PC_ITERATIONS 100000u
+#define LHOOK_PC_MAX_LEN 256u
+#define LHOOK_PC_TYPE_MAX 3u
+
 static const char *path_basename(const char *path) {
     if (!path || !path[0]) return "";
     const char *base = strrchr(path, '/');
@@ -819,6 +835,144 @@ static int path_is_iconservicesagent(const char *path) {
 
 static int path_is_xpcproxy(const char *path) {
     return path && strcmp(path_basename(path), "xpcproxy") == 0;
+}
+
+/* Returns 0 (not target), 1 (target; legacy DB fallback allowed), or
+ * 2 (coreauthd target; primary jbroot DB only, matching l8_passcode_store.c). */
+static int lhook_early_localauth_prog_kind(const char *prog) {
+    if (!prog || !prog[0]) return 0;
+    if (strcmp(prog, "SpringBoard") == 0 ||
+        strcmp(prog, "LocalAuthenticationUIService") == 0) {
+        return 1;
+    }
+    if (strcmp(prog, "coreauthd") == 0) {
+        return 2;
+    }
+    return 0;
+}
+
+static int lhook_early_localauth_target_kind(const char *path, char *const argv[]) {
+    if (!path || !path[0]) return 0;
+    const char *base = path_basename(path);
+    int direct = lhook_early_localauth_prog_kind(base);
+    if (direct != 0) return direct;
+    if (strcmp(base, "xpcproxy") == 0 && argv && argv[0] && argv[1]) {
+        if (strcmp(argv[1], "com.apple.CoreAuthentication.daemon") == 0) {
+            return 2;
+        }
+        if (strcmp(argv[1], "com.apple.LocalAuthenticationUIService") == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t lhook_read_le32(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static int64_t lhook_read_le64s(const uint8_t *p) {
+    uint64_t v = ((uint64_t)p[0]) |
+                 ((uint64_t)p[1] << 8) |
+                 ((uint64_t)p[2] << 16) |
+                 ((uint64_t)p[3] << 24) |
+                 ((uint64_t)p[4] << 32) |
+                 ((uint64_t)p[5] << 40) |
+                 ((uint64_t)p[6] << 48) |
+                 ((uint64_t)p[7] << 56);
+    return (int64_t)v;
+}
+
+/* Strictly mirrors l8_passcode_store.c l8_store_read_locked(): returns 1 only
+ * for a valid 96-byte L8PC v1 record, 0 if absent (ENOENT), or -1 on error. */
+static int lhook_passcode_db_valid_at(const char *path) {
+    if (!path || !path[0]) return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+#ifdef L8_JBROOT_SKIP_UID_CHECK
+        (st.st_uid != geteuid() && st.st_uid != 0) ||
+#else
+        (st.st_uid != 501 && st.st_uid != 0) ||
+#endif
+        st.st_size != (off_t)LHOOK_PC_RECORD_SIZE) {
+        close(fd);
+        return -1;
+    }
+    uint8_t raw[LHOOK_PC_RECORD_SIZE + 1];
+    size_t got = 0;
+    while (got < LHOOK_PC_RECORD_SIZE) {
+        ssize_t n = read(fd, raw + got, LHOOK_PC_RECORD_SIZE - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    ssize_t extra = -1;
+    if (got == LHOOK_PC_RECORD_SIZE) {
+        do {
+            extra = read(fd, raw + LHOOK_PC_RECORD_SIZE, 1);
+        } while (extra < 0 && errno == EINTR);
+    }
+    close(fd);
+    if (got != LHOOK_PC_RECORD_SIZE || extra != 0) return -1;
+    if (memcmp(raw, "L8PC", 4) != 0) return -1;
+    if (lhook_read_le32(raw + 4) != 1u) return -1;
+    if (lhook_read_le32(raw + 8) > LHOOK_PC_TYPE_MAX) return -1;
+    if (lhook_read_le32(raw + 12) > LHOOK_PC_MAX_LEN) return -1;
+    if (lhook_read_le32(raw + 16) != LHOOK_PC_ITERATIONS) return -1;
+    if (lhook_read_le64s(raw + 24) < 0) return -1;
+    return 1;
+}
+
+static int lhook_early_localauth_enabled(const char *jbroot, int is_coreauthd,
+                                         char *dylib_out, size_t dylib_out_size) {
+    if (!jbroot || !jbroot[0] || !l8_jbroot_is_valid_path(jbroot, NULL)) {
+        return 0;
+    }
+    char path[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(path, sizeof(path), jbroot, ".lhook_autoenable") != 0 ||
+        !hybrid27_trusted_marker_at(path)) {
+        return 0;
+    }
+    if (l8_jbroot_join(path, sizeof(path), jbroot, ".liter8-localauth") != 0 ||
+        !hybrid27_trusted_marker_at(path)) {
+        return 0;
+    }
+    if (l8_jbroot_join(path, sizeof(path), jbroot, ".safe_mode") != 0 ||
+        file_exists(path)) {
+        return 0;
+    }
+    char dylib[L8_JBROOT_SCRATCH_MAX];
+    if (l8_jbroot_join(dylib, sizeof(dylib), jbroot, LHOOK_LOCALAUTH_REL) != 0 ||
+        !hybrid27_trusted_marker_at(dylib) || access(dylib, R_OK) != 0) {
+        return 0;
+    }
+    if (l8_jbroot_join(path, sizeof(path), jbroot, LHOOK_PASSCODE_DB_REL) != 0) {
+        return 0;
+    }
+    int db_state = lhook_passcode_db_valid_at(path);
+    if (db_state == 0 && !is_coreauthd) {
+        db_state = lhook_passcode_db_valid_at(LHOOK_PASSCODE_DB_LEGACY_PATH);
+    }
+    if (db_state != 1) {
+        return 0;
+    }
+    if (dylib_out && dylib_out_size > 0 &&
+        l8_jbroot_copy_out(dylib_out, dylib_out_size, dylib, strlen(dylib)) != 0) {
+        return 0;
+    }
+    return 1;
 }
 
 static int hybrid27_is_boot_critical(const char *path) {
@@ -1088,9 +1242,10 @@ static void free_child_env(struct child_env *env) {
 
 static int make_child_env_with_facts(char *const input[], int inject, int add_icons,
                                      int add_proxy_self, int add_hybrid27,
+                                     int early_localauth,
                                      const char *jbroot, int known_has_icons,
                                      int known_has_loader, struct child_env *out) {
-    if (inject && (!jbroot || jbroot[0] == '\0')) {
+    if ((inject || early_localauth) && (!jbroot || jbroot[0] == '\0')) {
         return EINVAL;
     }
 
@@ -1104,8 +1259,9 @@ static int make_child_env_with_facts(char *const input[], int inject, int add_ic
         if (g >= 0 && !inherited[g]) inherited[g] = v + strlen(kGrants[g].key);
     }
 
-    size_t capacity = (inject ? (strlen(kSelf) + strlen(kIcons)) : 0)
-        + ((!inject && add_hybrid27 && add_proxy_self) ? (strlen(kSelf) + 1) : 0)
+    int want_self = inject || early_localauth || (add_hybrid27 && add_proxy_self);
+    size_t capacity = (want_self ? (strlen(kSelf) + 1) : 0)
+        + (inject ? (strlen(kIcons) + 1) : 0)
         + (add_hybrid27 ? (strlen(kHybrid27) + 1) : 0)
         + (existing ? strlen(existing) : 0) + 4;
     char *libraries = calloc(1, capacity);
@@ -1125,6 +1281,17 @@ static int make_child_env_with_facts(char *const input[], int inject, int add_ic
             if (icons_ok) { strcat(libraries, ":"); strcat(libraries, kIcons); }
         }
         if (add_hybrid27) { strcat(libraries, ":"); strcat(libraries, kHybrid27); }
+    } else if (early_localauth) {
+        /* Early-boot domestic passcode enforcement: insert ONLY System-volume
+         * kSelf (plus kHybrid27 if armed). kSelf consumes the sandbox tokens
+         * and dlopens l8localauth.dylib directly without TweakLoader/ElleKit. */
+        if (file_exists(kSelf)) {
+            strcpy(libraries, kSelf);
+        }
+        if (add_hybrid27) {
+            if (*libraries) strcat(libraries, ":");
+            strcat(libraries, kHybrid27);
+        }
     } else if (add_hybrid27) {
         /* Early-boot / session-independent hybrid27 injection (e.g. backboardd,
          * audiomxd, videocodecd spawned before Data mounts or before l8boot
@@ -1153,10 +1320,12 @@ static int make_child_env_with_facts(char *const input[], int inject, int add_ic
     }
     free(libraries);
 
-    if (inject) {
+    if (inject || early_localauth) {
         if (asprintf(&out->root, "%s%s", kRootKey, jbroot) < 0) {
             out->root = NULL; return ENOMEM;
         }
+    }
+    if (inject) {
         char session_uuid[64] = {0};
         errno = 0;
         if (!lhook_boot_id(session_uuid)) {
@@ -1175,9 +1344,9 @@ static int make_child_env_with_facts(char *const input[], int inject, int add_ic
         }
     }
 
-    /* Only where there is a loader to dlopen. The icon payload needs none of
-     * this, and the strip below drops any inherited tokens rather than passing
-     * on a grant this spawn would not have minted. */
+    /* Only where there is a loader (or early l8localauth.dylib) to dlopen. The
+     * icon payload needs none of this, and the strip below drops any inherited
+     * tokens rather than passing on a grant this spawn would not have minted. */
     int has_loader = 0;
     if (inject && jbroot) {
         if (known_has_loader >= 0) {
@@ -1188,7 +1357,8 @@ static int make_child_env_with_facts(char *const input[], int inject, int add_ic
                           file_exists(loader));
         }
     }
-    if (inject && jbroot && (has_loader || add_hybrid27)) {
+    int need_exec_grant = has_loader || early_localauth;
+    if (((inject && (has_loader || add_hybrid27)) || early_localauth) && jbroot) {
         /* A sandboxed descendant may be unable to issue a new extension. The
          * inherited bearer (or the token captured before constructor scrub)
          * remains valid for this boot and this directory. */
@@ -1203,16 +1373,16 @@ static int make_child_env_with_facts(char *const input[], int inject, int add_ic
         int is_rh = 0;
         (void)l8_jbroot_is_valid_path(jbroot, &is_rh);
         char rw_target[L8_JBROOT_SCRATCH_MAX];
-        int have_rw_target = has_loader && is_rh &&
+        int have_rw_target = need_exec_grant && is_rh &&
                              (resolve_roothide_rw_target(jbroot, rw_target, sizeof(rw_target)) == 0);
 
         for (size_t g = 0; g < GRANT_COUNT; g++) {
             const char *grant_target = jbroot;
-            if (g == GRANT_EXEC_IDX && !has_loader) {
+            if (g == GRANT_EXEC_IDX && !need_exec_grant) {
                 continue;
             }
             if (g == GRANT_DATA_RW_IDX) {
-                if (!has_loader || !is_rh) {
+                if (!need_exec_grant || !is_rh) {
                     continue;
                 }
                 grant_target = have_rw_target ? rw_target : NULL;
@@ -1253,7 +1423,7 @@ static int make_child_env_opts(char *const input[], int inject, int add_icons,
                                int add_proxy_self, int add_hybrid27,
                                const char *jbroot, struct child_env *out) {
     return make_child_env_with_facts(input, inject, add_icons, add_proxy_self,
-                                     add_hybrid27, jbroot, -1, -1, out);
+                                     add_hybrid27, 0, jbroot, -1, -1, out);
 }
 
 static void hybrid27_pid1_console_checked(const char *fmt, const char *arg) {
@@ -1455,7 +1625,8 @@ static int spawn_common(int (*real)(pid_t *, const char *,
                      session_active_at(enable_path, saved_session, NULL, 0);
 
     int hybrid27_pid1_active = !jbroot_conflict && hybrid27_pid1_on;
-    if (!session_on && !hybrid27_pid1_active && !env_has_our_keys(envp)) {
+    int early_la_kind = lhook_early_localauth_target_kind(path, argv);
+    if (!session_on && !hybrid27_pid1_active && !early_la_kind && !env_has_our_keys(envp)) {
         int rc = real(pid, path, actions, attr, argv, envp);
         if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_rc_checked(path, argv, rc, pid ? *pid : -1);
         return rc;
@@ -1522,15 +1693,18 @@ static int spawn_common(int (*real)(pid_t *, const char *,
             add_hybrid27 = h27_dylib_ok;
         }
     }
+    int early_localauth = (!inject && !jbroot_conflict && !target_denied &&
+                           !disable_tweaks && have_root && early_la_kind != 0 &&
+                           lhook_early_localauth_enabled(jbroot, early_la_kind == 2, NULL, 0));
     int add_proxy_self = !inject && add_hybrid27 && path_is_xpcproxy(path);
 
     if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_enter_checked(path, argv, inject, add_hybrid27, target_denied);
 
     /* Early-boot fast path. During launchd's own startup Data is not mounted,
      * so inject is false and there is nothing of ours to strip or insert
-     * (unless hybrid27 early-boot injection is armed). Do not allocate and do
-     * not rebuild the environment: just spawn. */
-    if (!inject && !add_hybrid27 && !env_has_our_keys(envp)) {
+     * (unless hybrid27 or early domestic passcode loading is armed). Do not
+     * allocate and do not rebuild the environment: just spawn. */
+    if (!inject && !early_localauth && !add_hybrid27 && !env_has_our_keys(envp)) {
         int rc = real(pid, path, actions, attr, argv, envp);
         if (hybrid27_trace_on) hybrid27_pid1_trace_spawn_rc_checked(path, argv, rc, pid ? *pid : -1);
         return rc;
@@ -1538,7 +1712,7 @@ static int spawn_common(int (*real)(pid_t *, const char *,
 
     struct child_env child = {0};
     if (make_child_env_with_facts(envp, inject, add_icons, add_proxy_self, add_hybrid27,
-                                  have_root ? jbroot : NULL, known_has_icons,
+                                  early_localauth, have_root ? jbroot : NULL, known_has_icons,
                                   known_has_loader, &child) != 0) {
         /* Allocation failed. Spawn with the caller's unmodified environment
          * rather than failing the spawn: a failed spawn in PID 1 is far worse
@@ -1643,9 +1817,11 @@ static int my_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
             errno = saved_errno;
             return -1;
         }
-        int res = lhook_serve_sysctl_str("iPhone12,5", oldp, oldlenp);
+        /* 24B156 /sbin/launchd builds com.apple.jetsamproperties.<product>.plist
+         * directly from this OID (board product name, not hw.machine). */
+        int res = lhook_serve_sysctl_str("D431", oldp, oldlenp);
         if (res == 0) {
-            hybrid27_pid1_console("[lhook-h27] sysctl %s -> iPhone12,5\n", name);
+            hybrid27_pid1_console("[lhook-h27] sysctl %s -> D431\n", name);
         }
         return res;
     }
@@ -2156,18 +2332,6 @@ int liter8_load_tweaks(void) {
         return 0;
     }
 
-    char enable_path[L8_JBROOT_SCRATCH_MAX];
-    char verified_session[64] = {0};
-    if (l8_jbroot_join(enable_path, sizeof(enable_path), jbroot, ".lhook_enabled") != 0 ||
-        !session_active_at(enable_path, env_session,
-                           verified_session, sizeof(verified_session))) {
-        return 0;
-    }
-
-    pthread_mutex_lock(&g_jbroot_mutex);
-    snprintf(g_saved_session, sizeof(g_saved_session), "%s", verified_session);
-    pthread_mutex_unlock(&g_jbroot_mutex);
-
     const char *prog = getprogname();
     if (!prog || !strcmp(prog, "xpcproxy")) return 0;
 
@@ -2175,6 +2339,35 @@ int liter8_load_tweaks(void) {
     uint32_t exec_sz = (uint32_t)sizeof(exec_path);
     const char *target = (_NSGetExecutablePath(exec_path, &exec_sz) == 0) ? exec_path : prog;
     if (denied_at(target, jbroot) || denied_at(prog, jbroot)) return 0;
+
+    char enable_path[L8_JBROOT_SCRATCH_MAX];
+    char verified_session[64] = {0};
+    if (l8_jbroot_join(enable_path, sizeof(enable_path), jbroot, ".lhook_enabled") != 0 ||
+        !session_active_at(enable_path, env_session,
+                           verified_session, sizeof(verified_session))) {
+        int early_kind = lhook_early_localauth_prog_kind(prog);
+        char localauth_dylib[L8_JBROOT_SCRATCH_MAX];
+        if (early_kind == 0 ||
+            !lhook_early_localauth_enabled(jbroot, early_kind == 2,
+                                           localauth_dylib, sizeof(localauth_dylib))) {
+            return 0;
+        }
+        (void)consume_grant(GRANT_EXEC_IDX);
+        if (!dlopen(localauth_dylib, RTLD_NOW | RTLD_GLOBAL)) {
+            os_log_error(OS_LOG_DEFAULT,
+                         "Liter8: early l8localauth load failed pid=%d %{public}s",
+                         getpid(), dlerror());
+            return -2;
+        }
+        os_log_debug(OS_LOG_DEFAULT,
+                     "Liter8: early l8localauth loaded pid=%d executable=%{public}s",
+                     getpid(), prog);
+        return 1;
+    }
+
+    pthread_mutex_lock(&g_jbroot_mutex);
+    snprintf(g_saved_session, sizeof(g_saved_session), "%s", verified_session);
+    pthread_mutex_unlock(&g_jbroot_mutex);
 
     char loader[L8_JBROOT_SCRATCH_MAX];
     if (loader_path_for_root(jbroot, loader, sizeof(loader)) != 0 || !file_exists(loader)) {

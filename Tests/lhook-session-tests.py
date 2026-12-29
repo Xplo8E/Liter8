@@ -945,8 +945,8 @@ int main(void) {
     write_file_mode(LHOOK_HYBRID27_PID1_MARKER_PATH, "1\n", 0644);
     slen = sizeof(sbuf);
     src = my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0);
-    check(src == 0 && strcmp(sbuf, "iPhone12,5") == 0,
-          "PID 1 sysctlbyname synthesizes iPhone12,5 when System marker armed");
+    check(src == 0 && strcmp(sbuf, "D431") == 0,
+          "PID 1 sysctlbyname synthesizes D431 when System marker armed");
 
     const char *mpath = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.D431.plist";
     src = my_sysctlbyname("hw.mempath", NULL, NULL, (void *)mpath, strlen(mpath) + 1);
@@ -1173,8 +1173,8 @@ int main(int argc, char **argv) {
     slen = sizeof(sbuf);
     memset(sbuf, 0, sizeof(sbuf));
     check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0) == 0 &&
-          strcmp(sbuf, "iPhone12,5") == 0,
-          "roothide sysctlbyname synthesizes iPhone12,5 via <jbroot>/.liter8-hybrid27");
+          strcmp(sbuf, "D431") == 0,
+          "roothide sysctlbyname synthesizes D431 via <jbroot>/.liter8-hybrid27");
 
     /* 5. Removing <jbroot>/.liter8-hybrid27 disables injection & sysctl immediately */
     unlink(TEST_RH_MARKER_PATH);
@@ -1518,7 +1518,7 @@ int main(int argc, char **argv) {
     char sbuf[128] = {0};
     size_t slen = sizeof(sbuf);
     check(my_sysctlbyname("hw.jetsam_properties_product_type", sbuf, &slen, NULL, 0) == 0 &&
-          strcmp(sbuf, "iPhone12,5") == 0,
+          strcmp(sbuf, "D431") == 0,
           "pid1 sysctlbyname works without trace marker");
     const char *mpath = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.D431.plist";
     check(my_sysctlbyname("hw.mempath", NULL, NULL, (void *)mpath, strlen(mpath) + 1) == 0,
@@ -1566,7 +1566,7 @@ int main(int argc, char **argv) {
           "valid product_type succeeds with trace marker");
     check(my_sysctlbyname("hw.mempath", NULL, NULL, (void *)mpath, strlen(mpath) + 1) == 0,
           "valid mempath write succeeds with trace marker");
-    check(strstr(g_console_buf, "[lhook-h27] sysctl hw.jetsam_properties_product_type -> iPhone12,5\n") != NULL &&
+    check(strstr(g_console_buf, "[lhook-h27] sysctl hw.jetsam_properties_product_type -> D431\n") != NULL &&
           strstr(g_console_buf, "[lhook-h27] sysctl hw.mempath\n") != NULL,
           "trace marker logs validated sysctl overrides");
 
@@ -2643,6 +2643,286 @@ def test_jetsam_multiplier() -> None:
         print("PASS: jetsam parse/read/write/reset/apply guards, attr preservation, spawn integration and cache verified")
 
 
+def test_early_localauth_loading() -> None:
+    harness_c = r"""
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define LHOOK_NO_CONSTRUCTOR 1
+static int mock_22h390_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                    void *newp, size_t newlen) {
+    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    errno = ENOENT;
+    return -1;
+}
+#define LHOOK_TEST_SYSCTLBYNAME mock_22h390_sysctlbyname
+static const char *g_mock_prog = "SpringBoard";
+#define getprogname() g_mock_prog
+#include "lhook.c"
+#undef getprogname
+
+static int failures = 0;
+static void check(const char *what, int cond) {
+    printf("%-68s %s\n", what, cond ? "ok" : "FAIL");
+    if (!cond) failures++;
+}
+
+static char g_captured_env[64][4096];
+static int g_captured_env_count = 0;
+static int mock_real_spawn(pid_t *pid, const char *path,
+                           const posix_spawn_file_actions_t *actions,
+                           const posix_spawnattr_t *attr,
+                           char *const argv[], char *const envp[]) {
+    (void)path; (void)actions; (void)attr; (void)argv;
+    g_captured_env_count = 0;
+    for (int i = 0; envp && envp[i] && i < 64; i++) {
+        snprintf(g_captured_env[i], sizeof(g_captured_env[i]), "%s", envp[i]);
+        g_captured_env_count++;
+    }
+    if (pid) *pid = 4242;
+    return 0;
+}
+
+static const char *find_env_value(const char *prefix) {
+    size_t len = strlen(prefix);
+    for (int i = 0; i < g_captured_env_count; i++) {
+        if (strncmp(g_captured_env[i], prefix, len) == 0) {
+            return g_captured_env[i] + len;
+        }
+    }
+    return NULL;
+}
+
+static void write_file_mode(const char *path, const void *data, size_t len, mode_t mode) {
+    unlink(path);
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror(path); exit(2); }
+    if (len > 0 && fwrite(data, 1, len, f) != len) { perror("fwrite"); exit(2); }
+    fclose(f);
+    if (chmod(path, mode) != 0) { perror("chmod"); exit(2); }
+}
+
+static void write_valid_db(const char *path, mode_t mode) {
+    unsigned char rec[96];
+    memset(rec, 0, sizeof(rec));
+    memcpy(rec, "L8PC", 4);
+    rec[4] = 1; /* version 1 */
+    rec[8] = 0; /* SIMPLE_6 */
+    rec[12] = 6; /* pin_length 6 */
+    /* iterations = 100000 (0x000186a0) LE */
+    rec[16] = 0xa0; rec[17] = 0x86; rec[18] = 0x01; rec[19] = 0x00;
+    write_file_mode(path, rec, sizeof(rec), mode);
+}
+
+static int has_env_val(const char *prefix) {
+    return find_env_value(prefix) != NULL;
+}
+
+int main(void) {
+    const char *jb = TEST_JBROOT_PATH;
+    const char *auto_m = TEST_AUTO_MARKER;
+    const char *la_m = TEST_LA_MARKER;
+    const char *safe_m = TEST_SAFE_MARKER;
+    const char *db_p = TEST_DB_PATH;
+    const char *legacy_p = LHOOK_PASSCODE_DB_LEGACY_PATH;
+    const char *dylib_p = TEST_LA_DYLIB;
+    const char *loaded_p = TEST_LOADED_MARKER;
+
+    char *clean_env[] = { "PATH=/usr/bin", NULL };
+    char *dis_env[] = { "PATH=/usr/bin", "DISABLE_TWEAKS=1", NULL };
+    char *sb_argv[] = { "/System/Library/CoreServices/SpringBoard.app/SpringBoard", NULL };
+    char *laui_argv[] = { "/Applications/LocalAuthenticationUIService.app/LocalAuthenticationUIService", NULL };
+    char *ca_argv[] = { "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd", NULL };
+    char *xp_ca_argv[] = { "/usr/libexec/xpcproxy", "com.apple.CoreAuthentication.daemon", NULL };
+    char *xp_other_argv[] = { "/usr/libexec/xpcproxy", "com.apple.notifyd", NULL };
+    char *prefs_argv[] = { "/Applications/Preferences.app/Preferences", NULL };
+    pid_t pid = 0;
+
+    /* 1. Absent markers/DB -> zero early injection */
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("absent markers/DB: SpringBoard uninjected", !has_env_val("DYLD_INSERT_LIBRARIES="));
+
+    /* 2. Valid markers + valid DB + trusted dylib -> enabled for auth targets only */
+    write_file_mode(auto_m, "", 0, 0644);
+    write_file_mode(la_m, "", 0, 0644);
+    write_valid_db(db_p, 0600);
+    chmod(dylib_p, 0755);
+
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("enabled: SpringBoard inserts ONLY kSelf (no TweakLoader/l8localauth)",
+          has_env_val("DYLD_INSERT_LIBRARIES=") &&
+          strcmp(find_env_value("DYLD_INSERT_LIBRARIES="), LHOOK_SELF_PATH) == 0);
+    check("enabled: SpringBoard sets __LHOOK_ROOT without LITER8_BOOT_SESSION",
+          has_env_val("__LHOOK_ROOT=") &&
+          strcmp(find_env_value("__LHOOK_ROOT="), jb) == 0 &&
+          !has_env_val("LITER8_BOOT_SESSION="));
+    check("enabled: SpringBoard receives READ and EXEC grants",
+          has_env_val("LITER8_SANDBOX_READ_TOKEN=") &&
+          has_env_val("LITER8_SANDBOX_EXEC_TOKEN="));
+
+    spawn_common(mock_real_spawn, &pid, laui_argv[0], NULL, NULL, laui_argv, clean_env);
+    check("enabled: LocalAuthenticationUIService inserts kSelf",
+          has_env_val("DYLD_INSERT_LIBRARIES=") &&
+          strcmp(find_env_value("DYLD_INSERT_LIBRARIES="), LHOOK_SELF_PATH) == 0);
+
+    spawn_common(mock_real_spawn, &pid, xp_ca_argv[0], NULL, NULL, xp_ca_argv, clean_env);
+    check("enabled: xpcproxy(CoreAuthentication.daemon) inserts kSelf + grants",
+          has_env_val("DYLD_INSERT_LIBRARIES=") &&
+          strcmp(find_env_value("DYLD_INSERT_LIBRARIES="), LHOOK_SELF_PATH) == 0 &&
+          has_env_val("LITER8_SANDBOX_EXEC_TOKEN="));
+
+    spawn_common(mock_real_spawn, &pid, ca_argv[0], NULL, NULL, ca_argv, clean_env);
+    check("enabled: coreauthd inserts kSelf",
+          has_env_val("DYLD_INSERT_LIBRARIES=") &&
+          strcmp(find_env_value("DYLD_INSERT_LIBRARIES="), LHOOK_SELF_PATH) == 0);
+
+    spawn_common(mock_real_spawn, &pid, xp_other_argv[0], NULL, NULL, xp_other_argv, clean_env);
+    check("enabled: unrelated xpcproxy stays uninjected",
+          !has_env_val("DYLD_INSERT_LIBRARIES="));
+
+    spawn_common(mock_real_spawn, &pid, prefs_argv[0], NULL, NULL, prefs_argv, clean_env);
+    check("enabled: Preferences stays uninjected before session enable",
+          !has_env_val("DYLD_INSERT_LIBRARIES="));
+
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, dis_env);
+    check("DISABLE_TWEAKS=1 suppresses early localauth on SpringBoard",
+          !has_env_val("DYLD_INSERT_LIBRARIES="));
+
+    /* 3. Negative gates */
+    write_file_mode(safe_m, "", 0, 0644);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check(".safe_mode suppresses early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+    unlink(safe_m);
+
+    unlink(la_m);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("missing .liter8-localauth disables early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+    write_file_mode(la_m, "", 0, 0666);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("0666 .liter8-localauth disables early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+    write_file_mode(la_m, "", 0, 0644);
+
+    unlink(auto_m);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("missing .lhook_autoenable disables early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+    write_file_mode(auto_m, "", 0, 0664);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("0664 .lhook_autoenable disables early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+    write_file_mode(auto_m, "", 0, 0644);
+
+    chmod(dylib_p, 0775);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("group-writable l8localauth.dylib disables early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+    chmod(dylib_p, 0755);
+
+    /* Corrupt/wrong-size/world-writable DBs */
+    unsigned char bad_rec[96];
+    memset(bad_rec, 0, sizeof(bad_rec));
+    memcpy(bad_rec, "NOPE", 4);
+    write_file_mode(db_p, bad_rec, sizeof(bad_rec), 0600);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("bad magic DB disables early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+
+    write_file_mode(db_p, bad_rec, 64, 0600);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("wrong-size DB disables early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+
+    write_valid_db(db_p, 0666);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("0666 DB disables early localauth", !has_env_val("DYLD_INSERT_LIBRARIES="));
+
+    /* Legacy DB fallback allowed for SpringBoard, refused for coreauthd */
+    unlink(db_p);
+    write_valid_db(legacy_p, 0600);
+    spawn_common(mock_real_spawn, &pid, sb_argv[0], NULL, NULL, sb_argv, clean_env);
+    check("legacy DB fallback allowed for SpringBoard",
+          has_env_val("DYLD_INSERT_LIBRARIES="));
+    spawn_common(mock_real_spawn, &pid, ca_argv[0], NULL, NULL, ca_argv, clean_env);
+    check("legacy DB fallback refused for coreauthd",
+          !has_env_val("DYLD_INSERT_LIBRARIES="));
+    unlink(legacy_p);
+    write_valid_db(db_p, 0600);
+
+    /* 4. Constructor path: liter8_load_tweaks() dlopens l8localauth.dylib when session_on == 0 */
+    unlink(loaded_p);
+    g_mock_prog = "Preferences";
+    setenv("__LHOOK_ROOT", jb, 1);
+    check("liter8_load_tweaks(Preferences) skips early localauth", liter8_load_tweaks() == 0);
+    check("Preferences did not run mock l8localauth constructor", access(loaded_p, F_OK) != 0);
+
+    g_mock_prog = "SpringBoard";
+    setenv("__LHOOK_ROOT", jb, 1);
+    check("liter8_load_tweaks(SpringBoard) loads early l8localauth", liter8_load_tweaks() == 1);
+    check("SpringBoard ran mock l8localauth constructor", access(loaded_p, F_OK) == 0);
+
+    return failures ? 1 : 0;
+}
+"""
+    mock_dylib_c = r"""
+#include <fcntl.h>
+#include <unistd.h>
+__attribute__((constructor))
+static void mark_loaded(void) {
+    int fd = open(TEST_LOADED_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="l8-lhook-early-la-") as work:
+        work = pathlib.Path(work).resolve()
+        jbroot = work / "var/jb"
+        apps_dir = work / "apps"
+        (jbroot / "usr/lib/TweakInject").mkdir(parents=True)
+        (jbroot / "var/mobile/Library/Preferences").mkdir(parents=True)
+        apps_dir.mkdir(parents=True)
+
+        mock_self = work / "usr_lib_lhook"
+        mock_self.write_bytes(b"")
+        mock_h27 = work / "usr_lib_l8hybrid27.dylib"
+        mock_h27_pid1 = work / "usr_lib_h27_pid1"
+        legacy_db = work / "legacy_passcode.db"
+        loaded_marker = work / "la_loaded"
+        dylib_out = jbroot / "usr/lib/TweakInject/l8localauth.dylib"
+        mock_dylib_src = work / "mock_la.c"
+        mock_dylib_src.write_text(mock_dylib_c)
+        subprocess.run([
+            "xcrun", "clang", "-dynamiclib", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-DTEST_LOADED_MARKER={c_str(str(loaded_marker))}",
+            str(mock_dylib_src), "-o", str(dylib_out),
+        ], check=True)
+
+        harness_file = work / "test_early_la.c"
+        harness_file.write_text(harness_c)
+        harness_bin = work / "test_early_la"
+        flags = [
+            "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-I", str(SRC), "-I", str(COMMON),
+            "-DL8_JBROOT_SKIP_UID_CHECK",
+            f"-DL8_JBROOT_VAR_JB_PATH={c_str(str(jbroot))}",
+            f"-DL8_JBROOT_APPS_DIR={c_str(str(apps_dir))}",
+            f"-DLHOOK_APPS_PREFIX={c_str(str(apps_dir))}",
+            f"-DLHOOK_SELF_PATH={c_str(str(mock_self))}",
+            f"-DLHOOK_HYBRID27_PATH={c_str(str(mock_h27))}",
+            f"-DLHOOK_HYBRID27_PID1_MARKER_PATH={c_str(str(mock_h27_pid1))}",
+            f"-DLHOOK_PASSCODE_DB_LEGACY_PATH={c_str(str(legacy_db))}",
+            f"-DTEST_JBROOT_PATH={c_str(str(jbroot))}",
+            f"-DTEST_AUTO_MARKER={c_str(str(jbroot / '.lhook_autoenable'))}",
+            f"-DTEST_LA_MARKER={c_str(str(jbroot / '.liter8-localauth'))}",
+            f"-DTEST_SAFE_MARKER={c_str(str(jbroot / '.safe_mode'))}",
+            f"-DTEST_DB_PATH={c_str(str(jbroot / 'var/mobile/Library/Preferences/com.liter8.passcode.db'))}",
+            f"-DTEST_LA_DYLIB={c_str(str(dylib_out))}",
+            f"-DTEST_LOADED_MARKER={c_str(str(loaded_marker))}",
+        ]
+        subprocess.run(["xcrun", "clang", *flags, str(harness_file), "-o", str(harness_bin)], check=True)
+        res = subprocess.run([str(harness_bin)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        print(res.stdout, end="")
+        print("PASS: early-boot localauth injection, negative gates, legacy DB scoping, and dlopen constructor verified")
+
+
 if __name__ == "__main__":
     test_session_flags()
     test_setuid_and_fairplay_exclusions()
@@ -2652,3 +2932,4 @@ if __name__ == "__main__":
     test_hybrid27_early_boot_and_trace_gating()
     test_fchownat_disable_tweaks_and_trace_safety()
     test_jetsam_multiplier()
+    test_early_localauth_loading()
