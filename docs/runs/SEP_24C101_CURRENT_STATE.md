@@ -490,6 +490,18 @@ exported as `uStuff`, while the `SEPFW` handoff uses separate pointer and
 size globals. The clean kernel looks up both names separately. This rules
 out treating a fresh `rsep` upload as a safe one-site `SEPFW` alias; it
 does not identify why the saved-Preboot boot lacked alive or `0xfd`.
+The clean iBEC command table also separates generic `firmware` from
+`rsepfirmware`; its direct-call graph reaches the `SEPFW` writer only
+through the on-disk boot wrapper, not recovery `bootx`. No stock
+recovery command that publishes a genuine `SEPFW` descriptor has been
+identified. This is a bounded host result, with an indirect callback
+possibility still open. The generic upload's device result was negative.
+The recovery one-BL preload branch is closed for now; it is not a
+boot-ready fix. A direct next test would have to supply a live-nonce
+`sepi` to the proven `seputil` selector-6 load in the same boot. A
+RAM-backed file is a possible carrier, but its staging and path selection
+are not yet host-validated. No further phone boot is justified by the
+current preload candidate.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

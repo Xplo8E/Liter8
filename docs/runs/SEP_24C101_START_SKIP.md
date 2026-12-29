@@ -3108,3 +3108,34 @@ capture the device's descriptor globals, so its successful population on
 that boot remains unproved. This trace explains why the carrier is not a
 safe shortcut; it does **not** establish why the earlier saved-Preboot
 post-ACK boot lacked SEPOS alive or `0xfd`.
+
+The clean iBEC command table makes the recovery limit more explicit.
+The `firmware` descriptor at raw `0x11a420..a448` points to handler
+`0x4b44`; that handler obtains the upload range through `0x30ac4` at
+`0x4b8c`, validates it at `0x4bc8`, and tail-calls the generic loader
+`0x2e30` at `0x4c08`. The `rsepfirmware` descriptor at
+`0x11a7e0..a808` instead points to `0xcb39c`. The generic loader uses
+a callback table initialized at `0x2f18..2f30`, so its complete
+indirect destinations remain a separate question. A scan of direct
+callers in this clean image found `sub_ca2cc`, the `SEPFW` global
+writer, called only from `sub_cac70` at `0xcadbc`; `sub_cac70` is called
+only by the on-disk wrapper `sub_caed8` at `0xcaf14`; and that wrapper
+is called by the on-disk boot path at `0x1a50`. Recovery `bootx` calls
+`sub_cb21c` at `0x61bc`, not the on-disk wrapper. No address-taken
+reference to the writer was found. **Bounded conclusion:** no stock
+recovery command or `bootx` direct path populating `SEPFW` was identified
+in this iBEC. An unobserved indirect callback is not excluded by the
+direct-call scan, but the device-tested generic `sepi` upload also left
+`seputil` on the Preboot path.
+
+**Decision:** stop the recovery iBEC one-BL preload branch. A valid
+replacement would need the on-disk wrapper's writable 0x200-byte path
+buffer, its X4-X7 provider arguments, a verified nonzero `sepi`
+descriptor, ownership separate from `uStuff`, and a ticket bound to the
+same boot's live SEP nonce. None is supplied by the tested redirect.
+The proven runtime consumer is the `seputil` selector-6 descriptor load.
+Providing that caller with a current-ticket `sepi` from a RAM-backed file
+in the *same boot* is a possible direct discriminator, but the file
+staging and safe path selection have not been established. This is a
+host design question, not a boot-ready patch. The saved-Preboot missing
+`0xfd` cause remains unproved.
