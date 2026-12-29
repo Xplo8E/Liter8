@@ -687,6 +687,18 @@ unchanged verified control boot again reached `backboardd` and
 A later pwnDFU handoff from an older recovery request was observed
 live and used for one more verified control boot, which again reached
 `backboardd` and `lockdownd` without panic.
+Further host comparison found that the executed iBEC's only code patch
+replaces a stack-canary mismatch branch at raw `0x2367c` and forces
+the surrounding parser's return to zero at `0x23680`; its resolver
+description overstates the branch's ASN.1 semantics. The stock iBEC's
+conditional `boot-ios-diagnostics` flag setter and property builder
+are unchanged in the executed image, and the live flag value is
+unmeasured. The SEP type-2 record behind the candidate fresh-ticket
+48-byte policy comparison is read through SEP-side controller registers;
+its contents are unavailable in the ROM image. Separately, the exact
+AP SEP mapping does not provide a verified read of the earlier ROM
+command-2 busy register. These corrections narrow the host evidence
+but do not locate the saved-ticket post-ACK stall or justify a SEP fix.
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).

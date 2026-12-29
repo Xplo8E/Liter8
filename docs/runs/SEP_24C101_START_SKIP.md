@@ -4041,3 +4041,51 @@ stop progress first. A bounded scan of the local A27 boot artifacts
 found no direct construction of `0x241500004`; it cannot exclude an
 indirect construction or hardware completion. Do not turn this
 mandatory static path into a claimed runtime root cause.
+
+### Post-A28 host correction: iBEC patch and SEP progress limits
+
+An exact stock-versus-executed 24C101 n104ap iBEC raw comparison found
+69 changed bytes in four ranges. The only eight-byte code change is
+`0x2367c..0x23683`: stock `B.NE 0x2375c; MOV X0,X20` becomes
+`NOP; MOV X0,#0`. `0x23674` loads a saved stack value and
+`0x23678 -> 0x237e4` compares it with the global at `0x289fa0`.
+Therefore the removed branch is a **stack-canary mismatch branch**;
+forcing `X0=0` also changes the parser's returned status. The
+[`IBSSValidateResolver`](../../Sources/Liter8Core/Resolvers/iBoot/IBSSValidateResolver.swift)
+description of this branch as an ASN.1 validation-failure branch is
+imprecise. This correction identifies what the patch changes, not a
+measured cause of the missing SEP messages. The other changes redirect
+the boot-argument pointer and install its string.
+
+The same stock iBEC contains `boot-ios-diagnostics` at raw `0x138d70`.
+Its builder checks an internal byte at `0x287ab0` through `0xe7d54`
+and conditionally publishes that property at `0x23de0..0x23e0c`.
+One flag setter call at `0x2366c` is guarded by a parsed byte equal
+to one (`0x23660..0x23668`); the other direct calls are `0xb14`,
+`0xb8c`, and `0x38b0`. These getter, setter, builder, and guard
+instructions are byte-identical in stock and executed iBEC. The
+eight-byte parser patch does not unconditionally set the flag. Its
+live value and any connection to the SEP post-ACK silence are unproved.
+The earlier on-disk `/product/boot-ios-diagnostics` difference is a
+separate DeviceTree fact.
+
+The type-2 record supplying the candidate 48-byte policy value is
+read through a SEP-side controller, not embedded in the extracted ROM:
+`0x700c -> 0x6fbc -> 0x8284` initializes registers at SEP
+`0x241480014/018/01c`; `0x8230 -> 0x82d8` reads through
+`0x241480000/004/014`. The record scan and 48-byte copy are at
+`0x700c -> 0x7634`. These are instruction paths. Neither the record
+contents nor the callback output compared with it were captured, so
+the precise fresh-ticket `0xe5` predicate remains unproved.
+
+For the saved-ticket post-ACK path, stock `AppleA7IOPV4` maps the
+DeviceTree SEP window `0x42400000..0x4240ffff` as memory index zero
+(`0x127b824..0x127b85c`) and reads offsets from that mapped base
+(`0x127a0e8..0x127a0f0`). The ROM command-2 busy register at SEP
+`0x241500004` has no verified AP-readable alias in that window.
+The later `+0x44` bit 16 can show progress if set, but A27's zero
+sample cannot locate the ROM without its reset/latch semantics.
+A28's first read of another inferred alias bus-faulted. Neither
+the command-2 wait nor a later handoff wait has been observed as the
+ROM's live PC. No guarded production SEP fix follows from these
+host traces, and no phone action was taken in this host pass.
