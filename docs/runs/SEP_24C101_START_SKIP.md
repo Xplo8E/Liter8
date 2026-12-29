@@ -3876,10 +3876,11 @@ registers. The **actual A27 DeviceTree** does cover their candidate
 `-0x200000000` AP aliases `0x3d2bc004/010`: `/arm-io/pmgr` has
 `0x3d200000/0x100000`, `/arm-io/apcie` has
 `0x3d2bc000/0x1000`, and `/arm-io/sochot0` has
-`0x3d2bc000/0x4000`. This is a valid AP MMIO window; the
+`0x3d2bc000/0x4000`. These are declared AP ranges; the
 same-offset SEP/AP alias is inferred from the independently checked
-SEP mailbox alias, not measured for these two registers. No
-DeviceTree range was found for candidate AP `0x41500004`, so A28
+SEP mailbox alias, not measured for these two registers. The A28
+device result below refutes using this candidate alias for an AP read.
+No DeviceTree range was found for candidate AP `0x41500004`, so A28
 does not read the separate `0xb860` wait.
 
 The exact A27 kernel's unslid `0xfffffff00a3aadf4..ae00` is
@@ -3904,7 +3905,8 @@ returned null. `W3` is reloaded after a successful map, while
 because the next instruction is the terminal trap. This diagnostic
 may itself stop before the trap if the physical read faults; it
 cannot prove the ROM PC or reset/latch behavior from one late sample.
-No MMIO write, production resolver change, or device boot has run.
+At this host-preparation checkpoint no MMIO write, production resolver
+change, or device boot had run.
 
 The private host-preflight set is
 `.ios2731/sep-research/sep-live-boundary-24C101/rom-early-wait-register-probe/Ramdisk.A28.rom-early-wait-read.host-preflight/`.
@@ -3916,3 +3918,81 @@ The IM4P roundtrip, embedded saved ticket, exact branch target,
 control manifest, and 38 changed raw bytes confined to the 40-byte
 cave passed focused host checks. The target-gated one-shot runner is
 [`boot.py`](../../research/sep-24c101-probes/sep-live-boundary-24C101/rom-early-wait-register-probe/boot.py).
+
+### A28 device result: candidate AP alias bus-errors on first read
+
+After the operator supplied usbliter8 pwnDFU, the guarded A28 runner
+verified the exact CPID/BDID/ECID, both 19-member sets, raw kernel hash,
+and pinned Serialis session. `fw boot` exited 0 after `bootx`, and its
+`finally` restored the verified `.ios2731/Ramdisk` **on the host**;
+that host exit does not imply a successful device boot. The diagnostic
+segment starts at Serialis absolute offset `13631909`. Private
+`serialis.A28.snapshot.raw` is 186,355 bytes, ending at `13818264`,
+SHA-256 `40cc5eecbfa4bd7e7cdc67dc2253677227fc3ff0b17b9eaa027264d30bb7413f`.
+
+The direct serial contains one `SEP accepted IMG4`, no
+`SEP/OS is alive`, and 62 `no sks endpoint to send to` lines before
+`AppleSEPTraceBuffer finished boot timer setting periodic poll to 500000`.
+At the first A28 MMIO load the kernel panicked:
+
+```text
+LLC Bus error from cpu0: FAR=0x3d2bc004
+LLC_ERR_STS/ADR/INF=0x11000ffc00000080/0x1804003d2bc004/0x40001
+addr=0x3d2bc004 cmd=0x18(acc_cifl2c_cmd_rd_ld)
+```
+
+The panic backtrace's `LR=0xfffffff0382d5ad0` minus the recorded
+**KernelCache** slide `0x2f130000` equals unslid
+`0xfffffff0091a5ad0`, the injected first `ldr w9,[x0,#4]`.
+`BRK #0xa26` did not fire. Thus the page map returned a usable VA,
+but the physical read at the *candidate* AP alias faulted before either
+word could be collected. DeviceTree `reg` membership did **not** prove
+this AP read was legal; the earlier alias correction was a mapping
+observation, not runtime accessibility. The specific reason for the bus
+error (wrong alias, power/permission gating, or another hardware rule)
+is unproved. A28 gives no ROM wait predicate or ROM PC, so it does not
+explain the missing `0xfd` or establish a fix. Do not repeat this
+alias read as a diagnostic without new address/access evidence.
+
+After the operator returned the phone to usbliter8 pwnDFU, the
+unchanged control manifest SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`
+and all 19 member hashes passed the exact target guard before upload and
+were rechecked afterward. `fw boot` exited 0. Direct Serialis bytes
+from offset `13818264` to `14039536` form private
+`control.serialis.after-a28.snapshot.raw` (221,272 bytes,
+SHA-256 `0fce2d18b8720d5405afab75d1489d06e22eb274e99ecb00c8589dfed81397cf`).
+It contains one IMG4 ACK, `backboardd`, and `lockdownd`, with no panic
+at that checkpoint. The phone was left in the verified normal control
+boot; no erase or Preboot write ran.
+
+### Earlier post-ACK ROM command wait: host trace
+
+The Cebu B1 ROM's post-ACK descriptor path reaches `0xa7a8`, which
+calls `0xb73c` with command `2`. At `0xb760..b780`, that helper writes
+`2` to SEP `0x241500008`, reads SEP `0x241500004`, ORs bit 0, and
+stores it. `0xa7b0` then calls `0xb860`, whose `0xb870..b878`
+`WFE` loop waits without a timeout for the bit to clear. Only after
+that does `0xb880` read low-byte completion status from SEP
+`0x24150000c`; status 0 returns and statuses 1–3 take panic paths.
+This command wait precedes the later `0x3438 -> 0x2c68` image-handoff
+waits that A28 attempted to inspect. No ROM-side clear among direct
+`0x4150` register references was identified, but a hardware clear is
+only an inference. No live bit value or ROM PC has been captured, so
+this is a **candidate** explanation for absent SEPOS alive/`0xfd`,
+not the established root cause. The exact A27 DeviceTree has no
+`reg` window covering candidate AP aliases `0x41500004` or
+`0x41100040`; no safe AP read for this handshake is verified.
+
+The call ordering is more specific than a conditional probe: the ACK
+path calls `0x6bb8` at `0x6968`; `0x6bb8` calls `0xa668` at `0x6bfc`.
+At `0xa6dc..a710`, descriptor-derived flag/bit checks choose one of
+two 32-byte inputs, but **both** converge at `0xa714` and then reach
+the command-2 wait on `0xa668`'s nonpanic path. The preceding checks
+can panic with `0x22` at `0xa6d4..a6d8` or `0x3b` at
+`0xa794..a798`. Thus the ACK alone does not prove the wait was entered
+in our boot; `0x11e8`, these checks, or other intervening calls may
+stop progress first. A bounded scan of the local A27 boot artifacts
+found no direct construction of `0x241500004`; it cannot exclude an
+indirect construction or hardware completion. Do not turn this
+mandatory static path into a claimed runtime root cause.

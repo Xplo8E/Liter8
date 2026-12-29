@@ -59,8 +59,8 @@ distinct allocation lifetimes and signed FourCC digests.
 | `timeout-mmio-probe/v2/package.py` | Packages A25v2 into an isolated 19-member IMG4 set from private inputs; device boot recorded in the run note. |
 | `rom-handoff-register-probe/build.py` | A27 reuses A25v2's terminal timer guard and reads the ROM handoff MMIO `+0x44/+0x4c` through its verified V4 map. Device test found both zero ten seconds after ACK; one snapshot cannot prove the ROM PC. |
 | `rom-handoff-register-probe/boot.py` | Checks exact target pwnDFU identity, both manifests, kernel hash, and pinned Serialis session. It clones the diagnostic into the active host `Ramdisk` path for `fw boot` and restores the verified host control directory in `finally`; the later device control boot is separate. |
-| `rom-early-wait-register-probe/build.py` | A28 retains A27's V4 class guard and terminal trap, then maps the exact DeviceTree's AP `0x3d2bc000` page and reads the ROM's earlier `+0x4/+0x10` wait predicates. Host-preflighted, not booted; a late register snapshot cannot prove the ROM PC. |
-| `rom-early-wait-register-probe/boot.py` | Exact-target and 19-member manifest guarded one-shot A28 runner; preserves the host control set and records the Serialis start offset. It does not perform the later device control boot. |
+| `rom-early-wait-register-probe/build.py` | A28 retains A27's V4 class guard and terminal trap and maps the candidate AP `0x3d2bc000` page. Device test bus-errored on its first `+0x4` read, so neither wait predicate was measured. Do not reuse this alias without new access evidence. |
+| `rom-early-wait-register-probe/boot.py` | Exact-target and 19-member manifest guarded one-shot A28 runner; preserved the host control set and recorded the Serialis start offset. It did not perform the later device control boot. |
 
 `cave_probe.py` is an earlier host-only exploratory helper. No device claim is
 attached to it.

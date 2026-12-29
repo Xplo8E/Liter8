@@ -655,18 +655,27 @@ Host tracing found two earlier no-timeout ROM waits on the same
 image-handoff path, one for word `0xa050c030` at SEP
 `0x23d2bc004`, then bit 30 at `0x23d2bc010`. Correction: the
 actual A27 DeviceTree **does** map candidate AP aliases
-`0x3d2bc004/010` through PMGR, APCIE, and sochot ranges. A28 is
-host-preflighted to map that page through the exact kernel's
-source-equivalent `ml_io_map` wrapper and read both words at the
-existing terminal timer trap. It has not been booted. This can test
-the earlier wait predicates, while one late snapshot still cannot
-prove the ROM PC or a fix. The separate post-ACK descriptor path
+`0x3d2bc004/010` through PMGR, APCIE, and sochot ranges. A28
+mapped that page through the exact kernel's source-equivalent
+`ml_io_map` wrapper, but its **first read** at `0x3d2bc004`
+triggered an LLC bus-error panic. The backtrace LR, after subtracting
+the recorded KernelCache slide, points to the injected first `ldr`.
+Thus DeviceTree range membership did not make this candidate alias
+readable. No ROM wait value or PC was obtained, and the reason for
+the bus error is unproved. The separate post-ACK descriptor path
 also has a no-timeout wait at SEP `0x241500004`, whose candidate AP
-address is absent from this DeviceTree. The fresh-ticket `0xe5`
+address is absent from this DeviceTree. ROM code writes command 2 and
+sets that busy bit before waiting for it to clear; this is mandatory
+on that path after its earlier checks. The ACK does not prove those
+checks returned, and no live value or ROM PC has been obtained.
+The fresh-ticket `0xe5`
 policy comparison separately involves a hardware-record-derived
 48-byte value with unknown semantic identity; it does not explain
 the saved-ticket post-ACK silence. See
-[the A28 host record](SEP_24C101_START_SKIP.md#a28-earlier-rom-wait-predicates-host-prepared).
+[the A28 device result](SEP_24C101_START_SKIP.md#a28-device-result-candidate-ap-alias-bus-errors-on-first-read).
+The operator returned the phone to pwnDFU after A28, and the
+unchanged verified control boot again reached `backboardd` and
+`lockdownd` without panic at its recorded checkpoint.
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
