@@ -4349,3 +4349,24 @@ discriminator is a **validated post-ACK SEP progress source or ROM PC**;
 repeating an AP-side mode or descriptor probe would not locate the
 missing SEPOS alive/`0xfd` event. The separate fresh-ticket `0xe5`
 failure still requires its own mode-1 policy predicate evidence.
+
+### Normal-boot `/chosen` manifest-hash readback attempt
+
+After the verified control boot, the user disconnected the other phone
+and authorized repeated use of the existing normal-boot SSH path. A
+target-scoped USB lookup matched the saved ECID and identified the
+connected device as `iPhone12,1`; the normal-boot SSH login succeeded.
+The device image has no `ioreg` command, so the host queried the same
+device through `idevicediagnostics ioreg IODeviceTree`. Its 137,695-byte
+plist is saved privately as `descriptor-mode-24C101/live-dt.ioreg.raw`.
+It contains a `chosen` node, but that node has only tree metadata
+(`children`, `className`, `inheritance`, `name`, `regEntry`, `state`),
+not the `boot-manifest-hash` property. The separate
+`idevicediagnostics ioregentry chosen` query returned no data. The
+target-specific SSH forward was then closed. No device file or registry
+value was changed.
+
+This attempt did **not** read the live 48-byte boot-manifest value or
+the SEP controller's type-2 record. It neither proves an all-zero live
+value nor tests the fresh-ticket cached-record hypothesis. The saved
+post-ACK stall remains separate from that pre-ACK `0xe5` question.
