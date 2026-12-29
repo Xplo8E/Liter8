@@ -1,0 +1,188 @@
+# Native SEP on iPhone 11 `24C101`: external review brief
+
+This is a shareable technical summary for a reviewer. It covers the
+`research/sep-iphone11` work on `iPhone12,1` / `n104ap` / T8030 (A13),
+iOS 27.3.1 build `24C101`, and compares it with the sibling XS fork's
+reported `iPhone11,6` / `d331pap` / T8020 (A12), iOS 18.7.12 build
+`22H390` result. It contains no ticket material, nonce or ECID values,
+private serial bytes, or extracted Apple firmware. The [current state](../runs/SEP_24C101_CURRENT_STATE.md)
+and [detailed run record](../runs/SEP_24C101_START_SKIP.md) are the
+evidence ledger; this brief does not supersede them.
+Source links below use this Liter8 checkout and the sibling
+`untethered-xs-liter8` checkout. Their configured remotes are
+`Xplo8E/Liter8` and `teppyboy/Liter8`, respectively; the commit IDs
+and tracked paths also identify the relevant source when the sibling
+directory is unavailable.
+
+## Goal and present answer
+
+The goal is to boot **real SEPOS** on this A13 phone, receive its
+`SEP/OS is alive` event and normal `0xfd` Discovery advertisement,
+publish the `sep-endpoint,sks` service, and let the unmodified
+`AKSUserClient::start` call return. Only then should the opt-in
+handle-zero AKS compatibility shim, stock `ctkd`, a positive SEP bag,
+and real key operations be assessed. The desired fix is the smallest
+exact-build, guarded change supported by a measured cause.
+
+**Current answer:** native A13 SEP has not worked in a recorded boot.
+The AP-side kernel and DeviceTree plan from the XS fork has been ported,
+and the `rsep` upload step already exists in both trees. On this phone,
+Booter can report `SEP accepted IMG4`, yet there is no recorded
+`SEP/OS is alive` or normally routed `0xfd` before the SEP panic.
+The stock AKS start call blocks in the presence of the missing SKS
+endpoint. The exact SEP-side point where the saved-ticket boot stops
+**after the ACK is unproved**. No production SEP fix is justified yet.
+The verified SEP-less `.ios2731/Ramdisk` control boots normally; the
+phone was left in that control state after the latest recorded
+diagnostic recovery. Preparing this brief involved no device action.
+
+The normal route and the research carrier supply **different IMG4s** to
+the ROM. On the normal route the host uploads `rsep` to iBEC, while
+`seputil` later auto-loads `sepi` from Preboot. The separate guarded
+research carrier uploads `sepi` through iBEC's real `SEPFW` writer.
+Both saved-ticket routes have produced an ACK without SEPOS readiness.
+The relevant boundary is:
+
+```text
+normal:   host rsep -> iBEC; Preboot sepi -> Booter -> ROM
+research: host sepi -> guarded iBEC SEPFW writer -> Booter -> ROM
+
+saved-ticket result on both routes:
+  IMG4 ACK                         observed
+  ROM setup and image handoff       exact live position unmeasured
+  SEPOS alive and 0xfd Discovery    not observed
+  sep-endpoint,sks publication      not observed
+  stock AKS client start return     blocked without endpoint
+```
+
+The ACK is sent by the Cebu B1 ROM path at raw `0x68bc` **before** later
+setup calls at `0x68f0`, `0x6968`, and `0x6b68`. It establishes receipt
+and early validation, not SEPOS execution. The B1 revision is inferred
+from decoded panic return offsets matching the public B1 image; the
+phone's ROM bytes were not dumped. [Instruction trace and limit](../runs/SEP_24C101_START_SKIP.md#original-img4-ack-is-before-rom-handoff).
+
+## What the XS fork implements and what its result establishes
+
+The fork's main SEP changes entered in `0df67c5` (kernel and
+DeviceTree selection) and `63ffb61` (stock `ctkd`, SEP bag and
+finalization). [Exact commit diff guide](FORK_SEP_CODE_DIFF.md).
+
+| Layer | XS fork `d331pap` / `22H390` | This A13 checkout / observation |
+| --- | --- | --- |
+| Kernel plan | Opt-in `boot-sep` retains real `AKSUserClient::start`. Its `externalMethod` shim synthesizes only handle-zero selectors 7, 17 and 35; other calls pass through. It also retains SEP silence and credential-manager compatibility records. | The same plan concept is ported to the exact `24C101` kernel. Its guarded resolution is host evidence; device runs below show the start call blocks. [Fork diff](FORK_SEP_CODE_DIFF.md#2-0df67c5-replaces-the-aks-part-of-the-kernel-boot-plan), [A13 plan](../../Sources/Liter8Core/Resolvers/Kernel/KernelPlanResolvers.swift#L102). |
+| DeviceTree | `normal-sep` keeps the unencrypted/ephemeral storage settings and omits `/product/boot-ios-diagnostics`. | The initial A21/A22/A23 research sets retained the SEP-less control DeviceTree. The corrected-DT fresh trial stopped at iBEC validation. A separate pre-iBEC fresh retry used the **original** A22/A23 DT and stopped at Preboot ENOENT. No corrected-DT boot has tested early SEP messages. [Fork diff](FORK_SEP_CODE_DIFF.md#3-0df67c5-selects-a-different-devicetree-and-host-plan), [A13 ledger](../runs/SEP_24C101_START_SKIP.md#full-post-ibec-fresh-ticket-plus-normal-sep-devicetree-iboot-rejected-dt). |
+| SEP transport | Signs BuildManifest `SEP` as `rsep` and sends `SEP.img4` with `rsepfirmware` after DeviceTree. | The current host upload is the same. The XS commits add no missing SEP upload stage. [XS sender](../../../untethered-xs-liter8/scripts/device_boot.py#L615), [A13 sender](../../scripts/device_boot.py#L171). |
+| Userland after a live SEP | Restores stock `ctkd`, redirects `TKLocalSEPKey` in that process to a persistent positive-handle SEP bag, and adds activation/iCloud compatibility shims. | These are downstream of SEPOS and the SKS endpoint. Current A13 provisioning still has the SEP-less `ctkd` patch; no native key operation has passed. [Fork diff](FORK_SEP_CODE_DIFF.md#4-63ffb61-restores-stock-ctkd-then-adds-a-real-sep-bag), [A13 gap](SEP_24C101_USERLAND_GAPS.md). |
+| Hardware evidence | The fork README and runbook **report** live SEP on A12 XS Max `d331pap` / `22H390`. | That is a different SoC, firmware, boot chain and SEP ROM policy. The fork's userspace-reboot runbook says the first complete `d331pap` run was not written up as a per-operation record; no raw XS `0xfd`/alive trace was found in tracked material. The A12 report cannot establish A13 execution. [XS README](../../../untethered-xs-liter8/README.md#L25), [runbook evidence limit](../../../untethered-xs-liter8/docs/runs/UNTETHERED_RUNBOOK.md#L194). |
+
+The fork's optional `--fresh-ticket` workflow is not the demonstrated
+cause of its A12 success. It signs iBEC before upload and can re-mint
+unsent members after iBEC, but its later nonce check compares APNonce
+only. The XS report does not include an end-to-end trace showing that
+the optional fresh-ticket route, a particular SEP nonce, or Preboot
+lookup worked on A13. [XS pre-iBEC nonce query](../../../untethered-xs-liter8/scripts/device_boot.py#L438),
+[XS post-iBEC AP-only check](../../../untethered-xs-liter8/scripts/device_boot.py#L583),
+[A13 both-nonce retry](../runs/SEP_24C101_START_SKIP.md#pre-ibec-fresh-ticket-boot-new-ticket-hash-preboot-path-lacks-sep-file).
+
+## Measured A13 blocker: AKS waits for an endpoint that never appears
+
+The stock AKS call is `BLRAA X8,X16` at clean kernel raw `0x214d960`.
+Entry trap A14 fired; the calibrated immediately-after-call A13 trap
+fired on the NOP control but not with the stock call over a 136-second
+observation. A separate callsite preflight found lock contention, but
+did not establish the stock caller's sleeping PC or owner stack.
+
+Static call-path and ABI analysis places the provider action under
+`IOCommandGate::runAction` / `closeGate`. A terminal A20 boot trapped at
+raw `0x2176d30`, the instruction that would pass `X1=-1` to the
+`sep-endpoint,sks` matching-service wait. Its PID 0 stack maps through
+the AKS wrapper `0x21438a8`, `runAction` `0x39761a8`, provider action
+`0x2147c4c -> 0x2147c68`, lazy endpoint accessor `0x2148cfc`, and the
+wait helper. The helper runs while the provider gate action is active;
+its own recursive-lock release does not establish that the provider
+gate was released. This **strongly explains the initial AP stall**.
+A20 replaces the wait-entry instruction, so the exact sleeping PC of
+the unmodified start call remains unobserved. [A20 stack and pre-image](../runs/SEP_24C101_START_SKIP.md#a20-direct-owner-action-stack-at-the-lazy-sks-wait).
+
+Changing only the unlimited endpoint wait to a bounded poll let the
+retained stock call return and let the AP reach SpringBoard. It did not
+create an endpoint: repeated `no sks endpoint to send to` failures
+ended in `Failed to initialize SEP`. The poll is a **diagnostic**, not
+a native-SEP fix. The `boot-sep` plan retains the SEP boot-timeout
+silence resolver, which can hide a failed-ready report but cannot
+produce an advertisement. [Controlled results](../runs/SEP_24C101_CURRENT_STATE.md#controlled-results).
+
+Discovery trap A21 did not fire on the expected name advertisement.
+Earlier mailbox-routing traps A22/A23 did not fire for a normal
+`0xfd` route or `0xff/0xff` mode-4 switch. The same boots recorded the
+IMG4 ACK and then missing-SKS failures. These negative traps constrain
+the inspected route; they do **not** prove that SEPOS never sent any
+word through another or blocked transport path. The separate
+`SEP/OS is alive` milestone was absent. [A21 and A22/A23 device results](../runs/SEP_24C101_START_SKIP.md#a22a23-device-boot-no-mailbox-routing-trap-before-sep-panic).
+
+## Distinct blockers and corrections found while trying to reach SEPOS
+
+| Path or idea | Observation | Conclusion and limit |
+| --- | --- | --- |
+| Saved-ticket `sepi` with a genuine iBEC `SEPFW` writer carrier | ROM sent IMG4 ACK, then the AP reached userspace and panicked on missing SKS. No ROM panic, alive, or `0xfd` was captured. The saved AP and SEP nonces differed from live values. | This reproduces the **post-ACK silence** even with a real `SEPFW` descriptor writer. An ACK does not prove nonce agreement or firmware execution. [Carrier A/B](../runs/SEP_24C101_START_SKIP.md#genuine-sepfw-writer-carrier-four-direct-boots). |
+| Fresh, live-nonce `sepi`, manually loaded or through the genuine carrier | ROM panic buffer decoded status `0xe5`, return offsets `0x67c0, 0xa154, 0x67c0, 0xa154, 0x6db4, 0x3b80`; no ACK. Both restore and normal-mode manual loads reproduced it; the genuine carrier did too. | A **different, pre-ACK** image-policy failure. At B1 raw `0x67b4`, captured state implies policy enable `W23=1`, result `W24=0`; parser failure and later policy rejection remain separate possibilities. Exact failed predicate, including any nonce or manifest comparison, is unproved. [ROM panic and branch](../runs/SEP_24C101_START_SKIP.md#genuine-sepfw-writer-carrier-four-direct-boots). |
+| Fresh-signed IMG4 set through normal `seputil` auto-load | Raw iBSS was uploaded first; the remaining 16 IMG4 members were signed to a fresh ticket. iBEC and kernel started, then `seputil` opened a Preboot path named by SHA-384 of that IM4M and received ENOENT for `sep-firmware.img4`. A later read-only check found the saved-ticket directory contains the exact 24C101 `sepi` IMG4, while the fresh directory is absent. | The early ENOENT is explained, but this boot never tested the post-ACK silence. Generic iBoot `firmware` upload and a one-call preload redirect did not make `sepfw-loaded` visible to the kernel. Blindly copying the saved file would mismatch the fresh ticket. Whether the raw iBSS stage affects later manifest-continuity state is unproved. [Preboot result](../runs/SEP_24C101_START_SKIP.md#pre-ibec-fresh-ticket-boot-new-ticket-hash-preboot-path-lacks-sep-file), [read-only lineage](../runs/SEP_24C101_START_SKIP.md#read-only-preboot-lineage-check-saved-path-is-already-exact-24c101). |
+| Fresh ticket for uploaded `rsep` alone | AP and SEP nonces were checked stable around the upload; `SEP.img4` was re-signed. A22/A23 still saw no normal `0xfd`, and the missing-SKS panic followed. | A stale signature on the uploaded `rsep` **alone** does not explain that boot. The separate Preboot `sepi` and the rest of the chain were not refreshed. [A22/A23 fresh SEP](../runs/SEP_24C101_START_SKIP.md#fresh-sep-ticket-on-the-original-a22a23-route-probe-device-tested). |
+| Corrected `normal-sep` DeviceTree | The fresh post-iBEC set carrying the corrected DT was rejected as `Device Tree image not valid`. The subsequent pre-iBEC fresh retry used the original DT and reached the kernel, then stopped at the missing Preboot file. | No corrected-DT run reached a clean test of whether removing `boot-ios-diagnostics` changes early SEP discovery. No direct kernel string read of that property was found. [DT rejection](../runs/SEP_24C101_START_SKIP.md#full-post-ibec-fresh-ticket-plus-normal-sep-devicetree-iboot-rejected-dt), [original-DT retry](../runs/SEP_24C101_START_SKIP.md#pre-ibec-fresh-ticket-boot-new-ticket-hash-preboot-path-lacks-sep-file). |
+| Reissued ticket with the saved nonce pair | Apple issued a different IM4M with the same nonce pair and image entries. The diagnostic later timed out before IMG4 ACK. | This does not isolate ticket salt/signature or SEP policy: live hardware nonce/state differed between boots. [Comparison](../runs/SEP_24C101_START_SKIP.md#reissued-saved-nonce-ticket-host-comparison-and-rom-ack-timeout). |
+| Post-ACK status probes | A27 found SEP mailbox `+0x44=0`, `+0x4c=0` and no pending outbox at ten seconds; Booter ACK state was `0x65`. A28's first read of a guessed earlier AP alias caused an LLC bus-error panic. A synchronous receive logger had separately panicked in interrupt-disabled context before IMG4 acceptance. | No ROM PC or exact wait was obtained. A clear late handoff bit does not identify an earlier wait without reset/latch semantics. A guessed MMIO alias is unsafe, and synchronous serial logging cannot run in that callback. [A27](../runs/SEP_24C101_START_SKIP.md#a27-device-result-no-handoff-start-bit-at-ten-seconds), [A28](../runs/SEP_24C101_START_SKIP.md#a28-device-result-candidate-ap-alias-bus-errors-on-first-read). |
+
+Further host reverse engineering found a concrete **candidate**, not
+the measured post-ACK cause: B1 ROM `0x6968 -> 0x6bb8 -> 0xa668`
+reaches a command-2 operation at `0xa7a8` on its nonpanic path.
+`0xb73c` sets bit 0 at SEP `0x241500004`, and `0xb860` waits with
+`WFE` until hardware clears it; `0xb880` then checks completion
+status at `0x24150000c`. Earlier checks and other waits can stop the
+path, and no live ROM PC or safe AP-visible alias for this register
+has been established. The A28 bus error is why no new read should
+be based on arithmetic aliasing alone. [Instruction and address trace](../runs/SEP_24C101_START_SKIP.md#earlier-post-ack-rom-command-wait-host-trace).
+
+For fresh `0xe5`, the B1 validator's copied callback at raw `0x11c4c`
+computes SHA-384 over the complete DER IM4M inside IMG4. One mode-1
+arm can compare that 48-byte digest with a type-2 record read from
+SEP-side controller `0x241480000`. The record's live bytes, producer,
+validity, and role in the observed `W24=0` have not been measured.
+The archived `iBoot.raw` is byte-for-byte stock iBEC and supplies no
+alternate manifest-hash producer. This comparison cannot yet explain
+fresh `0xe5`, much less the **saved-ticket post-ACK** silence.
+[ABI, SHA-384 and limits](../runs/SEP_24C101_START_SKIP.md#correction-copied-rom-callback-computes-a-48-byte-sha-384-digest).
+
+Two corrected leads should not be repeated. The executed iBEC patch
+at raw `0x2367c..0x23683` replaces a **stack-canary mismatch branch**
+and forces the parser return to zero; the old resolver description
+called it an ASN.1 validation-failure branch. Its effect on SEP
+handoff is unmeasured. A manual `seputil --slot 2 --load` trial did
+not load firmware: normal iOS `seputil` rejected `--slot` as an
+unrecognized option before any SEP command. [iBEC correction](../runs/SEP_24C101_START_SKIP.md#post-a28-host-correction-ibec-patch-and-sep-progress-limits),
+[slot trial](../runs/SEP_24C101_START_SKIP.md#slot-2-no-load-result-and-kernel-flag-correction).
+
+## Questions for an independent reviewer
+
+1. On T8030/Cebu B1, what exact ROM or SEP-side state can be read to
+   distinguish the command-2 `0x241500004` wait, the earlier
+   `0x11e8`/descriptor checks, and the later `0x2c68` image handoff?
+   Please identify a *validated* AP-visible register/trace path before
+   proposing a hardware read.
+2. What is the type-2 48-byte record behind the fresh-ticket policy
+   comparison, which stage writes/locks it, and does the captured
+   `W23=1, W24=0` actually arise from that comparison? A similar A18
+   previous-manifest mechanism is only an analogy, not T8030 proof.
+3. On the saved-ticket ACK path, do the real iBEC `SEPFW` descriptor,
+   Booter opcode-6 mode byte, payload address/length, and ROM handoff
+   meet their exact ABI? Which single runtime capture would prove or
+   refute a mismatch without another indirect boot?
+4. Is there an exact-build, guarded change that can make SEPOS send
+   alive and `0xfd` while retaining stock AKS start? A bounded SKS
+   endpoint wait alone does not satisfy this criterion.
+
+The next device experiment should have one predeclared discriminator
+for the saved-ticket post-ACK stage, plus the verified
+`.ios2731/Ramdisk` control recovery. No new phone action was performed
+to prepare this document. Private Serialis segments, IMG4s and ticket
+material remain outside Git and should be provided separately only
+through the operator's chosen channel.
