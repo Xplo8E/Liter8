@@ -93,3 +93,79 @@ one `SEP accepted IMG4`, and no `panic(` marker in that snapshot. No
 erase or Preboot write occurred. The approved named Data file was absent
 after the first reboot. An operator-approved SSH check after the final
 control boot also found it absent; `cleanup_normal.zsh` made no write.
+
+## Slot-2 attempt and correction
+
+Host disassembly of `seputil` showed `--slot <id>` and a selector-6 fourth
+scalar. An initial interpretation that automatic loading defaults to slot
+2 was wrong: the exact automatic **no-patches IM4R** arm sets `0xff`;
+`snid` or fallback 2 is used only when patches are present. The fresh and
+saved `sepi` IMG4s inspected here have no IM4R. The manual default also
+remains `0xff` when `IODeviceTree:/arm-io/sep/iop-sep-nub/Sandcat` is
+absent; the checked DeviceTrees have `Lynx` and `xART` there, not
+`Sandcat`. This is host evidence for the same scalar in the two paths,
+not a runtime scalar capture.
+The restore SSHRD DeviceTree also lacks `Sandcat`. The exact shared
+selector-6 helper builds four scalars `[IMG4 byte length, 0, 0, slot]`;
+manual default and original automatic no-IM4R loading both infer slot
+`0xff`. Their remaining material differences are signed IMG4/ticket
+bytes, time and boot state, and iBoot/SEP mode. None is singled out by
+the `0xe5` panic alone.
+
+The operator authorized one `--slot 2` discriminator. A third clean
+normal-root, no-extra-ramdisk, fresh-ticket boot reached SSH; the fresh
+`sepi` was copied to the same named Data path and its SHA-256
+`aa3e8917f5fb92e7996c784db9be065b5eb154cb5a9a5ade7d877efb2796b3e7`
+verified on the phone.
+The stock command returned 22 with `seputil: unrecognized option
+\`--slot\'`, before any firmware load. Its private 76,399-byte
+`normal-slot2-state/serialis.manual-load.raw` has SHA-256
+`15d97f7e68db8b48d790690f02c53af729ee442cad1166b3b5838e96e94f47e8`;
+it contains no SEP ROM panic. A read-only SSH copy of the normal iOS
+`/usr/libexec/seputil` matched the restore ramdisk binary byte-for-byte
+(SHA-256 `c48486343ab1cce24a46aff081b7da97b9f180ff16d275210d840bd1543c15ee`).
+The first hypothesis that the two environments used different `seputil`
+binaries was therefore also wrong. Static code contains the option, but
+the active device parser rejected it; the runtime gate is still being
+traced. **No slot-2 firmware load occurred**, so this run says nothing
+about whether slot 2 changes `0xe5`.
+
+The host control wrapper then exited 1 because its zsh variable name
+`status` is read-only, *after* Liter8's recorded `bootx` completion. The
+device result was checked separately from Serialis: the later
+241,909-byte control segment, SHA-256
+`889a00266711bc0ca9e66c9aef9f9ea669aeaf5fe8a315a5a75516a420e72a4c`,
+contains `backboardd`, `lockdownd`, one `SEP accepted IMG4`, and no
+panic. The exact named Data file was absent after this reboot. The
+control host wrapper error is not a device boot failure.
+
+Further host instruction tracing shows that the kernel's SEP incoming
+opcode-`0x0e` handler itself reads `/chosen/sepfw-load-at-boot` at
+unslid `0xfffffff0091a23d0..23d8`. Its `CBZ W22` at
+`0xfffffff0091a243c` selects a separate flag-0 response arm. Thus the
+manual tests did more than skip the userspace auto load: they also changed
+a kernel ROM-protocol response *if opcode `0x0e` arrived*. Whether this
+branch fired in these boots and whether it caused `0xe5` remain unproved.
+The restore SSHRD DeviceTree in the earlier `0xe5` run had this flag set
+to **1**, so the flag-0 kernel branch is not necessary for `0xe5`.
+
+`build_flag1_response.py --prepare` host-verified that possible diagnostic
+kernel: clean raw SHA-256
+`c6fe5d7b540b482106a97ead9b50d68c4bc4296d2c69afdea2fbccc7cde9d8eb`,
+raw `0x219e43c` preimage `b6 10 00 34` (`CBZ W22,flag0`), replacement
+`1f 20 03 d5` (`NOP`), and repacked IM4P SHA-256
+`458a2ef6e7c139bb7aa52b14ec21a2205c38b966d7d926758e4bd6b743c6d46e`.
+It changes no other raw byte and round-trips. **It is unbooted and
+deprioritized**: opcode `0x0e` was not captured in the failing run, and
+three further guards on the fallthrough can still choose the flag-0 arm.
+An unchanged `0xe5` result would therefore be ambiguous; the restore
+flag-1 `0xe5` already weakens this branch as a remedy. The more direct
+original-path test is a fresh-signed `sepi` delivered to property-1
+automatic loading in the *same* nonce-bound boot. Its safe carrier is
+still being researched.
+
+A proposed stock `seputil --rom status` check on the control boot was
+cancelled before execution. Exact kernel selector 3 sends an active
+mailbox RPC and waits for Booter's cached response; it is not an
+independent SEPOS execution or Discovery measurement. It could perturb
+the working control without resolving the original post-ACK gap.

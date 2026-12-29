@@ -554,6 +554,22 @@ separate unresolved path. The subsequent verified control boot reached
 `backboardd` and `lockdownd` without panic in the captured Serialis
 segment. Exact boot files, hashes, mistakes, and limits are in
 [`normal-ram-sepi/README.md`](../../research/sep-24c101-probes/normal-ram-sepi/README.md).
+The attempted `--slot 2` follow-up did not load firmware: normal iOS
+`seputil` rejected that option with status 22, even though the binary is
+byte-identical to the restore-ramdisk copy containing the option string.
+The host's initial claim that automatic loading defaults to slot 2 was
+wrong for these no-IM4R images: the exact automatic branch uses `0xff`,
+and the checked manual default also remains `0xff` when its `Sandcat`
+registry node is absent. The phone was returned to the verified control.
+More importantly, the kernel itself reads `sepfw-load-at-boot` in the
+incoming SEP opcode-`0x0e` handler and takes a distinct flag-0 response
+arm. Whether that opcode was received in the manual runs is not recorded.
+The restore SSHRD DeviceTree was flag 1 yet its manual load also failed
+with `0xe5`, so the flag-0 arm is not necessary for this error. A
+one-instruction branch probe was built and verified on the host but left
+unbooted because its result could be ambiguous. The priority remains
+delivering fresh `sepi` to the original
+flag-1 automatic path within one nonce-bound boot.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

@@ -3379,3 +3379,63 @@ operator-approved SSH cleanup check found the exact diagnostic Data file
 already absent after this control reboot and made no device write. The
 script and exact guard/replay details are in
 [`normal-ram-sepi/README.md`](../../research/sep-24c101-probes/normal-ram-sepi/README.md).
+
+### Slot-2 no-load result and kernel flag correction
+
+The exact `seputil` static CLI contains `--slot`; the first host
+interpretation that automatic loading defaults to slot 2 was incorrect.
+All five inspected fresh/saved `sepi` IMG4s lack patches IM4R. Exact
+`seputil` automatic loading takes its no-patches branch at
+`0x1000036dc..36e8` and passes scalar `0xff` to selector 6. On the
+manual path, a default `0xff` is forced to 2 only if
+`IODeviceTree:/arm-io/sep/iop-sep-nub/Sandcat` exists. The checked
+normal DeviceTrees have `Lynx` and `xART`, not `Sandcat`, so manual
+default `0xff` is the stronger host inference. These are static branches,
+not captured selector scalars from the phone.
+The restore SSHRD DeviceTree also lacks `Sandcat`. Both call sites use
+the shared selector-6 helper with four scalars `[IMG4 length,0,0,slot]`;
+the exact manual default and original no-IM4R automatic path therefore
+infer the same slot `0xff`. Differences left are the IMG4/ticket bytes,
+timing/boot state, and iBoot/SEP initial mode.
+
+A third operator-approved fresh-ticket normal-root boot used the clean
+endpoint-poll kernel, skip-auto-load DeviceTree, and no extra ramdisk.
+The same named Data file was absent after reboot; the new `sepi` was
+copied, read-back hashed, and the exact CLI command
+`/usr/libexec/seputil --slot 2 --load <named file>` was invoked once.
+It returned 22 with `seputil: unrecognized option '--slot'` **before
+any firmware load**. The 76,399-byte private serial segment
+`.ios2731/sep-research/normal-ram-sepi-24C101/normal-slot2-state/serialis.manual-load.raw`,
+SHA-256
+`15d97f7e68db8b48d790690f02c53af729ee442cad1166b3b5838e96e94f47e8`,
+contains no ROM panic. An SSH readback of the normal `/usr/libexec/seputil`
+had SHA-256 `c48486343ab1cce24a46aff081b7da97b9f180ff16d275210d840bd1543c15ee`,
+identical to the restore-ramdisk binary. Thus the host's second idea that
+different seputil binaries caused the option discrepancy was wrong; the
+active CLI parser gate remains unproved. This run did not test whether
+slot 2 affects `0xe5`.
+
+The control boot helper shell exited 1 after `bootx` because it assigned
+the zsh read-only variable `status`. Its captured Liter8 host log shows
+stage 6 `bootx` and `normal host commands finished`; the later
+241,909-byte private control Serialis snapshot, SHA-256
+`889a00266711bc0ca9e66c9aef9f9ea669aeaf5fe8a315a5a75516a420e72a4c`,
+has `backboardd`, `lockdownd`, one IMG4 ACK, and no panic. The operator
+approved a cleanup check of the exact diagnostic Data path, which was
+already absent; no cleanup write ran.
+
+Host kernel RE found an incoming SEP opcode-`0x0e` arm that reads
+`sepfw-load-at-boot`: unslid `0xfffffff0091a23d0..23d8`, with
+`CBZ W22` at `0xfffffff0091a243c` (raw `0x219e43c`) selecting a
+flag-0 response. The host-only `CBZ`-to-`NOP` candidate changed exactly
+that raw word and round-tripped, but was **not booted**: opcode `0x0e`
+reachability in the failing runs is unobserved, and three further guards
+can still take the flag-0 arm. More decisively, the earlier restore SSHRD
+manual `0xe5` run's exact DeviceTree had `sepfw-load-at-boot=1`.
+Therefore flag 0 is not necessary for the observed ROM error, and that
+one-site candidate is not a justified SEP fix. The direct unresolved
+test is fresh-signed `sepi` on the original flag-1 automatic-load path.
+A proposed stock `seputil --rom status` query on the verified control was
+cancelled without execution after kernel RE showed selector 3 sends an
+active mailbox RPC and returns Booter's cached status. It would not
+independently measure post-ACK SEPOS execution or Discovery.

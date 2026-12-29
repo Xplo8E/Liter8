@@ -38,6 +38,8 @@ SMOKE_STAGING = RUN / "Ramdisk.saved-ticket-bakecheck"
 SMOKE_STATE = RUN / "saved-ticket-bakecheck-state"
 CLEAN_STAGING = RUN / "Ramdisk.normal-clean-kernel.pending"
 CLEAN_STATE = RUN / "normal-clean-kernel-state"
+SLOT2_STAGING = RUN / "Ramdisk.normal-slot2.pending"
+SLOT2_STATE = RUN / "normal-slot2-state"
 CLEAN_KERNEL = HOST / "clean-kernel/Kernelcache.im4p"
 CLEAN_KERNEL_SHA256 = "02a40b0e738e0cc0aba89b18b7866047805d87e9ae19b6110c700a95e8bd612b"
 TRAP_DIFFERENCES = (0x21A1D28, 0x21A1D29, 0x21A1D2A, 0x21A1D2B,
@@ -132,10 +134,12 @@ def verify_extended_set(staging: Path) -> None:
         raise RuntimeError("extended normal boot set has unexpected members")
 
 
-def prepare_clean_host() -> tuple[object, dict, int]:
+def prepare_clean_host(*, slot2: bool = False) -> tuple[object, dict, int]:
     context, identity, ecid = normal.preflight()
     ramdisk.source_check()
-    if CLEAN_STAGING.exists() or CLEAN_STATE.exists():
+    staging = SLOT2_STAGING if slot2 else CLEAN_STAGING
+    state = SLOT2_STATE if slot2 else CLEAN_STATE
+    if staging.exists() or state.exists():
         raise RuntimeError("clean-kernel diagnostic output already exists")
     if not PATCHED_DT.is_file() or PATCHED_DT.read_bytes() != patched_dt():
         raise RuntimeError("exact skip-auto-load DeviceTree candidate missing")
@@ -182,10 +186,11 @@ def bake_check() -> None:
     print("host: 20-member normal set, RAM sepi readback and IMG4 round trips passed")
 
 
-def boot(*, clean: bool = False) -> None:
-    context, identity, expected_ecid = prepare_clean_host() if clean else prepare_host()
-    staging = CLEAN_STAGING if clean else STAGING
-    state = CLEAN_STATE if clean else STATE
+def boot(*, clean: bool = False, slot2: bool = False) -> None:
+    clean = clean or slot2
+    context, identity, expected_ecid = prepare_clean_host(slot2=slot2) if clean else prepare_host()
+    staging = SLOT2_STAGING if slot2 else CLEAN_STAGING if clean else STAGING
+    state = SLOT2_STATE if slot2 else CLEAN_STATE if clean else STATE
     irecovery = shutil.which("irecovery")
     if irecovery is None:
         raise RuntimeError("irecovery unavailable")
@@ -265,6 +270,8 @@ if __name__ == "__main__":
     action.add_argument("--boot", action="store_true")
     action.add_argument("--boot-clean", action="store_true")
     action.add_argument("--preflight-clean", action="store_true")
+    action.add_argument("--boot-slot2", action="store_true")
+    action.add_argument("--preflight-slot2", action="store_true")
     args = parser.parse_args()
     try:
         if args.preflight:
@@ -275,6 +282,10 @@ if __name__ == "__main__":
             prepare_clean_host()
         elif args.boot_clean:
             boot(clean=True)
+        elif args.preflight_slot2:
+            prepare_clean_host(slot2=True)
+        elif args.boot_slot2:
+            boot(slot2=True)
         else:
             boot()
     except Exception as error:
