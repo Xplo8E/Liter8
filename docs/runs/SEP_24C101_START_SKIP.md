@@ -4258,3 +4258,14 @@ excludes an indirect bootloader MMIO access. The on-disk DeviceTree's
 zero template is not a live record readback. This correction identifies
 the callback, but neither proves why fresh `0xe5` occurred nor locates
 the saved-ticket post-ACK stall. No phone action or SEP fix followed.
+
+The archived `.ios2731/Ramdisk/iBoot.raw` is byte-for-byte the stock
+iBEC raw image (SHA-256
+`721514f40032af8dd9938b47dd395516d3e234ff8715b1ffb06c79ded4e00caa`),
+not a distinct normal-iBoot implementation in this boot set. Its
+`0x23ab4..24b00` builder and `0x65748..6574f` stub are identical to
+the executed iBEC. It supplies no alternate manifest-hash producer.
+The pre-iBEC fresh-ticket runner uploads raw `iBSS.raw` first and mints
+the ticket only afterward; its 16 re-signed IMG4 members do not include
+that raw first stage. This is a manifest-continuity confounder, **not**
+proof that the first stage set the ROM's type-2 record or caused `0xe5`.

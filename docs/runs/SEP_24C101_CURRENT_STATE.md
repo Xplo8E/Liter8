@@ -733,6 +733,10 @@ The exact iBSS/iBEC DeviceTree builder uses a byte-identical zero-result
 `boot-manifest-hash` stub, and no direct iBEC construction of the
 controller record address was found. The record producer, value, and
 connection to the saved-ticket post-ACK stall remain unproved.
+The archived `iBoot.raw` is the stock iBEC raw image, not a separate
+normal-iBoot manifest producer. The pre-iBEC fresh-ticket runner mints
+its ticket after uploading raw iBSS; whether that affects the controller
+record is unproved.
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
