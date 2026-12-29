@@ -4481,3 +4481,54 @@ busy bit were not captured. A28's guessed AP alias bus-faulted; no
 validated AP read of `0x241500004` exists. No post-ACK `snon` or IM4M
 SHA-384 comparison appeared in these bounded bodies, which does not
 exclude later checks. No device action or fix followed this trace.
+
+A focused host cross-check confirmed that `0xb760..b780` starts command 2
+and `0xb870..b878` waits with `WFE` for the busy bit to clear. This is a
+static nonpanic path: the earlier ACK does not prove entry into that loop.
+The exact A27 DeviceTree declares the AP SEP window at
+`0x42400000..0x4240ffff`, but no range for the proposed AP alias
+`0x41500004`; an earlier inferred-alias read bus-faulted. Existing V4
+outbox and AP trace captures contain no decoded ROM PC. Repeating those
+boots would not measure this candidate wait. A validated SEP-side busy-bit
+read or decoded ROM progress trace is the missing discriminator.
+
+### Corrected-DeviceTree boot declined on live nonce mismatch; control recovered
+
+The operator then supplied the same `24C101` n104ap phone in usbliter8
+pwnDFU. A read-only `irecovery -q` guard matched DFU mode, `PWND`, CPID
+`0x8030`, BDID `0x04`, and the saved ticket's ECID. **Both** live nonce
+comparisons failed: the 32-byte AP `NONC` and 20-byte SEP `SNON` each
+differed from the saved ticket. No nonce or ECID bytes were printed in the
+run record. The isolated
+`.ios2731/sep-research/Ramdisk.A22-A23.correct-normal-sep.unbooted/`
+set still carries that saved ticket. Booting it now would confound the
+DeviceTree change with two stale nonces, so the proposed A/B **did not run**.
+The earlier fresh post-iBEC corrected-DeviceTree boot remains a separate
+pre-kernel `Device Tree image not valid` result, not evidence about this
+unbooted saved-ticket set.
+
+An initial host-only control preflight assumed `profileID` was `n104ap`;
+the manifest actually names the exact profile
+`iphone12,1-n104ap-24C101`. That preflight stopped before boot or creating
+the run record. The corrected preflight checked all 19 unchanged active
+`.ios2731/Ramdisk` members and manifest SHA-256
+`190f64285da1b443f3984cb4b8bae8d177bd2608d6b1728ed9201bfcd03ede2e`.
+The operator-directed
+`.build/release/liter8 fw boot --work-dir .ios2731 --board n104ap --python .venv/bin/python3`
+then exited 0. Its stdout SHA-256 is
+`51d73ddfd2e244534c3d08febc594c39d5a322d1201de07c3be4eee7efba356e`;
+stderr was empty. Serialis was read directly from its raw capture file
+starting at byte `14864215`, not through computer use. The saved 240,327-byte
+snapshot has SHA-256
+`2eb5e6be1aff2e863fdc774d68bc9fa4da4178984d969b372aa35bb7b52dfba5`:
+one `SEP booting`, one `SEP accepted IMG4`, one `BSD root:`, userspace
+`backboardd` and `lockdownd`, and no `SEP/OS is alive`, `0xfd`, `panic(cpu`,
+or `iBoot Panic` in that captured segment. A subsequent normal-mode
+lockdown check reported `iPhone12,1`, iOS `27.3.1`, build `24C101`.
+The private `start.json`, `observation.json`, boot output, and Serialis
+snapshot are under
+`.ios2731/sep-research/xs-fork-sep-lineage-24C101/control-after-manifest-readback/`.
+No diagnostic boot or SEP patch was exercised in this handoff. The
+saved-ticket post-ACK stall still needs a direct SEP progress or ROM PC
+measurement; the candidate command-2 busy wait above has not been observed
+at runtime.

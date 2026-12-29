@@ -291,6 +291,17 @@ Its staged copy is preserved at
 remains in the active host control. The exact raw, IMG4, ticket, runtime,
 and control-recovery checks are in the AKS run note.
 
+At the latest operator-supplied pwnDFU handoff, both live AP and SEP nonces
+again differed from the saved ticket. The prepared corrected-`normal-sep`
+A22/A23 set still embeds that ticket, so it was **not booted**: that run
+would not isolate the DeviceTree change. The unchanged 19-member control
+passed manifest/hash preflight and `fw boot` exited 0. A 240,327-byte
+Serialis snapshot read from the raw file contained one IMG4 ACK,
+`BSD root:`, `backboardd`, and `lockdownd`, but no SEPOS-alive or `0xfd`
+marker and no panic in that segment. Normal-mode lockdown then reported
+`iPhone12,1` / `27.3.1` / `24C101`. The private capture and its hashes
+are recorded in the [AKS run note](SEP_24C101_START_SKIP.md#corrected-devicetree-boot-declined-on-live-nonce-mismatch-control-recovered).
+
 ## Decision and next discriminator
 
 Do not boot A1E: A20 has already captured PID 0 and the provider action
