@@ -1,0 +1,59 @@
+# 24C101 n104ap SEP research probe source
+
+This directory tracks the Python source used for the private `.ios2731/sep-research/`
+experiments. The 17 `.py` files are byte-for-byte snapshots of the ignored
+sources. The actual firmware, tickets, signed boot sets, device identifiers,
+and raw Serialis logs remain private. The outcomes and hashes are in
+[the AKS run note](../../docs/runs/SEP_24C101_START_SKIP.md) and
+[the current state](../../docs/runs/SEP_24C101_CURRENT_STATE.md).
+
+The scripts use their original `.ios2731/sep-research/` directory layout to
+locate private inputs and place generated output. Copy a selected source back
+to the corresponding ignored path, preserving the relative directory layout,
+before using it. Do not execute a tracked copy in place: its `__file__` based
+paths can resolve to the wrong root. These are exact-build research artifacts,
+not generic Liter8 workflow scripts or a validated SEP fix. In particular,
+`--boot` sends commands to the phone; host preflight and a device run are
+different evidence levels.
+
+## Fresh-ticket and iBoot lineage
+
+| Source under `xs-fork-sep-lineage-24C101/` | Recorded result or limitation |
+| --- | --- |
+| `fresh_sep_ticket_probe.py` | Device boot with fresh `rsep` ticket only; no SEPOS alive or `0xfd`. Runtime Preboot `sepi` was not refreshed. |
+| `full_chain_normal_sep_probe.py` | Fresh post-iBEC chain and corrected DeviceTree; iBEC rejected the DeviceTree before kernel start. |
+| `pre_ibec_fresh_original_dt_probe.py` | Fresh pre-iBEC chain booted the kernel; `seputil` could not find `sep-firmware.img4` in the new ticket-hash Preboot directory. |
+| `fresh_sepi_generic_probe.py` | Generic `firmware` upload of `sepi` did not preload it; the same Preboot lookup failed. |
+| `fresh_sepi_ibec_path_probe.py` | Host-only iBEC path experiment; its `--boot` branch is disabled. |
+| `fresh_sepi_rsep_preload_probe.py` | One-BL recovery redirect with `sepi` sent as `rsepfirmware`; no preload property observed. The redirect bypasses required `X27` setup. |
+| `fresh_sepi_property_branch_probe.py` | Terminal branch discriminator; no positive `sepfw-loaded` branch observed. Inherits the flawed one-BL redirect. |
+| `fresh_sepi_property_setter_probe.py` | Terminal setter discriminator; setter not reached. Inherits the flawed one-BL redirect. |
+| `fresh_sepi_property_global_probe.py` | Terminal pointer/size discriminator; positive branch not reached. Inherits the flawed one-BL redirect. |
+| `fresh_sepi_preload_gate_probe.py` | Host-only gate override idea; `--boot` is disabled because forcing the property without a descriptor is unsafe. |
+| `fresh_rsep_carrier_preload_probe.py` | Fresh `rsep` carrier and one-BL redirect still took the Preboot failure path. The redirect bypasses required `X27` setup; stock `rsep` exports `uStuff`, not `SEPFW`. |
+
+The one-BL scripts are retained to show what was actually tested and why the
+negative results do not disprove the stock on-disk `sepi` preload route.
+They must not be reused as a candidate fix. Host tracing found that the real
+loader wrapper establishes `X27` from a writable path buffer; recovery
+`bootx` did not. A separate stock `rsepfirmware` handler publishes a 0x28-byte
+`uStuff` descriptor, while iBoot publishes `SEPFW` from separate globals and
+the kernel looks up both names separately. Aliasing the two would also cross
+distinct allocation lifetimes and signed FourCC digests.
+
+## Kernel mailbox and timer lineage
+
+| Source under `sep-live-boundary-24C101/` | Recorded result or limitation |
+| --- | --- |
+| `build_manager_rx_telemetry.py` | Serial logger panicked in interrupt-disabled context before the IMG4 ACK. |
+| `post-ack-probe/build.py` | A24 first-read return trap; no trap after ACK before `seputil` panic. |
+| `timeout-mmio-probe/build.py` | A25 guarded timer snapshot; host-preflighted, not booted. |
+| `timeout-mmio-probe/v2/build.py` | A25v2 all-guard-path terminal snapshot; device-tested. Valid V4, no pending outbox bits and zero read-lock word at the ten-second hook. |
+| `timeout-mmio-probe/v2/package.py` | Packages A25v2 into an isolated 19-member IMG4 set from private inputs; device boot recorded in the run note. |
+
+`cave_probe.py` is an earlier host-only exploratory helper. No device claim is
+attached to it.
+
+The A25v2 snapshot is one instant. It weakens a persistent AP outbox backlog
+or lock hold as the explanation for the missing message, but does not prove
+that SEPOS never executed or identify why it did not answer.

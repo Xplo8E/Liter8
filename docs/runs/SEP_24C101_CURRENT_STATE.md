@@ -482,6 +482,14 @@ on-disk wrapper sets from a 0x200-byte path buffer but recovery
 disproves that particular patch, not the stock wrapper or fresh
 `sepi` delivery. No runtime selected size or SEP-side rejection was
 captured, so the SEPOS root cause remains open.
+The private probe scripts now have a byte-identical tracked source snapshot
+with per-probe outcomes in
+[`research/sep-24c101-probes/`](../../research/sep-24c101-probes/README.md).
+Further stock iBEC tracing found that `rsepfirmware` builds a descriptor
+exported as `uStuff`, while the `SEPFW` handoff uses separate pointer and
+size globals. The clean kernel looks up both names separately. This rules
+out treating a fresh `rsep` upload as a safe one-site `SEPFW` alias; it
+does not identify why the saved-Preboot boot lacked alive or `0xfd`.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

@@ -3075,3 +3075,36 @@ unsafe. A terminal trap just after the two global stores at raw
 `0xca4ac` could directly measure size (`X9`), allocation (`X23`),
 inherited `X27`, and global base (`X8`), but would diagnose this invalid
 call path rather than itself prove SEPOS recovery.
+
+The probe source is now tracked under
+[`research/sep-24c101-probes/`](../../research/sep-24c101-probes/README.md),
+with the original ignored scripts preserved. This keeps the failed one-BL
+candidate reviewable without presenting it as a working preload route.
+
+### Stock `rsepfirmware` handoff is `uStuff`, not `SEPFW`: host trace
+
+In clean 24C101 iBEC, the `rsepfirmware` handler verifies the `rsep` type at
+raw `0xcb46c..cb480` and its successful arm calls `sub_ca624` at `0xcb56c`.
+That routine calls `sub_cc458` at `0xca8c8` to build a 0x28-byte allocation
+descriptor, then copies it to global `0x287920` at `0xca8d4..8dc`. The
+descriptor holds an allocation tuple at offsets `0..0x18` and a computed
+size at `+0x20`. Later `sub_2ba04` copies it into a local descriptor at
+`0x2bbd8`, publishes it as `uStuff` at `0x2bc24`, and releases the source
+tuple at `0x2bc2c`. The separate `SEPFW` publication at
+`0x2bb04..bb50` tests pointer and size globals `0x2878d0/+0x20`;
+stock `rsepfirmware` does not set those globals.
+
+The clean kernel's `AppleSEPFirmware::_init` separately looks up `SEPFW`
+at unslid `0xfffffff009193804..3840` and `uStuff` at
+`0xfffffff00919385c..389c`. It also pairs `SEPPatches` and `uStuff`:
+the check at `0x91938a0..38cc` requires both present or both absent.
+Thus a fresh `rsep` carrier cannot simply stand in for a `sepi` `SEPFW`
+preload. A one-site alias would also give the two cleanup paths the same
+allocation and risk freeing it twice. The `rsep` and `sepi` containers have
+different signed FourCC digests even when their encrypted payload bytes
+match. **Inference:** a valid independent `sepi` descriptor is necessary
+for this specific preload route. The host `rsepfirmware` exit status did not
+capture the device's descriptor globals, so its successful population on
+that boot remains unproved. This trace explains why the carrier is not a
+safe shortcut; it does **not** establish why the earlier saved-Preboot
+post-ACK boot lacked SEPOS alive or `0xfd`.
