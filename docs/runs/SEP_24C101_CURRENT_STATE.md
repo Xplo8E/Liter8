@@ -619,6 +619,26 @@ ticket field or establish a third ROM policy branch. The unchanged
 verified control boot was restored afterward and reached `backboardd`
 and `lockdownd` without panic in its captured segment. The cause of the
 original saved-ticket post-ACK SEPOS silence still needs direct evidence.
+Host verification found valid RSA/SHA-384 signatures over the encoded IM4M
+properties in the saved, fresh, and reissued tickets using their included
+certificates; ROM trust and policy are separate questions. Exact kernel
+and Cebu B1 ROM instruction traces show that both the stock
+`sepfw-loaded` constructor and selector-6 manual load construct a mode-0
+firmware object, whose opcode-6 route selects `sepi` when its final mode
+byte is zero. The final packet byte was not captured. The fresh `0xe5`
+and saved ACK reached past ROM's initial image-type selection, so a
+generic `sepi`/`rsep` mismatch is not the measured failure. The proposed
+sequential `sepi` ACK then `rsep` parse was incorrect; the ROM selects
+one mode for that invocation. Instruction offsets and the remaining
+runtime limit are in [the AKS run note](SEP_24C101_START_SKIP.md#ticket-signature-and-sep-image-mode-checks-host-only).
+Further host tracing found a no-timeout ROM wait in the image handoff:
+ROM sets bit 16 at SEP `0x242400044`, then polls bit 0 at
+`0x24240004c`. The exact DeviceTree and stock mailbox code support AP
+aliases at SEP MMIO `+0x44/+0x4c`. A guarded A27 ten-second read-only
+trap is host-prepared with 19 verified artifacts and no device result
+yet. A single late snapshot would narrow the handoff state, but its
+reset/latch semantics and the ROM PC would remain unproved. See
+[the exact instruction and probe record](SEP_24C101_START_SKIP.md#rom-handoff-wait-and-guarded-ap-register-read-host-prepared).
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

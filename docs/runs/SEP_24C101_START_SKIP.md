@@ -3689,3 +3689,93 @@ saved-nonce ACK timeout are three observed outcomes, but the boots had
 different live hardware nonce/state. The reissue does **not** isolate
 `srvc`, `srvn`, signature, or nonce policy as the cause, and it does not
 answer why the original post-ACK boot lacked alive or `0xfd`.
+
+### Ticket signature and SEP image-mode checks: host only
+
+The saved, fresh live-nonce, and reissued saved-nonce IM4Ms are each 9,520
+bytes, with SHA-256 respectively
+`e05bb67b6a89c4bc9f19ed13d3e68e2869135cb579b8e5d41ad790a3ea862f6d`,
+`9916d997577928d6271c0fabcf9894f05f902ebf9f480bdddf3afdfe1d22ea9b`,
+and `693725db6777014c2438162e3ebe4b91cadff683f46a25aaff267b7a1c8f8d00`.
+Host ASN.1 parsing found five members in each: IA5String, INTEGER,
+properties SET, 512-byte signature OCTET STRING, and certificate SEQUENCE.
+For all three, RSA PKCS#1 v1.5 with SHA-384 verified the signature over
+the **encoded properties SET** using the included certificate's public
+key. This checks internal signature consistency. It does not establish
+certificate trust, ROM policy acceptance, image execution, or nonce
+agreement with the phone.
+
+Exact clean-kernel raw disassembly resolves the firmware mode source for
+both tested load routes. The `sepfw-loaded` constructor at
+`0x21a138c..21a1398` passes `X1=0` to `0x218f268`, which stores that
+value at firmware-object `+0xb8` (`0x218f2a4`). The selector-6 dispatch
+at `0x219086c..21908a0` checks four scalars, sets `W3=0`, and calls
+manager `0x21a2930`; that manager saves `X3` in `X22` at `0x21a2954`,
+passes it to the firmware constructor at `0x21a2a2c`, and the constructor
+stores `W22` at object `+0xb8` (`0x218f190`). These are raw payload
+offsets; add `0x38` for IM4P file offsets.
+
+Booter reads object `+0xb8` through `0x218f354` at `0x2199bd0` and
+stages its low byte at `0x2199bd8..2199bdc`. It can also OR a separate
+handshake value shifted four bits into that byte at `0x2199c48..c50`;
+the final byte is copied into the opcode-6 packet at `0x219a150..a154`.
+The final runtime packet byte was not captured. Cebu B1 ROM raw
+`0x9c90..9ca4` accepts byte `0` as parser mode 1, which expects `sepi`
+at `0x8694..869c`, or byte `1` as mode 2, which expects `rsep` at
+`0x8688..869c`; other values take an error path. At `0xa130..a154`,
+the ROM obtains one mode, calls its image path once, and panics if it
+returns. There is no sequential mode-1-then-mode-2 parse in that call.
+The earlier suggestion that a successful `sepi` ACK might be followed by
+an automatic `rsep` parse was wrong. The tested fresh manual load's
+`0xe5` and the saved carrier's ACK both got past this initial image-type
+selection. A generic `sepi`/`rsep` mismatch is therefore not the
+demonstrated cause of either outcome. The post-ACK SEPOS silence remains
+unlocated.
+
+### ROM handoff wait and guarded AP register read: host prepared
+
+The exact Cebu B1 ROM's normal image path calls `0x388c` at raw
+`0x37e0`, then `0x2c68` at `0x37f0`. In `0x2c68`, `0x2fb0` calls
+`0x3108`; at `0x3200..320c`, the latter reads SEP address
+`0x242400044`, ORs bit 16 (`0x10000`), and writes it back. At
+`0x3278..3284`, it repeatedly reads `0x24240004c` and branches back
+while bit 0 is clear, without a timeout. A subsequent path reaches
+`WFI` at `0x32ec`. This is a concrete place where SEP could be silent
+after the early IMG4 ACK, but its runtime PC has **not** been measured.
+The optional parsed descriptor flag at `+0x69` may take one staging
+pass at `0x3754`; that path rejoins the normal handoff. An earlier
+description of that branch as another infinite loop was wrong.
+
+The **actual A27 boot set** contains the control DeviceTree IMG4 SHA-256
+`fac4066a75671c2a5b8295b3709f8dc3f32c01e1c047756c1629ce190aba4f50`.
+Extracting its IM4P with `ipsw img4 extract --im4p` and parsing it with
+`ipsw dtree --json` gives `/arm-io/sep reg` AP address `0x42400000`
+with size `0x10000`. The ROM's `0x242400044/04c` map by
+the AP/SEP address difference `0x200000000` to AP MMIO `+0x44/+0x4c`.
+This alias is supported by an independent stock mailbox register:
+ROM raw `0x9d90..9db4` polls SEP `0x24240410c` bit 17 and clean kernel
+`AppleA7IOPV4` raw `0x12799d8..9f8` reads AP offset `+0x410c` bit 17.
+The V4 provider obtains device-memory index 0 and maps it to
+processor `+0x100` at raw `0x127b824..b85c`. Its stock MMIO reader
+at `0x127a0e4..f0` reads `[map + W1]`. The V4 code also reads `+0x44`
+and its inspected write changes only bit 4, preserving bit 16.
+
+Tracked [`rom-handoff-register-probe/build.py`](../../research/sep-24c101-probes/sep-live-boundary-24C101/rom-handoff-register-probe/build.py)
+prepared a research-only A27 variant of the device-tested A25v2
+ten-second timer trap. Its V4-vtable and map guards remain; it drops the
+prior lock read and uses read-only `LDR` at map `+0x44` and `+0x4c`.
+At the unchanged `BRK #0xa26`, `W9`/`W10` hold those values and `W0`
+holds `OUTBOX_CTRL` **only when `W1=0`**; guard failures trap without
+these reads. The A27 raw SHA-256 is
+`d775544a0119c9b588dfec1d464292ec2adda06f06d9b78ed255c3a7aa8e144f`.
+Its 19-member isolated set is private at
+`.ios2731/sep-research/sep-live-boundary-24C101/rom-handoff-register-probe/Ramdisk.A27.rom-handoff-read.host-preflight/`,
+manifest SHA-256
+`6bf462bf6d74c0d0295339ce5c7366f178b4c1d1cce00446d047d8b38c33650f`.
+All members and the embedded saved IM4M passed host verification;
+only 30 raw bytes inside the existing timer cave differ from A25v2.
+**Not device-booted at this checkpoint.** A late snapshot with bit 16
+set and bit 0 clear would support, but cannot prove, residence in that
+wait: register reset, pulse, and latch behavior are unmeasured, and no
+same-boot pre-ACK baseline has been captured. The probe writes no MMIO
+and does not implement a fix.
