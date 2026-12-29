@@ -668,14 +668,25 @@ address is absent from this DeviceTree. ROM code writes command 2 and
 sets that busy bit before waiting for it to clear; this is mandatory
 on that path after its earlier checks. The ACK does not prove those
 checks returned, and no live value or ROM PC has been obtained.
+
 The fresh-ticket `0xe5`
-policy comparison separately involves a hardware-record-derived
-48-byte value with unknown semantic identity; it does not explain
-the saved-ticket post-ACK silence. See
-[the A28 device result](SEP_24C101_START_SKIP.md#a28-device-result-candidate-ap-alias-bus-errors-on-first-read).
+policy comparison separately involves an IM4M-derived 48-byte
+validator output and a hardware-record-derived 48-byte value with
+unknown semantic identity. Their live equality and the exact callback
+algorithm are unproved; this does not explain the saved-ticket
+post-ACK silence. The executed iBEC's zero-result
+`boot-manifest-hash` branch is byte-identical in stock iBEC at its
+guard and string-reference sites, so that branch is not a newly
+introduced patch defect. See
+[the fresh-ticket policy trace](SEP_24C101_START_SKIP.md#fresh-0xe5-mode-1-policy-comparison-host-trace)
+and [the A28 device result](SEP_24C101_START_SKIP.md#a28-device-result-candidate-ap-alias-bus-errors-on-first-read).
+
 The operator returned the phone to pwnDFU after A28, and the
 unchanged verified control boot again reached `backboardd` and
 `lockdownd` without panic at its recorded checkpoint.
+A later pwnDFU handoff from an older recovery request was observed
+live and used for one more verified control boot, which again reached
+`backboardd` and `lockdownd` without panic.
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).

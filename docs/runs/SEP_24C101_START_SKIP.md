@@ -3855,6 +3855,40 @@ that cache. This is a hardware-record-derived value, not directly the
 ticket's `snon`. Its semantic identity and the live compared bytes are
 unknown, so the precise fresh-ticket `0xe5` predicate remains open.
 
+The opposite side of this possible comparison is now traced to IM4M
+input, not just an opaque validator state. `0x104c8..10528` identifies
+the `IM4M`; `0x11168..1116c` saves its pointer and length in state
+`+0x18/+0x20`. At `0x11240..11254`, an indirect callback read from
+SEP RAM `0x242214198` receives that pointer/length and an output
+buffer at state `+0x148`, with requested output length at most 48.
+`0x10aa8` and `0x89b4..89e8` carry the output to descriptor `+0x39`.
+The callback target and algorithm are not in the extracted ROM. The
+actual A27 on-disk DeviceTree's 48-byte `boot-manifest-hash` is all
+zero; iBoot may populate it later, so that template is not the live
+comparison value. Saved and fresh IM4Ms have identical image entries
+and certificate chain, but their `BNCH`, `snon`, `srvc`, and `srvn`
+fields differ. Their SHA-384 digests therefore differ, though the ROM
+callback has **not** been proved to compute SHA-384 or to reject the
+fresh ticket on this particular comparison. Do not patch ticket
+policy from this host trace.
+
+The exact executed iBEC raw image (SHA-256
+`03ee9c27806341ec0f9ddbbc203ae4f6ea04f630ecc8d5ff65a737fe4760cbad`)
+has a sole `boot-manifest-hash` string xref at `0x248e0..248e4`.
+Its builder sets length `0x30` at `0x248d8` and calls `0x65748`
+at `0x249f8`. The latter is `mov w0,#0; ret` (bytes
+`00008052c0035fd6`), so the zero-result fallback at
+`0x24a08..24a20` is selected before a call to property builder
+`0xa4a40` at `0x24a54`. The stock 24C101 n104ap iBEC IM4P
+extracted to 2,565,768 raw bytes (SHA-256
+`721514f40032af8dd9938b47dd395516d3e234ff8715b1ffb06c79ded4e00caa`);
+its `0x65748..4c` and `0x248d8..248e8` are byte-identical to the
+executed iBEC. Only 69 raw bytes differ overall. This fallback is
+therefore **not introduced by our iBEC patch**. Generic helper
+semantics and whether this builder executes during recovery `bootx`
+remain unproved; the on-disk DeviceTree zero value is not a runtime
+readback. This trace does not establish the fresh `0xe5` predicate.
+
 ### A28 earlier ROM wait predicates: host prepared
 
 The A27 snapshot showed no bit 16 at SEP `0x242400044` ten seconds
@@ -3965,6 +3999,17 @@ SHA-256 `0fce2d18b8720d5405afab75d1489d06e22eb274e99ecb00c8589dfed81397cf`).
 It contains one IMG4 ACK, `backboardd`, and `lockdownd`, with no panic
 at that checkpoint. The phone was left in the verified normal control
 boot; no erase or Preboot write ran.
+
+A later reply to an older recovery handoff arrived after this control
+boot. A fresh read-only `irecovery -q` found the same ECID/chip/board
+actually back in usbliter8 pwnDFU, so the unchanged verified control
+was booted once more. The target and 19 artifact hashes passed before
+and after upload; `fw boot` exited 0. The direct Serialis segment from
+offset `14085938` to `14310132` is private
+`control.serialis.after-delayed-handoff.snapshot.raw` (224,194 bytes,
+SHA-256 `7a864386ca5d64e3b0cab54231015694cd4bae1a4cbfc623e168557ee2a9a8f2`).
+It records an IMG4 ACK, `backboardd`, and `lockdownd`, with no panic
+at that checkpoint. The phone was again left in normal control boot.
 
 ### Earlier post-ACK ROM command wait: host trace
 
