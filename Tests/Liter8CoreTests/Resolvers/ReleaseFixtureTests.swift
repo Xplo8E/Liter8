@@ -609,9 +609,10 @@ final class Release22H390FixtureTests: XCTestCase {
         // KernelHybridIOSurfaceTransactionResolver signaled-only eviction check,
         // and 15 inlined developer_mode_state byte checks from
         // KernelHybridDeveloperModeResolver, 22 from KernelHybridFairPlayCreateResolver,
-        // and 97 from KernelHybridFairPlayAOCPQueryResolver. 2223 + 97 = 2320, re-verified
-        // against the 22H390 kernelcache.
-        XCTAssertEqual(records.count, 2320)
+        // and 97 from KernelHybridFairPlayAOCPQueryResolver, and 76 from
+        // KernelHybridPPMResolver (75-word cave shim + 1 externalMethod hook).
+        // 2320 + 76 = 2396, re-verified against the 22H390 kernelcache.
+        XCTAssertEqual(records.count, 2396)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -639,12 +640,13 @@ final class Release22H390FixtureTests: XCTestCase {
             "kernel.hybrid-wake-gesture.dispatch-hook",
             "kernel.hybrid-fairplay-aocp.site-a",
             "kernel.hybrid-fairplay-aocp.site-b",
+            "kernel.hybrid-ppm.external-method-hook",
             "kernel.hybrid-vm-flags.mach-vm-allocate-kernel",
         ] {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2320)
+        XCTAssertEqual(applied.dispositions.count, 2396)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

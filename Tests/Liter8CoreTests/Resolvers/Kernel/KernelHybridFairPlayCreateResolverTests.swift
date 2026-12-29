@@ -50,14 +50,14 @@ final class KernelHybridFairPlayCreateResolverTests: XCTestCase {
 
         // Full hybrid plan contains the guarded records and stays disjoint.
         let full = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(full.count, 2320)
-        XCTAssertEqual(Set(full.map(\.offset)).count, 2320)
+        XCTAssertEqual(full.count, 2396)
+        XCTAssertEqual(Set(full.map(\.offset)).count, 2396)
         for record in records {
             XCTAssertTrue(full.contains(record), record.id)
         }
 
         let applied = try GuardedPatchApplier.apply(full, to: image)
-        XCTAssertEqual(applied.dispositions.count, 2320)
+        XCTAssertEqual(applied.dispositions.count, 2396)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
         let patched = BinaryImage(data: applied.data)
         XCTAssertEqual(try patched.readUInt32(at: site.offset), try XCTUnwrap(site.replacementWord))

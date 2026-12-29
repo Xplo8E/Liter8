@@ -34,14 +34,14 @@ final class KernelHybridFairPlayAOCPQueryResolverTests: XCTestCase {
         XCTAssertEqual(tlv, [0x0800_57E2, 0x4A36_D434, 0x8B7C_14B1])
 
         let full = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(full.count, 2320)
-        XCTAssertEqual(Set(full.map(\.offset)).count, 2320)
+        XCTAssertEqual(full.count, 2396)
+        XCTAssertEqual(Set(full.map(\.offset)).count, 2396)
         for record in records {
             XCTAssertTrue(full.contains(record), record.id)
         }
 
         let applied = try GuardedPatchApplier.apply(full, to: image)
-        XCTAssertEqual(applied.dispositions.count, 2320)
+        XCTAssertEqual(applied.dispositions.count, 2396)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
         let patched = BinaryImage(data: applied.data)
 
