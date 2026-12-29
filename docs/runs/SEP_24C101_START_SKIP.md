@@ -3176,6 +3176,99 @@ capture for IMG4 ACK, alive, and `0xfd`. It avoids Preboot writes. The
 private base builder is tracked at
 [`research/sep-24c101-probes/sshrd-direct-sepi/`](../../research/sep-24c101-probes/sshrd-direct-sepi/README.md).
 Its `--preflight` passed exact source, saved-ticket, control-manifest, and
-disk-space guards; it has not run its host-sudo `--build` or touched the
-phone. The fresh-ticket boot script and restore-mode runtime state still
-need validation before a device boot.
+disk-space guards. The operator approved the first host sudo for the
+isolated build; it produced 18 verified restore artifacts without changing
+the 19-member normal control.
+
+### Direct same-boot `sepi` route: device result and correction
+
+The SSHRD root is read-only, while `/mnt2` is persistent Data. The run
+therefore baked fresh `sepi.img4` into a private APFS ramdisk copy at
+`/liter8-sep-firmware.img4`, with no phone Data or Preboot write.
+`direct_sepi.py --prepare` extracted and old-ticket-round-tripped all 17
+IMG4 members. The saved-ticket bake check passed read-only mount,
+repacked-DMG, and outer-IMG4 round trips. Two failed host bake attempts
+remain in the ignored private run directory: a resize of the fixed-size
+raw APFS image returned status 22 despite 35 MiB free, and a redundant
+sudo install waited for credentials. The final bake used the writable
+`-owners off` mount without sudo. The tracked script retains the
+corrections. Disk stayed above 20 GiB free and memory above 40% free.
+
+In the operator-directed boot, iBSS exposed live AP and SEP nonces; Apple
+TSS returned a ticket for both; iBEC was signed before upload. The two
+nonces remained stable after iBEC and before `bootx`. All 17 IMG4 boot
+members and the exact 24C101 `sepi` were signed with that ticket; the
+baked SSHRD path was verified by a read-only host mount. The private
+18-member diagnostic manifest has SHA-256
+`6756443c5879150f9eec43c0a89e4aecfa2273b5b17b252905502ee1c46348a1`.
+SSHRD booted and the SSH helper confirmed `md0 on /`. The first load
+attempt stopped at an incorrect `/usr/bin/grep` guard; the ramdisk has
+`grep` on PATH, but not at that absolute path. It did not invoke
+`seputil`. The corrected command in the same boot printed `load-start`
+before `/usr/libexec/seputil --load /liter8-sep-firmware.img4`, then
+the SSH connection closed without `load-return`. The initial SSH helper
+retried after disconnect, so its final status 92 is not the load's
+return value; the tracked helper now uses one SSH invocation for this
+non-idempotent call. The exact number of load invocations before the
+panic is not independently recorded. This post-run helper correction
+passed host syntax inspection and has not been device-run.
+
+Serialis was read directly from the file, not via computer use. The
+immutable 7,543-byte segment at
+`.ios2731/sep-research/sshrd-direct-sepi-24C101/fresh-sepi-state/serialis.load-retry.raw`
+has SHA-256
+`57b5ebf487a68fe4831073e7f43667db00718cc080f472e88d3120220a37936a`.
+It reports `SEP ROM boot panic` in `kernel_task` and lacks `SEP/OS is alive`
+and `0xfd`. The panic's AppleSEPManager section begins at runtime
+`0xfffffff04ce702b0`; subtracting the `0x43cec000` slide and the
+Mach-O file/VM base `0xfffffff007004000` maps the receive LR
+`0xfffffff04ce91cb4` to exact restore-kernel raw `0x21a1cb4`.
+At raw `0x21a1ca0..cb4`, manager+`0xdc` equals 4, then the receive path
+passes manager+`0xe8` and the incoming word to raw `0x219e7a0`.
+That reads the panic buffer at object+`0x1c0` and calls raw `0x21afbcc`;
+its LR `0x21afc74` follows the call to raw `0x21c692c`, whose formatter
+reaches `SEPROMPanicBuffer.cpp:71` at raw `0x21c29a0`. These bytes were
+checked in the exact restore kernel extracted from the boot set and match
+the corresponding AppleSEPManager call-site bytes in the earlier normal image.
+This is a ROM-panic-buffer handling path, not a seputil error return.
+The panic blob is opaque here; it does not reveal a specific SEP ROM
+rejection code. **Inference:** this freshly signed restore-mode load
+fails before SEPOS can advertise `0xfd` or mark itself alive. It does
+not prove the earlier normal-mode saved-ticket silence has the same
+cause, because that earlier boot had no recorded ROM panic and its
+runtime `sepi`/nonce pair was not captured.
+
+After the operator returned the phone to pwnDFU, the unchanged 19-member
+`.ios2731/Ramdisk` control boot completed. The private 249,519-byte
+Serialis segment at
+`.ios2731/sep-research/sshrd-direct-sepi-24C101/fresh-sepi-state/control-after-panic.serialis.snapshot.raw`
+has SHA-256
+`1295083dcbdc29aae46b5e0f306670306aeba2ab602cdf138426b2818f22d701`.
+It contains `backboardd` and `lockdownd`, with no panic. No erase or
+phone Data/Preboot write occurred in this diagnostic or recovery.
+
+The sibling XS fork's documented `--with-sep` success is for d331pap/A12
+on 22H390, using `sep-firmware.d331p.RELEASE.im4p`, not this n104ap/A13
+24C101 image. Its normal boot source wraps stock BuildManifest `SEP` as
+`rsep` and sends it with `rsepfirmware`; its provisioning source reads
+the installed Preboot `sep-firmware.img4`, without a normal-boot rewrite
+of `sepi`. Its default normal runbook uses a saved ticket and its optional
+fresh-ticket path is code-supported. The fork's `boot-sep` plan and
+`normal-sep` DeviceTree also differ from this restore-mode manual-load
+test. The XS runbook/profile records a reported successful hardware boot,
+but no tracked XS Serialis trace showing `SEP/OS is alive` or `0xfd`
+was found. Consequently the fork does not establish a 24C101 root cause
+or show that ticket freshness alone will fix this phone. See sibling
+`untethered-xs-liter8/docs/runs/IPHONE11_6_22H390_RUNBOOK.md:10-63`,
+`scripts/boot_artifacts.py:334-460`,
+`scripts/device_boot.py:610-619`, and
+`device/sshrd_provision.sh:614-637` for the bounded comparison.
+
+Both repos' normal `boot-sep` plans stub `sepPanicCheck`, whereas this
+SSHRD restore plan does not. That difference is not yet an explanation
+for the missing earlier ROM panic: the new panic's direct state-4 receive
+branch at raw `0x21a1cb0` remains present in the normal `boot-sep`
+image. The separate `sepPanicCheck` timer stub masks a trace-count
+check, as the earlier `didTimeout`/timer analysis above established.
+Restoring that stub alone would be an indirect boot, so this run does
+not treat it as a verified cause or next phone test.

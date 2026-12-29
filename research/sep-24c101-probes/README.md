@@ -58,9 +58,12 @@ The A25v2 snapshot is one instant. It weakens a persistent AP outbox backlog
 or lock hold as the explanation for the missing message, but does not prove
 that SEPOS never executed or identify why it did not answer.
 
-## Next direct experiment
+## Direct SSHRD `sepi` experiment
 
 [`sshrd-direct-sepi/`](sshrd-direct-sepi/README.md) holds the guarded host
-preparation for loading a live-nonce `sepi` through the exact signed
-`seputil --load` program already present in the 24C101 restore ramdisk.
-Its isolated base is host-preflighted but not built or device-tested yet.
+preparation and one-shot run for loading a live-nonce `sepi` through the
+signed `seputil --load` program in the 24C101 restore ramdisk. It was
+device-tested: the remote shell reached the load line, then the restore
+kernel reported a `SEP ROM boot panic` before alive or `0xfd`. The original normal-boot
+silence remains a separate, unproved cause. The unchanged SEP-less
+control boot was restored afterward.

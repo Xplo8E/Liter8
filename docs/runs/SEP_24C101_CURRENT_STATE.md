@@ -501,14 +501,25 @@ boot-ready fix. A direct next test would have to supply a live-nonce
 `sepi` to the proven `seputil` selector-6 load in the same boot. A
 RAM-backed file is a possible carrier. The recovery one-BL candidate
 does not justify another phone boot.
-Host analysis now identifies a direct SSHRD route: the exact restore ramdisk
-contains entitled `seputil --load`, which reads an operator-supplied RAM file
-and calls the same selector 6. Its launchd skips `data-protection` under
-`rd=md0`, so the manual load should be the first firmware load. That last
-manager-state condition is inferred and must be checked at runtime. An
-isolated saved-ticket SSHRD base builder passed host input and control
-preflight; building it requires the existing helper's first host sudo and
-has not run yet. No phone action or Preboot write occurred for this route.
+The direct SSHRD route has now been device-tested. The exact restore ramdisk
+contains entitled `seputil --load`, which invokes selector 6. Its launchd
+skips `data-protection` under `rd=md0`; a first manual firmware load at SSH
+login was inferred, not measured beforehand. The operator-approved isolated
+base build and host ramdisk bake passed. In one fresh-ticket boot, both
+nonces stayed stable, SSHRD reached SSH, and the baked `sepi` was readable
+from the ramdisk. A host guard typo (`/usr/bin/grep`, absent there) stopped
+the first attempt before the load. The corrected same-boot command printed
+`load-start`, then SSH closed without `load-return`; Serialis captured
+`SEP ROM boot panic` in `kernel_task`. The exact restore kernel's manager
+receive branch at raw `0x21a1cb0` selected its state-4 ROM-panic-buffer
+handler, which reached `SEPROMPanicBuffer.cpp:71`. No alive or `0xfd`
+message was observed in that run. This directly places a failure before
+SEPOS advertisement in the freshly signed **restore-mode** load. It does
+not establish that the earlier normal-mode saved-ticket run has the same
+cause. The unchanged 19-member normal control was then booted and reached
+`backboardd` and `lockdownd` without panic. No Preboot/Data write or erase
+occurred. Exact artifacts and the host correction are in
+[`sshrd-direct-sepi/README.md`](../../research/sep-24c101-probes/sshrd-direct-sepi/README.md).
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 
