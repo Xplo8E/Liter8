@@ -57,3 +57,10 @@ attached to it.
 The A25v2 snapshot is one instant. It weakens a persistent AP outbox backlog
 or lock hold as the explanation for the missing message, but does not prove
 that SEPOS never executed or identify why it did not answer.
+
+## Next direct experiment
+
+[`sshrd-direct-sepi/`](sshrd-direct-sepi/README.md) holds the guarded host
+preparation for loading a live-nonce `sepi` through the exact signed
+`seputil --load` program already present in the 24C101 restore ramdisk.
+Its isolated base is host-preflighted but not built or device-tested yet.

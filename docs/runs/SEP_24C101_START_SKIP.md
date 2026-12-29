@@ -3139,3 +3139,43 @@ in the *same boot* is a possible direct discriminator, but the file
 staging and safe path selection have not been established. This is a
 host design question, not a boot-ready patch. The saved-Preboot missing
 `0xfd` cause remains unproved.
+
+### Direct same-boot `sepi` route through SSHRD: host preflight
+
+The exact extracted 24C101 restore ramdisk was attached read-only for
+inspection, then detached. It contains Apple's signed
+`/usr/libexec/seputil` (SHA-256
+`c48486343ab1cce24a46aff081b7da97b9f180ff16d275210d840bd1543c15ee`)
+with `com.apple.private.applesepmanager.allow` and
+`com.apple.security.iokit-user-client-class = AppleSEPUserClient` entitlements.
+Its long-option table at `0x100024000` maps `--load` to `f` and `--restore`
+to `r`. The `--load` arm at `0x100002148..2164` selects selector 6,
+passes the argument path to `0x100005374`, reads that file through
+`0x100008634`, and reaches `IOConnectCallMethod` at `0x100008aa0` with
+the file buffer in X4 and length in X5. `--restore` uses selector 7, so
+`--load` is the correct comparison with normal `init_data_protection`.
+
+The ramdisk launchd embeds a `Boot.data-protection` task, but that entry
+has no `PerformInRestore` flag. At launchd `0x100045a24..5a8c`, the
+boot-task helper skips such entries when restore-mode byte
+`0x100087020` is set. The branch at `0x10004ad14..ad90` sets that byte
+when `kern.bootargs` contains `rd=md0` or the ReleaseType names Restore or
+Ramdisk; `IBSSRamdiskResolver` supplies `rd=md0`. The ramdisk has no
+`/usr/libexec/init_data_protection` path, consistent with that gate.
+**Inference:** SSHRD reaches login before an automatic `sepi` load, leaving
+the manager eligible for one manual load. The manager's state and firmware
+pointer at SSHRD login have not been read on this phone.
+
+The clean kernel's `setFirmwareBytes` checks manager+`0xe0` is null and
+manager+`0xdc` equals 2 at raw `0x21a2a00..a0c` before constructing
+firmware. This rules out a post-userspace retry on the normal control,
+which already reached state 5 with a firmware object. In SSHRD, the
+proposed direct test is a same-session live-nonce `sepi.img4` uploaded to
+RAM, followed by stock `seputil --load <RAM path>` and direct Serialis
+capture for IMG4 ACK, alive, and `0xfd`. It avoids Preboot writes. The
+private base builder is tracked at
+[`research/sep-24c101-probes/sshrd-direct-sepi/`](../../research/sep-24c101-probes/sshrd-direct-sepi/README.md).
+Its `--preflight` passed exact source, saved-ticket, control-manifest, and
+disk-space guards; it has not run its host-sudo `--build` or touched the
+phone. The fresh-ticket boot script and restore-mode runtime state still
+need validation before a device boot.

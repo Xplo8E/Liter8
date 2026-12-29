@@ -499,9 +499,16 @@ possibility still open. The generic upload's device result was negative.
 The recovery one-BL preload branch is closed for now; it is not a
 boot-ready fix. A direct next test would have to supply a live-nonce
 `sepi` to the proven `seputil` selector-6 load in the same boot. A
-RAM-backed file is a possible carrier, but its staging and path selection
-are not yet host-validated. No further phone boot is justified by the
-current preload candidate.
+RAM-backed file is a possible carrier. The recovery one-BL candidate
+does not justify another phone boot.
+Host analysis now identifies a direct SSHRD route: the exact restore ramdisk
+contains entitled `seputil --load`, which reads an operator-supplied RAM file
+and calls the same selector 6. Its launchd skips `data-protection` under
+`rd=md0`, so the manual load should be the first firmware load. That last
+manager-state condition is inferred and must be checked at runtime. An
+isolated saved-ticket SSHRD base builder passed host input and control
+preflight; building it requires the existing helper's first host sudo and
+has not run yet. No phone action or Preboot write occurred for this route.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 
