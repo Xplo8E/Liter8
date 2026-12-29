@@ -475,6 +475,13 @@ fresh `irecovery -q` could not connect and USB showed a normal-mode
 iPhone, so no repeat control boot was run then. A24 and A25v2 were
 subsequently booted with separate phone-side control recoveries as
 recorded above.
+An additional exact iBEC trace corrected the earlier recovery one-BL
+preload premise: `sub_cac70` depends on live `X27`, which the genuine
+on-disk wrapper sets from a 0x200-byte path buffer but recovery
+`bootx` does not establish. The prior zero/absent `sepfw-loaded` result
+disproves that particular patch, not the stock wrapper or fresh
+`sepi` delivery. No runtime selected size or SEP-side rejection was
+captured, so the SEPOS root cause remains open.
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

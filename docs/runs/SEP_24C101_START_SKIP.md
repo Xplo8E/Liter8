@@ -2277,7 +2277,7 @@ show W0, the globals, the exported DeviceTree, or the executing iBEC bytes.
 | Generic `firmware` upload would preload fresh `sepi` | The live-nonce boot still made `seputil` read the absent Preboot file and panic. | Device-disproved as a sufficient preload. |
 | Redirecting iBEC's `sepfw-path` default would affect recovery `bootx` | That property is used by the on-disk boot function, outside recovery `bootx`. The candidate was disabled before boot. | Host-disproved for this boot path. |
 | `rsepfirmware` necessarily rejects `sepi` by its W4 type | `sub_ca4c0` admits `rsep`, `sepi`, and `stg1`; W4 is overwritten before the later range check. Empty command output does not establish device acceptance. | Incorrect static type claim; runtime acceptance unresolved. |
-| One recovery BL redirect would publish a usable preload | The boot reached `seputil`, which took the absent/zero `sepfw-loaded` branch and hit the same missing file. | Device-disproved as a sufficient fix; state/export gap unresolved. |
+| One recovery BL redirect would publish a usable preload | The boot reached `seputil`, which took the absent/zero `sepfw-loaded` branch and hit the same missing file. Later exact ABI tracing found the redirect skipped a required live `X27` setup; see the correction below. | Device-disproved as a sufficient patch, **not** a valid test of the stock preload wrapper. |
 
 The latest control boot reached `backboardd` and `lockdownd` without panic.
 Neither fresh-`sepi` boot reached `SEP accepted IMG4`, so neither answers
@@ -3042,3 +3042,36 @@ the private immutable
 It contains `SEP accepted IMG4`, `backboardd`, and `lockdownd` with no
 panic marker at this checkpoint. This verifies initial userspace
 recovery, not durable SEP service. No erase or Preboot write ran.
+
+### Correction: recovery one-BL `sepi` preload ABI
+
+The earlier recovery patch changed only iBEC raw `0x61bc` from the stock
+`/boot/sep-firmware` helper call to `BL sub_cac70`. Host disassembly now
+shows this is **not** an ABI-equivalent call. Recovery `bootx` sets
+`X0` to the `/boot/sep-firmware` key, `X1=X0`, `X2=X0+0x13`, and
+`X3=0x117cc8` at raw `0x61a4..61bc`. The genuine on-disk caller at
+`0x1a18..1a50` additionally builds a writable 0x200-byte scratch/path
+buffer and passes its start in `X4`/`X5`, end in `X6`, and the table in
+`X7` to wrapper `sub_caed8`. That wrapper copies `X4` into live `X27`
+at `0xcaf08` before calling `sub_cac70` at `0xcaf14`. The inner helper
+does not assign `X27` before placing it on `sub_ca2cc`'s stack at
+`0xcada0`; the value flows through `sub_ca4c0` and the IMG4 evaluation
+path. The one-BL recovery patch bypassed this setup, so its successful
+host `bootx` command and kernel progress cannot validate the stock
+on-disk preload ABI. The influence of the inherited recovery `X27` on
+the observed zero-size publication remains **unproved**.
+
+`sub_cac70` initializes its verifier-selected size output to zero at
+`0xcacb4..cacb8`. `sub_ca2cc` can return success after storing a
+nonnull allocation pointer to iBoot global `0x2878d0` and the selected
+size to `0x2878f0` (`0xca49c..4a8`). An IMG4 parser success arm at
+`0x20e78`/`0x20f70..f9c` copies a parsed first-dword length to that
+output without a nonzero check. **Conditional inference:** if the
+patched iBEC executed and this loader returned success in the earlier
+boot, the absent positive preload-global trap points more strongly to
+a zero size than a null pointer. No runtime value, parser arm, or
+`X27` was captured. A property-only `sepfw-loaded=1` change remains
+unsafe. A terminal trap just after the two global stores at raw
+`0xca4ac` could directly measure size (`X9`), allocation (`X23`),
+inherited `X27`, and global base (`X8`), but would diagnose this invalid
+call path rather than itself prove SEPOS recovery.
