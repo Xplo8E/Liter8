@@ -60,11 +60,21 @@ The pairing remains experimental. This record covers one successful normal
 boot of this artifact set; repeat boot, host-side post-boot checks and the
 remaining unverified subsystems are not established by this run.
 
-## Known limits
+## Verified follow-up fixes (2026-12-29)
 
-- Apple Music lossless fails with `-42650`.
-- Photos profile avatars render incorrectly.
-
-Camera 2x was verified fixed on device on 2026-12-29: with
-`teleExposureLimitsDisabled = true` in `D331p/AVCaptureSession.plist`, selecting
-2x and covering the top lens keeps the telephoto stream live.
+- **Camera 2x:** verified live with `teleExposureLimitsDisabled = true` in
+  `D331p/AVCaptureSession.plist`; selecting 2x and covering the top lens keeps
+  the telephoto stream live.
+- **Photos profile avatar:** verified fixed after backing up
+  `AddressBookImages.sqlitedb*`, deleting the two stale pre-`d990e9c`
+  `ABThumbnailImage` `format=0` rows, and re-saving the contact photo in
+  Contacts.
+- **Apple Music lossless:** verified playing on the first boot of the
+  `2,320`-record `boot-hybrid-sep` set (`Kernelcache.im4p` `305e3a2f…`) with
+  `KernelHybridFairPlayAOCPQueryResolver` bridging `0x708616208c871d43` to
+  honest non-AOCP status `0x8b7c14b14a36d434` (`0` `-42650`/`-4275x` hits in
+  filtered `oslog --info`; `FigPKDCPECryptorSetKeyRequestResponse` and
+  `keyManager_processOfflineKeyInternal` logged `err:0`). See
+  [ROUND15_FAIRPLAY_AOCP_QUERY](../research/ROUND15_FAIRPLAY_AOCP_QUERY.md).
+  Repeat boot, offline downloads, video DRM, and AirPlay remain unverified on
+  this build.

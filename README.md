@@ -40,7 +40,6 @@ Tethered jailbreak for iPhone 11 (iOS 27) and iPhone XS Max (iOS 18.7.12).
 - **Live SEP & Apple services on A13 / iOS 27**: `--with-sep` is only hardware-validated on iPhone XS Max (`d331pap`, iOS `18.7.12` / `22H390`). Default SEP-less iOS 27 boots remain without SEP, APNs push, or iCloud (the App Store is the exception, see above)
 - **SEP**, and passcode with it
 - **Home button on the SE 2nd generation** (d79ap), and navigation with it. The haptic button reports through the SEP, which this boot does not run, and a Touch ID board has no gesture navigation, so Setup cannot be dismissed without AssistiveTouch. Finalize enables it for this board; measured on the [port run](docs/runs/IOS_27_2_24B156_D79AP_SE2020.md)
-- **Hybrid iOS 27.2.1 on iPhone XS Max (`iPhone11,6` / `d331pap`)**: Apple Music lossless fails (`-42650`) and Photos profile avatars render incorrectly. See the [hybrid XS Max run](docs/runs/IOS_27_2_24B156_D331PAP_HYBRID_XS_MAX.md).
 - **Cellular data**, and VoLTE with it. The bearer comes up with a real carrier address and the modem acknowledges every instruction, but nothing ever comes back. Narrowed to inside the baseband, with everything above it ruled out: [the blocker, and what was eliminated](docs/CELLULAR_DATA_BLOCKER.md)
 - **MobileBackup2**. Both clients reach the service and negotiate, then the backup fails because the boot has no normal persona state
 
