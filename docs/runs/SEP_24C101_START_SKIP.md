@@ -4113,3 +4113,50 @@ stock nonce-policy outcome. Stock iBEC also lacks the `serial=3`
 boot-argument edit, so UART visibility is uncertain. This A/B would
 not be a decisive next boot under the current no-Preboot-write setup.
 It was only evaluated on the host; no boot set or phone state changed.
+
+### Post-ACK ROM writes and AP trace-source check: host only
+
+Kuna on the same SHA-guarded Cebu B1 ROM shows that `0xa668` calls
+`0xb5a8` and `0xb5fc` at entry, again before copying 32 bytes to SEP
+`0x241100060..07c`, and again before the command-2 wait. The exact
+`0xb5a8..b5c4` stores four caller-supplied 32-bit words to SEP MMIO
+`0x241280008`, `0x241280318`, `0x24128031c`, and `0x241280004`;
+`0xb5fc..b60c` writes `1` to `0x241280000`. The arguments differ at
+the three `0xa668` call sites. These are ROM instruction facts, not a
+decoded trace format or a measured boot stage. The nonpanic `0xa668`
+path still reaches `0xa7a8` command 2, `0xa7b0` busy-bit wait, and
+`0xa7b4` completion-status check. No live ROM PC or command register
+value was obtained.
+
+The clean kernel's `AppleSEPTraceBuffer::initWithOwner` at raw
+`0x218363c` requests the `TRAC` shared-memory entry. Its setup at
+`0x2183920` maps the buffer and computes 64-byte records after a
+`0xc0`-byte header; its poll at `0x2183e04` checks the SEP-written
+header and record count before emitting records. The A27/A28
+`AppleSEPTraceBuffer finished boot timer...` line only records AP timer
+setup. Neither serial segment contains a decoded `TRAC` record, and
+no ROM instruction was found linking the `0x241280000` writes to this
+shared-memory ring.
+
+The separate `_setupCPUTrace` path at clean kernel raw `0x21a3610`
+finds a `CPUT` shared-memory header, requires at least 16 bytes and a
+nonzero requested size, allocates trace memory, then writes its physical
+address and size into the header at `0x21a36d8..36dc`. `_allocateShm`
+reads `sep-cputrace-size` into manager `+0xa8` at
+`0x21a39bc..39d8` and checks page alignment at
+`0x21a39dc..39f8`; its callers at `0x21a2bd8..2c28` and
+`0x21a2cb4..2ccc` pass the debugger-allow result. A27 and A28 both
+logged `CPUTrace; pa=0x0, size=0x0`. **Correction:** this proves
+`_setupCPUTrace` ran, so its caller's debugger gate passed; the
+executed boot arguments lacked `sep-cputrace-size`, consistent with
+the zero allocation. It does not prove that debugging was denied.
+The ROM bytes have no literal `CPUT` or `TUPC`, and no ROM writer or
+ROM-PC trace format has been established. Merely adding this boot
+argument would test AP allocation, not locate the silent ROM wait.
+
+The exact A27 DeviceTree maps the AP SEP register window
+`0x42400000..0x4240ffff`; a recursive scan found no `reg` range
+containing the inferred AP counterpart `0x41280000` of the ROM's
+`0x241280000` block. The earlier A28 read of a different inferred
+alias bus-faulted. The MMIO words are not a validated AP progress
+source. No phone action or new boot set followed this host trace.

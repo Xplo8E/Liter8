@@ -703,6 +703,18 @@ A stock-chain A/B was considered, not booted: the fresh-ticket route
 would encounter the already measured absent Preboot SEP file, while
 the saved-ticket stock iBEC outcome and serial visibility are unknown.
 
+Further host trace found several Cebu B1 ROM writes to SEP
+`0x241280000` registers before the mandatory command-2 wait, but no
+validated AP read of that block or decoded ROM progress marker.
+`AppleSEPTraceBuffer` polls a separate `TRAC` shared-memory ring; its
+timer log records only AP setup. `CPUT` CPU trace allocation is gated by
+`sep-cputrace-size`. A27/A28 logged zero physical address and size, and
+their boot arguments omitted that option. The setup function did run,
+so those zero values do not indicate a denied debugger gate. No ROM
+writer or ROM-PC format for `CPUT` was found; adding the boot argument
+alone would not identify the stall. The host-only instruction paths and
+trace limits are in [the post-ACK trace-source check](SEP_24C101_START_SKIP.md#post-ack-rom-writes-and-ap-trace-source-check-host-only).
+
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 
