@@ -4080,9 +4080,16 @@ the precise fresh-ticket `0xe5` predicate remains unproved.
 
 Address correction: ROM `0x86cc` is `ADRP X3,0x2214000`, `0x86d0`
 adds `0x198`, and `0x86e0` passes that table to the validator.
-`0x111fc..0x11200` loads the callback through the table. The earlier
-`0x242214198` was a transcription error, not another observed table.
-The writer and callback target remain unidentified.
+`0x11204` loads the first callback through the table and `0x11250`
+calls it. **Address-basis correction:** `0x2214198` is what raw-offset
+disassembly with image base zero prints. At the ROM's runtime base
+`0x240000000`, the table address is `0x242214198`. ROM startup
+`0x3b74 -> 0x3c60` copies the aligned ROM template at raw
+`0x14000..0x14200` to RAM `0x242214000..0x242214200`; raw
+`0x14198` contains the first callback pointer `0x240011c4c`. Thus
+the earlier `0x242214198` was not a second table or a transcription
+error; it was the runtime address of this copied table. Runtime
+overwriting has not been measured.
 
 For the saved-ticket post-ACK path, stock `AppleA7IOPV4` maps the
 DeviceTree SEP window `0x42400000..0x4240ffff` as memory index zero
@@ -4198,10 +4205,36 @@ valid cached 48-byte record returned by `sub_1d24`, and descriptor
 bytes `+0x39..+0x68`. At `0x89b4..89e8`, the parser sets `+0x38`
 and copies 48 bytes into `+0x39` after a successful validation path.
 At `0x1124c..11254`, the validator invokes an indirect callback with
-`BLR X8` and branches on its return. Host xrefs locate the callback
-table in SEP RAM at `0x2214198`, but do not identify its installed
-target or output. The other comparison operand is obtained from a
-SEP controller record unavailable in the ROM image. The exact failed
-`W24` predicate in the fresh `0xe5` boot is still unproved. None of
-these pre-ACK checks identifies where the saved-ticket run stops after
-its IMG4 ACK; no phone action or SEP fix followed this trace.
+`BLR X8` and branches on its return. The callback table's initial
+target and the 48-byte output algorithm are now identified below;
+the live output and other comparison operand were not captured. The
+exact failed `W24` predicate in the fresh `0xe5` boot is still
+unproved. None of these pre-ACK checks identifies where the
+saved-ticket run stops after its IMG4 ACK.
+
+### Correction: copied ROM callback computes a 48-byte SHA-384 digest
+
+ROM startup `0x3b74 -> 0x3c60..3ca4` copies 0x200 bytes from ROM raw
+`0x14000` to SEP RAM runtime `0x242214000`. The validator passes
+runtime `0x242214198` at `0x86cc..86e0`. Its first pointer comes from
+ROM raw `0x14198` and is `0x240011c4c`. At `0x11204`, the validator
+loads that pointer; at `0x1122c..11250`, it passes the parser's input
+pointer and length, a 48-byte output buffer, length `0x30`, and the
+table to that callback. The parser reached this call after checking
+the `IM4M` tag at `0x104c8`. These are static addresses and ABI, not a
+dump of the runtime buffer.
+
+The callback at raw `0x11c4c..11cbc` checks the 48-byte output
+configuration, then calls `0xce1c` with the input pointer, length, and
+output. `0xce1c` initializes and finalizes a hash context and emits
+48 bytes; its initialization data includes the SHA-384 IV at ROM raw
+`0x123f8`. This identifies the algorithm as SHA-384 for the
+parser-provided manifest byte span. ROM `0xb2e8..b2f4` compares that
+digest with the cached 48-byte type-2 controller record using
+`0x9620 -> 0x5698` (zero on equality). The controller value and the
+fresh boot's live validity flags remain unmeasured. A public
+[A18 Image4 analysis](https://amarioguy.github.io/2025/10/20/iboot_image4_validator.html)
+describes a previous-manifest-hash hardware check; applying that name
+to this T8030 record remains an inference. This correction identifies
+the callback, but neither proves why fresh `0xe5` occurred nor locates
+the saved-ticket post-ACK stall. No phone action or SEP fix followed.

@@ -720,10 +720,14 @@ Its value was 1 in the fresh panic but was not captured in the saved
 ACK boot. This does not establish which `W24` predicate failed or why
 the saved boot went silent after ACK. See [the exact flag trace](SEP_24C101_START_SKIP.md#fresh-0xe5-policy-enable-input-rom-hardware-flags).
 The bounded `W24` trace found mode-1 descriptor validity and a
-48-byte comparison after an indirect SEP RAM callback, but neither
-the callback target nor its live comparison value is available. The
+48-byte comparison after an indirect SEP RAM callback. ROM startup
+copies that table from raw `0x14198`, identifying its first target as
+raw `0x11c4c`; the callback produces SHA-384 over parser-provided
+manifest bytes. The live digest, the controller's compared value, and
+the fresh run's validity flags remain unmeasured. The
 optional `PEOR`/`SECE` tag checks are not a demonstrated cause in the
-decoded saved or fresh diagnostic tickets. See [the validator trace](SEP_24C101_START_SKIP.md#fresh-0xe5-w24-validator-bounded-host-trace).
+decoded saved or fresh diagnostic tickets. See [the validator trace](SEP_24C101_START_SKIP.md#fresh-0xe5-w24-validator-bounded-host-trace)
+and [the callback correction](SEP_24C101_START_SKIP.md#correction-copied-rom-callback-computes-a-48-byte-sha-384-digest).
 
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
