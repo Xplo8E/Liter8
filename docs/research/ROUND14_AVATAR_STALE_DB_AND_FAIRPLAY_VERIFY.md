@@ -45,7 +45,7 @@ Every probe returned full `320x320` output with zero green pixels and no `267x26
 - `AppleJPEGDriver`: identical exported symbol set (`nm -gU`); only new bounds checks and EDT/clock validation strings.
 - Note: an initial `m2probe_opts.c` run printed `nonzero=86704` with `bpr=384`, caused by passing `kIOSurfaceBytesPerRow` without `kIOSurfacePlaneInfo` on a planar `420v` surface; repeating with proper `kIOSurfacePlaneInfo` (`bpr_check`) gave `nz=102400` on all cases.
 
-### Next step (requires operator approval)
+### Next step (operator approved 2026-12-29)
 
 Back up `/private/var/mobile/Library/AddressBook/AddressBookImages.sqlitedb*`, clear `ABThumbnailImage` `format=0` rows, let Contacts regenerate them on the current kernel, and check whether the regenerated `320x320` thumbnails are clean.
 
@@ -76,6 +76,6 @@ Back up `/private/var/mobile/Library/AddressBook/AddressBookImages.sqlitedb*`, c
 
 *(Internal BST pivots such as `0x56b12b4092a43582` and `0x9212f4b55996ae2a` appear in both `k22` and `k24` `real_bst_ops.out` pivot lists, not as removed `flags==0` leaves.)*
 
-### Next step (requires operator approval)
+### Next step (operator approved 2026-12-29)
 
-With operator approval to restart `lskdd`, run `l8-debugserver16 --waitfor=lskdd` + `skipcall` (both already in jbroot) while tapping a lossless track in Music to capture the failing selector `0x12` request/response (and check whether the `86b50be` shim at `0xe49cc8` ran cleanly on a preceding `0xf4272de7756d1401` call before another unguarded opcode missed). No speculative FairPlay patch was written.
+Restart `lskdd` (operator approved), run `l8-debugserver16 --waitfor=lskdd` + `skipcall` (both already in jbroot) while tapping a lossless track in Music to capture the failing selector `0x12` request/response (and check whether the `86b50be` shim at `0xe49cc8` ran cleanly on a preceding `0xf4272de7756d1401` call before another unguarded opcode missed). No speculative FairPlay patch was written.
