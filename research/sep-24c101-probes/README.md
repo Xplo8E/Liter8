@@ -57,8 +57,8 @@ distinct allocation lifetimes and signed FourCC digests.
 | `timeout-mmio-probe/build.py` | A25 guarded timer snapshot; host-preflighted, not booted. |
 | `timeout-mmio-probe/v2/build.py` | A25v2 all-guard-path terminal snapshot; device-tested. Valid V4, no pending outbox bits and zero read-lock word at the ten-second hook. |
 | `timeout-mmio-probe/v2/package.py` | Packages A25v2 into an isolated 19-member IMG4 set from private inputs; device boot recorded in the run note. |
-| `rom-handoff-register-probe/build.py` | A27 reuses A25v2's terminal timer guard and reads the ROM handoff MMIO `+0x44/+0x4c` through its verified V4 map. The isolated set is host-prepared. A late snapshot alone cannot prove the ROM PC. |
-| `rom-handoff-register-probe/boot.py` | Checks exact target pwnDFU identity, both manifests, kernel hash, and pinned Serialis session before the operator-directed A27 boot. It does not restore the control boot automatically. |
+| `rom-handoff-register-probe/build.py` | A27 reuses A25v2's terminal timer guard and reads the ROM handoff MMIO `+0x44/+0x4c` through its verified V4 map. Device test found both zero ten seconds after ACK; one snapshot cannot prove the ROM PC. |
+| `rom-handoff-register-probe/boot.py` | Checks exact target pwnDFU identity, both manifests, kernel hash, and pinned Serialis session. It clones the diagnostic into the active host `Ramdisk` path for `fw boot` and restores the verified host control directory in `finally`; the later device control boot is separate. |
 
 `cave_probe.py` is an earlier host-only exploratory helper. No device claim is
 attached to it.

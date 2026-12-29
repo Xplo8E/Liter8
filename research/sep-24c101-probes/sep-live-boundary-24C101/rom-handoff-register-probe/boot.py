@@ -18,6 +18,8 @@ import build
 
 ROOT = build.ROOT
 CONTROL = ROOT / ".ios2731/Ramdisk"
+BACKUP = build.WORK / "Ramdisk.control.backup"
+STAGED = build.WORK / "Ramdisk.A27.staged-after-boot"
 CONTEXT = ROOT / ".ios2731/context.json"
 TICKET_META = ROOT / ".ios2731/apticket.json"
 SERIALIS = Path(
@@ -61,16 +63,25 @@ def main() -> None:
     if max(captures, key=lambda p: p.stat().st_mtime).resolve() != SERIALIS.resolve():
         raise SystemExit("Serialis switched sessions; update the pinned capture path")
     start = SERIALIS.stat().st_size
-    host_log = build.WORK / "boot.host.log"
-    marker = build.WORK / "boot.start.json"
-    if host_log.exists() or marker.exists():
+    host_log = build.WORK / "boot.host.attempt2.log"
+    marker = build.WORK / "boot.start.attempt2.json"
+    if any(p.exists() for p in (host_log, marker, BACKUP, STAGED)):
         raise SystemExit("A27 boot record exists; preserving it")
     marker.write_text(json.dumps({"serialisPath": str(SERIALIS), "serialisOffset": start,
                                   "diagnosticManifestSHA256": DIAGNOSTIC_MANIFEST_SHA256}, indent=2) + "\n")
-    cmd = [str(ROOT / ".build/release/liter8"), "fw", "boot", "--work-dir", str(build.SET),
+    cmd = [str(ROOT / ".build/release/liter8"), "fw", "boot", "--work-dir", str(ROOT / ".ios2731"),
            "--board", "n104ap", "--python", str(ROOT / ".venv/bin/python3")]
-    with host_log.open("xb") as out:
-        result = subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, timeout=300)
+    CONTROL.rename(BACKUP)
+    try:
+        subprocess.run(["cp", "-cR", str(build.SET), str(CONTROL)], check=True, capture_output=True)
+        build.verify_set(CONTROL, DIAGNOSTIC_MANIFEST_SHA256)
+        with host_log.open("xb") as out:
+            result = subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, timeout=300)
+    finally:
+        if CONTROL.exists():
+            CONTROL.rename(STAGED)
+        BACKUP.rename(CONTROL)
+        build.verify_set(CONTROL, CONTROL_MANIFEST_SHA256, expected_sep=False)
     print(json.dumps({"hostExit": result.returncode, "serialisOffset": start,
                       "serialisPath": str(SERIALIS), "hostLog": str(host_log)}), flush=True)
     if result.returncode:

@@ -3779,3 +3779,69 @@ set and bit 0 clear would support, but cannot prove, residence in that
 wait: register reset, pulse, and latch behavior are unmeasured, and no
 same-boot pre-ACK baseline has been captured. The probe writes no MMIO
 and does not implement a fix.
+
+### A27 device result: no handoff-start bit at ten seconds
+
+The first A27 launch script used the isolated set as `--work-dir`.
+Liter8 rejected it with `invalid fixture: no supported extracted IPSW`
+**before any upload** because `fw boot` requires the `.ios2731` context
+root and its `Ramdisk/` child. The host log is preserved privately as
+`boot.host.log`. The tracked runner was corrected to clone the verified
+diagnostic set into `.ios2731/Ramdisk`, preserve the control directory
+under the private A27 work area, invoke `fw boot --work-dir .ios2731`,
+and restore the control directory in `finally`. This was a host path
+mistake, not a device result.
+
+On the same operator-supplied usbliter8 pwnDFU transition, the corrected
+runner passed exact CPID/BDID/ECID, both 19-member manifest checks, the
+A27 raw hash, and the pinned Serialis-session check. `fw boot` exited 0
+after `bootx`; the control directory was restored and reverified on the
+host. Direct Serialis bytes from absolute offset `13176329` through
+`13364211` form private `serialis.A27.snapshot.raw` (187,882 bytes,
+SHA-256 `6c22d719f4a9049c982b737785956ba3e238858da434d36b31005e0a83d36655`).
+It records `SEP booting`, one `SEP accepted IMG4`, and then the
+designed `Break 0x0A26` at the ten-second timer. There is no A22/A23
+trap, `SEP/OS is alive`, or normal `0xfd` route before it; 63
+`no sks endpoint to send to` lines occurred.
+
+The panic PC `0xfffffff04dbc5ae0` minus logged kernel slide
+`0x44a28000` is unslid `0xfffffff0091a5ae0`, the unchanged BRK site.
+The saved registers were `W0=0x00023301`, `W1=0` (valid V4 map),
+`W2=0x65` (Booter ACK status), `W3=5` (manager state), `W4=2` (power),
+**`W9=0` (MMIO `+0x44`) and `W10=0` (MMIO `+0x4c`)**. The outbox
+pending mask `W0 & 0x00f00000` is zero. `X7` is stale in this variant;
+the earlier A25v2 lock read was deliberately removed.
+
+At this instant, ROM's handoff-start bit 16 was **clear** and its
+wait-condition bit 0 was **clear**. Since ROM sets bit 16 before polling
+bit 0, the pair weakens the hypothesis that it was continuously stuck
+in the final `0x327c` loop with the bit latched. It does not exclude
+that loop without measured reset/auto-clear semantics or a same-boot
+baseline, and it does not locate the ROM PC. Earlier no-timeout waits
+at `0x2fe4` and `0x30ec` read different SEP registers and remain
+unmeasured. No register was written by A27 and no fix was applied.
+
+After the designed panic, the operator returned the phone to pwnDFU.
+The unchanged `.ios2731/Ramdisk` control passed the target and all
+member-hash guards; `fw boot` exited 0. Direct Serialis bytes from
+absolute offset `13364211` form the later private
+`control.serialis.later.raw` segment (237,830 bytes, SHA-256
+`8064d1cff62410e8df2052e60e7d70a85f783b69114b78ee305fc78665e19840`).
+It contains an IMG4 ACK, `backboardd`, and `lockdownd`, with no panic
+at that checkpoint. The phone was left in the verified normal control
+boot. No erase or Preboot write ran.
+
+### Fresh `0xe5` mode-1 policy comparison: host trace
+
+For the separately observed fresh-ticket `0xe5`, the `sepi` mode-1 arm
+of ROM policy `0xb1e8` enters raw `0xb2c8..b2f4`. When descriptor
+flag `+0xba` is zero, `0x1d24 -> 0x1d68 -> 0x71c0` supplies a cached
+48-byte SEP-side value. If descriptor `+0x38` and the cache-valid flag
+are set, `0x9620 -> 0x5698` compares it with descriptor `+0x39`;
+failure clears the policy result. Parser `0x89b4..89e8` fills that
+48-byte descriptor field from validator state `+0x148`; the state is
+filled through an indirect callback at `0x11240..11254`, whose exact
+calculation has not been identified. The tickets alone cannot provide
+the live SEP-side cached value. This is a **candidate** path to `0xe5`,
+not a measured failing comparison. The earlier generic-validator and
+other platform-policy alternatives remain open.

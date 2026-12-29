@@ -635,10 +635,22 @@ Further host tracing found a no-timeout ROM wait in the image handoff:
 ROM sets bit 16 at SEP `0x242400044`, then polls bit 0 at
 `0x24240004c`. The exact DeviceTree and stock mailbox code support AP
 aliases at SEP MMIO `+0x44/+0x4c`. A guarded A27 ten-second read-only
-trap is host-prepared with 19 verified artifacts and no device result
-yet. A single late snapshot would narrow the handoff state, but its
+trap was prepared with 19 verified artifacts. A single late snapshot
+can narrow the handoff state, but its
 reset/latch semantics and the ROM PC would remain unproved. See
 [the exact instruction and probe record](SEP_24C101_START_SKIP.md#rom-handoff-wait-and-guarded-ap-register-read-host-prepared).
+The A27 boot has now run: after the IMG4 ACK, its ten-second guarded
+V4 read found MMIO `+0x44=0`, `+0x4c=0`, and no pending outbox bits;
+the manager was state 5/power 2, Booter ACK status `0x65`. The designed
+trap occurred before the existing SEP panic, with no alive or `0xfd`
+message. Bit 16 being clear weakens a persistent final ROM handoff-wait
+explanation, but unknown reset/latch behavior prevents locating the ROM
+PC from this one snapshot. The earlier host-only isolated-work-dir
+launch failed before upload; its corrected retry produced this result.
+The operator returned the phone to pwnDFU, and the verified control
+boot again reached `backboardd` and `lockdownd` without panic at its
+captured checkpoint. Detailed register values, serial offsets, and
+hashes are in [the A27 device result](SEP_24C101_START_SKIP.md#a27-device-result-no-handoff-start-bit-at-ten-seconds).
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 
