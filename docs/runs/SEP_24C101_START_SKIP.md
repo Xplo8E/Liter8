@@ -4178,3 +4178,30 @@ enable is therefore not directly selected by `BNCH`, `snon`, `srvc`,
 or `srvn` at this branch. Their influence on `W24` remains open; this
 trace does not identify the failed fresh-ticket predicate or the
 saved-ticket post-ACK stall.
+
+### Fresh `0xe5` W24 validator: bounded host trace
+
+At Cebu B1 ROM raw `0xb214..b21c`, `sub_b1e8` initializes `W19`
+from descriptor byte `+0x38`. If descriptor flag `+0xb2` is set,
+`0xb230..b240` compares byte `+0xb3` with `sub_7d1c()` and ANDs the
+result into `W19`; flag `+0xb4` similarly gates a `+0xb5` versus
+`sub_7d78()` comparison at `0xb244..b260`. The exact saved and fresh
+diagnostic IM4M decodes contain no `PEOR`, `SECE`, or `AMNM` tags. The
+parser paths at `0x8ddc..8dfc` and `0x8fc8..8fe8` set the optional
+descriptor flags when those tags are parsed, so the tag checks are not
+a demonstrated explanation for these two runs. This is a static
+inference; the live descriptor flags were not dumped.
+
+The mode-1 arm at `0xb2c8..b2f4` requires descriptor `+0xba=0`, a
+valid cached 48-byte record returned by `sub_1d24`, and descriptor
+`+0x38` set before `sub_9620` compares that record with descriptor
+bytes `+0x39..+0x68`. At `0x89b4..89e8`, the parser sets `+0x38`
+and copies 48 bytes into `+0x39` after a successful validation path.
+At `0x1124c..11254`, the validator invokes an indirect callback with
+`BLR X8` and branches on its return. Host xrefs locate the callback
+table in SEP RAM at `0x2214198`, but do not identify its installed
+target or output. The other comparison operand is obtained from a
+SEP controller record unavailable in the ROM image. The exact failed
+`W24` predicate in the fresh `0xe5` boot is still unproved. None of
+these pre-ACK checks identifies where the saved-ticket run stops after
+its IMG4 ACK; no phone action or SEP fix followed this trace.
