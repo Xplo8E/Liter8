@@ -1,5 +1,7 @@
 # Round 12: Apple Music lossless `-42650` and the hybrid lock-state hypothesis
 
+> **Status update (2026-12-30):** Fixed and hardware-verified in Round 15 (`79c4abf`) via `KernelHybridFairPlayAOCPQueryResolver` bridging opcode `0x708616208c871d43` to honest non-AOCP status `0x8b7c14b14a36d434` (`0` `-42650`/`-4275x` hits in `oslog --info`). See [ROUND15_FAIRPLAY_AOCP_QUERY](ROUND15_FAIRPLAY_AOCP_QUERY.md). Historical Round 12 notes follow below.
+
 Date: 2026-12-23
 Repo HEAD: `fa64ed6` working tree (research only; no source edits)
 Device: iPhone XS Max (`iPhone11,6`, `d331pap`, A12), iOS 27.2.1 (`24B156`) userland on the `22H390` hybrid boot chain (`Darwin 24.6.0`, `xnu-11417.140.69.706.66~1`), RootHide (`<jbroot>`).

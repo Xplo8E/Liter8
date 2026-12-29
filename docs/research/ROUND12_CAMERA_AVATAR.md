@@ -1,5 +1,7 @@
 # Round 12: rear telephoto Camera lens and Photos profile avatar
 
+> **Status update (2026-12-30):** Both issues are verified fixed on hardware (`iPhone11,6` / `d331pap`, `24B156` on `22H390`): Camera 2x telephoto (`5cf0fc3`, `teleExposureLimitsDisabled = true`) in [ROUND13_CAMERA_AVATAR_LEADS](ROUND13_CAMERA_AVATAR_LEADS.md) (`1x <-> 2x` switch timing measured in [ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH](ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH.md)), and Photos/Contacts profile avatar (stale pre-`d990e9c` `ABThumbnailImage` `format=0` rows cleared and contact photo re-saved) in [ROUND14_AVATAR_STALE_DB_AND_FAIRPLAY_VERIFY](ROUND14_AVATAR_STALE_DB_AND_FAIRPLAY_VERIFY.md). Historical Round 12 notes follow below.
+
 - **Date:** 2026-12-23
 - **Repo:** Liter8, HEAD `fa64ed6` (read-only slice `r12-camera-avatar`; only this report was written)
 - **Device:** `iPhone11,6` (`D331p` / `d331pap`, iPhone XS Max), `24B156` userland on `22H390` kernel, RootHide jbroot, booted with Round 11 payloads. No serial, UDID, Apple ID, contact or avatar pixels are recorded here.

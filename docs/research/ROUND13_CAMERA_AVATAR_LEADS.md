@@ -3,7 +3,7 @@
 - **Date:** 2026-12-23
 - **Device:** iPhone11,6 (D331p), 24B156 userland on the 22H390 boot chain, RootHide.
 - **Evidence labels:** `[HW]` live device, `[LOG]` unified log, `[STATIC]` 24B156 shared cache, `[INFER]` reasoning only.
-- **State:** camera fix verified on device 2026-12-29 (below); avatar lead still open.
+- **State:** camera 2x fix verified on device 2026-12-29 (below); avatar thumbnail issue verified fixed 2026-12-29 (stale pre-`d990e9c` DB cache, below).
 - **Update:** the phone dropped off USB and Wi-Fi at about 22:00 during the original session. Both leads resumed on 2026-12-29.
 
 ## 1. Camera: 2x falls back to the wide lens
@@ -78,6 +78,18 @@ The avatar is not drawn in the wrong place by the UI. The stored thumbnail itsel
 
 - `IOSurfaceAccelerator`
 - `AppleM2ScalerCSCDriver`, which runs from the 22H390 kernel under 24B156 userland
+
+### Verified fixed (2026-12-29) `[HW]`
+
+- Round 14 probes confirmed every live scaler / `VTPixelTransfer` / `ImageIO` /
+  JPEG path renders full `320x320` with zero green on the post-`d990e9c` kernel;
+  `AddressBookImages.sqlitedb-wal` had last been written before `d990e9c`
+  (`IOSurfaceShared` map stride `0xb8 -> 0xd0`). See
+  [ROUND14_AVATAR_STALE_DB_AND_FAIRPLAY_VERIFY](ROUND14_AVATAR_STALE_DB_AND_FAIRPLAY_VERIFY.md).
+- After backing up `AddressBookImages.sqlitedb*`, deleting the two stale
+  `ABThumbnailImage` `format=0` rows, and re-saving the contact photo in
+  Contacts, the operator confirmed Photos and Contacts render the avatar
+  correctly.
 
 The fault looks like a struct or parameter-layout mismatch, similar to the Round 12 CMWake bridge.
 

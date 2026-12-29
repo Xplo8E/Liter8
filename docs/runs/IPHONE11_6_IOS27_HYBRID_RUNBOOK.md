@@ -345,7 +345,7 @@ As verified in current source (`main`):
       missing entries, and `JetsamProperties` plist(s) from `<22H390-rootfs-mount>`
       into `/mnt1` (plus alias/copy `com.apple.jetsamproperties.D431.plist` ↔
       `com.apple.jetsamproperties.D331p.plist` as recorded in the manifest's
-      `jetsamProperties.aliases` if spoofing `D331p` vs `iPhone12,5`). Verify
+      `jetsamProperties.aliases` if spoofing `D331p` vs `D431`). Verify
       every copied file's SHA-256 against `hybrid-overlay-manifest.json`.
    5. **Install Procursus bootstrap + Dropbear + System/Userland hooks (with `24B156` guards):**
       - Extract `device/bootstrap_1900.tar.zst` into `/mnt2/jb` for default rootless, or run `fw bootstrap --jb-mode roothide --experimental --board d331pap` (plus `fw provision --jb-mode roothide --pkg-manager <sileo|irisin|both>`) to stage the RootHide Procursus bootstrap inside `/mnt2/containers/Bundle/Application/.jbroot-<16HEX>` with the AppGroup `/var` split and zero `/mnt2/jb` symlinks (`--pkg-manager` defaults to `irisin` on hybrid iOS 27 / iOS 27, vs `sileo` on homogeneous `22H390`). Ensure the
@@ -395,8 +395,10 @@ As verified in current source (`main`):
         dynamically via `device/common/l8_jbroot.h` with zero `/var/jb` leaks in
         RootHide mode.
       - If matching a specific `JetsamProperties` token other than the default
-        `"iPhone12,5"`, write that bounded ASCII token (e.g., `D431` or `D331p`)
-        into root-owned `0644` `<jbroot>/.liter8-hybrid27-product`.
+        `"D431"`, write that bounded ASCII token (e.g., `D431` or `D331p`)
+        into root-owned `0644` `<jbroot>/.liter8-hybrid27-product`. (`24B156`
+        `/sbin/launchd` formats `com.apple.jetsamproperties.%s.plist` directly
+        from this token, not from `hw.machine`.)
       - In `--jb-mode roothide`, `fw hybrid-provision` fails closed if `/mnt2/jb`
         exists, if `<jbroot>` is a symlink or fails the `jbrand` XOR checksum, or
         if zero or multiple `.jbroot-*` directories exist; `--rollback` disarms

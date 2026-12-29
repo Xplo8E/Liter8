@@ -8,7 +8,7 @@
 
 ## 1. Photos/Contacts avatar (`ABThumbnailImage` `format=0` 267×267 + green fill)
 
-**Status:** **Likely stale DB cache from pre-`d990e9c` kernel** (no new code defect reproduced on current boot; regeneration test awaits operator approval).
+**Status:** **Fixed on device (2026-12-29 `[HW]`).** Deleting the two stale pre-`d990e9c` `ABThumbnailImage` `format=0` rows (after backing up `AddressBookImages.sqlitedb*`) and re-saving the contact photo in Contacts restored clean avatar rendering in Photos and Contacts. Historical Round 14 evidence follows below.
 
 ### Key timeline evidence (`[HW]` / `[STATIC]`)
 
@@ -51,7 +51,7 @@ Back up `/private/var/mobile/Library/AddressBook/AddressBookImages.sqlitedb*`, c
 
 ## 2. Apple Music lossless `-42650` (`FairPlayIOKit` selector `0x12`)
 
-**Status:** **Blocked on live opcode capture across `86b50be`** (requires restarting `lskdd` under `l8-debugserver16 --waitfor=lskdd` + `skipcall`, not run without operator approval).
+**Status:** **Resolved in Round 15 (`79c4abf`, 2026-12-29 `[HW]`).** Live capture isolated the single failing opcode `0x708616208c871d43` (AOCP policy query), bridged by `KernelHybridFairPlayAOCPQueryResolver`; Apple Music lossless plays with `0` `-42650`/`-4275x` hits. See [ROUND15_FAIRPLAY_AOCP_QUERY](ROUND15_FAIRPLAY_AOCP_QUERY.md). Historical Round 14 state follows below.
 
 ### Verified state (`[STATIC]` / `[HW]` / `[LOG]`)
 

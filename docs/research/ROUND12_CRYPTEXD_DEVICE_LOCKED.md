@@ -1,5 +1,7 @@
 # Round 12: cryptexd reports "device is locked" while the phone is unlocked
 
+> **Status update (2026-12-30):** In Round 17 (`3bdc1f9`), `hw.jetsam_properties_product_type` was corrected from `"iPhone12,5"` to `"D431"` so `24B156` `/sbin/launchd` initializes all jetsam categories from `com.apple.jetsamproperties.D431.plist` (verified on `launchctl print`). Re-testing with a stored `com.apple.MobileAsset.DDI` (`ddi-bak-20261229233924`) restored remains pending; see [ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH](ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH.md). Historical Round 12 notes follow below.
+
 **Date:** 2026-12-23
 **Target:** iPhone XS Max (`iPhone11,6`, `d331pap`, A12), iOS 27.2.1 (`24B156`) userland on the hybrid `22H390` (`xnu-11417.140.69.706.66~1`, `Darwin 24.6.0`) boot chain, RootHide (`<jbroot>`), booted with repo artifacts carrying the Round 11 kernel payloads.
 **Scope:** read-only static + live-device research. No source edits, no device mutation, no reboot, no daemon restart.

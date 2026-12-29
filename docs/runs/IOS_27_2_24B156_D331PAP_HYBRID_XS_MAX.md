@@ -56,9 +56,20 @@ confirmed the phone had booted normally and was using it.
 
 ## State after this run
 
-The pairing remains experimental. This record covers one successful normal
-boot of this artifact set; repeat boot, host-side post-boot checks and the
-remaining unverified subsystems are not established by this run.
+The pairing remains experimental pending broader validation across repeat boots,
+stored-DDI reboot testing, and unverified subsystems below.
+
+## Hybrid bug status summary (as of 2026-12-30)
+
+| Subsystem / bug | Status | Fix / resolution | Remaining unverified scope |
+| --- | --- | --- | --- |
+| Camera 2x telephoto fallback | **Fixed (`[HW]`)** | `5cf0fc3`: `teleExposureLimitsDisabled = true` in `D331p/AVCaptureSession.plist`; preview stays live with top lens covered | Unrelated still-image gaps (`UB.bundle`, E5RT `err=9`, AF estimator `-12783`) |
+| Camera `1x <-> 2x` switch timing | **Explained (`[LOG]`)** | Switch 1 takes `459 ms` (stock `BWBravoStreamSelector` slave-rate elevation `3 -> 7` fps); Switches 2–6 take `< 1 ms`; no override added | — |
+| Photos / Contacts profile avatar | **Fixed (`[HW]`)** | Backed up `AddressBookImages.sqlitedb*`, deleted two stale pre-`d990e9c` `ABThumbnailImage` `format=0` rows, re-saved contact photo | — |
+| Apple Music lossless (`-42650`) | **Fixed (`[HW]`)** | `79c4abf`: `KernelHybridFairPlayAOCPQueryResolver` bridges `0x708616208c871d43` to `0x8b7c14b14a36d434`; `0` `-42650`/`-4275x` hits in `oslog --info` | Repeat boot, offline downloads, video DRM, AirPlay |
+| Wi-Fi auto-join | **Fixed (`[HW]`)** | `5e4e5cb`: `KernelHybridPPMResolver` bridges `24B156` legacy `libPPM` selector `12` to `22H390` `sMethods[12]`; `en0` auto-joins without opening Settings | Wake/unlock transitions and long-uptime repeat boots |
+| `D431` jetsam product type (`"iPhone12,5"` -> `"D431"`) | **Fixed (`[HW]`)** | `3bdc1f9`: deployed updated `lhook.dylib` and `l8hybrid27.dylib`; live `launchctl print` confirms real `D431.plist` priorities and limits | Reboot test with stored `ddi-bak-20261229233924` restored; long-uptime 4 GB memory pressure |
+| Early-boot domestic passcode | **Fixed (`[HW]`)** | `3bdc1f9`: `lhook.c` directly `dlopen`s `l8localauth.dylib` before `.lhook_enabled` matches the boot session; prompt appeared immediately while stale | Repeat boots and host test coverage for RootHide `DATA_RW` / `xpcproxy` `g_saved_tokens` reuse |
 
 ## Verified follow-up fixes (2026-12-29)
 

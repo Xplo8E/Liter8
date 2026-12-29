@@ -84,4 +84,4 @@ Both the first `r16` boot (`23:17`, black screen) and the `r15` recovery boot (`
 
 - Repeat boots and wake/unlock Wi-Fi auto-join transitions were not yet tested beyond this initial clean boot.
 - Music lossless, Camera 2×, Photos avatar, and other subsystems were not re-tested on `c7201323…` in this session.
-- The early-boot `com.apple.MobileAsset.DDI` / `com.apple.jetsamproperties.DDI.plist` PID 1 abort remains unresolved at its root; keep Xcode/CoreDevice from storing a DDI on the device (or run `finalize.sh --clear-stale-ddi` before rebooting) until fixed.
+- The early-boot `com.apple.MobileAsset.DDI` / `com.apple.jetsamproperties.DDI.plist` PID 1 abort was subsequently root-caused in Round 17 (`3bdc1f9`) to `"iPhone12,5"` failing to open a jetsam plist; `"D431"` is now live-verified on `launchctl print`, while the reboot test with `ddi-bak-20261229233924` restored remains pending. See [ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH](ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH.md).
