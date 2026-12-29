@@ -651,6 +651,23 @@ The operator returned the phone to pwnDFU, and the verified control
 boot again reached `backboardd` and `lockdownd` without panic at its
 captured checkpoint. Detailed register values, serial offsets, and
 hashes are in [the A27 device result](SEP_24C101_START_SKIP.md#a27-device-result-no-handoff-start-bit-at-ten-seconds).
+Host tracing found two earlier no-timeout ROM waits on the same
+image-handoff path, one for word `0xa050c030` at SEP
+`0x23d2bc004`, then bit 30 at `0x23d2bc010`. Correction: the
+actual A27 DeviceTree **does** map candidate AP aliases
+`0x3d2bc004/010` through PMGR, APCIE, and sochot ranges. A28 is
+host-preflighted to map that page through the exact kernel's
+source-equivalent `ml_io_map` wrapper and read both words at the
+existing terminal timer trap. It has not been booted. This can test
+the earlier wait predicates, while one late snapshot still cannot
+prove the ROM PC or a fix. The separate post-ACK descriptor path
+also has a no-timeout wait at SEP `0x241500004`, whose candidate AP
+address is absent from this DeviceTree. The fresh-ticket `0xe5`
+policy comparison separately involves a hardware-record-derived
+48-byte value with unknown semantic identity; it does not explain
+the saved-ticket post-ACK silence. See
+[the A28 host record](SEP_24C101_START_SKIP.md#a28-earlier-rom-wait-predicates-host-prepared).
+
 Exact serial offsets, immutable segment hashes, and host command evidence
 are in [the AKS run note](SEP_24C101_START_SKIP.md).
 

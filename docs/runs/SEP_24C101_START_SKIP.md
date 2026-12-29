@@ -3845,3 +3845,74 @@ calculation has not been identified. The tickets alone cannot provide
 the live SEP-side cached value. This is a **candidate** path to `0xe5`,
 not a measured failing comparison. The earlier generic-validator and
 other platform-policy alternatives remain open.
+
+A bounded producer trace narrows that cached value: `0x1d68` lazily calls
+`0x700c`, whose `0x7134..7174` record search invokes type-2 callback
+`0x7634`. For a validated high tag `0x56` and payload flag 1,
+`0x7700..772c` copies 48 bytes from record `+0x282`, and
+`0x7760..7788` caches them with a validity byte. `0x71c0` retrieves
+that cache. This is a hardware-record-derived value, not directly the
+ticket's `snon`. Its semantic identity and the live compared bytes are
+unknown, so the precise fresh-ticket `0xe5` predicate remains open.
+
+### A28 earlier ROM wait predicates: host prepared
+
+The A27 snapshot showed no bit 16 at SEP `0x242400044` ten seconds
+after the ACK, so the earlier no-timeout waits deserve a direct check.
+Cebu B1 ROM `0x2dd8 -> 0x2fb4` reads bit 29 from
+`0x24104001c/020`; when set, `0x2e7c -> 0x2fcc` waits at
+`0x2fe4..2fec` for **exact** word `0xa050c030` at SEP
+`0x23d2bc004`. Both arms converge at `0x2f48 -> 0x3000`, which
+waits at `0x30ec..30f4` for bit 30 at SEP `0x23d2bc010`.
+Only after that does `0x2fb0 -> 0x3108` set the later `+0x44`
+bit 16 and enter the `+0x4c` bit-0 wait. Separately, the post-ACK
+descriptor path `0x6bb8 -> 0xa668 -> 0xb860` waits at
+`0xb870..b878` for bit 0 to clear at SEP `0x241500004`. Neither
+the earlier waits nor this descriptor wait has a measured ROM PC.
+
+**Address-map correction:** the previous host note said no AP
+DeviceTree range covered the earlier `0x23d2bc004/010` wait
+registers. The **actual A27 DeviceTree** does cover their candidate
+`-0x200000000` AP aliases `0x3d2bc004/010`: `/arm-io/pmgr` has
+`0x3d200000/0x100000`, `/arm-io/apcie` has
+`0x3d2bc000/0x1000`, and `/arm-io/sochot0` has
+`0x3d2bc000/0x4000`. This is a valid AP MMIO window; the
+same-offset SEP/AP alias is inferred from the independently checked
+SEP mailbox alias, not measured for these two registers. No
+DeviceTree range was found for candidate AP `0x41500004`, so A28
+does not read the separate `0xb860` wait.
+
+The exact A27 kernel's unslid `0xfffffff00a3aadf4..ae00` is
+`mov w2,#7; mov w3,#3; mov w4,#0; b 0xfffffff00a3a3b88`.
+The latter's argument and page-rounding flow matches XNU's
+[`ml_io_map(phys,size)` wrapper](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm64/machine_routines.c),
+which passes I/O cache mode, default protection, and `false` to
+`io_map`. This is a source-equivalent identification, not a symbol
+recovered from the stripped 24C101 kernel.
+
+Tracked [`rom-early-wait-register-probe/build.py`](../../research/sep-24c101-probes/sep-live-boundary-24C101/rom-early-wait-register-probe/build.py)
+patches exactly 40 bytes in the device-tested A27 timer cave while
+retaining the exact V4 class guard and `BRK #0xa26`. It maps AP
+`0x3d2bc000` for `0x4000` bytes, reads only `+0x4` and `+0x10`,
+and traps. The preimage, `ml_io_map` wrapper bytes, DeviceTree
+SHA-256, and all 19 boot members are guarded. The disassembled call
+at `0xfffffff0091a5ac4` reaches `0xfffffff00a3aadf4`; `W9`
+and `W10` hold the reads **only when `W1=0`**. `W1=1/2` means
+the inherited processor/class guard failed; `W1=3` means mapping
+returned null. `W3` is reloaded after a successful map, while
+`W0/W2/W4` can be clobbered by the call. The map is not unmapped
+because the next instruction is the terminal trap. This diagnostic
+may itself stop before the trap if the physical read faults; it
+cannot prove the ROM PC or reset/latch behavior from one late sample.
+No MMIO write, production resolver change, or device boot has run.
+
+The private host-preflight set is
+`.ios2731/sep-research/sep-live-boundary-24C101/rom-early-wait-register-probe/Ramdisk.A28.rom-early-wait-read.host-preflight/`.
+Its 19-member manifest SHA-256 is
+`313def59776c6c9c1b6a29d4caeebbbed149c347a444f00822d4145b45bcb939`;
+the raw kernel SHA-256 is
+`54b834ebb8f27d160b8563260d1ff316c41fcdff58c3ee383914c70c3dfb3cbf`.
+The IM4P roundtrip, embedded saved ticket, exact branch target,
+control manifest, and 38 changed raw bytes confined to the 40-byte
+cave passed focused host checks. The target-gated one-shot runner is
+[`boot.py`](../../research/sep-24c101-probes/sep-live-boundary-24C101/rom-early-wait-register-probe/boot.py).
