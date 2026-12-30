@@ -145,18 +145,30 @@ public struct KernelSandboxResolver: Sendable {
         }
         let sandboxTargets = Set(sandboxStrings.map { UInt32($0) })
         let descriptionTargets = Set(descriptionStrings.map { UInt32($0) })
+        let minTarget = sandboxTargets.min()!
+        let maxTarget = sandboxTargets.max()!
         var candidates: [UInt64] = []
 
-        var offset: UInt64 = 0
-        while offset + 40 <= UInt64(image.count) {
-            let namePointer = try image.readUInt64(at: offset)
-            let descriptionPointer = try image.readUInt64(at: offset + 8)
-            if sandboxTargets.contains(UInt32(truncatingIfNeeded: namePointer)),
-               descriptionTargets.contains(UInt32(truncatingIfNeeded: descriptionPointer))
-            {
-                candidates.append(offset)
+        image.withRawBuffer { raw in
+            guard raw.count >= 40 else { return }
+            let last = raw.count - 40
+            var offset = 0
+            while offset <= last {
+                let nameLow = UInt32(truncatingIfNeeded: UInt64(littleEndian: raw.loadUnaligned(
+                    fromByteOffset: offset,
+                    as: UInt64.self
+                )))
+                if nameLow >= minTarget, nameLow <= maxTarget, sandboxTargets.contains(nameLow) {
+                    let descriptionLow = UInt32(truncatingIfNeeded: UInt64(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: offset + 8,
+                        as: UInt64.self
+                    )))
+                    if descriptionTargets.contains(descriptionLow) {
+                        candidates.append(UInt64(offset))
+                    }
+                }
+                offset += 8
             }
-            offset += 8
         }
         let policy = try candidates.uniqueCandidate("Sandbox mac_policy_conf")
 

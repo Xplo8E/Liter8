@@ -51,54 +51,83 @@ public struct KernelBootPolicyResolver: Sendable {
     private func personaGuards(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         var matches: [(uid: UInt64, gid: UInt64, accept: String)] = []
 
-        for offset in layout.executableOffsets(window: 24) {
-            let siblingLoad = try image.readUInt32(at: offset)
-            let siblingBranch = try image.readUInt32(at: offset + 4)
-            let uidLoad = try image.readUInt32(at: offset + 8)
-            let uidBranch = try image.readUInt32(at: offset + 12)
-            let gidLoad = try image.readUInt32(at: offset + 16)
-            let gidBranch = try image.readUInt32(at: offset + 20)
+        try image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for seg in layout.executableSegments {
+                let upper = min(seg.fileRange.upperBound, imageEnd)
+                guard upper > seg.fileRange.lowerBound, upper - seg.fileRange.lowerBound >= 24 else {
+                    continue
+                }
+                let last = Int(upper - 24)
+                let vmDelta = seg.virtualAddress &- seg.fileOffset
+                var offset = Int((seg.fileRange.lowerBound + 3) & ~UInt64(3))
+                while offset <= last {
+                    let siblingLoad = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                    guard let sibling = decodeLDRWUnsigned(siblingLoad), sibling.byteOffset == 0x18 else {
+                        offset += 4
+                        continue
+                    }
+                    let siblingBranch = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self))
+                    guard isCBZW(siblingBranch, register: sibling.destination) else {
+                        offset += 4
+                        continue
+                    }
+                    let uidLoad = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self))
+                    guard let uid = decodeLDRWUnsigned(uidLoad), uid.byteOffset == 0x08 else {
+                        offset += 4
+                        continue
+                    }
+                    let gidLoad = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 16, as: UInt32.self))
+                    guard let gid = decodeLDRWUnsigned(gidLoad), gid.byteOffset == 0x0C, uid.base == gid.base else {
+                        offset += 4
+                        continue
+                    }
+                    let uidBranch = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 12, as: UInt32.self))
+                    let gidBranch = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 20, as: UInt32.self))
+                    guard isCBZW(uidBranch, register: uid.destination),
+                          isCBZW(gidBranch, register: gid.destination),
+                          let uidTargetAddress = ARM64.conditionalTarget(
+                              instruction: uidBranch,
+                              at: UInt64(offset + 12) &+ vmDelta
+                          ),
+                          let gidTargetAddress = ARM64.conditionalTarget(
+                              instruction: gidBranch,
+                              at: UInt64(offset + 20) &+ vmDelta
+                          ),
+                          uidTargetAddress == gidTargetAddress,
+                          let denyOffset = layout.fileOffset(forVirtualAddress: uidTargetAddress),
+                          denyOffset + 4 <= imageEnd
+                    else {
+                        offset += 4
+                        continue
+                    }
 
-            guard let sibling = decodeLDRWUnsigned(siblingLoad), sibling.byteOffset == 0x18,
-                  isCBZW(siblingBranch, register: sibling.destination),
-                  let uid = decodeLDRWUnsigned(uidLoad), uid.byteOffset == 0x08,
-                  let gid = decodeLDRWUnsigned(gidLoad), gid.byteOffset == 0x0C,
-                  uid.base == gid.base,
-                  isCBZW(uidBranch, register: uid.destination),
-                  isCBZW(gidBranch, register: gid.destination),
-                  let uidAddress = layout.virtualAddress(forFileOffset: offset + 12),
-                  let gidAddress = layout.virtualAddress(forFileOffset: offset + 20),
-                  let uidTargetAddress = ARM64.conditionalTarget(
-                    instruction: uidBranch,
-                    at: uidAddress
-                  ),
-                  let gidTargetAddress = ARM64.conditionalTarget(
-                    instruction: gidBranch,
-                    at: gidAddress
-                  ),
-                  uidTargetAddress == gidTargetAddress,
-                  let denyOffset = layout.fileOffset(forVirtualAddress: uidTargetAddress),
-                  denyOffset + 4 <= UInt64(image.count)
-            else { continue }
+                    let deny = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: Int(denyOffset),
+                        as: UInt32.self
+                    ))
+                    let resultRegister = deny & 0x1F
+                    guard deny == 0x5280_0020 | resultRegister else {
+                        offset += 4
+                        continue
+                    }
 
-            // The deny block rejects the request with result one. Both the
-            // accepted and the rejected path must produce the same register,
-            // so the CFG meaning is explicit.
-            let deny = try image.readUInt32(at: denyOffset)
-            let resultRegister = deny & 0x1F
-            guard deny == 0x5280_0020 | resultRegister else { continue }
-
-            let accept = try image.readUInt32(at: offset + 24)
-            if accept == 0x5280_0000 | resultRegister {
-                matches.append((offset + 12, offset + 20, "falls through into the deny block"))
-            } else if let acceptSite = try acceptResultAfterReleaseTail(
-                in: image,
-                layout: layout,
-                from: offset + 24,
-                resultRegister: resultRegister,
-                epilogueAddress: uidTargetAddress + 4
-            ) {
-                matches.append((offset + 12, offset + 20, "branches to the deny block epilogue from \(acceptSite.hex)"))
+                    let accept = try image.readUInt32(at: UInt64(offset + 24))
+                    let uidSite = UInt64(offset + 12)
+                    let gidSite = UInt64(offset + 20)
+                    if accept == 0x5280_0000 | resultRegister {
+                        matches.append((uidSite, gidSite, "falls through into the deny block"))
+                    } else if let acceptSite = try acceptResultAfterReleaseTail(
+                        in: image,
+                        layout: layout,
+                        from: UInt64(offset + 24),
+                        resultRegister: resultRegister,
+                        epilogueAddress: uidTargetAddress + 4
+                    ) {
+                        matches.append((uidSite, gidSite, "branches to the deny block epilogue from \(acceptSite.hex)"))
+                    }
+                    offset += 4
+                }
             }
         }
 
