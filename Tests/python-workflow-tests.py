@@ -2211,17 +2211,13 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
             self.assertIs(document[label], True)
         self.assertEqual(path.read_bytes()[:8], b"bplist00")
 
-    def test_screentime_override_with_sep_enables_familycircled(self):
+    def test_screentime_override_with_sep_enables_all_labels(self):
         path = self.root / "disabled.plist"
+        initial = {"com.example.existing": False}
+        for label in SCREEN_TIME_LABELS:
+            initial[label] = True
         with path.open("wb") as stream:
-            plistlib.dump(
-                {
-                    "com.example.existing": False,
-                    "com.apple.familycircled": True,
-                },
-                stream,
-                fmt=plistlib.FMT_BINARY,
-            )
+            plistlib.dump(initial, stream, fmt=plistlib.FMT_BINARY)
 
         with self.assertRaises(SystemExit):
             screen_time(path, verify_only=True, with_sep=True)
@@ -2233,10 +2229,8 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
         with path.open("rb") as stream:
             document = plistlib.load(stream)
         self.assertIs(document["com.example.existing"], False)
-        self.assertIs(document["com.apple.familycircled"], False)
         for label in SCREEN_TIME_LABELS:
-            if label != "com.apple.familycircled":
-                self.assertIs(document[label], True)
+            self.assertIs(document[label], False)
         self.assertEqual(path.read_bytes()[:8], b"bplist00")
 
         # SEP-less verification rejects a --with-sep override plist.
@@ -2247,7 +2241,7 @@ ASSISTIVE_TOUCH_NEEDS_RESTART=1
         absent_path = self.root / "disabled-absent.plist"
         with absent_path.open("wb") as stream:
             plistlib.dump(
-                {label: True for label in SCREEN_TIME_LABELS if label != "com.apple.familycircled"},
+                {label: False for label in SCREEN_TIME_LABELS if label != "com.apple.familycircled"},
                 stream,
                 fmt=plistlib.FMT_BINARY,
             )

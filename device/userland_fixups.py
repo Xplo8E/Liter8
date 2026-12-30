@@ -29,13 +29,12 @@ SCREEN_TIME_LABELS = (
 )
 
 # On --with-sep boots, Apple services and iCloud run against live hardware SEP.
-# com.apple.familycircled serves iCloud Family Sharing (its plist exposes
-# com.apple.familycircle.agent and related Mach services) and must not stay
-# disabled there; SEP-less boots keep all five labels disabled to avoid the
-# Setup deadlock.
-WITH_SEP_ENABLED_LABELS = (
-    "com.apple.familycircled",
-)
+# The SEP-less Setup deadlock that motivated disabling these five labels does
+# not apply there, so keep all five explicitly enabled (false) in disabled.plist
+# while keeping all five disabled (true) on default SEP-less boots.
+# (Note: com.apple.familynotificationd.plist actually uses label
+# com.apple.familynotification, so clearing its key is harmless consistency.)
+WITH_SEP_ENABLED_LABELS = SCREEN_TIME_LABELS
 
 
 def run(arguments: list[object], *, capture: bool = False) -> subprocess.CompletedProcess[bytes]:
@@ -208,7 +207,7 @@ def load_plist(path: Path) -> dict[str, object]:
 
 
 def screen_time(path: Path, *, verify_only: bool, with_sep: bool = False) -> None:
-    """Set or verify launchd's ScreenTime overrides (keeping familycircled enabled on --with-sep)."""
+    """Set or verify launchd's ScreenTime overrides (all five enabled on --with-sep)."""
     if path.exists():
         document = load_plist(path)
     elif verify_only:
@@ -232,8 +231,7 @@ def screen_time(path: Path, *, verify_only: bool, with_sep: bool = False) -> Non
             raise SystemExit(f"[!] ScreenTime overrides mismatch ({'; '.join(problems)})")
         if with_sep:
             print(
-                f"[+] {len(disabled_labels)} ScreenTime overrides disabled and "
-                f"{', '.join(enabled_labels)} enabled (--with-sep)"
+                f"[+] all {len(enabled_labels)} ScreenTime/Family overrides enabled (--with-sep)"
             )
         else:
             print(f"[+] all {len(disabled_labels)} ScreenTime overrides are enabled")

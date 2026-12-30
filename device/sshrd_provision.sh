@@ -1546,8 +1546,8 @@ fi
 # ScreenTimeAgent accepts Setup's XPC request but cannot answer in this SEP-less
 # environment. Refusing its on-demand launch makes Setup fail fast instead of
 # waiting for the watchdog and restarting at the Hello screen. On --with-sep
-# boots, keep com.apple.familycircled explicitly enabled so iCloud Family
-# Sharing works while leaving the remaining four labels disabled.
+# boots, keep all five ScreenTime/FamilyControls/Family labels explicitly
+# enabled in disabled.plist.
 if wants screentime && [ "$CHECK_ONLY" = 0 ]; then
     say "ScreenTime Setup deadlock override"
     DISABLED_DEVICE=/mnt2/db/com.apple.xpc.launchd/disabled.plist
@@ -1582,7 +1582,7 @@ echo DONE_OK
     cmp "$DISABLED_LOCAL" payload/.work/disabled.readback \
         || die "ScreenTime override readback mismatch"
     if [ "$WITH_SEP" = 1 ]; then
-        ok "four ScreenTime/FamilyControls override labels installed; com.apple.familycircled enabled (--with-sep)"
+        ok "all five ScreenTime/FamilyControls/Family labels enabled (--with-sep)"
     else
         ok "five ScreenTime and FamilyControls override labels installed"
     fi
