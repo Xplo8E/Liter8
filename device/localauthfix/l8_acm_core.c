@@ -6,14 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int l8_sha256(const void *data, size_t len, uint8_t out[CC_SHA256_DIGEST_LENGTH]) {
-    if ((data == NULL && len > 0) || len > (size_t)UINT32_MAX || out == NULL) {
-        return -1;
-    }
-    CC_SHA256(data, (CC_LONG)len, out);
-    return 0;
-}
-
 /* HKDF-SHA256 (RFC 5869) with a single output block of want_len bytes; the
  * two derived keys never need more than one expand round. Returns 0 on
  * success; an allocation or parameter failure is reported rather than silently
@@ -33,7 +25,8 @@ static int l8_hkdf_sha256(const uint8_t master[L8_ACM_MASTER_LEN],
 
     uint8_t prk[CC_SHA256_DIGEST_LENGTH];
     uint8_t block[CC_SHA256_DIGEST_LENGTH];
-    uint8_t *t_input = malloc(info_full);
+    uint8_t stack_input[64];
+    uint8_t *t_input = (info_full <= sizeof(stack_input)) ? stack_input : malloc(info_full);
     if (t_input == NULL) {
         return -1;
     }
@@ -51,7 +44,9 @@ static int l8_hkdf_sha256(const uint8_t master[L8_ACM_MASTER_LEN],
     memset_s(prk, sizeof(prk), 0, sizeof(prk));
     memset_s(block, sizeof(block), 0, sizeof(block));
     memset_s(t_input, info_full, 0, info_full);
-    free(t_input);
+    if (t_input != stack_input) {
+        free(t_input);
+    }
     return 0;
 }
 
@@ -75,23 +70,14 @@ static int l8_derive_keys(const uint8_t master[L8_ACM_MASTER_LEN],
     }
 
     uint8_t salt[CC_SHA256_DIGEST_LENGTH];
-    size_t alloc_len = bound > 0 ? bound : 1;
-    uint8_t *bound_buf = malloc(alloc_len);
-    if (bound_buf == NULL) {
-        memset_s(key_enc, 32, 0, 32);
-        memset_s(key_mac, 32, 0, 32);
-        return -1;
-    }
-    if (seed_len > 0) memcpy(bound_buf, seed, seed_len);
-    if (ctx_len > 0) memcpy(bound_buf + seed_len, ctx, ctx_len);
+    CC_SHA256_CTX sha;
+    CC_SHA256_Init(&sha);
+    if (seed_len > 0) CC_SHA256_Update(&sha, seed, (CC_LONG)seed_len);
+    if (ctx_len > 0) CC_SHA256_Update(&sha, ctx, (CC_LONG)ctx_len);
+    CC_SHA256_Final(salt, &sha);
+    memset_s(&sha, sizeof(sha), 0, sizeof(sha));
 
-    int rc = l8_sha256(bound_buf, bound, salt);
-    memset_s(bound_buf, alloc_len, 0, alloc_len);
-    free(bound_buf);
-
-    if (rc == 0) {
-        rc = l8_hkdf_sha256(master, salt, "l8acm-enc", 9, key_enc, 32);
-    }
+    int rc = l8_hkdf_sha256(master, salt, "l8acm-enc", 9, key_enc, 32);
     if (rc == 0) {
         rc = l8_hkdf_sha256(master, salt, "l8acm-mac", 9, key_mac, 32);
     }
@@ -123,27 +109,23 @@ static int l8_compute_mac(const uint8_t key_mac[32], const uint8_t *header,
         return -1;
     }
 
-    size_t alloc_len = input_len > 0 ? input_len : 1;
-    uint8_t *input = malloc(alloc_len);
-    if (input == NULL) return -1;
+    uint8_t seed_be[8];
+    uint8_t ctx_be[8];
+    for (int i = 0; i < 8; i++) {
+        seed_be[i] = (uint8_t)((uint64_t)seed_len >> (8 * (7 - i)));
+        ctx_be[i] = (uint8_t)((uint64_t)ctx_len >> (8 * (7 - i)));
+    }
 
-    size_t at = 0;
-    memcpy(input + at, header, header_len);
-    at += header_len;
-    for (int i = 0; i < 8; i++) input[at + i] = (uint8_t)((uint64_t)seed_len >> (8 * (7 - i)));
-    at += 8;
-    if (seed_len > 0) memcpy(input + at, seed, seed_len);
-    at += seed_len;
-    for (int i = 0; i < 8; i++) input[at + i] = (uint8_t)((uint64_t)ctx_len >> (8 * (7 - i)));
-    at += 8;
-    if (ctx_len > 0) memcpy(input + at, ctx, ctx_len);
-    at += ctx_len;
-    if (ct_len > 0) memcpy(input + at, ct, ct_len);
-    at += ct_len;
-
-    CCHmac(kCCHmacAlgSHA256, key_mac, 32, input, at, mac);
-    memset_s(input, alloc_len, 0, alloc_len);
-    free(input);
+    CCHmacContext hmac;
+    CCHmacInit(&hmac, kCCHmacAlgSHA256, key_mac, 32);
+    if (header_len > 0) CCHmacUpdate(&hmac, header, header_len);
+    CCHmacUpdate(&hmac, seed_be, sizeof(seed_be));
+    if (seed_len > 0) CCHmacUpdate(&hmac, seed, seed_len);
+    CCHmacUpdate(&hmac, ctx_be, sizeof(ctx_be));
+    if (ctx_len > 0) CCHmacUpdate(&hmac, ctx, ctx_len);
+    if (ct_len > 0) CCHmacUpdate(&hmac, ct, ct_len);
+    CCHmacFinal(&hmac, mac);
+    memset_s(&hmac, sizeof(hmac), 0, sizeof(hmac));
     return 0;
 }
 
