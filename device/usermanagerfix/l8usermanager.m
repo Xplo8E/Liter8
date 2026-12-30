@@ -1125,6 +1125,9 @@ static bool l8usermanager_os_variant_uses_ephemeral_storage(const char *subsyste
     if (!real) {
         return false;
     }
+    if (subsystem == NULL || strcmp(subsystem, "com.apple.mobile.keybagd") != 0) {
+        return real;
+    }
     if (!atomic_load(&gInterposeArmed) || !atomic_load(&gSetupSucceeded)) {
         return real;
     }
@@ -1133,18 +1136,15 @@ static bool l8usermanager_os_variant_uses_ephemeral_storage(const char *subsyste
         !l8um_validate_marker_at_path(l8um_marker_path())) {
         return real;
     }
-    if (subsystem != NULL && strcmp(subsystem, "com.apple.mobile.keybagd") == 0) {
-        /* main() has already called os_log_set_client_type before reaching here. */
-        l8um_enable_runtime_logging_and_flush();
-        if (!atomic_exchange(&gInterposeLoggedOnce, true)) {
-            uint32_t pidVal = atomic_load(&gPersonalPersonaID);
-            os_log(l8um_log(),
-                   "l8usermanager: ephemeral-storage(com.apple.mobile.keybagd) true -> false (pid %d, persona_id=%u)",
-                   getpid(), pidVal);
-        }
-        return false;
+    /* main() has already called os_log_set_client_type before reaching here. */
+    l8um_enable_runtime_logging_and_flush();
+    if (!atomic_exchange(&gInterposeLoggedOnce, true)) {
+        uint32_t pidVal = atomic_load(&gPersonalPersonaID);
+        os_log(l8um_log(),
+               "l8usermanager: ephemeral-storage(com.apple.mobile.keybagd) true -> false (pid %d, persona_id=%u)",
+               getpid(), pidVal);
     }
-    return real;
+    return false;
 }
 
 #ifndef LITER8_UM_TEST
