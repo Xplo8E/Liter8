@@ -160,14 +160,6 @@ static bool services_registered_with(const char *launchctl_path) {
     return run_launchctl(launchctl_path, arguments, false) == 0;
 }
 
-static bool services_registered(void) {
-    char launchctl_path[L8_JBROOT_SCRATCH_MAX];
-    if (!resolve_launchctl_path(launchctl_path, sizeof(launchctl_path), NULL)) {
-        return false;
-    }
-    return services_registered_with(launchctl_path);
-}
-
 static int acquire_lockfile(const char *path) {
     int lock = open(
         path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644
@@ -332,7 +324,7 @@ int main(void) {
                     };
                     int result = run_launchctl(launchctl_path, bootstrap_args, true);
                     write_log("bootstrap exit", result);
-                    registered = result == 0 || services_registered();
+                    registered = result == 0 || services_registered_with(launchctl_path);
                     if (registered) {
                         next_retry_ns = 0;
                         write_log("services registered", -1);
