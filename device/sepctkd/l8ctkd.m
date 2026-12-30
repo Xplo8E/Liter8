@@ -198,7 +198,7 @@ static int l8ctkd_read_bag_file(uint8_t **out_buf, size_t *out_len)
     *out_len = 0;
 
     const char *bag_path = l8ctkd_bag_path();
-    int fd = open(bag_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(bag_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) {
             return 0;

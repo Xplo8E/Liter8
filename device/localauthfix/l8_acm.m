@@ -367,7 +367,7 @@ static void l8_acm_load_master_locked(void) {
     const char *path = l8_acm_master_path();
     if (path == NULL || path[0] == '\0') return;
 
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
         BOOL ok = l8_acm_validate_fd(fd) && l8_acm_read_full(fd, gMasterKey);
         close(fd);
@@ -383,7 +383,7 @@ static void l8_acm_load_master_locked(void) {
     BOOL raced = NO;
     const char *legacy = l8_acm_legacy_master_path();
     if (legacy != NULL && legacy[0] != '\0' && strcmp(legacy, path) != 0) {
-        int lfd = open(legacy, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int lfd = open(legacy, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (lfd >= 0) {
             uint8_t candidate[L8_ACM_MASTER_LEN];
             BOOL ok = l8_acm_validate_fd(lfd) &&
@@ -427,7 +427,7 @@ static void l8_acm_load_master_locked(void) {
     }
 
     for (int attempt = 0; attempt < 50; attempt++) {
-        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
             BOOL ok = l8_acm_validate_fd(fd) && l8_acm_read_full(fd, gMasterKey);
             close(fd);

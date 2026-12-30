@@ -117,7 +117,7 @@ static int l8_validate_record(const l8_passcode_record_t *rec) {
 static int l8_store_read_locked(const char *path, l8_passcode_record_t *out_rec) {
     if (path == NULL || path[0] == '\0' || out_rec == NULL) return L8_PC_ERR;
 
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return errno == ENOENT ? L8_PC_NOT_SET : L8_PC_ERR;
     }

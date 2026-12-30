@@ -146,7 +146,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "[!] refusing existing untrusted/invalid bag at %s\n", path);
             return 1;
         }
-        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
             perror("[!] open existing bag");
             return 1;

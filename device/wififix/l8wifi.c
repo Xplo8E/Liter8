@@ -265,7 +265,7 @@ enum {
 
 static int read_store_bytes(CFDataRef *bytes_out)
 {
-    int descriptor = open(kStorePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int descriptor = open(kStorePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (descriptor < 0) {
         return errno == ENOENT ? kStoreAbsent : kStoreUnreadable;
     }
