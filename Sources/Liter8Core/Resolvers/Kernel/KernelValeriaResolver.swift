@@ -233,24 +233,31 @@ public struct KernelValeriaResolver: Sendable {
         let minimumWords = shimWords * 2
         var candidates: [(offset: UInt64, words: UInt64)] = []
 
-        for range in layout.executableFileRanges {
-            var runStart: UInt64?
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                if try image.readUInt32(at: offset) == 0 {
-                    if runStart == nil { runStart = offset }
-                } else {
-                    if let start = runStart {
-                        let words = (offset - start) / 4
-                        if words >= minimumWords, start > range.lowerBound {
-                            candidates.append((start, words))
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for range in layout.executableFileRanges {
+                let upper = min(range.upperBound, imageEnd)
+                guard upper > range.lowerBound, upper >= 4 else { continue }
+                let last = Int(upper - 4)
+                var runStart: UInt64?
+                var offset = Int((range.lowerBound + 3) & ~UInt64(3))
+                while offset <= last {
+                    let word = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                    if word == 0 {
+                        if runStart == nil { runStart = UInt64(offset) }
+                    } else {
+                        if let start = runStart {
+                            let words = (UInt64(offset) - start) / 4
+                            if words >= minimumWords, start > range.lowerBound {
+                                candidates.append((start, words))
+                            }
                         }
+                        runStart = nil
                     }
-                    runStart = nil
+                    offset += 4
                 }
-                offset += 4
+                // A run that reaches the segment end is a segment tail, not padding.
             }
-            // A run that reaches the segment end is a segment tail, not padding.
         }
 
         candidates.sort { $0.words == $1.words ? $0.offset < $1.offset : $0.words < $1.words }
@@ -259,50 +266,18 @@ public struct KernelValeriaResolver: Sendable {
         // shortcut: one consumer; a second padding-cave family must reserve the
         // whole run or salt the tie-break with its name - GuardedPatchApplier's
         // overlap preflight is the backstop.
-        for candidate in candidates {
-            let reserved = candidate.offset..<(candidate.offset + shimWords * 4)
-            if try isUnreferenced(reserved, in: image, layout: layout) { return candidate.offset }
+        let reservedRanges = candidates.map { $0.offset..<($0.offset + shimWords * 4) }
+        if let winner = KernelAKSSelector7PassthroughResolver.firstUnclaimedCave(
+            in: reservedRanges,
+            checkConditionalBranches: true,
+            image: image,
+            layout: layout
+        ) {
+            return winner.lowerBound
         }
         throw PatchfinderError.noCandidate(
             "unreferenced zero-filled executable padding for the Valeria shim"
         )
-    }
-
-    private func isUnreferenced(
-        _ reserved: Range<UInt64>,
-        in image: BinaryImage,
-        layout: MachOLayout
-    ) throws -> Bool {
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                let instruction = try image.readUInt32(at: offset)
-                if let source = layout.virtualAddress(forFileOffset: offset) {
-                    let target = ARM64.directBranchTarget(instruction: instruction, at: source)
-                        ?? ARM64.anyConditionalTarget(instruction: instruction, at: source)
-                    if let target,
-                       let fileOffset = layout.fileOffset(forVirtualAddress: target),
-                       reserved.contains(fileOffset)
-                    {
-                        return false
-                    }
-                }
-                offset += 4
-            }
-        }
-        // Kernel collections encode pointer targets in the low word as file
-        // offsets, so a chained pointer into the range is a second owner.
-        var pointerOffset: UInt64 = 0
-        while pointerOffset + 8 <= UInt64(image.count) {
-            let pointer = try image.readUInt64(at: pointerOffset)
-            if pointer >> 32 != 0,
-               reserved.contains(UInt64(UInt32(truncatingIfNeeded: pointer)))
-            {
-                return false
-            }
-            pointerOffset += 8
-        }
-        return true
     }
 
     private func buildRegistrationShim(

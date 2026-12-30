@@ -380,22 +380,29 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         let scanRanges = try normalKernelExecutableRanges(in: image, layout: layout)
         var candidates: [(offset: UInt64, words: UInt64)] = []
 
-        for range in scanRanges {
-            var runStart: UInt64?
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                if try image.readUInt32(at: offset) == 0 {
-                    if runStart == nil { runStart = offset }
-                } else {
-                    if let start = runStart {
-                        let words = (offset - start) / 4
-                        if words >= minimumWords, start > range.lowerBound {
-                            candidates.append((start, words))
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for range in scanRanges {
+                let upper = min(range.upperBound, imageEnd)
+                guard upper > range.lowerBound, upper >= 4 else { continue }
+                let last = Int(upper - 4)
+                var runStart: UInt64?
+                var offset = Int((range.lowerBound + 3) & ~UInt64(3))
+                while offset <= last {
+                    let word = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                    if word == 0 {
+                        if runStart == nil { runStart = UInt64(offset) }
+                    } else {
+                        if let start = runStart {
+                            let words = (UInt64(offset) - start) / 4
+                            if words >= minimumWords, start > range.lowerBound {
+                                candidates.append((start, words))
+                            }
                         }
+                        runStart = nil
                     }
-                    runStart = nil
+                    offset += 4
                 }
-                offset += 4
             }
         }
 
@@ -403,6 +410,7 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         // this shim never collides with Valeria's start-of-run reservation.
         candidates.sort { $0.words == $1.words ? $0.offset < $1.offset : $0.words < $1.words }
 
+        var reachable: [Range<UInt64>] = []
         for candidate in candidates {
             let cave = candidate.offset + (candidate.words - shimWordCount) * 4
             let reserved = cave..<(cave + shimWordCount * 4)
@@ -424,14 +432,15 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
                     continue
                 }
             }
-            if try isUnclaimedCave(
-                reserved,
-                checkConditionalBranches: checkConditionalBranches,
-                in: image,
-                layout: layout
-            ) {
-                return cave
-            }
+            reachable.append(reserved)
+        }
+        if let winner = firstUnclaimedCave(
+            in: reachable,
+            checkConditionalBranches: checkConditionalBranches,
+            image: image,
+            layout: layout
+        ) {
+            return winner.lowerBound
         }
         throw PatchfinderError.noCandidate(failureReason)
     }
@@ -493,39 +502,107 @@ public struct KernelAKSSelector7PassthroughResolver: Sendable {
         return ranges.isEmpty ? layout.executableFileRanges : ranges
     }
 
+    /// Return the first candidate cave not targeted by any branch (or
+    /// conditional branch when requested) or 8-byte chained pointer, scanning
+    /// the image once instead of once per candidate.
+    static func firstUnclaimedCave(
+        in candidates: [Range<UInt64>],
+        checkConditionalBranches: Bool = false,
+        image: BinaryImage,
+        layout: MachOLayout
+    ) -> Range<UInt64>? {
+        guard !candidates.isEmpty else { return nil }
+        var minLower = UInt64.max
+        var maxUpper: UInt64 = 0
+        for range in candidates {
+            if range.lowerBound < minLower { minLower = range.lowerBound }
+            if range.upperBound > maxUpper { maxUpper = range.upperBound }
+        }
+        var claimed = Array(repeating: false, count: candidates.count)
+        var remaining = candidates.count
+
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for seg in layout.executableSegments {
+                if remaining == 0 { break }
+                let upper = min(seg.fileRange.upperBound, imageEnd)
+                guard upper > seg.fileRange.lowerBound, upper >= 4 else { continue }
+                let last = Int(upper - 4)
+                let vmDelta = seg.virtualAddress &- seg.fileOffset
+                var offset = Int((seg.fileRange.lowerBound + 3) & ~UInt64(3))
+                while offset <= last {
+                    let instruction = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: offset,
+                        as: UInt32.self
+                    ))
+                    let isDirect = (instruction & 0xFC00_0000) == 0x1400_0000
+                        || (instruction & 0xFC00_0000) == 0x9400_0000
+                    let targetAddress: UInt64?
+                    if isDirect {
+                        targetAddress = ARM64.directBranchTarget(
+                            instruction: instruction,
+                            at: UInt64(offset) &+ vmDelta
+                        )
+                    } else if checkConditionalBranches {
+                        targetAddress = ARM64.anyConditionalTarget(
+                            instruction: instruction,
+                            at: UInt64(offset) &+ vmDelta
+                        )
+                    } else {
+                        targetAddress = nil
+                    }
+                    if let targetAddress,
+                       let target = layout.fileOffset(forVirtualAddress: targetAddress),
+                       target >= minLower, target < maxUpper
+                    {
+                        for index in candidates.indices where !claimed[index] && candidates[index].contains(target) {
+                            claimed[index] = true
+                            remaining -= 1
+                        }
+                        if remaining == 0 { break }
+                    }
+                    offset += 4
+                }
+            }
+
+            if remaining > 0 {
+                let lastPointer = raw.count >= 8 ? raw.count - 8 : -1
+                var pointerOffset = 0
+                while pointerOffset <= lastPointer {
+                    let pointer = UInt64(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: pointerOffset,
+                        as: UInt64.self
+                    ))
+                    if pointer >> 32 != 0 {
+                        let target = UInt64(UInt32(truncatingIfNeeded: pointer))
+                        if target >= minLower, target < maxUpper {
+                            for index in candidates.indices where !claimed[index] && candidates[index].contains(target) {
+                                claimed[index] = true
+                                remaining -= 1
+                            }
+                            if remaining == 0 { break }
+                        }
+                    }
+                    pointerOffset += 8
+                }
+            }
+        }
+        guard let index = claimed.firstIndex(of: false) else { return nil }
+        return candidates[index]
+    }
+
     static func isUnclaimedCave(
         _ reserved: Range<UInt64>,
         checkConditionalBranches: Bool = false,
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> Bool {
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                let instruction = try image.readUInt32(at: offset)
-                if let sourceAddress = layout.virtualAddress(forFileOffset: offset) {
-                    let targetAddress = ARM64.directBranchTarget(instruction: instruction, at: sourceAddress)
-                        ?? (checkConditionalBranches ? ARM64.anyConditionalTarget(instruction: instruction, at: sourceAddress) : nil)
-                    if let targetAddress,
-                       let target = layout.fileOffset(forVirtualAddress: targetAddress),
-                       reserved.contains(target)
-                    {
-                        return false
-                    }
-                }
-                offset += 4
-            }
-        }
-        var pointerOffset: UInt64 = 0
-        while pointerOffset + 8 <= UInt64(image.count) {
-            let pointer = try image.readUInt64(at: pointerOffset)
-            let target = UInt64(UInt32(truncatingIfNeeded: pointer))
-            if pointer >> 32 != 0, reserved.contains(target) {
-                return false
-            }
-            pointerOffset += 8
-        }
-        return true
+        firstUnclaimedCave(
+            in: [reserved],
+            checkConditionalBranches: checkConditionalBranches,
+            image: image,
+            layout: layout
+        ) != nil
     }
 }
 
