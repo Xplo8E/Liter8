@@ -129,17 +129,13 @@ public struct KernelPPLTrustCacheResolver: Sendable {
         //   +8   0x52800128  (exact)            mov w8, #9
         //   +12  0x14xxxxxx  (mask 0xfc000000)  b   <disp26>
         var callers: [UInt64] = []
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 16 <= range.upperBound {
-                if let address = layout.virtualAddress(forFileOffset: offset),
-                   ARM64.branchLinkTarget(instruction: try image.readUInt32(at: offset), at: address) == entryVA,
-                   try image.readUInt32(at: offset + 4) == 0x36000060,
-                   try image.readUInt32(at: offset + 8) == 0x52800128,
-                   try image.readUInt32(at: offset + 12) & 0xfc000000 == 0x14000000 {
-                    callers.append(offset)
-                }
-                offset += 4
+        for offset in layout.executableOffsets(window: 16) {
+            if let address = layout.virtualAddress(forFileOffset: offset),
+               ARM64.branchLinkTarget(instruction: try image.readUInt32(at: offset), at: address) == entryVA,
+               try image.readUInt32(at: offset + 4) == 0x36000060,
+               try image.readUInt32(at: offset + 8) == 0x52800128,
+               try image.readUInt32(at: offset + 12) & 0xfc000000 == 0x14000000 {
+                callers.append(offset)
             }
         }
         guard callers.count == 1 else {

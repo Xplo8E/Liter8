@@ -39,7 +39,6 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -53,18 +52,7 @@
 #include <syslog.h>
 #include <unistd.h>
 
-/* Overridable so a test can compile this source into a harness that calls
- * the hooks directly, without dyld interposition. */
-#ifndef DYLD_INTERPOSE
-#define DYLD_INTERPOSE(_replacement, _replacee)                                      \
-    __attribute__((used)) static struct {                                            \
-        const void *replacement;                                                     \
-        const void *replacee;                                                        \
-    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = {      \
-        (const void *)(unsigned long)&_replacement,                                  \
-        (const void *)(unsigned long)&_replacee                                      \
-    };
-#endif
+#include "../l8_secitem.h"
 
 /* On the System volume beside the dylib, like the other Liter8 shims. The
  * System volume is sealed at boot, so the marker is written during
@@ -139,23 +127,6 @@ static bool is_wifid(void)
 {
     const char *program = getprogname();
     return program != NULL && strcmp(program, L8WIFI_TARGET_PROGRAM) == 0;
-}
-
-static CFTypeRef private_security_constant(const char *name)
-{
-    const CFTypeRef *address = (const CFTypeRef *)dlsym(RTLD_DEFAULT, name);
-    return address != NULL ? *address : NULL;
-}
-
-static bool dictionary_value_equals(CFDictionaryRef dictionary,
-                                    CFTypeRef key,
-                                    CFTypeRef expected)
-{
-    if (dictionary == NULL || key == NULL || expected == NULL) {
-        return false;
-    }
-    CFTypeRef value = CFDictionaryGetValue(dictionary, key);
-    return value != NULL && CFEqual(value, expected);
 }
 
 static bool dictionary_bool(CFDictionaryRef dictionary, CFTypeRef key)
@@ -379,19 +350,6 @@ static CFMutableDictionaryRef load_store(void)
         return NULL;
     }
     return (CFMutableDictionaryRef)property_list;
-}
-
-static bool write_all(int descriptor, const uint8_t *bytes, size_t length)
-{
-    size_t total = 0;
-    while (total < length) {
-        ssize_t amount = write(descriptor, bytes + total, length - total);
-        if (amount <= 0) {
-            return false;
-        }
-        total += (size_t)amount;
-    }
-    return true;
 }
 
 /* The write is atomic: a reader never sees a half-written store, and a

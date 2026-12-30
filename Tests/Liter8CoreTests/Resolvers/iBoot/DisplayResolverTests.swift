@@ -8,14 +8,12 @@ final class DisplayResolverTests: XCTestCase {
     }
 
     private var beta4Payload: URL {
-        liter8PrivateFixtureRoot(from: #filePath)
-            .appendingPathComponent("offsets/ibss/iBSS.raw")
+        get throws {
+            try liter8PrivateFixture("offsets/ibss/iBSS.raw", orSkip: "local beta-4 iBSS fixture is absent")
+        }
     }
 
     func testDisplayResolversRediscoverKnownSites() throws {
-        guard FileManager.default.fileExists(atPath: beta4Payload.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let image = try BinaryImage(contentsOf: beta4Payload)
         XCTAssertEqual(
             try IBSSSkipDisplayInitResolver().resolve(in: image).map(\.offset),
@@ -32,9 +30,6 @@ final class DisplayResolverTests: XCTestCase {
     }
 
     func testForcePanelIDPreservesAll32Bits() throws {
-        guard FileManager.default.fileExists(atPath: beta4Payload.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
         let records = try IBECPinotForceIDResolver(panelID: 0x1234_5678)
             .resolve(in: BinaryImage(contentsOf: beta4Payload))
 
@@ -43,9 +38,7 @@ final class DisplayResolverTests: XCTestCase {
     }
 
     func testFixedDisplayManifestsMatchPythonOutputs() throws {
-        guard FileManager.default.fileExists(atPath: beta4Payload.path) else {
-            throw XCTSkip("local beta-4 iBSS fixture is absent")
-        }
+        let binary = try beta4Payload
         for fixture in [
             "ibss-skip-display-n104-24A5390f.json",
             "ibec-ignore-pinot-n104-24A5390f.json",
@@ -53,7 +46,7 @@ final class DisplayResolverTests: XCTestCase {
             let manifest = try FixtureManifest.load(
                 from: packageRoot.appendingPathComponent("fixtures/24A5390f/n104ap/\(fixture)")
             )
-            XCTAssertEqual(try manifest.verify(binaryAt: beta4Payload).count, 1)
+            XCTAssertEqual(try manifest.verify(binaryAt: binary).count, 1)
         }
     }
 }

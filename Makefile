@@ -1,8 +1,11 @@
 SWIFT ?= swift
+HOST_PYTHON ?= python3
+VENV_DIR := .venv
+VENV_PYTHON := $(VENV_DIR)/bin/python3
 PREFIX ?= /usr/local
 DESTDIR ?=
 
-.PHONY: all build release setup test test-host-files test-standalone-python test-fixtures test-full test-e2e integration check install clean
+.PHONY: all build release setup venv test test-host-files test-standalone-python test-fixtures test-full test-e2e integration check install clean
 
 # Debug is the normal development build and keeps repeated CLI runs fast.
 all: build
@@ -17,6 +20,18 @@ setup:
 	@./setup.sh
 	@$(SWIFT) build --quiet
 	@.build/debug/liter8 setup
+
+# Use the same project-local environment that the Swift CLI recognizes. Keep
+# its requirements marker in sync so device workflows can reuse this venv.
+venv:
+	@if [ ! -x "$(VENV_PYTHON)" ]; then $(HOST_PYTHON) -m venv "$(VENV_DIR)"; fi
+	@expected="$$(shasum -a 256 requirements.txt | cut -d ' ' -f 1)"; \
+	current="$$(cat "$(VENV_DIR)/.liter8-requirements.sha256" 2>/dev/null || true)"; \
+	if [ "$$current" != "$$expected" ] || ! "$(VENV_PYTHON)" -c 'import sys, usb; assert sys.prefix != sys.base_prefix' >/dev/null 2>&1; then \
+		"$(VENV_PYTHON)" -m pip install --disable-pip-version-check -r requirements.txt && \
+		"$(VENV_PYTHON)" -c 'import sys, usb; assert sys.prefix != sys.base_prefix' && \
+		printf '%s' "$$expected" > "$(VENV_DIR)/.liter8-requirements.sha256"; \
+	fi
 
 test:
 	# Keep the normal edit/test loop responsive. Real-kernel fixture scans and
@@ -61,34 +76,34 @@ test-e2e:
 	$(SWIFT) test -c release --filter KernelEndToEndTests
 
 # Exercise the real CLI handoff without requiring a multi-gigabyte IPSW.
-integration: build test-host-files test-standalone-python
-	bash Tests/fw-workflow-integration.sh
-	python3 Tests/ipsw-robustness-integration.py
-	python3 Tests/firmware-container-integration.py
-	python3 Tests/python-workflow-tests.py
+integration: build test-host-files test-standalone-python venv
+	PATH="$(CURDIR)/$(VENV_DIR)/bin:$$PATH" bash Tests/fw-workflow-integration.sh
+	$(VENV_PYTHON) Tests/ipsw-robustness-integration.py
+	$(VENV_PYTHON) Tests/firmware-container-integration.py
+	$(VENV_PYTHON) Tests/python-workflow-tests.py
 	# logdev oslog path resolution with a mocked sshdev: default, fallback,
 	# explicit override, probe failure and timeout.
-	python3 Tests/logdev-tests.py
+	$(VENV_PYTHON) Tests/logdev-tests.py
 	# Which method type-encoding shapes the Setup patcher accepts. Assembles a
 	# synthetic Mach-O per shape (ObjC __objc_methtype, iOS 18 Swift __cstring)
 	# and pins that a third shape still fails rather than being patched.
-	python3 Tests/patch-setup-tests.py
+	$(VENV_PYTHON) Tests/patch-setup-tests.py
 	# Provisioning read-only --check and fail-closed launchd-cache guards.
-	python3 Tests/provision-guards-tests.py
+	$(VENV_PYTHON) Tests/provision-guards-tests.py
 	# Board scoping in `survey`: a three-device extraction tree must not report
 	# one board's iBSS/iBEC as the tree's. Synthetic IM4P containers only.
-	python3 Tests/survey-board-tests.py .build/debug/liter8
+	$(VENV_PYTHON) Tests/survey-board-tests.py .build/debug/liter8
 	# The session guard that decides whether launchd injects. Compiles the
 	# header's probe and exercises absent, legacy-empty, malformed, stale and
 	# current markers. Boot-critical and otherwise uncovered by any target.
-	python3 Tests/lhook-session-tests.py
+	$(VENV_PYTHON) Tests/lhook-session-tests.py
 	# The AirPort credential shim: compiles the real source for the host with
 	# redirected paths and checks which keychain item it claims, which it
 	# leaves alone, and that it stays inert without its marker.
-	python3 Tests/l8wifi-tests.py
+	$(VENV_PYTHON) Tests/l8wifi-tests.py
 	# Software keychain class-key provider (L8KC + RFC 3394 compact wrap) and
 	# opt-in SEP/iCloud TweakInject shims host self-tests.
-	python3 Tests/l8keychain-tests.py
+	$(VENV_PYTHON) Tests/l8keychain-tests.py
 	bash device/icloudfix/build-host-test.sh
 	bash device/cdpfix/build-host-test.sh
 	bash device/sepctkd/build-host-test.sh
@@ -103,30 +118,30 @@ integration: build test-host-files test-standalone-python
 	bash device/filesfix/build.sh --host-test-only
 	bash device/lsrebuildfix/build.sh --host-test-only
 	bash device/usermanagerfix/build.sh --host-test-only
-	python3 Tests/boot_artifacts_sep_tests.py
+	$(VENV_PYTHON) Tests/boot_artifacts_sep_tests.py
 	# The per-boot helper: SSH PATH links in a world-writable /tmp and the
 	# lhook auto-enable opt-in, compiled for the host with redirected paths.
-	python3 Tests/l8boot-tests.py
+	$(VENV_PYTHON) Tests/l8boot-tests.py
 	# The userspace reboot helper, pfwatch reboot-request watch, Preferences
 	# reboot UI tweak, and provisioning wiring.
-	python3 Tests/l8reboot-tests.py
-	python3 Tests/pfwatch-reboot-watch-tests.py
-	python3 Tests/l8rebootui-tests.py
+	$(VENV_PYTHON) Tests/l8reboot-tests.py
+	$(VENV_PYTHON) Tests/pfwatch-reboot-watch-tests.py
+	$(VENV_PYTHON) Tests/l8rebootui-tests.py
 	bash Tests/l8reboot-provision-assert.sh
 	# Both launchd load-command shapes: the append the reference builds use, and
 	# the metadata reclaim iOS 18.7.12's 16-byte slack forces. Boot-critical and
 	# otherwise uncovered; point L18_LAUNCHD at a 22H390 /sbin/launchd to repeat
 	# the chain on the real binary.
-	python3 Tests/launchd-patch-tests.py
+	$(VENV_PYTHON) Tests/launchd-patch-tests.py
 	# RootHide mode: shared dynamic jbroot discovery (l8_jbroot.h + iPhoneOS SDK
 	# syntax checks), symlink normalizer / .jbroot synthesis / tweaksign / pin,
 	# mocked-SSH workflow & userspace-reboot guards, PID 1 lhook blacklist /
 	# RootHideConfig.plist / env self-cleanup / iPhoneOS SDK launchdhook build,
 	# pure-ObjC SpringBoard+lsd hiding hooks, libroot shim, and l8roothide CLI.
-	python3 Tests/l8-jbroot-tests.py
-	python3 Tests/roothide-fixlinks-tests.py
-	python3 Tests/roothide-workflow-tests.py
-	python3 Tests/lhook-roothide-tests.py
+	$(VENV_PYTHON) Tests/l8-jbroot-tests.py
+	$(VENV_PYTHON) Tests/roothide-fixlinks-tests.py
+	$(VENV_PYTHON) Tests/roothide-workflow-tests.py
+	$(VENV_PYTHON) Tests/lhook-roothide-tests.py
 	bash device/roothidehooks/build.sh --host-test-only
 	bash device/cfprefshook/build.sh --host-test-only
 	bash device/libroot/build.sh --host-test-only

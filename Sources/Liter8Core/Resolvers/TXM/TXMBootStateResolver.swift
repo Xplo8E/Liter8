@@ -18,10 +18,7 @@ public struct TXMBootStateResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let secureEntry = try findSecureChannelAccessor(
-            in: image,
-            ranges: layout.executableFileRanges
-        )
+        let secureEntry = try Self.secureChannelAccessor.uniqueMatch(in: image, layout: layout)
         let adrpOffset = secureEntry + 4
         let addOffset = secureEntry + 8
 
@@ -81,40 +78,26 @@ public struct TXMBootStateResolver: Sendable {
         ]
     }
 
-    private func findSecureChannelAccessor(
-        in image: BinaryImage,
-        ranges: [Range<UInt64>]
-    ) throws -> UInt64 {
-        var candidates: [UInt64] = []
-        for range in ranges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 36 <= range.upperBound {
-                guard try image.readUInt32(at: offset) == 0xD503_245F, // BTI C
-                      try image.readUInt32(at: offset + 4) & 0x9F00_001F == 0x9000_0009, // ADRP X9,<page>
-                      try image.readUInt32(at: offset + 8) & 0xFFC0_03FF == 0x9100_0129, // ADD X9,X9,#imm
-                      try image.readUInt32(at: offset + 12) == 0x3940_012A, // LDRB W10,[X9]
-                      try image.readUInt32(at: offset + 16) == 0x5280_0028, // MOV W8,#1
-                      try image.readUInt32(at: offset + 20) & 0xFF00_001F == 0x3600_000A, // TBZ W10,#0,<target>
-                      try image.readUInt32(at: offset + 24) == 0x7940_192A, // LDRH W10,[X9,#0xc]
-                      try image.readUInt32(at: offset + 28) & 0xFF00_001F == 0x3500_000A, // CBNZ W10,<target>
-                      try image.readUInt32(at: offset + 32) == 0x3940_0528 // LDRB W8,[X9,#1]
-                else {
-                    offset += 4
-                    continue
-                }
-                candidates.append(offset)
-                offset += 4
-            }
-        }
-        guard let candidate = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) secure accessor") }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) secure accessor",
-                offsets: candidates
-            )
-        }
-        return candidate
-    }
+    // The masks are explicit because the TBZ one also ignores bits 19 to 23,
+    // which the relocation rules in `MaskedInstructionPattern` would compare.
+    private static let secureChannelAccessor = MaskedInstructionPattern(
+        name: "\(name) secure accessor",
+        values: [
+            0xD503_245F, // BTI C
+            0x9000_0009, // ADRP X9,<page>
+            0x9100_0129, // ADD X9,X9,#imm
+            0x3940_012A, // LDRB W10,[X9]
+            0x5280_0028, // MOV W8,#1
+            0x3600_000A, // TBZ W10,#0,<target>
+            0x7940_192A, // LDRH W10,[X9,#0xc]
+            0x3500_000A, // CBNZ W10,<target>
+            0x3940_0528, // LDRB W8,[X9,#1]
+        ],
+        masks: [
+            0xFFFF_FFFF, 0x9F00_001F, 0xFFC0_03FF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+            0xFF00_001F, 0xFFFF_FFFF, 0xFF00_001F, 0xFFFF_FFFF,
+        ]
+    )
 
     private func findDeveloperModeBranch(
         in image: BinaryImage,
@@ -144,17 +127,6 @@ public struct TXMBootStateResolver: Sendable {
             candidates.append(branchOffset)
         }
 
-        guard let candidate = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) developer mode") }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) developer mode",
-                offsets: candidates
-            )
-        }
-        return candidate
+        return try candidates.uniqueCandidate("\(Self.name) developer mode")
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

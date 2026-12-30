@@ -42,7 +42,7 @@ public struct TXMDebugMappingResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let entitlement = try uniqueCString("com.apple.private.cs.debugger", in: image)
+        let entitlement = try Self.uniqueCString("com.apple.private.cs.debugger", in: image)
         let entitlementRefs = try layout.adrpAddReferences(toFileOffset: entitlement)
 
         let handler = try resolveHandler(image: image, layout: layout, entitlementRefs: entitlementRefs)
@@ -110,7 +110,7 @@ public struct TXMDebugMappingResolver: Sendable {
         layout: MachOLayout,
         entitlementRefs: [ADRPAddReference]
     ) throws -> Handler {
-        let message = try uniqueCString("disallowed non-debugger initiated debug mapping", in: image)
+        let message = try Self.uniqueCString("disallowed non-debugger initiated debug mapping", in: image)
         let reference = try onlyReference(to: message, layout: layout, what: "error-37 message")
         let (function, end) = try bounds(of: reference.adrpOffset, image: image, layout: layout)
 
@@ -153,12 +153,10 @@ public struct TXMDebugMappingResolver: Sendable {
             }
             cursor += 4
         }
-        guard let mark = marks.only else {
-            if marks.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) error-29 decision") }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) error-29 decision", offsets: marks.map(\.site)
-            )
-        }
+        let mark = try marks.uniqueCandidate(
+            "\(Self.name) error-29 decision",
+            offsets: { $0.map(\.site) }
+        )
         return Handler(
             function: function, callerSite: callerSite, allow: allow,
             markSite: mark.site, markAllow: mark.allow
@@ -178,7 +176,7 @@ public struct TXMDebugMappingResolver: Sendable {
         layout: MachOLayout,
         entitlementRefs: [ADRPAddReference]
     ) throws -> Validator {
-        let message = try uniqueCString(
+        let message = try Self.uniqueCString(
             "disallowed writable debug mapping due to address space", in: image
         )
         let reference = try onlyReference(to: message, layout: layout, what: "error-30 message")
@@ -239,15 +237,10 @@ public struct TXMDebugMappingResolver: Sendable {
         image: BinaryImage
     ) throws -> UInt64 {
         let inside = refs.filter { (function..<end).contains($0.addOffset) }
-        guard let reference = inside.only else {
-            if inside.isEmpty {
-                throw PatchfinderError.noCandidate("\(Self.name) entitlement check in \(function.hex)")
-            }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) entitlement check in \(function.hex)",
-                offsets: inside.map(\.addOffset)
-            )
-        }
+        let reference = try inside.uniqueCandidate(
+            "\(Self.name) entitlement check in \(function.hex)",
+            offsets: { $0.map(\.addOffset) }
+        )
         // Two argument MOVs separate the ADD from the BL on every build seen;
         // allow a little slack, but the result test must follow the BL directly.
         var cursor = reference.addOffset + 4
@@ -301,16 +294,11 @@ public struct TXMDebugMappingResolver: Sendable {
 
     /// A whole C string: NUL on both sides, so neither a longer string ending
     /// with this text nor one starting with it can stand in for it.
-    private func uniqueCString(_ text: String, in image: BinaryImage) throws -> UInt64 {
+    static func uniqueCString(_ text: String, in image: BinaryImage) throws -> UInt64 {
         var needle = Data([0])
         needle.append(contentsOf: text.utf8)
         needle.append(0)
-        let hits = image.findAll(needle)
-        guard let hit = hits.only else {
-            if hits.isEmpty { throw PatchfinderError.missingAnchor("TXM string \"\(text)\"") }
-            throw PatchfinderError.ambiguousAnchor("TXM string \"\(text)\"", count: hits.count)
-        }
-        return hit + 1
+        return try image.findAll(needle).uniqueAnchor("TXM string \"\(text)\"") + 1
     }
 
     private func onlyReference(
@@ -318,12 +306,8 @@ public struct TXMDebugMappingResolver: Sendable {
         layout: MachOLayout,
         what: String
     ) throws -> ADRPAddReference {
-        let refs = try layout.adrpAddReferences(toFileOffset: offset)
-        guard let reference = refs.only else {
-            if refs.isEmpty { throw PatchfinderError.missingAnchor("\(Self.name) \(what) reference") }
-            throw PatchfinderError.ambiguousAnchor("\(Self.name) \(what) reference", count: refs.count)
-        }
-        return reference
+        try layout.adrpAddReferences(toFileOffset: offset)
+            .uniqueAnchor("\(Self.name) \(what) reference")
     }
 
     private func bounds(
@@ -336,8 +320,4 @@ public struct TXMDebugMappingResolver: Sendable {
         }
         return (start, ARM64.nextFunctionStart(after: start, in: image, layout: layout))
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

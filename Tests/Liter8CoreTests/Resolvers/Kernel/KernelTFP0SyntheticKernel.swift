@@ -222,6 +222,7 @@ struct KernelTFP0SyntheticKernel {
                 0xF2E4_A191, 0xDAC1_1A30, 0xAA10_03F1, 0xDAC1_47F1,
                 0xEB11_021F, 0x5400_0040, 0xD438_8E40, 0,
                 0, 0xEB08_021F, 0x5400_0141, 0x5281_6C08,
+                0xB0FE_7269, 0x9137_5D29,
             ]
             : [
                 0xF2E4_A191, 0xDAC1_1A30, 0xAA10_03F1, 0xDAC1_47F1,

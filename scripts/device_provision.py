@@ -3,14 +3,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
-from liter8_workflow import Context, WorkflowError, main_guard, run
+from liter8_workflow import Context, WorkflowError, main_guard, run, sha256_file
 from rootfs import STATE_SCHEMA, validate_rootfs
 
 
@@ -78,13 +77,6 @@ def _verify_roothide_bootstrap_if_present(path: Path, *, label: str) -> None:
             raise WorkflowError(f"{label} failed its SHA-256 check")
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
 
 def prepare_runtime(context: Context, *, jb_mode: str | None = None) -> Path:
     """Create a persistent mutable copy while keeping installed resources clean."""
@@ -110,16 +102,42 @@ def prepare_runtime(context: Context, *, jb_mode: str | None = None) -> Path:
     workflow = root / "workflow"
     workflow.mkdir(parents=True, exist_ok=True)
 
-    # Refresh source-controlled inputs on every invocation, while leaving
-    # payload/, boot/work and other generated state intact for resumability.
-    # Exclude ephemeral payload build scratch trees (e.g. .work/irisin/.jbroot)
-    # which may contain self-referential symlinks.
+    # Ignore locally built products and ephemeral .work scratch trees (e.g.
+    # .work/irisin/.jbroot) when refreshing reviewed sources. A check after
+    # provisioning must compare the device against products just built in this
+    # runtime, not older ignored files in the source tree.
+    generated = {
+        ".": {"payload"},
+        "photoforce": {"pfruntimeprobe", "pfwatch"},
+        "ddiwatch": {"ddiwatch"},
+        "boothelper": {"l8boot"},
+        "launchdhook": {"lhook.dylib", "systemhook.dylib", "sbextissue", "lhookctl"},
+        "pairingfix": {"l8pair.dylib"},
+        "coreauthfix": {"l8coreauth.dylib"},
+        "remotexpcfix": {"l8remotepairing.dylib"},
+        "fdrfix": {"l8fdr.dylib", "l8radio"},
+        "keychainprobe": {"l8keychain.dylib"},
+        "wififix": {"l8wifi.dylib"},
+        "localauthfix": {"l8localauth.dylib"},
+        "personafix": {"l8persona.dylib"},
+        "trustdfix": {"l8trustd.dylib"},
+        "usermanagerfix": {"l8usermanager.dylib"},
+        "hybrid27fix": {"l8hybrid27.dylib"},
+    }
+
+    def ignore_generated(directory: str, names: list[str]) -> set[str]:
+        relative = Path(directory).relative_to(source).as_posix()
+        ignored = generated.get(relative, set()).intersection(names)
+        if ".work" in names:
+            ignored.add(".work")
+        return ignored
+
     shutil.copytree(
         source,
         workflow,
         dirs_exist_ok=True,
         ignore_dangling_symlinks=True,
-        ignore=shutil.ignore_patterns(".work"),
+        ignore=ignore_generated,
     )
     if mode == "roothide":
         _verify_roothide_bootstrap_if_present(

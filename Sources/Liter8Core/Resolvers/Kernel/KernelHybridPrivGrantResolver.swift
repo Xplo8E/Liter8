@@ -1174,6 +1174,3 @@ public struct KernelHybridPrivGrantResolver: Sendable {
     }
 }
 
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
-}

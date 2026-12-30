@@ -17,7 +17,6 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -29,14 +28,7 @@
 #include <syslog.h>
 #include <unistd.h>
 
-#define DYLD_INTERPOSE(_replacement, _replacee)                                  \
-    __attribute__((used)) static struct {                                        \
-        const void *replacement;                                                 \
-        const void *replacee;                                                    \
-    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = {  \
-        (const void *)(unsigned long)&_replacement,                              \
-        (const void *)(unsigned long)&_replacee                                  \
-    };
+#include "../l8_secitem.h"
 
 extern int32_t MKBGetDeviceLockState(CFDictionaryRef options);
 extern int MKBDeviceFormattedForContentProtection(void);
@@ -79,23 +71,6 @@ static bool is_remotepairingdeviced(void)
 {
     const char *program = getprogname();
     return program != NULL && strcmp(program, "remotepairingdeviced") == 0;
-}
-
-static CFTypeRef private_security_constant(const char *name)
-{
-    const CFTypeRef *address = (const CFTypeRef *)dlsym(RTLD_DEFAULT, name);
-    return address != NULL ? *address : NULL;
-}
-
-static bool dictionary_value_equals(CFDictionaryRef dictionary,
-                                    CFTypeRef key,
-                                    CFTypeRef expected)
-{
-    if (dictionary == NULL || key == NULL || expected == NULL) {
-        return false;
-    }
-    CFTypeRef value = CFDictionaryGetValue(dictionary, key);
-    return value != NULL && CFEqual(value, expected);
 }
 
 static bool dictionary_has_descriptor(CFDictionaryRef dictionary,

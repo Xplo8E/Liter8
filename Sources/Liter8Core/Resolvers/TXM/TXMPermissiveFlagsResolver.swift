@@ -38,23 +38,17 @@ public struct TXMPermissiveFlagsResolver: Sendable {
 
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
-        let message = try uniqueCString(
+        let message = try TXMDebugMappingResolver.uniqueCString(
             "resolving to internal device variant due to fusing state", in: image
         )
-        let refs = try layout.adrpAddReferences(toFileOffset: message)
-        guard let reference = refs.only else {
-            if refs.isEmpty { throw PatchfinderError.missingAnchor("\(Self.name) internal-variant reference") }
-            throw PatchfinderError.ambiguousAnchor("\(Self.name) internal-variant reference", count: refs.count)
-        }
+        let reference = try layout.adrpAddReferences(toFileOffset: message)
+            .uniqueAnchor("\(Self.name) internal-variant reference")
         guard let check = ARM64.functionStart(beforeOrAt: reference.adrpOffset, in: image, layout: layout) else {
             throw PatchfinderError.noCandidate("\(Self.name) internal-variant function")
         }
 
-        let calls = try callers(of: check, image: image, layout: layout)
-        guard let call = calls.only else {
-            if calls.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) internal-variant caller") }
-            throw PatchfinderError.ambiguousCandidate("\(Self.name) internal-variant caller", offsets: calls)
-        }
+        let call = try layout.directCallers(toFileOffset: check)
+            .uniqueCandidate("\(Self.name) internal-variant caller")
         let block = try flagBlock(after: call, image: image)
 
         let taskForPid = try selector42PolicyByte(in: image)
@@ -232,41 +226,4 @@ public struct TXMPermissiveFlagsResolver: Sendable {
             evidence: evidence
         )
     }
-
-    // MARK: - Lookup
-
-    /// Every BL in executable segments whose target is `function`. File offsets
-    /// stand in for addresses: TXM maps each segment at a fixed slide, and the
-    /// caller and callee share one segment, so the PC-relative target agrees.
-    private func callers(of function: UInt64, image: BinaryImage, layout: MachOLayout) throws -> [UInt64] {
-        var hits: [UInt64] = []
-        for range in layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 4 <= range.upperBound {
-                let word = try image.readUInt32(at: offset)
-                if ARM64.branchLinkTarget(instruction: word, at: offset) == function {
-                    hits.append(offset)
-                }
-                offset += 4
-            }
-        }
-        return hits
-    }
-
-    /// A whole C string, NUL on both sides.
-    private func uniqueCString(_ text: String, in image: BinaryImage) throws -> UInt64 {
-        var needle = Data([0])
-        needle.append(contentsOf: text.utf8)
-        needle.append(0)
-        let hits = image.findAll(needle)
-        guard let hit = hits.only else {
-            if hits.isEmpty { throw PatchfinderError.missingAnchor("TXM string \"\(text)\"") }
-            throw PatchfinderError.ambiguousAnchor("TXM string \"\(text)\"", count: hits.count)
-        }
-        return hit + 1
-    }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

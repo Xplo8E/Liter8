@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// Resolves or provisions the isolated Python used by Liter8 workflows.
@@ -26,24 +25,18 @@ public enum Liter8PythonRuntime {
             return try requireExecutable(URL(fileURLWithPath: override), label: "LITER8_PYTHON")
         }
 
-        let expectedMarker = try requirementsDigest(resources.requirementsFile)
-        let developmentDirectory = resources.developmentVenvDirectory
-        let developmentPython = developmentDirectory.appendingPathComponent("bin/python3")
-        let developmentMarker = developmentDirectory.appendingPathComponent(requirementsMarker)
+        let expectedMarker = try FixtureManifest.digest(of: Data(contentsOf: resources.requirementsFile))
+        let managedDirectory = managedVenvDirectory(environment: environment)
         // A venv can be isolated but stale. Once device transport added PyUSB,
         // accepting any old .venv would make usbliter8ctl fail only after the
         // phone had already entered a new USB state.
-        if pythonIsUsable(developmentPython),
-           (try? String(contentsOf: developmentMarker, encoding: .utf8)) == expectedMarker {
-            return developmentPython
-        }
-
-        let managedDirectory = managedVenvDirectory(environment: environment)
-        let managedPython = managedDirectory.appendingPathComponent("bin/python3")
-        let marker = managedDirectory.appendingPathComponent(requirementsMarker)
-        if pythonIsUsable(managedPython),
-           (try? String(contentsOf: marker, encoding: .utf8)) == expectedMarker {
-            return managedPython
+        for directory in [resources.developmentVenvDirectory, managedDirectory] {
+            let python = directory.appendingPathComponent("bin/python3")
+            let marker = directory.appendingPathComponent(requirementsMarker)
+            if pythonIsUsable(python),
+               (try? String(contentsOf: marker, encoding: .utf8)) == expectedMarker {
+                return python
+            }
         }
 
         return try provision(
@@ -116,7 +109,6 @@ public enum Liter8PythonRuntime {
             }
             throw error
         }
-        try? fileManager.removeItem(at: previous)
         return destination.appendingPathComponent("bin/python3")
     }
 
@@ -160,11 +152,6 @@ public enum Liter8PythonRuntime {
             throw PatchfinderError.invalidFixture("\(label) is not executable: \(url.path)")
         }
         return url.standardizedFileURL
-    }
-
-    private static func requirementsDigest(_ requirements: URL) throws -> String {
-        let data = try Data(contentsOf: requirements)
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func run(_ executable: URL, _ arguments: [String]) throws {

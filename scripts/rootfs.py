@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from liter8_workflow import Context, WorkflowError, main_guard, run
+from liter8_workflow import Context, WorkflowError, main_guard, run, sha256_file
 
 
 AEA_MAGIC = b"AEA1"
@@ -26,15 +26,6 @@ IMAGE_NAME = "OS.dmg"
 STATE_NAME = "rootfs.json"
 STATE_SCHEMA = 2
 SETUP_BINARY_RELPATH = "Applications/Setup.app/Setup"
-
-
-def sha256_file(path: Path) -> str:
-    """Hash launchd without loading it into memory."""
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def executable(name: str, preferred: str | None = None) -> str:

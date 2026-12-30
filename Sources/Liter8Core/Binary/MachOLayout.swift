@@ -67,11 +67,7 @@ struct MachOLayout: Sendable {
                 guard commandSize >= 72 else {
                     throw PatchfinderError.invalidFixture("short LC_SEGMENT_64 command")
                 }
-                let rawName = try image.bytes(at: commandOffset + 8, count: 16)
-                let name = String(
-                    decoding: rawName.prefix { $0 != 0 },
-                    as: UTF8.self
-                )
+                let name = try Self.fixedName(in: image, at: commandOffset + 8)
                 let segment = MachOSegment(
                     name: name,
                     virtualAddress: try image.readUInt64(at: commandOffset + 24),
@@ -91,17 +87,9 @@ struct MachOLayout: Sendable {
                 }
                 for index in 0..<sectionCount {
                     let sectionOffset = commandOffset + 72 + UInt64(index * 80)
-                    let rawSectionName = try image.bytes(at: sectionOffset, count: 16)
-                    let rawSegmentName = try image.bytes(at: sectionOffset + 16, count: 16)
                     let section = MachOSection(
-                        segmentName: String(
-                            decoding: rawSegmentName.prefix { $0 != 0 },
-                            as: UTF8.self
-                        ),
-                        name: String(
-                            decoding: rawSectionName.prefix { $0 != 0 },
-                            as: UTF8.self
-                        ),
+                        segmentName: try Self.fixedName(in: image, at: sectionOffset + 16),
+                        name: try Self.fixedName(in: image, at: sectionOffset),
                         virtualAddress: try image.readUInt64(at: sectionOffset + 32),
                         size: try image.readUInt64(at: sectionOffset + 40),
                         fileOffset: UInt64(try image.readUInt32(at: sectionOffset + 48))
@@ -125,8 +113,27 @@ struct MachOLayout: Sendable {
         self.image = image
     }
 
+    /// Decode a 16-byte Mach-O name field, which is NUL-padded and carries no
+    /// terminator when all 16 bytes are used.
+    private static func fixedName(in image: BinaryImage, at offset: UInt64) throws -> String {
+        String(decoding: try image.bytes(at: offset, count: 16).prefix { $0 != 0 }, as: UTF8.self)
+    }
+
     var executableFileRanges: [Range<UInt64>] {
         segments.filter(\.isExecutable).map(\.fileRange)
+    }
+
+    /// Every instruction-aligned file offset in executable code that still has
+    /// `window` bytes left inside its own range, in file order.
+    ///
+    /// Ranges shorter than the window are dropped first, because the upper
+    /// bound would otherwise underflow.
+    func executableOffsets(window: UInt64) -> some Sequence<UInt64> {
+        executableFileRanges.lazy
+            .filter { $0.upperBound - $0.lowerBound >= window }
+            .flatMap { range in
+                stride(from: (range.lowerBound + 3) & ~UInt64(3), through: range.upperBound - window, by: 4)
+            }
     }
 
     func virtualAddress(forFileOffset offset: UInt64) -> UInt64? {
@@ -168,5 +175,50 @@ struct MachOLayout: Sendable {
                 virtualAddress(forFileOffset: offset) ?? UInt64.max
             }
         )
+    }
+
+    /// The only ADRP+ADD reference to a byte location.
+    func uniqueReference(
+        toFileOffset offset: UInt64,
+        describedAs description: String
+    ) throws -> ADRPAddReference {
+        try adrpAddReferences(toFileOffset: offset)
+            .uniqueCandidate(description, offsets: { $0.map(\.adrpOffset) })
+    }
+
+    /// The only occurrence of a literal. Pass `nulTerminated: false` when the
+    /// text is just the start of a longer string.
+    func uniqueLiteral(_ literal: String, nulTerminated: Bool = true) throws -> UInt64 {
+        try image.findAll(utf8: literal, nulTerminated: nulTerminated).uniqueAnchor(literal)
+    }
+
+    /// File offset a BL at `offset` calls, or nil when the word is not a BL or
+    /// its target is unmapped.
+    func directCallTarget(at offset: UInt64) throws -> UInt64? {
+        guard let sourceAddress = virtualAddress(forFileOffset: offset),
+              let targetAddress = ARM64.branchLinkTarget(
+                instruction: try image.readUInt32(at: offset),
+                at: sourceAddress
+              )
+        else { return nil }
+        return fileOffset(forVirtualAddress: targetAddress)
+    }
+
+    /// Every BL in executable code whose target is `targetOffset`, compared as
+    /// virtual addresses. `window` is how many bytes from the BL must stay
+    /// inside its range, for callers that also read the words after it.
+    func directCallers(toFileOffset targetOffset: UInt64, window: UInt64 = 4) throws -> [UInt64] {
+        guard let targetAddress = virtualAddress(forFileOffset: targetOffset) else {
+            throw PatchfinderError.invalidFixture(
+                "call target file offset \(targetOffset.hex) is outside mapped segments"
+            )
+        }
+        return try executableOffsets(window: window).filter { offset in
+            guard let address = virtualAddress(forFileOffset: offset) else { return false }
+            return ARM64.branchLinkTarget(
+                instruction: try image.readUInt32(at: offset),
+                at: address
+            ) == targetAddress
+        }
     }
 }

@@ -89,13 +89,7 @@ public struct IBECRestoreResolver: Sendable {
             cursor += 4
         }
 
-        guard candidates.count == 1, let candidate = candidates.first else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate(Self.name) }
-            throw PatchfinderError.ambiguousCandidate(
-                Self.name,
-                offsets: candidates.map(\.offset)
-            )
-        }
+        let candidate = try candidates.uniqueCandidate(Self.name, offsets: { $0.map(\.offset) })
         guard let replacement = ARM64.encodeDirectBranch(
             link: false,
             instructionOffset: candidate.offset,

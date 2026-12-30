@@ -21,7 +21,7 @@ public struct TXMConstraintsResolver: Sendable {
         let layout = try MachOLayout(image: image)
         let entitlementBranch = try findRestrictedEntitlementBranch(
             in: image,
-            ranges: layout.executableFileRanges
+            layout: layout
         )
         let signatureBranches = try findSignatureTypeBranches(in: image)
 
@@ -62,55 +62,37 @@ public struct TXMConstraintsResolver: Sendable {
 
     private func findRestrictedEntitlementBranch(
         in image: BinaryImage,
-        ranges: [Range<UInt64>]
+        layout: MachOLayout
     ) throws -> UInt64 {
         var candidates: [UInt64] = []
-        for range in ranges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 24 <= range.upperBound {
-                let test = try image.readUInt32(at: offset)
-                let branch = try image.readUInt32(at: offset + 4)
-                let addStatus = try image.readUInt32(at: offset + 8)
-                let addIndex = try image.readUInt32(at: offset + 12)
-                let compareEnd = try image.readUInt32(at: offset + 16)
-                let loopBranch = try image.readUInt32(at: offset + 20)
+        for offset in layout.executableOffsets(window: 24) {
+            let test = try image.readUInt32(at: offset)
+            let branch = try image.readUInt32(at: offset + 4)
+            let addStatus = try image.readUInt32(at: offset + 8)
+            let addIndex = try image.readUInt32(at: offset + 12)
+            let compareEnd = try image.readUInt32(at: offset + 16)
+            let loopBranch = try image.readUInt32(at: offset + 20)
 
-                guard test == 0x7218_1C1F, // TST W0,#0xff00
-                      branch & 0xFF00_001F == 0x5400_0000, // B.EQ
-                      addStatus == 0x1140_4273, // ADD W19,W19,#0x10,LSL#12
-                      addIndex == 0x9100_22B5, // ADD X21,X21,#8
-                      compareEnd == 0xF100_C2BF, // CMP X21,#0x30
-                      loopBranch & 0xFF00_001F == 0x5400_0001, // B.NE
-                      let exitTarget = ARM64.conditionalTarget(instruction: branch, at: offset + 4),
-                      let loopTarget = ARM64.conditionalTarget(instruction: loopBranch, at: offset + 20),
-                      exitTarget < offset, loopTarget < offset
-                else {
-                    offset += 4
-                    continue
-                }
-                candidates.append(offset + 4)
-                offset += 4
-            }
+            guard test == 0x7218_1C1F, // TST W0,#0xff00
+                  branch & 0xFF00_001F == 0x5400_0000, // B.EQ
+                  addStatus == 0x1140_4273, // ADD W19,W19,#0x10,LSL#12
+                  addIndex == 0x9100_22B5, // ADD X21,X21,#8
+                  compareEnd == 0xF100_C2BF, // CMP X21,#0x30
+                  loopBranch & 0xFF00_001F == 0x5400_0001, // B.NE
+                  let exitTarget = ARM64.conditionalTarget(instruction: branch, at: offset + 4),
+                  let loopTarget = ARM64.conditionalTarget(instruction: loopBranch, at: offset + 20),
+                  exitTarget < offset, loopTarget < offset
+            else { continue }
+            candidates.append(offset + 4)
         }
-        guard let candidate = candidates.only else {
-            if candidates.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) entitlement loop") }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) entitlement loop",
-                offsets: candidates
-            )
-        }
-        return candidate
+        return try candidates.uniqueCandidate("\(Self.name) entitlement loop")
     }
 
     private func findSignatureTypeBranches(in image: BinaryImage) throws -> SignatureBranches {
         // 0x000130A1 is assembled in two instructions. That exact pair is a
         // stronger anchor than either nearby conditional branch.
-        let errorAnchor = words([0x5286_1420, 0x72A0_0020])
-        let anchors = image.findAll(errorAnchor)
-        guard let anchor = anchors.only else {
-            if anchors.isEmpty { throw PatchfinderError.missingAnchor("TXM status 0x000130A1") }
-            throw PatchfinderError.ambiguousAnchor("TXM status 0x000130A1", count: anchors.count)
-        }
+        let errorAnchor = Data(instructionWords: [0x5286_1420, 0x72A0_0020])
+        let anchor = try image.findAll(errorAnchor).uniqueAnchor("TXM status 0x000130A1")
         guard anchor >= 0x2C else {
             throw PatchfinderError.noCandidate("\(Self.name) signature-type context")
         }
@@ -142,22 +124,10 @@ public struct TXMConstraintsResolver: Sendable {
             ]
         )
     }
-
-    private func words(_ values: [UInt32]) -> Data {
-        var result = Data()
-        for var value in values.map(\.littleEndian) {
-            withUnsafeBytes(of: &value) { result.append(contentsOf: $0) }
-        }
-        return result
-    }
 }
 
 private struct SignatureBranches {
     let rangeBranch: UInt64
     let nullBranch: UInt64
     let evidence: [String]
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

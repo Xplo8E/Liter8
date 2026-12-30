@@ -2,6 +2,8 @@
 
 For someone about to change the code. [README.md](README.md) covers using it.
 
+Start with the [contribution guide](docs/CONTRIBUTING.md) for branch selection, PR scope and evidence expectations.
+
 Swift decides, Python plumbs. Swift picks the firmware profile, parses the binary formats, works out where each patch goes, checks the bytes before writing, and signs the artifacts. Python mounts images, moves files, calls the external tools and walks the device through each stage. No offsets in the Python, no `device_class` branches either.
 
 ## What's where
@@ -82,10 +84,10 @@ The operator sequence and recovery steps are in [docs/runs/IPHONE11_6_IOS27_HYBR
 
 ## Supported builds
 
-Twenty-two `DeviceWorkflowProfile` entries. Eleven are `.reviewed` after full
-device runs — ten iPhone 11 (`n104ap`) iOS 27 builds and iPhone XS Max
-(`iPhone11,6` / `d331pap`) on iOS 18.7.12 (`22H390`, A12 T8020 PPL without
-TXM/SPTM):
+Thirty-two `DeviceWorkflowProfile` entries. Thirteen are iPhone 11 `n104ap`;
+eleven are `.reviewed` after device runs, plus iPhone XS Max (`iPhone11,6` /
+`d331pap`) on iOS 18.7.12 (`22H390`, A12 T8020 PPL without TXM/SPTM) for
+twelve `.reviewed` profiles total:
 
 | Build | Version | Board | State |
 | --- | --- | --- | --- |
@@ -100,24 +102,26 @@ TXM/SPTM):
 | `24B119` | 27.2 | `n104ap` (iPhone 11) | reviewed |
 | `24B156` | 27.2.1 | `n104ap` (iPhone 11) | reviewed |
 | `24C5037i` | 27.3 beta 1 | `n104ap` (iPhone 11) | reviewed |
+| `24C101` | 27.3.1 | `n104ap` (iPhone 11) | reviewed |
 
-The remaining eleven are `.experimental` entries: ten for `d421ap` and `d431ap`
-on `24A437`, `24A446`, `24B119`, `24B156`, and `24C5037i`, plus one for
-`iPhone11,4` (`d331ap`) on `22H390`. Those boards have no completed device run
-and require `--board <device-class> --experimental`. (Because `22H390` is a
-multi-board IPSW, `d331pap` still requires `--board d331pap`, without
-`--experimental`.)
+The other two `n104ap` entries (`24C69` and `24D5036h`) are `.experimental`.
+Sixteen Pro and Pro Max entries (`d421ap`/`d431ap`) are `.experimental` across
+`24A437`, `24A446`, `24B119`, `24B156`, `24C5037i`, `24C69`, `24C101` and
+`24D5036h`, plus `iPhone11,4` (`d331ap`) on `22H390`. The iPhone SE 2nd
+generation `24B156` entry is also `.experimental` pending broader validation.
+(Because `22H390` is a multi-board IPSW, `d331pap` still requires `--board
+d331pap`, without `--experimental`.)
 
 `supports()` requires an exact build match, so anything else fails at `fw prepare`.
 
 Resolver profiles are a separate list and do not line up one to one. `ios18_7_12-22H390-d331` matches the `xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020` kernelcache shared by `22H390` (`d331ap`/`d331pap`), registering T8020 PPL trust-cache and restricted-entitlements variants (no TXM/SPTM) alongside the `22H390` ACM family. `ios27-24A435-n104ap` covers `24A435`, `24A437` and `24A446` because the kernels share an XNU fingerprint, and `ios272-24B119-n104ap` covers all three 24B119 boards plus `24B156` for the same reason: `kernelcache.release.iphone12` and `kernelcache.release.iphone12b` are different artifacts that embed the same XNU string, so they cannot be given separate profiles without making `detect` ambiguous. 24B156 joined that profile's `builds` because its kernelcache is byte-identical to 24B119's apart from UUID/version metadata and every kernel plan resolves to identical records on both. `ios273b1-24C5037i-n104ap` is the same situation again for 27.3 beta 1: both kernelcaches were measured (every applicable plan resolves on each) and the full userland set resolves against each board's own ramdisk and root filesystem. The n104 device entry is reviewed after a full device run; the Pro boards behind it stay experimental. `ios27-beta2-24A5370h-d421ap` exists only as a credential-manager signature reference for `d421ap`/`d431ap`, with no workflow behind it. A resolver profile existing says nothing about whether the device workflow is supported.
 
-`.experimental` means the build's exact-build data is recorded and every plan
-resolves, but no restore or boot has been run on that board. `fw prepare` and
-every prepared device action refuse such a build unless `--experimental` is
-passed. The ten `d421ap`/`d431ap` entries and the `d331ap` `22H390` entry are
-in that state: their oracles were measured from their own root filesystems, but
-none of those boards have completed a restore and normal boot.
+`.experimental` means the profile has not completed device validation. `fw
+prepare` and every prepared device action refuse such a build unless
+`--experimental` is passed. The Pro, Pro Max, and `d331ap` `22H390` oracles
+were measured from their own root filesystems, but those boards have no device
+run. The SE entry has one contributor run and remains experimental pending
+broader validation.
 
 ## Flags and environment
 

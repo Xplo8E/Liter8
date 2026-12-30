@@ -34,14 +34,10 @@ public struct MobileActivationDResolver: Sendable {
             return load & 0xFFC0_03FF == 0x3940_0000 // LDRB W0,[X0,#imm]
                 && returnInstruction == ARM64.ret
         }
-        guard let getter = getters.only else {
-            if getters.isEmpty { throw PatchfinderError.noCandidate("\(Self.name).should_hactivate") }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name).should_hactivate",
-                offsets: getters.map(\.implementationOffset)
-            )
-        }
-        return getter
+        return try getters.uniqueCandidate(
+            "\(Self.name).should_hactivate",
+            offsets: { $0.map(\.implementationOffset) }
+        )
     }
 
     private func uniqueActivationStateMethod(metadata: ObjCMetadata) throws -> ObjCMethod {
@@ -409,14 +405,7 @@ public struct MobileActivationDResolver: Sendable {
             }
             offset += 32
         }
-        guard let match = matches.only else {
-            if matches.isEmpty { throw PatchfinderError.noCandidate("CFString \(text)") }
-            throw PatchfinderError.ambiguousCandidate(
-                "CFString \(text)",
-                offsets: matches.map(\.0)
-            )
-        }
-        return match
+        return try matches.uniqueCandidate("CFString \(text)", offsets: { $0.map(\.0) })
     }
 }
 
@@ -428,8 +417,4 @@ struct StateLoadCandidate {
     let load: UInt64
     let fallback: UInt64
     let kind: Kind
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

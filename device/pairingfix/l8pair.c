@@ -31,14 +31,7 @@
 #include <syslog.h>
 #include <unistd.h>
 
-#define DYLD_INTERPOSE(_replacement, _replacee)                                      \
-    __attribute__((used)) static struct {                                            \
-        const void *replacement;                                                     \
-        const void *replacee;                                                        \
-    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = {      \
-        (const void *)(unsigned long)&_replacement,                                  \
-        (const void *)(unsigned long)&_replacee                                      \
-    };
+#include "../l8_secitem.h"
 
 static const char *kEnablePath =
     "/private/var/root/Library/Lockdown/.liter8-pairing-fallback";
@@ -49,7 +42,9 @@ enum { kMaximumKeyBytes = 16 * 1024 };
 static pthread_mutex_t gFileLock = PTHREAD_MUTEX_INITIALIZER;
 static __thread bool gInsideHook;
 
-static bool fallback_enabled(void)
+/* Also gates the Trust-policy half in l8pair_auth.m. Hidden, so lockdownd sees
+ * no new exported symbol. */
+__attribute__((visibility("hidden"))) bool pairing_fallback_enabled(void)
 {
     struct stat status;
     if (lstat(kEnablePath, &status) != 0) {
@@ -57,23 +52,6 @@ static bool fallback_enabled(void)
     }
     return S_ISREG(status.st_mode) && status.st_uid == 0 &&
            (status.st_mode & (S_IWGRP | S_IWOTH)) == 0;
-}
-
-static CFTypeRef private_security_constant(const char *name)
-{
-    const CFTypeRef *address = (const CFTypeRef *)dlsym(RTLD_DEFAULT, name);
-    return address != NULL ? *address : NULL;
-}
-
-static bool dictionary_value_equals(CFDictionaryRef dictionary,
-                                    CFTypeRef key,
-                                    CFTypeRef expected)
-{
-    if (dictionary == NULL || key == NULL || expected == NULL) {
-        return false;
-    }
-    CFTypeRef value = CFDictionaryGetValue(dictionary, key);
-    return value != NULL && CFEqual(value, expected);
 }
 
 static bool is_pairing_identity_dictionary(CFDictionaryRef dictionary)
@@ -172,19 +150,6 @@ static CFDataRef copy_private_key_data(SecKeyRef key)
     return data;
 }
 
-static bool write_all(int descriptor, const uint8_t *bytes, size_t length)
-{
-    size_t total = 0;
-    while (total < length) {
-        ssize_t amount = write(descriptor, bytes + total, length - total);
-        if (amount <= 0) {
-            return false;
-        }
-        total += (size_t)amount;
-    }
-    return true;
-}
-
 static bool store_private_key(SecKeyRef key)
 {
     CFDataRef data = copy_private_key_data(key);
@@ -233,7 +198,7 @@ static bool store_private_key(SecKeyRef key)
 
 static OSStatus l8_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result)
 {
-    if (gInsideHook || !fallback_enabled() ||
+    if (gInsideHook || !pairing_fallback_enabled() ||
         !is_pairing_identity_dictionary(query) ||
         !dictionary_value_equals(query, kSecClass, kSecClassKey)) {
         return SecItemCopyMatching(query, result);
@@ -263,7 +228,7 @@ static OSStatus l8_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result)
 
 static OSStatus l8_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result)
 {
-    if (gInsideHook || !fallback_enabled() ||
+    if (gInsideHook || !pairing_fallback_enabled() ||
         !is_pairing_identity_dictionary(attributes)) {
         return SecItemAdd(attributes, result);
     }
@@ -299,7 +264,7 @@ static OSStatus l8_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result)
 
 static OSStatus l8_SecItemDelete(CFDictionaryRef query)
 {
-    if (gInsideHook || !fallback_enabled() ||
+    if (gInsideHook || !pairing_fallback_enabled() ||
         !is_pairing_identity_dictionary(query) ||
         !dictionary_value_equals(query, kSecClass, kSecClassKey)) {
         return SecItemDelete(query);

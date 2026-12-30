@@ -18,35 +18,14 @@ public struct CoreAuthDResolver: Sendable {
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let metadata = try ObjCMetadata(image: image)
         let stubs = try metadata.selectorStubs(named: "startController")
-        guard let stub = stubs.only else {
-            if stubs.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) selector stub") }
-            throw PatchfinderError.ambiguousCandidate(
-                "\(Self.name) selector stub",
-                offsets: stubs.map(\.stubOffset)
-            )
-        }
+        let stub = try stubs.uniqueCandidate(
+            "\(Self.name) selector stub",
+            offsets: { $0.map(\.stubOffset) }
+        )
 
-        var callers: [UInt64] = []
-        for range in metadata.layout.executableFileRanges {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 8 <= range.upperBound {
-                let call = try image.readUInt32(at: offset)
-                guard let callAddress = metadata.layout.virtualAddress(forFileOffset: offset),
-                      ARM64.branchLinkTarget(instruction: call, at: callAddress) == stub.stubAddress,
-                      try image.readUInt32(at: offset + 4) == 0xF940_07E0 // LDR X0,[SP,#8]
-                else {
-                    offset += 4
-                    continue
-                }
-                callers.append(offset)
-                offset += 4
-            }
-        }
-
-        guard let callOffset = callers.only else {
-            if callers.isEmpty { throw PatchfinderError.noCandidate(Self.name) }
-            throw PatchfinderError.ambiguousCandidate(Self.name, offsets: callers)
-        }
+        let callOffset = try metadata.layout.directCallers(toFileOffset: stub.stubOffset, window: 8)
+            .filter { try image.readUInt32(at: $0 + 4) == 0xF940_07E0 } // LDR X0,[SP,#8]
+            .uniqueCandidate(Self.name)
         return [
             PatchRecord(
                 id: "coreauthd.dto-ratchet.start-controller",
@@ -63,8 +42,4 @@ public struct CoreAuthDResolver: Sendable {
             ),
         ]
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

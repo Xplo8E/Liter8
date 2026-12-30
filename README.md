@@ -63,7 +63,7 @@ PRs welcome on any of these, especially validating `--with-sep` on A13 / iOS 27,
 | iOS 27.2.1 hybrid | `22H390` + `24B156` | -                    | -                 | -                     | -                    | feature complete   | -                 |
 | iOS 27.3 beta 1   | `24C5037i`          | run                  | experimental      | experimental          | -                    | -                  | -                 |
 | iOS 27.3          | `24C69`             | experimental         | experimental      | experimental          | -                    | -                  | -                 |
-| iOS 27.3.1        | `24C101`            | experimental         | experimental      | experimental          | -                    | -                  | -                 |
+| iOS 27.3.1        | `24C101`            | run                  | experimental      | experimental          | -                    | -                  | -                 |
 | iOS 27.4 beta 1   | `24D5036h`          | experimental         | experimental      | experimental          | -                    | -                  | -                 |
 
 **run**: erase-restored, booted normally, and rebooted back up on real hardware. iPhone XS Max (`iPhone11,6` / `d331pap`) on iOS `18.7.12` (`22H390`) is `.reviewed` and hardware-tested including `--with-sep` live SEPOS, real Apple activation, APNs push, iCloud sign-in/Keychain sync, the opt-in domestic software passcode, and RootHide mode; because `22H390` is a multi-board IPSW, pass `--board d331pap` (no `--experimental` required).
@@ -288,6 +288,7 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 - [Userspace reboot runbook (iPhone XS Max d331pap 22H390)](docs/runs/UNTETHERED_RUNBOOK.md) (operator-only; userspace-reboot path hardware-unverified)
 - [iOS 27 `24A435` resolver and device evidence](docs/plans/IOS_27_24A435_RC_PATCHES.md)
 - [iPhone 11 beta 4 device run](docs/runs/IOS_27_BETA4_IPHONE11.md)
+- [iPhone 11 `24C101` device run](docs/runs/IOS_27_3_1_24C101_N104AP.md)
 - [iPhone SE 2nd generation `24B156` port run](docs/runs/IOS_27_2_24B156_D79AP_SE2020.md)
 - [iPhone 11 `24A446` pairing and watchdog research](docs/runs/IOS_27_24A446_PAIRING_AND_WATCHDOG.md)
 - tfp0 kernel read/write on [`24A446`](docs/runs/IOS_27_24A446_TFP0.md) and [`24C5037i`](docs/runs/IOS_273_24C5037i_TFP0.md)
@@ -295,6 +296,20 @@ For the source layout and how execution moves through it, see [CODEBASE_GUIDE.md
 ## Contributing and support
 
 Start with [CONTRIBUTING.md](docs/CONTRIBUTING.md). If you're porting a firmware, read [ADDING_FIRMWARE_SUPPORT.md](docs/ADDING_FIRMWARE_SUPPORT.md) too.
+
+`main` is the stable branch for ordinary users. Contributors start from upstream `dev` and select `dev` as the base when opening a PR. For a fork, where `origin` is your fork:
+
+```sh
+git clone https://github.com/YOU/Liter8.git
+cd Liter8
+git remote add upstream https://github.com/Xplo8E/Liter8.git
+git fetch upstream dev
+git switch -c docs/fix-link upstream/dev
+# Make the focused change, then commit it.
+git push -u origin docs/fix-link
+```
+
+Choose `Xplo8E/Liter8:dev` as the PR base on GitHub. The [contribution guide](docs/CONTRIBUTING.md) has the review and evidence expectations.
 
 PRs are welcome on anything under [Doesn't work yet](#doesnt-work-yet), especially validating `--with-sep` on A13 / iOS 27, hardware SEP passcode, and cellular data. The 11 Pro, 11 Pro Max, and `d331ap` XS Max are open too: if you own one and want to test or take the port on, help is welcome. Or if you'd rather help on the hardware side, there's a [coffee link](https://buymeacoffee.com/xplo8e) and that's what it'd go towards. Either route is fine, and so is neither.
 

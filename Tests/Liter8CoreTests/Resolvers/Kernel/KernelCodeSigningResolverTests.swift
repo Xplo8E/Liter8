@@ -11,98 +11,19 @@ import XCTest
 final class KernelCodeSigningResolverTests: XCTestCase {
     private let fingerprint = "xnu-12377.162.13.700.38~2/RELEASE_ARM64_T8020"
 
-    /// One executable __TEXT_EXEC segment holding `words`, plus the T8020
-    /// fingerprint string so profile detection opts the kernel in.
+    /// A synthetic image carrying the T8020 fingerprint string so profile
+    /// detection opts the kernel in. Pass `dataWords` for a `__DATA` segment
+    /// contiguous with the code.
     private func image(
-        words: [UInt32], textFileOffset: UInt64 = 0x4000, fingerprinted: Bool = true
+        words: [UInt32], dataWords: [UInt32]? = nil, fingerprinted: Bool = true
     ) -> BinaryImage {
-        var data = Data(count: Int(textFileOffset))
-        data.replaceSubrange(0..<4, with: withUnsafeBytes(of: UInt32(0xFEED_FACF).littleEndian, Array.init))
-        data.replaceSubrange(16..<20, with: withUnsafeBytes(of: UInt32(1).littleEndian, Array.init))
-
-        var command = Data()
-        func append<T: FixedWidthInteger>(_ value: T) {
-            command.append(contentsOf: withUnsafeBytes(of: value.littleEndian, Array.init))
-        }
-        append(UInt32(0x19))                                   // LC_SEGMENT_64
-        append(UInt32(72))                                     // cmdsize
-        command.append(Data("__TEXT_EXEC".utf8))
-        command.append(Data(count: 16 - "__TEXT_EXEC".utf8.count))
-        append(UInt64(0xFFFF_FFF0_0814_8000))                  // vmaddr
-        append(UInt64(words.count * 4))                        // vmsize
-        append(textFileOffset)                                 // fileoff
-        append(UInt64(words.count * 4))                        // filesize
-        append(UInt32(5))                                      // maxprot  r-x
-        append(UInt32(5))                                      // initprot r-x
-        append(UInt32(0))                                      // nsects
-        append(UInt32(0))                                      // flags
-        data.replaceSubrange(32..<(32 + command.count), with: command)
-
-        for word in words {
-            data.append(contentsOf: withUnsafeBytes(of: word.littleEndian, Array.init))
-        }
         // The fingerprint lives outside the executable segment, which is fine:
         // detection scans the whole image, resolvers scan only __TEXT_EXEC.
-        if fingerprinted {
-            data.append(Data(fingerprint.utf8))
-            data.append(0)
-        }
-        return BinaryImage(data: data)
+        let trailer = fingerprinted ? Data(fingerprint.utf8) + [0] : Data()
+        return syntheticMachO(words: words, dataWords: dataWords, trailer: trailer)
     }
 
     private func nop(_ n: Int) -> [UInt32] { Array(repeating: 0xD503_201F, count: n) }
-
-    /// `__TEXT_EXEC` holding `words`, followed immediately in both file and VM
-    /// by a non-executable `__DATA` holding `dataWords`.
-    ///
-    /// Contiguous on purpose: it lets a branch at the end of the code reach the
-    /// first word of the data segment, which is the case a resolver must refuse
-    /// to follow. Built separately from `image(words:)` so the sixteen tests
-    /// using that one keep the layout they were written against.
-    private func imageWithDataSegment(
-        words: [UInt32], dataWords: [UInt32], textFileOffset: UInt64 = 0x4000
-    ) -> BinaryImage {
-        let textVMAddr: UInt64 = 0xFFFF_FFF0_0814_8000
-        let codeBytes = UInt64(words.count * 4)
-        var data = Data(count: Int(textFileOffset))
-        data.replaceSubrange(0..<4, with: withUnsafeBytes(of: UInt32(0xFEED_FACF).littleEndian, Array.init))
-        data.replaceSubrange(16..<20, with: withUnsafeBytes(of: UInt32(2).littleEndian, Array.init))
-
-        func segment(_ name: String, vmaddr: UInt64, fileoff: UInt64,
-                     size: UInt64, prot: UInt32) -> Data {
-            var command = Data()
-            func append<T: FixedWidthInteger>(_ value: T) {
-                command.append(contentsOf: withUnsafeBytes(of: value.littleEndian, Array.init))
-            }
-            append(UInt32(0x19))                               // LC_SEGMENT_64
-            append(UInt32(72))                                 // cmdsize
-            command.append(Data(name.utf8))
-            command.append(Data(count: 16 - name.utf8.count))
-            append(vmaddr)
-            append(size)                                       // vmsize
-            append(fileoff)
-            append(size)                                       // filesize
-            append(prot)                                       // maxprot
-            append(prot)                                       // initprot
-            append(UInt32(0))                                  // nsects
-            append(UInt32(0))                                  // flags
-            return command
-        }
-
-        var commands = segment("__TEXT_EXEC", vmaddr: textVMAddr, fileoff: textFileOffset,
-                               size: codeBytes, prot: 5)                      // r-x
-        commands.append(segment("__DATA", vmaddr: textVMAddr + codeBytes,
-                                fileoff: textFileOffset + codeBytes,
-                                size: UInt64(dataWords.count * 4), prot: 3))  // rw-
-        data.replaceSubrange(32..<(32 + commands.count), with: commands)
-
-        for word in words + dataWords {
-            data.append(contentsOf: withUnsafeBytes(of: word.littleEndian, Array.init))
-        }
-        data.append(Data(fingerprint.utf8))
-        data.append(0)
-        return BinaryImage(data: data)
-    }
 
     // MARK: - PPL allow-invalid
 
@@ -317,7 +238,7 @@ final class KernelCodeSigningResolverTests: XCTestCase {
         ]
         XCTAssertEqual(gate[5] & 0xffff_fe1f, 0x7a40_0800, "must still satisfy the mask")
         let words = nop(2) + gate + nop(1) + [0xD503_201F, 0x3648_0068] + nop(4)
-        XCTAssertThrowsError(try KernelVMMapProtectResolver().resolve(in: imageWithDataSegment(
+        XCTAssertThrowsError(try KernelVMMapProtectResolver().resolve(in: image(
             words: words, dataWords: []
         ))) { error in
             guard case PatchfinderError.noCandidate = error else {
@@ -341,7 +262,7 @@ final class KernelCodeSigningResolverTests: XCTestCase {
         let words = nop(2) + gate
         // What the old scan would have found and patched.
         let dataWords: [UInt32] = [0x3738_0008] + nop(2)
-        let image = imageWithDataSegment(words: words, dataWords: dataWords)
+        let image = image(words: words, dataWords: dataWords)
         XCTAssertThrowsError(try KernelVMMapProtectResolver().resolve(in: image)) { error in
             guard case let PatchfinderError.noCandidate(name) = error else {
                 return XCTFail("expected noCandidate, got \(error)")
@@ -362,7 +283,7 @@ final class KernelCodeSigningResolverTests: XCTestCase {
         // branch one word past the end of the code.
         let tbz9: UInt32 = 0x3648_0048                // tbz w8,#9,+2
         let words = nop(2) + gate + nop(1) + [0xD503_201F, tbz9]
-        let image = imageWithDataSegment(words: words, dataWords: nop(3))
+        let image = image(words: words, dataWords: nop(3))
         let site = 0x4000 + UInt64((2 + 7 + 1 + 1) * 4)
         let codeEnd = 0x4000 + UInt64(words.count * 4)
         XCTAssertGreaterThanOrEqual(
@@ -386,7 +307,7 @@ final class KernelCodeSigningResolverTests: XCTestCase {
         ]
         let words = nop(2) + gate + nop(1) + [0xD503_201F, 0x3648_0048] + nop(3)
         let records = try KernelVMMapProtectResolver().resolve(
-            in: imageWithDataSegment(words: words, dataWords: nop(3))
+            in: image(words: words, dataWords: nop(3))
         )
         XCTAssertEqual(records.count, 2)
         XCTAssertEqual((records[1].replacementWord ?? 0) & 0xFC00_0000, 0x1400_0000)
@@ -402,7 +323,7 @@ final class KernelCodeSigningResolverTests: XCTestCase {
         ]
         let words = nop(2) + gate + [0x3738_0008] + nop(2)
         let records = try KernelVMMapProtectResolver().resolve(
-            in: imageWithDataSegment(words: words, dataWords: nop(3))
+            in: image(words: words, dataWords: nop(3))
         )
         XCTAssertEqual(records.count, 2)
         XCTAssertEqual(records[1].offset, 0x4000 + UInt64(8 * 4))

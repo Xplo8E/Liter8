@@ -19,29 +19,18 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <syslog.h>
 
 enum { kLocationBasedTrustComputerPolicy = 1028 };
 
-static const char *kPairingFallbackMarker =
-    "/private/var/root/Library/Lockdown/.liter8-pairing-fallback";
+/* The marker check in l8pair.c, which is always linked into the same dylib. */
+__attribute__((visibility("hidden"))) bool pairing_fallback_enabled(void);
 
 typedef void (^L8PolicyReply)(id result, NSError *error);
 typedef void (*EvaluatePolicyIMP)(id, SEL, NSInteger, NSDictionary *,
                                   L8PolicyReply);
 
 static EvaluatePolicyIMP gOriginalEvaluatePolicy;
-
-static bool pairing_fallback_enabled(void)
-{
-    struct stat status;
-    if (lstat(kPairingFallbackMarker, &status) != 0) {
-        return false;
-    }
-    return S_ISREG(status.st_mode) && status.st_uid == 0 &&
-           (status.st_mode & (S_IWGRP | S_IWOTH)) == 0;
-}
 
 static bool is_expected_sep_less_failure(NSError *error)
 {

@@ -13,14 +13,8 @@
 
 set -eu
 BASE="$(cd "$(dirname "$0")" && pwd)"
-TOOLS="$BASE/../../tools"
-LDID="$TOOLS/ldid_macosx_arm64"
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
-SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+. "$BASE/../build_common.sh"
 OUT="$BASE/l8fdr.dylib"
-
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" \
-    || { echo "[!] ldid at $LDID cannot run here; brew install ldid-procursus" >&2; exit 1; }
 
 # l8ari.cpp rides in the same dylib rather than a second one, because a new
 # dylib would need its own LC_LOAD_WEAK_DYLIB in CommCenter and therefore a
@@ -48,9 +42,7 @@ lipo -create "$BASE/l8fdr_arm64.dylib" "$BASE/l8fdr_arm64e.dylib" -output "$OUT"
 rm -f "$BASE/l8fdr_arm64.dylib" "$BASE/l8fdr_arm64e.dylib"
 "$LDID" -S -Cadhoc "$OUT"
 
-archs=$(lipo -archs "$OUT")
-case " $archs " in *" arm64 "*) ;; *) echo "[!] missing arm64 slice" >&2; exit 1 ;; esac
-case " $archs " in *" arm64e "*) ;; *) echo "[!] missing arm64e slice" >&2; exit 1 ;; esac
+require_slices "$OUT"
 for arch in arm64 arm64e; do
     # No interposing. The os_variant_is_recovery route was measured not to work
     # from a late-loaded dylib against a shared-cache-internal call, so an
@@ -77,8 +69,7 @@ strings -a "$OUT" | grep -qx '/var/wireless/Library/Preferences' \
     || { echo "[!] the ARI candidate directory list is absent" >&2; exit 1; }
 strings -a "$OUT" | grep -q '^_ZN3Ari9LogConfigEjPFvjPKcEPFvi' \
     || { echo "[!] the Ari::LogConfig symbol is absent" >&2; exit 1; }
-[ -z "$("$LDID" -e "$OUT")" ] \
-    || { echo "[!] l8fdr unexpectedly carries entitlements" >&2; exit 1; }
+require_no_entitlements "$OUT"
 
 echo "[+] $OUT ($archs, CommCenter-only marker-gated FDR sik bypass)"
 

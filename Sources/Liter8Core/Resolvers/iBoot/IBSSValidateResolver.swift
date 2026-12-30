@@ -66,11 +66,8 @@ public struct IBSSValidateResolver: Sendable {
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         // The diagnostic string is the stable semantic anchor. The known
         // beta-4 patch offset is intentionally absent from production code.
-        let anchors = image.findAll(utf8: Self.anchor, nulTerminated: true)
-        guard let anchorOffset = anchors.only else {
-            if anchors.isEmpty { throw PatchfinderError.missingAnchor(Self.anchor) }
-            throw PatchfinderError.ambiguousAnchor(Self.anchor, count: anchors.count)
-        }
+        let anchorOffset = try image.findAll(utf8: Self.anchor, nulTerminated: true)
+            .uniqueAnchor(Self.anchor)
 
         // Apple arm64 code normally materializes a nearby string with ADRP for
         // its 4 KiB page followed by ADD for the within-page offset.
@@ -336,6 +333,3 @@ public struct IBSSValidateResolver: Sendable {
     }
 }
 
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
-}

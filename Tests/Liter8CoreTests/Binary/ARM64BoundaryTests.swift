@@ -15,36 +15,9 @@ final class ARM64BoundaryTests: XCTestCase {
     // MARK: - Fixtures
 
     /// A single-segment executable Mach-O whose `__TEXT_EXEC` contents are the
-    /// supplied words. File offset and virtual address are deliberately
-    /// different so an accidental conflation of the two cannot pass.
-    private func image(words: [UInt32], textFileOffset: UInt64 = 0x4000) -> BinaryImage {
-        var data = Data(count: Int(textFileOffset))
-
-        data.replaceSubrange(0..<4, with: withUnsafeBytes(of: UInt32(0xFEED_FACF).littleEndian, Array.init))
-        data.replaceSubrange(16..<20, with: withUnsafeBytes(of: UInt32(1).littleEndian, Array.init))
-
-        var command = Data()
-        func append<T: FixedWidthInteger>(_ value: T) {
-            command.append(contentsOf: withUnsafeBytes(of: value.littleEndian, Array.init))
-        }
-        append(UInt32(0x19))                                   // LC_SEGMENT_64
-        append(UInt32(72))                                     // cmdsize
-        command.append(Data("__TEXT_EXEC".utf8))
-        command.append(Data(count: 16 - "__TEXT_EXEC".utf8.count))
-        append(UInt64(0xFFFF_FFF0_0814_8000))                  // vmaddr
-        append(UInt64(words.count * 4))                        // vmsize
-        append(textFileOffset)                                 // fileoff
-        append(UInt64(words.count * 4))                        // filesize
-        append(UInt32(5))                                      // maxprot  r-x
-        append(UInt32(5))                                      // initprot r-x
-        append(UInt32(0))                                      // nsects
-        append(UInt32(0))                                      // flags
-        data.replaceSubrange(32..<(32 + command.count), with: command)
-
-        for word in words {
-            data.append(contentsOf: withUnsafeBytes(of: word.littleEndian, Array.init))
-        }
-        return BinaryImage(data: data)
+    /// supplied words.
+    private func image(words: [UInt32]) -> BinaryImage {
+        syntheticMachO(words: words)
     }
 
     private func layout(_ image: BinaryImage) throws -> MachOLayout {
@@ -143,6 +116,15 @@ final class ARM64BoundaryTests: XCTestCase {
     }
 }
 
+/// The supplied words as a headerless little-endian image.
+private func image(_ words: [UInt32]) -> BinaryImage {
+    var data = Data()
+    for word in words {
+        data.append(contentsOf: withUnsafeBytes(of: word.littleEndian, Array.init))
+    }
+    return BinaryImage(data: data)
+}
+
 /// `allowDataLayoutDrift` must tolerate a global moving between builds without
 /// tolerating a different instruction.
 final class MaskedInstructionPatternDriftTests: XCTestCase {
@@ -151,14 +133,6 @@ final class MaskedInstructionPatternDriftTests: XCTestCase {
     // The same three instructions in RC, with the global on another page and at
     // another in-page offset: adrp x8, <other page> ; add x8, x8, #0xd0 ; ldp.
     private let release = [UInt32(0xD0FE_CCA8), 0x9103_4108, 0xA940_2109]
-
-    private func image(_ words: [UInt32]) -> BinaryImage {
-        var data = Data()
-        for word in words {
-            data.append(contentsOf: withUnsafeBytes(of: word.littleEndian, Array.init))
-        }
-        return BinaryImage(data: data)
-    }
 
     func testAddImmediateDriftIsToleratedWhenDriftIsAllowed() throws {
         let pattern = MaskedInstructionPattern(
@@ -208,14 +182,6 @@ final class MaskedInstructionPatternDriftTests: XCTestCase {
 /// The post-validation compare is the one patch whose replacement depends on
 /// which way the build's branch falls.
 final class AMFIPostValidationPolarityTests: XCTestCase {
-    private func image(_ words: [UInt32]) -> BinaryImage {
-        var data = Data()
-        for word in words {
-            data.append(contentsOf: withUnsafeBytes(of: word.littleEndian, Array.init))
-        }
-        return BinaryImage(data: data)
-    }
-
     func testBeta4ShapeForcesTheComparisonEqual() throws {
         // Fallthrough after the B.NE is the accept path: an authenticated vtable
         // dispatch. ldr x16,[x25]; mov x17,x25; movk; autda; mov x17,#0x138; add

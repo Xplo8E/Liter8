@@ -4,16 +4,8 @@
 # Sileo's full 34-entitlement set is NOT, AMFI SIGKILLs a binary claiming it.
 set -e
 cd "$(dirname "$0")"
-# The bundled ldid links only system libraries, so a Homebrew upgrade
-# cannot break it, and its output is byte-identical. It is arm64 only,
-# so fall back to PATH where it cannot run, such as an Intel Mac.
-# See https://github.com/Xplo8E/Liter8/issues/2.
-LDID=../../tools/ldid_macosx_arm64
-"$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
-# Command Line Tools have no iPhoneOS SDK. Point LITER8_IOS_SDK at an
-# unpacked one (for example Theos's) to build without Xcode.
-SDK="${LITER8_IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
-[ -d "$SDK" ] || { echo "[!] iOS SDK missing: $SDK" >&2; exit 1; }
+BASE=$PWD
+. "$BASE/../build_common.sh"
 for src in spawnprobe.c personaprobe.c personaalloc.c; do
     [ -f "$src" ] || continue
     out="${src%.c}"

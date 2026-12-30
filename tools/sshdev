@@ -1,15 +1,12 @@
 #!/bin/sh
 set -eu
 
-TOOL_DIR=$(cd "$(dirname "$0")" && pwd)
+# Follow the link: the provisioning runtime symlinks this file into a tools/
+# directory that has no device/ beside it.
+TOOL_DIR=$(dirname "$(readlink -f "$0")")
 # Dynamically resolve JBROOT on the device so both rootless (/var/jb) and
 # RootHide (.jbroot-<16HEX>) work without /tmp/bin symlinks.
 DEVICE_PATH_PRELUDE='_l8_jb=""; if [ -d /var/jb ] && [ ! -L /var/jb ]; then _l8_jb=/var/jb; else _l8_n=0; _l8_c=""; for _l8_d in /var/containers/Bundle/Application/.jbroot-*; do [ -d "$_l8_d" ] && [ ! -L "$_l8_d" ] || continue; _l8_nm=${_l8_d##*/}; case "$_l8_nm" in .jbroot-[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) _l8_hx=${_l8_nm#.jbroot-}; [ "$_l8_hx" = "0000000000000000" ] && continue; _l8_b7=${_l8_hx%??????????????}; _l8_r=${_l8_hx#??}; _l8_b6=${_l8_r%????????????}; _l8_r=${_l8_r#??}; _l8_b5=${_l8_r%??????????}; _l8_r=${_l8_r#??}; _l8_b4=${_l8_r%????????}; _l8_r=${_l8_r#??}; _l8_b3=${_l8_r%??????}; _l8_r=${_l8_r#??}; _l8_b2=${_l8_r%????}; _l8_r=${_l8_r#??}; _l8_b1=${_l8_r%??}; _l8_b0=${_l8_r#??}; _l8_x=$(( (0x$_l8_b7 ^ 0x$_l8_b6 ^ 0x$_l8_b5 ^ 0x$_l8_b4 ^ 0x$_l8_b3 ^ 0x$_l8_b2 ^ 0x$_l8_b1) & 0xFF )); if [ "$_l8_x" -eq "$((0x$_l8_b0))" ]; then _l8_c=$_l8_d; _l8_n=$((_l8_n + 1)); fi ;; esac; done; [ "$_l8_n" -eq 1 ] && _l8_jb=$_l8_c; unset _l8_n _l8_c _l8_d _l8_nm _l8_hx _l8_r _l8_b0 _l8_b1 _l8_b2 _l8_b3 _l8_b4 _l8_b5 _l8_b6 _l8_b7 _l8_x; fi; if [ -n "$_l8_jb" ]; then export PATH="$_l8_jb/usr/bin:$_l8_jb/usr/sbin:$_l8_jb/bin:$_l8_jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin"; else export PATH=/usr/bin:/bin:/usr/sbin:/sbin; fi; unset _l8_jb'
-
-if [ "${SSHDEV_ASKPASS:-0}" = 1 ]; then
-    printf '%s\n' alpine
-    exit 0
-fi
 
 if [ "$#" -gt 1 ]; then
     echo "usage: $0 ['remote command']" >&2
@@ -20,13 +17,12 @@ if [ "$#" -eq 1 ]; then
     set -- "$DEVICE_PATH_PRELUDE; $1"
 fi
 
+# SSHDEV_USE_ASKPASS=1 also refuses public-key login. The default allows it, for
+# an operator who changed the root password and logs in by key.
+set -- -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -p 2222 root@localhost "$@"
 if [ "${SSHDEV_USE_ASKPASS:-0}" = 1 ]; then
-    SSHDEV_ASKPASS=1 DISPLAY=sshdev SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$0" \
-        exec ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no \
-        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -p 2222 root@localhost "$@"
+    set -- -o PreferredAuthentications=password -o PubkeyAuthentication=no "$@"
 fi
 
-exec "$TOOL_DIR/sshpass" -p alpine ssh \
-    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -p 2222 root@localhost "$@"
+exec "$TOOL_DIR/../device/askpass-sshpass" -p alpine ssh "$@"

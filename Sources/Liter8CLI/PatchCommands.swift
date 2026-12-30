@@ -17,36 +17,19 @@ private func requireResolver(component: String, plan: String) throws -> String {
     return resolver
 }
 
-private let componentDiscussion = """
-COMPONENTS AND PLANS:
-  iboot       ibss-validate, ibss-bootargs, ibss-normal, ibss-restore,
-              ibec-restore, ibss-ramdisk, ibss-skip-display-init,
-              ibec-ignore-pinot-failure, ibec-force-pinot-id
-  kernel      restore, ppl-trust-cache, boot-policy, aks, sep-silence, sep,
-              credential-manager, sandbox, sandbox-public, hybrid-sandbox,
-              hybrid-shared-region, hybrid-mach-msg, hybrid-mach-port-guard, hybrid-sysctl,
-              hybrid-aks-passthrough, hybrid-iomfb, hybrid-corecapture,
-              hybrid-hid-event, hybrid-iogpu, hybrid-posix-spawn,
-              hybrid-skywalk-schema, hybrid-skywalk-metadata,
-              hybrid-skywalk-sysctls, hybrid-skywalk-pbufpool,
-              hybrid-priv-grant, hybrid-iosurface, hybrid-iosurface-shared,
-              hybrid-iosurface-transaction, hybrid-battery-pack,
-              hybrid-haptics, hybrid-workloop-flag, hybrid-devmotion,
-              hybrid-vm-flags, hybrid-gpu-role, hybrid-sandbox-builtin-profile,
-              ppl-allow-invalid, vm-fault-cs-bypass,
-              vm-map-protect, valeria, exception-port, mount-suid,
-              exec-setuid, tfp0, boot, boot-public, boot-jit, boot-tfp0,
-              boot-sep, boot-sep-tfp0, boot-hybrid-sep, diagnostic
-  txm         restore, boot, debug-mapping, boot-debug, permissive-flags,
-              boot-permissive
-  userland    restored-fdr, asr, coreauthd, ctkd, mobileactivationd,
-              commcenter, dsc-a12-va-mask, dsc-a12-baseband-boot-strategy,
-              dsc-a12-telephony-capabilities, dsc-a12-camera-caps-data,
-              dsc-a12-camera-caps-avf, dsc-a12-camera-caps-cm,
-              dsc-a12-camera-cva-cm,
-              dsc-unencrypted-splashboard-protclass
-  devicetree  restore, normal, normal-sep, normal-hybrid-sep
-"""
+/// The `--help` table, built from `resolverGroups` so a new plan needs no edit here.
+private let componentDiscussion = (["COMPONENTS AND PLANS:"] + resolverGroups
+    // Device trees take a separate patcher, so they stay last.
+    .sorted { ($0.key == "devicetree" ? 1 : 0, $0.key) < ($1.key == "devicetree" ? 1 : 0, $1.key) }
+    .map { component, plans in
+        let names = plans.keys.sorted()
+        // ArgumentParser has no hanging indent, so break and align the rows here.
+        let rows = stride(from: 0, to: names.count, by: 3).map {
+            names[$0..<min($0 + 3, names.count)].joined(separator: ", ")
+        }
+        return "  " + component.padding(toLength: 12, withPad: " ", startingAt: 0)
+            + rows.joined(separator: ",\n" + String(repeating: " ", count: 14))
+    }).joined(separator: "\n")
 
 struct Resolve: ParsableCommand {
     static let configuration = CommandConfiguration(
@@ -78,8 +61,7 @@ struct Resolve: ParsableCommand {
         let resolver = try requireResolver(component: component, plan: plan)
         var options = tuning.resolverOptions
         options.json = json
-        let inputURL = URL(fileURLWithPath: input).standardizedFileURL
-        let artifact = try FirmwareArtifact(contentsOf: inputURL)
+        let artifact = try FirmwareArtifact(contentsOf: URL(fileURLWithPath: input))
 
         if let plan = deviceTreePlan(named: resolver) {
             guard !json else {
@@ -96,7 +78,7 @@ struct Resolve: ParsableCommand {
 
         let image = BinaryImage(data: artifact.payload)
         reportProfile(for: image, resolver: resolver)
-        let records = try resolveRecords(named: resolver, in: image, inputURL: inputURL, options: options)
+        let records = try resolveRecords(named: resolver, in: image, options: options, inputURL: URL(fileURLWithPath: input).standardizedFileURL)
         try printRecords(records, json: json)
     }
 }
@@ -184,7 +166,7 @@ struct Apply: ParsableCommand {
 
         let image = BinaryImage(data: artifact.payload)
         reportProfile(for: image, resolver: resolver)
-        let records = try resolveRecords(named: resolver, in: image, inputURL: inputURL, options: options)
+        let records = try resolveRecords(named: resolver, in: image, options: options, inputURL: inputURL)
         let result = try GuardedPatchApplier.apply(records, to: image)
         let encoded = try artifact.encoded(
             replacingPayloadWith: result.data,
@@ -198,7 +180,7 @@ struct Apply: ParsableCommand {
             // Publish evidence only after the patched artifact is complete. A
             // resolution, pre-image, encoding or artifact-write failure therefore
             // cannot leave records claiming a successful output.
-            try encodedRecords(records).write(to: recordsOutput, options: .atomic)
+            try encodedJSON(records).write(to: recordsOutput, options: .atomic)
         }
         try printRecords(records, json: false)
         print("wrote \(outputURL.path)")
@@ -259,7 +241,7 @@ struct Fixture: ParsableCommand {
         let artifact = try FirmwareArtifact(contentsOf: inputURL)
         let image = BinaryImage(data: artifact.payload)
         let records = try resolveRecords(
-            named: resolver, in: image, inputURL: inputURL, options: tuning.resolverOptions
+            named: resolver, in: image, options: tuning.resolverOptions
         )
         let patched = try GuardedPatchApplier.apply(records, to: image)
 
@@ -278,11 +260,7 @@ struct Fixture: ParsableCommand {
             },
             expectedOutputSHA256: FixtureManifest.digest(of: patched.data)
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        var json = try encoder.encode(built)
-        json.append(0x0A)
-        try json.write(to: outputURL, options: .atomic)
+        try encodedJSON(built).write(to: outputURL, options: .atomic)
 
         let written = try FixtureManifest.load(from: outputURL)
         let verified = try written.verify(binaryAt: inputURL)

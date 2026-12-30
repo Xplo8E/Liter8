@@ -44,10 +44,10 @@ public struct KernelExceptionPortResolver: Sendable {
             // On xnu-11417 and earlier the entitlement string may exist as data
             // with nothing referencing it: the policy lives behind the
             // `thid_should_crash` boot-arg tunable instead. Try that shape only
-            // when the entitlement path found no anchor, try that shape. If
-            // the tunable path also fails with no candidate, the thrown error
-            // names both shapes; any other tunable-path diagnosis (ambiguous,
-            // invalid patch) is more specific and is propagated unchanged.
+            // when the entitlement path found no anchor. If the tunable path
+            // also fails with no candidate, the thrown error names both shapes;
+            // any other tunable-path diagnosis (ambiguous, invalid patch) is
+            // more specific and is propagated unchanged.
             do {
                 return try resolveTunablePolicy(in: image, layout: layout)
             } catch PatchfinderError.noCandidate(let tunable) {
@@ -62,16 +62,10 @@ public struct KernelExceptionPortResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws -> [PatchRecord] {
-        let anchors = image.findAll(Data([0]) + Data(Self.anchor.utf8) + Data([0]))
-        guard let anchor = anchors.only else {
-            if anchors.isEmpty { throw PatchfinderError.missingAnchor(Self.anchor) }
-            throw PatchfinderError.ambiguousAnchor(Self.anchor, count: anchors.count)
-        }
-        let refs = try layout.adrpAddReferences(toFileOffset: anchor + 1)
-        guard let ref = refs.only else {
-            if refs.isEmpty { throw PatchfinderError.missingAnchor("\(Self.name) \(Self.anchor) reference") }
-            throw PatchfinderError.ambiguousAnchor("\(Self.name) \(Self.anchor) reference", count: refs.count)
-        }
+        let anchor = try image.findAll(Data([0]) + Data(Self.anchor.utf8) + Data([0]))
+            .uniqueAnchor(Self.anchor)
+        let ref = try layout.adrpAddReferences(toFileOffset: anchor + 1)
+            .uniqueAnchor("\(Self.name) \(Self.anchor) reference")
         guard let start = ARM64.functionStart(beforeOrAt: ref.adrpOffset, in: image, layout: layout) else {
             throw PatchfinderError.noCandidate("\(Self.name) policy function")
         }
@@ -97,10 +91,7 @@ public struct KernelExceptionPortResolver: Sendable {
             if targets.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) enforcement byte load") }
             throw PatchfinderError.ambiguousCandidate("\(Self.name) enforcement byte", offsets: targets.sorted())
         }
-        guard let guardCall = guardCalls.only else {
-            if guardCalls.isEmpty { throw PatchfinderError.noCandidate("\(Self.name) flavor-6 guard call") }
-            throw PatchfinderError.ambiguousCandidate("\(Self.name) flavor-6 guard call", offsets: guardCalls)
-        }
+        let guardCall = try guardCalls.uniqueCandidate("\(Self.name) flavor-6 guard call")
         guard try loads.contains(where: { try gates(load: $0, guardCall: guardCall, image: image) }) else {
             throw PatchfinderError.noCandidate("\(Self.name) byte test whose bypass derives KERN_DENIED and skips the guard call")
         }
@@ -424,8 +415,4 @@ public struct KernelExceptionPortResolver: Sendable {
         }
         return false
     }
-}
-
-private extension Collection {
-    var only: Element? { count == 1 ? first : nil }
 }

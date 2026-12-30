@@ -140,10 +140,7 @@ struct PanelID: ExpressibleByArgument {
     let value: UInt32
 
     init?(argument: String) {
-        let parsed: UInt32? = argument.hasPrefix("0x") || argument.hasPrefix("0X")
-            ? UInt32(argument.dropFirst(2), radix: 16)
-            : UInt32(argument, radix: 10)
-        guard let parsed else { return nil }
+        guard let parsed = parseNumber(argument).flatMap({ UInt32(exactly: $0) }) else { return nil }
         value = parsed
     }
 }
@@ -180,18 +177,17 @@ struct ResolverTuningOptions: ParsableArguments {
     }
 }
 
-/// Dispatch a named semantic resolver. The known-offset fixture registry lives
-/// elsewhere and is intentionally not reachable from this function.
+/// Dispatch a named semantic resolver. Only the resolvers that take tuning are
+/// built here; the rest reject it and go through `ResolverRegistry`. The
+/// known-offset fixture registry lives elsewhere and is intentionally not
+/// reachable from this function.
 func resolveRecords(
     named name: String,
     in image: BinaryImage,
-    inputURL: URL? = nil,
-    options: ResolverOptions
+    options: ResolverOptions,
+    inputURL: URL? = nil
 ) throws -> [PatchRecord] {
     switch name {
-    case IBSSValidateResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try IBSSValidateResolver().resolve(in: image)
     case IBSSBootArgsResolver.name:
         guard options.panelID == nil else {
             throw ValidationError("\(name) accepts --boot-args but not --pinot-id")
@@ -199,72 +195,14 @@ func resolveRecords(
         return try IBSSBootArgsResolver(
             bootArguments: options.bootArguments ?? IBSSBootArgsResolver.normalBootArguments
         ).resolve(in: image)
-    case IBSSNormalResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try IBSSNormalResolver().resolve(in: image)
-    case IBSSRestoreResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try IBSSRestoreResolver().resolve(in: image)
-    case IBECRestoreResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try IBECRestoreResolver().resolve(in: image)
-    case IBSSRamdiskResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try IBSSRamdiskResolver().resolve(in: image)
-    case RestoredExternalResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try RestoredExternalResolver().resolve(in: image)
-    case ASRSignatureResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try ASRSignatureResolver().resolve(in: image)
-    case TXMRestoreResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try TXMRestoreResolver().resolve(in: image)
-    case TXMBootResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try TXMBootResolver().resolve(in: image)
-    case TXMDebugMappingResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try TXMDebugMappingResolver().resolve(in: image)
-    case TXMBootDebugResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try TXMBootDebugResolver().resolve(in: image)
-    case TXMPermissiveFlagsResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try TXMPermissiveFlagsResolver().resolve(in: image)
-    case TXMBootPermissiveResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try TXMBootPermissiveResolver().resolve(in: image)
-    case CoreAuthDResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try CoreAuthDResolver().resolve(in: image)
-    case CTKDResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try CTKDResolver().resolve(in: image)
-    case MobileActivationDResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try MobileActivationDResolver().resolve(in: image)
-    case CommCenterDataActivationResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try CommCenterDataActivationResolver().resolve(in: image)
-    case DyldSharedCacheA12VAMaskResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try DyldSharedCacheA12VAMaskResolver().resolve(in: image)
-    case DyldSharedCacheA12BasebandBootStrategyResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try DyldSharedCacheA12BasebandBootStrategyResolver().resolve(in: image)
-    case DyldSharedCacheA12TelephonyCapabilitiesResolver.name:
-        try options.requireNoTuning(resolver: name)
-        if let inputURL {
-            return try DyldSharedCacheA12TelephonyCapabilitiesResolver().resolve(
-                in: image,
-                subcacheURL: inputURL
-            )
+    case IBECPinotForceIDResolver.name:
+        guard options.bootArguments == nil else {
+            throw ValidationError("\(name) does not accept --boot-args")
         }
-        return try DyldSharedCacheA12TelephonyCapabilitiesResolver().resolve(in: image)
-    case DyldSharedCacheA12CameraCapsResolver.dataPlanName:
-        try options.requireNoTuning(resolver: name)
-        return try DyldSharedCacheA12CameraCapsResolver().resolveData(in: image).records
+        guard let panelID = options.panelID else {
+            throw ValidationError("\(name) requires --pinot-id <value>")
+        }
+        return try IBECPinotForceIDResolver(panelID: panelID).resolve(in: image)
     case DyldSharedCacheA12CameraCapsResolver.avfPlanName:
         try options.requireNoTuning(resolver: name)
         guard let inputURL else {
@@ -294,181 +232,9 @@ func resolveRecords(
             in: image,
             siblingOf: inputURL
         )
-    case DyldSharedCacheSplashBoardProtClassResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try DyldSharedCacheSplashBoardProtClassResolver().resolve(in: image)
-    case IBSSSkipDisplayInitResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try IBSSSkipDisplayInitResolver().resolve(in: image)
-    case IBECPinotIgnoreFailureResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try IBECPinotIgnoreFailureResolver().resolve(in: image)
-    case IBECPinotForceIDResolver.name:
-        guard options.bootArguments == nil else {
-            throw ValidationError("\(name) does not accept --boot-args")
-        }
-        guard let panelID = options.panelID else {
-            throw ValidationError("\(name) requires --pinot-id <value>")
-        }
-        return try IBECPinotForceIDResolver(panelID: panelID).resolve(in: image)
-    case KernelRestoreResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelRestoreResolver().resolve(in: image)
-    case KernelPPLTrustCacheResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelPPLTrustCacheResolver().resolve(in: image)
-    case KernelBootPolicyResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelBootPolicyResolver().resolve(in: image)
-    case KernelAKSResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelAKSResolver().resolve(in: image)
-    case KernelSEPSilenceResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelSEPSilenceResolver().resolve(in: image)
-    case KernelSEPResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelSEPResolver().resolve(in: image)
-    case KernelCredentialManagerResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelCredentialManagerResolver().resolve(in: image)
-    case KernelSandboxResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelSandboxResolver().resolve(in: image)
-    case KernelSandboxCompatibilityResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelSandboxCompatibilityResolver().resolve(in: image)
-    case KernelHybridSandboxResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridSandboxResolver().resolve(in: image)
-    case KernelHybridSharedRegionResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridSharedRegionResolver().resolve(in: image)
-    case KernelHybridMachMsgResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridMachMsgResolver().resolve(in: image)
-    case KernelHybridMachPortGuardResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridMachPortGuardResolver().resolve(in: image)
-    case KernelHybridSysctlResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridSysctlResolver().resolve(in: image)
-    case KernelHybridAKSPassthroughResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridAKSPassthroughResolver().resolve(in: image)
-    case KernelHybridIOMFBResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridIOMFBResolver().resolve(in: image)
-    case KernelHybridCoreCaptureResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridCoreCaptureResolver().resolve(in: image)
-    case KernelHybridHIDEventResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridHIDEventResolver().resolve(in: image)
-    case KernelHybridIOGPUResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridIOGPUResolver().resolve(in: image)
-    case KernelHybridPosixSpawnResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridPosixSpawnResolver().resolve(in: image)
-    case KernelHybridSkywalkSchemaResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridSkywalkSchemaResolver().resolve(in: image)
-    case KernelHybridSkywalkMetadataResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridSkywalkMetadataResolver().resolve(in: image)
-    case KernelHybridSkywalkSysctlsResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridSkywalkSysctlsResolver().resolve(in: image)
-    case KernelHybridSkywalkPbufpoolResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridSkywalkPbufpoolResolver().resolve(in: image)
-    case KernelHybridPrivGrantResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridPrivGrantResolver().resolve(in: image)
-    case KernelHybridIOSurfaceResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridIOSurfaceResolver().resolve(in: image)
-    case KernelHybridIOSurfaceSharedResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridIOSurfaceSharedResolver().resolve(in: image)
-    case KernelHybridIOSurfaceTransactionResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridIOSurfaceTransactionResolver().resolve(in: image)
-    case KernelHybridBatteryPackResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridBatteryPackResolver().resolve(in: image)
-    case KernelHybridHapticsResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridHapticsResolver().resolve(in: image)
-    case KernelHybridWorkloopFlagResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridWorkloopFlagResolver().resolve(in: image)
-    case KernelHybridDevMotionResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridDevMotionResolver().resolve(in: image)
-    case KernelHybridWakeGestureResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridWakeGestureResolver().resolve(in: image)
-    case KernelHybridVMFlagsResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridVMFlagsResolver().resolve(in: image)
-    case KernelHybridGPURoleResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridGPURoleResolver().resolve(in: image)
-    case KernelHybridSandboxBuiltinProfileResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelHybridSandboxBuiltinProfileResolver().resolve(in: image)
-    case KernelPPLAllowInvalidResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelPPLAllowInvalidResolver().resolve(in: image)
-    case KernelVMFaultCSBypassResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelVMFaultCSBypassResolver().resolve(in: image)
-    case KernelVMMapProtectResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelVMMapProtectResolver().resolve(in: image)
-    case KernelValeriaResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelValeriaResolver().resolve(in: image)
-    case KernelExceptionPortResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelExceptionPortResolver().resolve(in: image)
-    case KernelMountSuidResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelMountSuidResolver().resolve(in: image)
-    case KernelExecSetuidResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelExecSetuidResolver().resolve(in: image)
-    case KernelTFP0Resolver.variantKey:
-        try options.requireNoTuning(resolver: name)
-        return try KernelTFP0Resolver().resolve(in: image)
-    case KernelBootResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelBootResolver().resolve(in: image)
-    case KernelBootCompatibilityResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelBootCompatibilityResolver().resolve(in: image)
-    case KernelBootJITResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelBootJITResolver().resolve(in: image)
-    case KernelBootTFP0Resolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelBootTFP0Resolver().resolve(in: image)
-    case KernelBootWithSEPResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelBootWithSEPResolver().resolve(in: image)
-    case KernelBootWithSEPTFP0Resolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelBootWithSEPTFP0Resolver().resolve(in: image)
-    case KernelBootHybridSEPResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelBootHybridSEPResolver().resolve(in: image)
-    case KernelDiagnosticResolver.name:
-        try options.requireNoTuning(resolver: name)
-        return try KernelDiagnosticResolver().resolve(in: image)
     default:
-        throw ValidationError("unknown resolver: \(name)")
+        try options.requireNoTuning(resolver: name)
+        return try ResolverRegistry.resolve(named: name, in: image)
     }
 }
 
@@ -505,7 +271,7 @@ func parseMaskedWords(_ arguments: [String]) -> (values: [UInt32], masks: [UInt3
 
 func printRecords(_ records: [PatchRecord], json: Bool) throws {
     if json {
-        print(String(decoding: try encodedRecords(records), as: UTF8.self), terminator: "")
+        print(String(decoding: try encodedJSON(records), as: UTF8.self), terminator: "")
     } else {
         for record in records {
             print(String(
@@ -520,13 +286,14 @@ func printRecords(_ records: [PatchRecord], json: Bool) throws {
     }
 }
 
-/// Encode the stable machine-readable record format used by `resolve --json`
-/// and `apply --records-out`. Keeping one encoder prevents the workflow's
-/// evidence file from drifting away from the interactive resolver output.
-func encodedRecords(_ records: [PatchRecord]) throws -> Data {
+/// Encode the stable machine-readable format used by `resolve --json`,
+/// `apply --records-out` and `fixture` manifests. Keeping one encoder prevents
+/// the workflow's evidence file from drifting away from the interactive
+/// resolver output.
+func encodedJSON(_ value: some Encodable) throws -> Data {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    var data = try encoder.encode(records)
+    var data = try encoder.encode(value)
     data.append(0x0A)
     return data
 }
