@@ -377,7 +377,7 @@ class Context:
         """Bind later verification to the exact artifact written by this run."""
         hashes = self.state / "artifact-hashes"
         hashes.mkdir(exist_ok=True)
-        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        digest = sha256_file(target)
         (hashes / f"{record_name}.sha256").write_text(f"{digest}\n")
 
 
@@ -397,6 +397,9 @@ def required_environment_path(name: str) -> Path:
     return Path(value).expanduser().resolve()
 
 
+_EXECUTABLE_PROBE_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
 def _can_execute(executable: str) -> bool:
     """Can this binary be launched at all on this host?
 
@@ -405,6 +408,15 @@ def _can_execute(executable: str) -> bool:
     exec failure raises OSError, and a dyld failure kills the child with a
     signal rather than letting it exit, which is a negative return code.
     """
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        st = os.stat(executable)
+        cache_key = (executable, st.st_mtime_ns, st.st_size)
+        cached = _EXECUTABLE_PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        pass
     try:
         result = subprocess.run(
             [executable, "--version"],
@@ -413,11 +425,14 @@ def _can_execute(executable: str) -> bool:
             stderr=subprocess.DEVNULL,
             timeout=20,
         )
+        ok = result.returncode >= 0
     except OSError:
-        return False
+        ok = False
     except subprocess.TimeoutExpired:
-        return True
-    return result.returncode >= 0
+        ok = True
+    if cache_key is not None:
+        _EXECUTABLE_PROBE_CACHE[cache_key] = ok
+    return ok
 
 
 def runnable_tool(*names: str) -> str | None:
