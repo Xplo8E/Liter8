@@ -809,6 +809,7 @@ def test_blacklist_and_session(work: pathlib.Path) -> None:
     sess_path = jbroot / ".lhook_enabled"
     run_checked([
         "xcrun", "clang", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        "-DLHOOK_SESSION_SKIP_UID_CHECK",
         "-I", str(LAUNCHDHOOK_DIR),
         f"-DTEST_SESSION_PATH={c_str(str(sess_path))}",
         str(sess_c), "-o", str(sess_bin),

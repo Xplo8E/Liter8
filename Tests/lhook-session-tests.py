@@ -20,7 +20,8 @@ def test_session_flags() -> None:
         work = pathlib.Path(work)
         marker = work / "enabled"
         ctl, probe = work / "lhookctl", work / "probe"
-        flags = ["-Wall", "-Wextra", "-Werror", f'-DLHOOK_ENABLE_PATH="{marker}"', "-I", str(SRC)]
+        flags = ["-Wall", "-Wextra", "-Werror", "-DLHOOK_SESSION_SKIP_UID_CHECK",
+                 f'-DLHOOK_ENABLE_PATH="{marker}"', "-I", str(SRC)]
         subprocess.run(["xcrun", "clang", *flags, str(SRC / "lhookctl.c"), "-o", str(ctl)], check=True)
         source = work / "probe.c"
         source.write_text('#include "lhook_session.h"\nint main(void) { return !lhook_session_enabled(); }\n')
@@ -459,6 +460,11 @@ static void *test_dlsym(void *handle, const char *sym) {
     return dlsym(handle, sym);
 }
 
+static const char *g_mock_progname = NULL;
+static const char *test_getprogname(void) {
+    return g_mock_progname ? g_mock_progname : getprogname();
+}
+
 #define sysctlbyname test_sysctlbyname
 #define dlopen test_dlopen
 #define dlsym test_dlsym
@@ -471,7 +477,9 @@ static int mock_22h390_sysctlbyname(const char *name, void *oldp, size_t *oldlen
 }
 
 #define LHOOK_TEST_SYSCTLBYNAME mock_22h390_sysctlbyname
+#define getprogname test_getprogname
 #include "lhook.c"
+#undef getprogname
 
 static int g_spawn_calls = 0;
 static char *g_captured_env[64] = {0};
@@ -731,6 +739,28 @@ int main(void) {
     check(liter8_load_tweaks() == 1 && g_dlopen_calls == 1,
           "DISABLE_TWEAKS=0 allows TweakLoader dlopen");
     unsetenv("DISABLE_TWEAKS");
+
+    /* Sandboxed xpcproxy under EPERM must NOT dlopen tweaks, yet MUST preserve
+     * a verified LITER8_BOOT_SESSION so spawn_common propagates injection. */
+    g_mock_progname = "xpcproxy";
+    g_sysctl_mode = 1;
+    g_dlopen_calls = 0;
+    prepare_injected_env(g_mock_uuid, "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0,
+          "xpcproxy returns 0 without loading tweaks");
+    check(strcmp(g_saved_session, g_mock_uuid) == 0,
+          "xpcproxy preserves verified LITER8_BOOT_SESSION under EPERM");
+    check(spawn_common(mock_spawn_capture, NULL, "/Applications/FromProxy.app/FromProxy", NULL, NULL, base_argv, base_env) == 0,
+          "xpcproxy SETEXEC spawn succeeds");
+    got_session = find_captured_env("LITER8_BOOT_SESSION=");
+    check(got_session && strcmp(got_session, g_mock_uuid) == 0,
+          "xpcproxy propagates preserved LITER8_BOOT_SESSION");
+
+    g_dlopen_calls = 0;
+    prepare_injected_env("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "good-read", "good-exec");
+    check(liter8_load_tweaks() == 0 && g_dlopen_calls == 0 && g_saved_session[0] == '\0',
+          "xpcproxy rejects mismatched LITER8_BOOT_SESSION under EPERM");
+    g_mock_progname = NULL;
 
     reset_captured_env();
     printf("sandbox boot session fallback and fail-closed tests ok\n");

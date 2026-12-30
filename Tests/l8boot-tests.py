@@ -54,7 +54,7 @@ def test_static_rootless_overrides() -> None:
             "L8BOOT_SB_NAME": "launchd",
         }
         flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
-                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0"]
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DLHOOK_SESSION_SKIP_UID_CHECK", "-DL8BOOT_RESPRING=0"]
         flags += [f'-D{name}={c_string_literal(value)}' for name, value in defines.items()]
         subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
 
@@ -284,7 +284,7 @@ def test_dynamic_dual_mode_roothide_and_rootless() -> None:
             "-Werror",
             "-I", str(SESSION),
             f"-DL8BOOT_TMP={c_string_literal(str(tmp))}",
-            f"-DL8BOOT_OWNER_UID={os.getuid()}",
+            f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DLHOOK_SESSION_SKIP_UID_CHECK",
             "-DL8BOOT_RESPRING=0",
             f"-DL8BOOT_SB_NAME={c_string_literal('launchd')}",
             f"-DL8_JBROOT_VAR_JB_PATH={c_string_literal(str(var_jb))}",
@@ -657,7 +657,7 @@ def test_ensure_var_suid() -> None:
             "-I", str(SRC.parent),
             f"-DL8BOOT_TMP={c_string_literal(str(tmp))}",
             f"-DL8BOOT_VAR_MOUNT={c_string_literal(str(var_mount))}",
-            f"-DL8BOOT_OWNER_UID={os.getuid()}",
+            f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DLHOOK_SESSION_SKIP_UID_CHECK",
             "-DL8BOOT_RESPRING=0",
             f"-DL8BOOT_SB_NAME={c_string_literal('launchd')}",
             f"-DL8_JBROOT_VAR_JB_PATH={c_string_literal(str(jb))}",
@@ -815,7 +815,7 @@ def test_irisin_daemon_bootstrap() -> None:
             "L8BOOT_SB_NAME": "launchd",
         }
         flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
-                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0",
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DLHOOK_SESSION_SKIP_UID_CHECK", "-DL8BOOT_RESPRING=0",
                  "-DL8_JBROOT_SKIP_UID_CHECK"]
         flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
         subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
@@ -948,7 +948,7 @@ def test_jbroot_launchdaemons_bootstrap() -> None:
             "L8BOOT_SB_NAME": "launchd",
         }
         flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
-                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0",
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DLHOOK_SESSION_SKIP_UID_CHECK", "-DL8BOOT_RESPRING=0",
                  "-DL8_JBROOT_SKIP_UID_CHECK"]
         flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
         subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
@@ -1010,7 +1010,7 @@ def test_post_install_hooks_roothide_and_rootless() -> None:
             "L8BOOT_SB_NAME": "launchd",
         }
         flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
-                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0",
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DLHOOK_SESSION_SKIP_UID_CHECK", "-DL8BOOT_RESPRING=0",
                  "-DL8_JBROOT_SKIP_UID_CHECK"]
         flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
         subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)
@@ -1132,7 +1132,7 @@ def test_post_install_hooks_roothide_and_rootless() -> None:
             "L8BOOT_SB_NAME": "launchd",
         }
         flags = ["-Wall", "-Wextra", "-Werror", "-I", str(SESSION),
-                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DL8BOOT_RESPRING=0",
+                 f"-DL8BOOT_OWNER_UID={os.getuid()}", "-DLHOOK_SESSION_SKIP_UID_CHECK", "-DL8BOOT_RESPRING=0",
                  "-DL8_JBROOT_SKIP_UID_CHECK"]
         flags += [f"-D{name}={c_string_literal(value)}" for name, value in defines.items()]
         subprocess.run(["xcrun", "clang", *flags, str(SRC), "-o", str(binary)], check=True)

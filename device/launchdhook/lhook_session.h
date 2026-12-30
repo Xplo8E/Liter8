@@ -26,14 +26,19 @@ static inline int lhook_boot_id(char out[64]) {
     return strlen(out) == 36;
 }
 
-static inline int lhook_session_enabled_at(const char *enable_path) {
-    if (!enable_path || !enable_path[0]) return 0;
-    char current[64] = {0}, stored[64] = {0};
-    if (!lhook_boot_id(current)) return 0;
-    int fd = open(enable_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+static inline int lhook_session_enabled_for_uuid_at(const char *enable_path,
+                                                    const char *current) {
+    if (!enable_path || !enable_path[0] || !current || strlen(current) != 36) return 0;
+    char stored[64] = {0};
+    int fd = open(enable_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+#if !defined(L8_JBROOT_SKIP_UID_CHECK) && !defined(LHOOK_SESSION_SKIP_UID_CHECK)
+        st.st_uid != 0 ||
+#endif
+        (st.st_mode & 022) != 0 ||
+        st.st_size < 36 || st.st_size > 37) {
         close(fd);
         return 0;
     }
@@ -45,6 +50,13 @@ static inline int lhook_session_enabled_at(const char *enable_path) {
     if (n != 36 && !(n == 37 && stored[36] == '\n')) return 0;
     stored[36] = '\0';
     return !strcmp(current, stored);
+}
+
+static inline int lhook_session_enabled_at(const char *enable_path) {
+    if (!enable_path || !enable_path[0]) return 0;
+    char current[64] = {0};
+    if (!lhook_boot_id(current)) return 0;
+    return lhook_session_enabled_for_uuid_at(enable_path, current);
 }
 
 /* Atomically publish the current boot-session UUID to enable_path (mode 0644).

@@ -64,6 +64,8 @@ def compile_host_l8reboot(
         flags.append(f"-DL8_JBROOT_APPS_DIR={c_string_literal(str(apps_dir))}")
     if var_jb_path is not None or apps_dir is not None:
         flags.append("-DL8_JBROOT_SKIP_UID_CHECK")
+    if require_root == 0:
+        flags.append("-DLHOOK_SESSION_SKIP_UID_CHECK")
     if uname_version is not None:
         flags.append(f"-DL8REBOOT_UNAME_VERSION={c_string_literal(uname_version)}")
     if extra_flags:

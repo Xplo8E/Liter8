@@ -605,10 +605,17 @@ static inline const char *lhook_xml_find_str(const char *p, const char *end, con
         return NULL;
     }
     const char *last = end - nlen;
-    for (const char *cur = p; cur <= last; cur++) {
-        if (memcmp(cur, needle, nlen) == 0) {
-            return cur;
+    unsigned char first = (unsigned char)needle[0];
+    const char *cur = p;
+    while (cur <= last) {
+        const char *hit = (const char *)memchr(cur, first, (size_t)(last - cur) + 1u);
+        if (!hit) {
+            return NULL;
         }
+        if (memcmp(hit, needle, nlen) == 0) {
+            return hit;
+        }
+        cur = hit + 1;
     }
     return NULL;
 }
