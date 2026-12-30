@@ -87,7 +87,7 @@ public enum KernelCredentialManagerProbe: Sendable {
                 return AbsenceReport(
                     name: name,
                     referenceHit: try reference.pattern.firstMatch(in: image, layout: layout),
-                    nameHit: image.findAll(utf8: name).first
+                    nameHit: image.firstOffset(utf8: name)
                 )
             }
         )

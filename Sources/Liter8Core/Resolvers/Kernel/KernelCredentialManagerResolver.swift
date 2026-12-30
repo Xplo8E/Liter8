@@ -67,11 +67,17 @@ public struct KernelCredentialManagerResolver: Sendable {
         // still a claim about this recording, not a proof of absence.
         try verifyAbsences(signatures, in: image, layout: layout)
 
-        // Resolve the strict signatures first. Besides being independently
-        // useful evidence, they become the ordering rails for the four bodies
-        // whose internal implementation drifted.
-        for (index, descriptor) in functions.enumerated() where !descriptor.needsScoring {
-            resolved[index] = try descriptor.pattern.uniqueMatch(in: image, layout: layout)
+        // Resolve the strict signatures in one executable pass. Besides being
+        // independently useful evidence, they become the ordering rails for the
+        // four bodies whose internal implementation drifted.
+        let strictIndices = functions.indices.filter { !functions[$0].needsScoring }
+        let strictHits = MaskedInstructionPattern.allMatches(
+            for: strictIndices.map { functions[$0].pattern },
+            in: image,
+            layout: layout
+        )
+        for (pos, index) in strictIndices.enumerated() {
+            resolved[index] = try strictHits[pos].uniqueCandidate(functions[index].pattern.name)
         }
 
         for (index, descriptor) in functions.enumerated() where descriptor.needsScoring {
@@ -132,6 +138,7 @@ public struct KernelCredentialManagerResolver: Sendable {
         in image: BinaryImage,
         layout: MachOLayout
     ) throws {
+        var absentRefs: [(name: String, pattern: MaskedInstructionPattern)] = []
         for name in signatures.absent {
             guard !signatures.functions.contains(where: { $0.name == name }) else {
                 // Unreachable from a shipped family: no recorded variant lists a
@@ -147,17 +154,26 @@ public struct KernelCredentialManagerResolver: Sendable {
                     "no recorded reference shape to verify absent method \(name)"
                 )
             }
-            if let hit = try reference.pattern.firstMatch(in: image, layout: layout) {
+            absentRefs.append((name, reference.pattern))
+        }
+        guard !absentRefs.isEmpty else { return }
+        let hitLists = MaskedInstructionPattern.allMatches(
+            for: absentRefs.map(\.pattern),
+            in: image,
+            layout: layout
+        )
+        for (index, entry) in absentRefs.enumerated() {
+            if let hit = hitLists[index].first {
                 throw PatchfinderError.invalidPatch(
                     id: Self.name,
-                    reason: "\(name) is recorded absent for \(signatures.id)"
+                    reason: "\(entry.name) is recorded absent for \(signatures.id)"
                         + " but its shape matches at \(hit.hex)"
                 )
             }
-            if let hit = image.findAll(utf8: name).first {
+            if let hit = image.firstOffset(utf8: entry.name) {
                 throw PatchfinderError.invalidPatch(
                     id: Self.name,
-                    reason: "\(name) is recorded absent for \(signatures.id)"
+                    reason: "\(entry.name) is recorded absent for \(signatures.id)"
                         + " but its name occurs at \(hit.hex)"
                 )
             }
@@ -178,27 +194,41 @@ public struct KernelCredentialManagerResolver: Sendable {
         guard let lowerNeighbor else {
             throw PatchfinderError.noCandidate("lower neighbor for \(descriptor.name)")
         }
-        let signatureBytes = UInt64(descriptor.pattern.values.count * 4)
+        let values = descriptor.pattern.values
+        let masks = descriptor.pattern.masks
+        let signatureBytes = UInt64(values.count * 4)
         var scores: [(matches: Int, offset: UInt64)] = []
 
-        for range in layout.executableFileRanges {
-            let lower = max(range.lowerBound, lowerNeighbor + 4)
-            let upper = min(range.upperBound, upperNeighbor ?? range.upperBound)
-            guard upper > lower, upper - lower >= signatureBytes else { continue }
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for range in layout.executableFileRanges {
+                let lower = max(range.lowerBound, lowerNeighbor + 4)
+                let upper = min(min(range.upperBound, imageEnd), upperNeighbor ?? range.upperBound)
+                guard upper > lower, upper - lower >= signatureBytes else { continue }
 
-            var offset = (lower + 3) & ~UInt64(3)
-            while offset + signatureBytes <= upper {
-                let first = try image.readUInt32(at: offset)
-                // PACIBSP is the normal arm64e entry. One ACM leaf begins with
-                // BTI C instead, so both are accepted and everything else is
-                // excluded before the more expensive 32-word comparison.
-                if first == 0xD503_237F || first == 0xD503_245F { // PACIBSP or BTI C
-                    scores.append((
-                        try descriptor.pattern.matchingWordCount(in: image, at: offset),
-                        offset
+                let last = Int(upper - signatureBytes)
+                var offset = Int((lower + 3) & ~UInt64(3))
+                while offset <= last {
+                    let first = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: offset,
+                        as: UInt32.self
                     ))
+                    // PACIBSP is the normal arm64e entry. One ACM leaf begins with
+                    // BTI C instead, so both are accepted and everything else is
+                    // excluded before the more expensive 32-word comparison.
+                    if first == 0xD503_237F || first == 0xD503_245F { // PACIBSP or BTI C
+                        var count = 0
+                        for index in 0..<values.count {
+                            let word = UInt32(littleEndian: raw.loadUnaligned(
+                                fromByteOffset: offset + index * 4,
+                                as: UInt32.self
+                            ))
+                            if word & masks[index] == values[index] { count += 1 }
+                        }
+                        scores.append((count, UInt64(offset)))
+                    }
+                    offset += 4
                 }
-                offset += 4
             }
         }
 

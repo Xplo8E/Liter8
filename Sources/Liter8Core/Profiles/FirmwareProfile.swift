@@ -505,8 +505,48 @@ public enum KernelResolverProfileRegistry {
     /// Returning nil is intentional: unknown firmware must never be silently
     /// labelled as one of the reviewed builds.
     public static func detect(in image: BinaryImage) -> KernelResolverProfile? {
-        let matches = profiles.filter {
-            !image.findAll(utf8: $0.embeddedFingerprint).isEmpty
+        // Every registered XNU fingerprint begins with "xnu-". Finding that
+        // shared prefix once avoids scanning a 55-70 MB kernelcache once per
+        // profile while still checking every profile for ambiguity.
+        let prefix = Data("xnu-".utf8)
+        let prefixBytes = Array("xnu-".utf8)
+        var xnuProfiles: [(profile: KernelResolverProfile, bytes: [UInt8])] = []
+        var otherProfiles: [KernelResolverProfile] = []
+        for profile in profiles {
+            let utf8 = Array(profile.embeddedFingerprint.utf8)
+            if utf8.starts(with: prefixBytes) {
+                xnuProfiles.append((profile, utf8))
+            } else {
+                otherProfiles.append(profile)
+            }
+        }
+
+        var matchedIDs: Set<String> = []
+        var matches: [KernelResolverProfile] = []
+        if !xnuProfiles.isEmpty {
+            let hits = image.findAll(prefix)
+            image.withRawBuffer { raw in
+                guard let base = raw.baseAddress else { return }
+                let total = raw.count
+                for hit in hits {
+                    let start = Int(hit)
+                    for entry in xnuProfiles where !matchedIDs.contains(entry.profile.id) {
+                        let len = entry.bytes.count
+                        guard start + len <= total else { continue }
+                        let equal = entry.bytes.withUnsafeBytes { needle in
+                            memcmp(base.advanced(by: start), needle.baseAddress, len) == 0
+                        }
+                        if equal {
+                            matchedIDs.insert(entry.profile.id)
+                            matches.append(entry.profile)
+                        }
+                    }
+                    if matchedIDs.count == xnuProfiles.count { break }
+                }
+            }
+        }
+        for profile in otherProfiles where image.contains(utf8: profile.embeddedFingerprint) {
+            matches.append(profile)
         }
         return matches.count == 1 ? matches[0] : nil
     }
