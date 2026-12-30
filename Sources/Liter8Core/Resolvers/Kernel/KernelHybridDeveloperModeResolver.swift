@@ -49,20 +49,60 @@ public struct KernelHybridDeveloperModeResolver: Sendable {
         )
 
         var matches: [InlineMatch] = []
-        for range in ranges {
-            let rangeEnd = min(range.upperBound, UInt64(image.count))
-            var cursor = (range.lowerBound + 3) & ~UInt64(3)
-            while cursor + 16 <= rangeEnd {
-                if cursor != accessorStart,
-                   let match = try inlineCheck(
-                       at: cursor,
-                       in: image,
-                       layout: layout,
-                       pointerVA: pointerVA
-                   ) {
-                    matches.append(match)
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for seg in layout.executableSegments {
+                let upper = min(seg.fileRange.upperBound, imageEnd)
+                guard upper > seg.fileRange.lowerBound, upper - seg.fileRange.lowerBound >= 16 else {
+                    continue
                 }
-                cursor += 4
+                let last = Int(upper - 16)
+                let vmDelta = seg.virtualAddress &- seg.fileOffset
+                var cursor = Int((seg.fileRange.lowerBound + 3) & ~UInt64(3))
+                while cursor <= last {
+                    if UInt64(cursor) != accessorStart {
+                        let adrp = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
+                        if adrp & 0x9F00_0000 == 0x9000_0000 { // ADRP
+                            let page = ARM64.adrpTarget(instruction: adrp, at: UInt64(cursor) &+ vmDelta)
+                            // LDR Xt,[Xn,#imm12*8] spans at most 0x7FF8 bytes above page.
+                            if (pointerVA &- page) <= 0x7FF8 {
+                                let ldr = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor + 4, as: UInt32.self))
+                                if ldr & 0xFFC0_0000 == 0xF940_0000 {
+                                    let adrpRegister = adrp & 0x1F
+                                    let baseRegister = (ldr >> 5) & 0x1F
+                                    let pointerRegister = ldr & 0x1F
+                                    let ldrByteOffset = UInt64((ldr >> 10) & 0xFFF) * 8
+                                    if baseRegister == adrpRegister,
+                                       pointerRegister != 31,
+                                       page &+ ldrByteOffset == pointerVA
+                                    {
+                                        let cbz = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor + 8, as: UInt32.self))
+                                        if cbz & 0x7E00_0000 == 0x3400_0000, // CBZ/CBNZ
+                                           cbz & 0x8000_0000 != 0,           // 64-bit
+                                           cbz & 0x1F == pointerRegister
+                                        {
+                                            let ldrb = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor + 12, as: UInt32.self))
+                                            let destination = ldrb & 0x1F
+                                            if ldrb & 0xFFC0_0000 == 0x3940_0000, // LDRB Wt,[Xn,#imm12]
+                                               (ldrb >> 5) & 0x1F == pointerRegister,
+                                               (ldrb >> 10) & 0xFFF == 0,
+                                               destination != 31 // dead probe into wzr, not a test
+                                            {
+                                                matches.append(InlineMatch(
+                                                    offset: UInt64(cursor + 12),
+                                                    word: ldrb,
+                                                    destination: destination,
+                                                    pointerRegister: pointerRegister
+                                                ))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cursor += 4
+                }
             }
         }
 
@@ -106,21 +146,31 @@ public struct KernelHybridDeveloperModeResolver: Sendable {
         ranges: [Range<UInt64>]
     ) throws -> UInt64 {
         var hits: [UInt64] = []
-        for range in ranges {
-            let rangeEnd = min(range.upperBound, UInt64(image.count))
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 24 <= rangeEnd {
-                let words = try (0..<6).map { try image.readUInt32(at: offset + UInt64($0 * 4)) }
-                let isAdrpX8 = words[0] & 0x9F00_001F == 0x9000_0008
-                let isLdrX8FromX8 = words[1] & 0xFFC0_03FF == 0xF940_0108
-                let isCbzX8 = words[2] & 0xFF00_001F == 0xB400_0008
-                let isLdrbW8FromX8 = words[3] & 0xFFC0_03FF == 0x3940_0108
-                let isAndW0W8One = words[4] == 0x1200_0100
-                if isAdrpX8, isLdrX8FromX8, isCbzX8,
-                   isLdrbW8FromX8, isAndW0W8One, ARM64.isReturn(words[5]) {
-                    hits.append(offset)
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for range in ranges {
+                let rangeEnd = min(range.upperBound, imageEnd)
+                guard rangeEnd > range.lowerBound, rangeEnd - range.lowerBound >= 24 else { continue }
+                let last = Int(rangeEnd - 24)
+                var offset = Int((range.lowerBound + 3) & ~UInt64(3))
+                while offset <= last {
+                    let w0 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                    if w0 & 0x9F00_001F == 0x9000_0008 {
+                        let w1 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self))
+                        let w2 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self))
+                        let w3 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 12, as: UInt32.self))
+                        let w4 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 16, as: UInt32.self))
+                        let w5 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 20, as: UInt32.self))
+                        if w1 & 0xFFC0_03FF == 0xF940_0108,
+                           w2 & 0xFF00_001F == 0xB400_0008,
+                           w3 & 0xFFC0_03FF == 0x3940_0108,
+                           w4 == 0x1200_0100,
+                           ARM64.isReturn(w5) {
+                            hits.append(UInt64(offset))
+                        }
+                    }
+                    offset += 4
                 }
-                offset += 4
             }
         }
         guard let match = hits.only else {
@@ -147,49 +197,6 @@ public struct KernelHybridDeveloperModeResolver: Sendable {
         let page = ARM64.adrpTarget(instruction: adrp, at: startVA)
         let ldrByteOffset = UInt64((ldr >> 10) & 0xFFF) * 8
         return page &+ ldrByteOffset
-    }
-
-    private func inlineCheck(
-        at cursor: UInt64,
-        in image: BinaryImage,
-        layout: MachOLayout,
-        pointerVA: UInt64
-    ) throws -> InlineMatch? {
-        let adrp = try image.readUInt32(at: cursor)
-        guard adrp & 0x9F00_0000 == 0x9000_0000, // ADRP
-              let cursorVA = layout.virtualAddress(forFileOffset: cursor)
-        else { return nil }
-
-        let ldr = try image.readUInt32(at: cursor + 4)
-        // LDR Xt,[Xn,#imm12*8], same width class as the accessor's first pair.
-        guard ldr & 0xFFC0_0000 == 0xF940_0000 else { return nil }
-        let adrpRegister = adrp & 0x1F
-        let baseRegister = (ldr >> 5) & 0x1F
-        let pointerRegister = ldr & 0x1F
-        guard baseRegister == adrpRegister, pointerRegister != 31 else { return nil }
-        let ldrByteOffset = UInt64((ldr >> 10) & 0xFFF) * 8
-        guard ARM64.adrpTarget(instruction: adrp, at: cursorVA) &+ ldrByteOffset == pointerVA else {
-            return nil
-        }
-
-        // The pointer is nil-checked before the byte load. It must be the
-        // 64-bit CBZ/CBNZ form; the branch destination is irrelevant because
-        // the load is only reached when the pointer is valid.
-        let cbz = try image.readUInt32(at: cursor + 8)
-        guard cbz & 0x7E00_0000 == 0x3400_0000, // CBZ/CBNZ
-              cbz & 0x8000_0000 != 0, // 64-bit
-              cbz & 0x1F == pointerRegister
-        else { return nil }
-
-        let ldrb = try image.readUInt32(at: cursor + 12)
-        guard ldrb & 0xFFC0_0000 == 0x3940_0000, // LDRB Wt,[Xn,#imm12]
-              (ldrb >> 5) & 0x1F == pointerRegister,
-              (ldrb >> 10) & 0xFFF == 0
-        else { return nil }
-        let destination = ldrb & 0x1F
-        guard destination != 31 else { return nil } // dead probe into wzr, not a test
-
-        return InlineMatch(offset: cursor + 12, word: ldrb, destination: destination, pointerRegister: pointerRegister)
     }
 }
 

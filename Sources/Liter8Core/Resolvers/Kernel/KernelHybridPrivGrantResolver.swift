@@ -392,16 +392,12 @@ public struct KernelHybridPrivGrantResolver: Sendable {
             throw PatchfinderError.missingAnchor(anchor)
         }
 
-        var xrefs: [ADRPAddReference] = []
-        for sOff in strings {
-            let refs = try ARM64.adrpAddReferences(
-                in: image,
-                to: layout.virtualAddress(forFileOffset: sOff) ?? sOff,
-                scanRanges: [sandboxExec],
-                addressForFileOffset: { layout.virtualAddress(forFileOffset: $0) ?? $0 }
-            )
-            xrefs.append(contentsOf: refs)
-        }
+        let xrefs = try ARM64.adrpAddReferences(
+            in: image,
+            toTargets: strings.map { layout.virtualAddress(forFileOffset: $0) ?? $0 },
+            scanRanges: [sandboxExec],
+            addressForFileOffset: { layout.virtualAddress(forFileOffset: $0) ?? $0 }
+        )
         guard let ref = xrefs.only else {
             if xrefs.isEmpty {
                 throw PatchfinderError.missingAnchor("\(anchor) xref in Sandbox")
@@ -421,15 +417,21 @@ public struct KernelHybridPrivGrantResolver: Sendable {
         }
 
         var callers: Set<UInt64> = []
-        var cursor = (sandboxExec.lowerBound + 3) & ~UInt64(3)
-        while cursor + 4 <= sandboxExec.upperBound {
-            let w = try image.readUInt32(at: cursor)
-            if Self.decodeBranchLinkTarget(word: w, at: cursor, layout: layout) == amfiInit,
-               let fn = ARM64.functionStart(beforeOrAt: cursor, in: image, layout: layout)
-            {
-                callers.insert(fn)
+        image.withRawBuffer { raw in
+            let upper = min(sandboxExec.upperBound, UInt64(raw.count))
+            guard upper >= 4 else { return }
+            let last = Int(upper - 4)
+            var cursor = Int((sandboxExec.lowerBound + 3) & ~UInt64(3))
+            while cursor <= last {
+                let w = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
+                if w & 0xFC00_0000 == 0x9400_0000,
+                   Self.decodeBranchLinkTarget(word: w, at: UInt64(cursor), layout: layout) == amfiInit,
+                   let fn = ARM64.functionStart(beforeOrAt: UInt64(cursor), in: image, layout: layout)
+                {
+                    callers.insert(fn)
+                }
+                cursor += 4
             }
-            cursor += 4
         }
 
         if let unique = callers.only {
@@ -445,11 +447,10 @@ public struct KernelHybridPrivGrantResolver: Sendable {
         let appGroupsAnchor = "com.apple.security.application-groups"
         let appGroupsStrings = image.findAll(utf8: appGroupsAnchor, nulTerminated: true)
         var narrowed: Set<UInt64> = []
-        for sOff in appGroupsStrings {
-            let sVA = layout.virtualAddress(forFileOffset: sOff) ?? sOff
+        if !appGroupsStrings.isEmpty {
             let refs = try ARM64.adrpAddReferences(
                 in: image,
-                to: sVA,
+                toTargets: appGroupsStrings.map { layout.virtualAddress(forFileOffset: $0) ?? $0 },
                 scanRanges: [sandboxExec],
                 addressForFileOffset: { layout.virtualAddress(forFileOffset: $0) ?? $0 }
             )
