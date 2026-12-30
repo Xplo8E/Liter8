@@ -70,7 +70,8 @@ stored-DDI reboot testing, and unverified subsystems below.
 | Wi-Fi auto-join | **Fixed (`[HW]`)** | `5e4e5cb`: `KernelHybridPPMResolver` bridges `24B156` legacy `libPPM` selector `12` to `22H390` `sMethods[12]`; `en0` auto-joins without opening Settings | Wake/unlock transitions and long-uptime repeat boots |
 | `D431` jetsam product type (`"iPhone12,5"` -> `"D431"`) | **Fixed (`[HW]`)** | `3bdc1f9`: deployed updated `lhook.dylib` and `l8hybrid27.dylib`; live `launchctl print` confirms real `D431.plist` priorities and limits; `8h 45m` uptime with `0` daemon crashes | Reboot test with stored `ddi-bak-20261229233924` restored |
 | Early-boot domestic passcode | **Fixed (`[HW]`)** | `3bdc1f9`: `lhook.c` directly `dlopen`s `l8localauth.dylib` before `.lhook_enabled` matches the boot session; prompt appeared immediately while stale | Repeat boots and host test coverage for RootHide `DATA_RW` / `xpcproxy` `g_saved_tokens` reuse |
-| `--with-sep` / iCloud shims (`.liter8-sep-ctkd`, `.liter8-icloud`) | **Sign-out/in verified (`[HW]`, live Piece B); deploy pending** | Piece A (`87f4778f…`) deployed on `/mnt1/usr/lib/l8usermanager.dylib`; Piece B (`PERSONA_SYSTEM=4` / `PERSONA_SYSTEM_PROXY=6` for `uid=501`) live-proven via in-memory personas `197`/`199`, unblocking `mach_voucher_persona_for_originator` and full iCloud sign-out + sign-in. Combined `86d797dc…` passes `9/9` host tests | SSHRD deploy + reboot test of Piece B (`86d797dc…`), Family Sharing (`"Thông tin gia đình không có sẵn"`), APNs push delivery, and Octagon circle join |
+| `--with-sep` / iCloud shims (`.liter8-sep-ctkd`, `.liter8-icloud`) | **Sign-out/in verified (`[HW]`, live Piece B); deploy pending** | Piece A (`87f4778f…`) deployed on `/mnt1/usr/lib/l8usermanager.dylib`; Piece B (`PERSONA_SYSTEM=4` / `PERSONA_SYSTEM_PROXY=6` for `uid=501`) live-proven via in-memory personas `197`/`199`, unblocking `mach_voucher_persona_for_originator` and full iCloud sign-out + sign-in. Combined `86d797dc…` passes `9/9` host tests | SSHRD deploy + reboot test of Piece B (`86d797dc…`), APNs push delivery, and Octagon circle join |
+| iCloud Family Sharing (`com.apple.familycircled`) | **Fixed (`[HW]`)** | `device/userland_fixups.py` and `device/sshrd_provision.sh` keep `com.apple.familycircled` explicitly enabled (`false`) in `disabled.plist` under `--with-sep` while leaving the other 4 ScreenTime/FamilyControls labels disabled for SEP-less Setup safety. Enabled and bootstrapped live (`pid 5391`, `NO_FAMILY_CRASH`); operator confirmed Settings -> iCloud -> Family loads | Fresh `--with-sep` SSHRD provision round-trip and reboot check |
 | OwnGoal Stripe `1900` APT alignment | **Verified (`[HW]`)** | Deployed missing `owngoal-procursus.gpg` (`839ccffa…`) and updated `procursus.sources` (`c7efa0b4…`) over SSHRD without downgrading `3` newer packages or wiping `dpkg/status`; `7/7` core binaries matched byte-for-byte; `apt-get update` exited `0` verifying `InRelease` | Fresh clean-install provisioning test on a blank `.jbroot-*` |
 
 ## Verified follow-up fixes (2026-12-29)
@@ -182,5 +183,16 @@ stored-DDI reboot testing, and unverified subsystems below.
     (`c7efa0b4…`, backup in `r18-sshrd-bak/procursus.sources.orig`) over SSHRD
     without overwriting `dpkg/status`; `apt-get update` exited `0` verifying
     `https://stripe.owngoal.dev 1900 InRelease`.
-  - **Remaining open item:** Settings -> iCloud -> Family Sharing displays
-    `"Thông tin gia đình không có sẵn"` (not yet investigated).
+  - **iCloud Family Sharing (fixed & verified live):** `com.apple.familycircled`
+    was disabled in `/private/var/db/com.apple.xpc.launchd/disabled.plist`
+    because `device/userland_fixups.py` listed it in `SCREEN_TIME_LABELS` for
+    the SEP-less Setup deadlock (`com.apple.familynotificationd.plist` actually
+    uses label `com.apple.familynotification`, so it stayed loaded). Backed up
+    `disabled.plist` to `r18-sshrd-bak/disabled.plist.before-family`, ran
+    `launchctl enable system/com.apple.familycircled` (persisted as `false`),
+    bootstrapped `/rootfs/System/Library/LaunchDaemons/com.apple.familycircled.plist`,
+    and kickstarted it (`pid 5391`, `0` crashes); the operator confirmed
+    Settings -> iCloud -> Family Sharing loads. Made permanent via `--with-sep`
+    on `device/userland_fixups.py screen-time` and `device/sshrd_provision.sh`
+    (keeping all 5 labels disabled on default SEP-less boots). Fresh
+    `--with-sep` SSHRD re-provisioning and reboot verification remain pending.

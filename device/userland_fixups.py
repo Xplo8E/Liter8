@@ -28,6 +28,15 @@ SCREEN_TIME_LABELS = (
     "com.apple.familynotificationd",
 )
 
+# On --with-sep boots, Apple services and iCloud run against live hardware SEP.
+# com.apple.familycircled serves iCloud Family Sharing (its plist exposes
+# com.apple.familycircle.agent and related Mach services) and must not stay
+# disabled there; SEP-less boots keep all five labels disabled to avoid the
+# Setup deadlock.
+WITH_SEP_ENABLED_LABELS = (
+    "com.apple.familycircled",
+)
+
 
 def run(arguments: list[object], *, capture: bool = False) -> subprocess.CompletedProcess[bytes]:
     """Run one tool without a shell so paths and signing arguments stay literal."""
@@ -198,8 +207,8 @@ def load_plist(path: Path) -> dict[str, object]:
     return document
 
 
-def screen_time(path: Path, *, verify_only: bool) -> None:
-    """Set or verify launchd's five fail-fast ScreenTime overrides."""
+def screen_time(path: Path, *, verify_only: bool, with_sep: bool = False) -> None:
+    """Set or verify launchd's ScreenTime overrides (keeping familycircled enabled on --with-sep)."""
     if path.exists():
         document = load_plist(path)
     elif verify_only:
@@ -207,20 +216,38 @@ def screen_time(path: Path, *, verify_only: bool) -> None:
     else:
         document = {}
 
-    missing = [label for label in SCREEN_TIME_LABELS if document.get(label) is not True]
+    enabled_labels = WITH_SEP_ENABLED_LABELS if with_sep else ()
+    disabled_labels = tuple(
+        label for label in SCREEN_TIME_LABELS if label not in enabled_labels
+    )
+    missing = [label for label in disabled_labels if document.get(label) is not True]
+    still_disabled = [label for label in enabled_labels if document.get(label) is not False]
     if verify_only:
+        problems = []
         if missing:
-            raise SystemExit(f"[!] ScreenTime overrides missing: {', '.join(missing)}")
-        print(f"[+] all {len(SCREEN_TIME_LABELS)} ScreenTime overrides are enabled")
+            problems.append(f"missing disabled overrides: {', '.join(missing)}")
+        if still_disabled:
+            problems.append(f"labels not explicitly enabled: {', '.join(still_disabled)}")
+        if problems:
+            raise SystemExit(f"[!] ScreenTime overrides mismatch ({'; '.join(problems)})")
+        if with_sep:
+            print(
+                f"[+] {len(disabled_labels)} ScreenTime overrides disabled and "
+                f"{', '.join(enabled_labels)} enabled (--with-sep)"
+            )
+        else:
+            print(f"[+] all {len(disabled_labels)} ScreenTime overrides are enabled")
         return
 
-    for label in SCREEN_TIME_LABELS:
+    for label in disabled_labels:
         document[label] = True
+    for label in enabled_labels:
+        document[label] = False
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as stream:
         # launchd reads this particular override database as a binary plist.
         plistlib.dump(document, stream, fmt=plistlib.FMT_BINARY, sort_keys=True)
-    screen_time(path, verify_only=True)
+    screen_time(path, verify_only=True, with_sep=with_sep)
 
 
 def main() -> None:
@@ -249,6 +276,7 @@ def main() -> None:
     overrides = subcommands.add_parser("screen-time")
     overrides.add_argument("plist", type=Path)
     overrides.add_argument("--verify", action="store_true")
+    overrides.add_argument("--with-sep", action="store_true")
 
     arguments = parser.parse_args()
     if arguments.command == "binary":
@@ -263,7 +291,7 @@ def main() -> None:
             records=arguments.records,
         )
     else:
-        screen_time(arguments.plist, verify_only=arguments.verify)
+        screen_time(arguments.plist, verify_only=arguments.verify, with_sep=arguments.with_sep)
 
 
 if __name__ == "__main__":

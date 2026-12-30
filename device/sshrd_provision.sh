@@ -1545,12 +1545,16 @@ fi
 # ------------------------------------------------------------- ScreenTime
 # ScreenTimeAgent accepts Setup's XPC request but cannot answer in this SEP-less
 # environment. Refusing its on-demand launch makes Setup fail fast instead of
-# waiting for the watchdog and restarting at the Hello screen.
+# waiting for the watchdog and restarting at the Hello screen. On --with-sep
+# boots, keep com.apple.familycircled explicitly enabled so iCloud Family
+# Sharing works while leaving the remaining four labels disabled.
 if wants screentime && [ "$CHECK_ONLY" = 0 ]; then
     say "ScreenTime Setup deadlock override"
     DISABLED_DEVICE=/mnt2/db/com.apple.xpc.launchd/disabled.plist
     DISABLED_LOCAL=payload/.work/disabled.plist
     DISABLED_STAGE=$DISABLED_DEVICE.liter8-new
+    ST_SEP_FLAG=""
+    [ "$WITH_SEP" = 1 ] && ST_SEP_FLAG="--with-sep"
     mkdir -p payload/.work
 
     if sh_dev "[ -f '$DISABLED_DEVICE' ]"; then
@@ -1561,7 +1565,7 @@ if wants screentime && [ "$CHECK_ONLY" = 0 ]; then
         # database. Do not create a zero-byte file, which is not a valid plist.
         unlink "$DISABLED_LOCAL" 2>/dev/null || true
     fi
-    python3 userland_fixups.py screen-time "$DISABLED_LOCAL" \
+    python3 userland_fixups.py screen-time "$DISABLED_LOCAL" ${ST_SEP_FLAG:+"$ST_SEP_FLAG"} \
         || die "could not build ScreenTime overrides"
     put "$DISABLED_LOCAL" "$DISABLED_STAGE"
     must_dev "
@@ -1577,7 +1581,11 @@ echo DONE_OK
         || die "could not read back ScreenTime overrides"
     cmp "$DISABLED_LOCAL" payload/.work/disabled.readback \
         || die "ScreenTime override readback mismatch"
-    ok "five ScreenTime and FamilyControls override labels installed"
+    if [ "$WITH_SEP" = 1 ]; then
+        ok "four ScreenTime/FamilyControls override labels installed; com.apple.familycircled enabled (--with-sep)"
+    else
+        ok "five ScreenTime and FamilyControls override labels installed"
+    fi
 fi
 
 # --------------------------------------------------------------- injection
@@ -3139,10 +3147,12 @@ else
 fi
 report "oslog reader" "$oslog_state"
 
+ST_VERIFY_SEP_FLAG=""
+[ "$WITH_SEP" = 1 ] && ST_VERIFY_SEP_FLAG="--with-sep"
 sh_dev '/bin/cat /mnt2/db/com.apple.xpc.launchd/disabled.plist' \
     > payload/.work/verify.disabled.plist 2>/dev/null || true
 if [ -s payload/.work/verify.disabled.plist ] && \
-   python3 userland_fixups.py screen-time payload/.work/verify.disabled.plist --verify \
+   python3 userland_fixups.py screen-time payload/.work/verify.disabled.plist --verify ${ST_VERIFY_SEP_FLAG:+"$ST_VERIFY_SEP_FLAG"} \
        >/dev/null 2>&1; then
     screentime_state=OK
 else
