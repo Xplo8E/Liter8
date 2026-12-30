@@ -105,14 +105,19 @@ char *libroot_dyn_jbroot_path(const char *path, char *buf) {
     if (!prefix || prefix[0] == '\0') {
         return NULL;
     }
-    if (path && strncmp(path, prefix, strlen(prefix)) == 0) {
-        size_t plen = strlen(path);
-        if (buf) {
-            if (plen >= PATH_MAX) return NULL;
-            memcpy(buf, path, plen + 1);
-            return buf;
+    if (path) {
+        size_t prefix_len = l8_jbroot_trimmed_len(prefix);
+        if (prefix_len > 0 &&
+            strncmp(path, prefix, prefix_len) == 0 &&
+            (path[prefix_len] == '/' || path[prefix_len] == '\0')) {
+            size_t plen = strlen(path);
+            if (buf) {
+                if (plen >= PATH_MAX) return NULL;
+                memcpy(buf, path, plen + 1);
+                return buf;
+            }
+            return strdup(path);
         }
-        return strdup(path);
     }
     return l8_libroot_format_path(prefix, path, buf);
 }
