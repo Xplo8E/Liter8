@@ -720,6 +720,26 @@ elif [[ "$JB_MODE" == roothide ]]; then
         die "bootstrap outputs failed verification; retry script was restored"
     fi
     sh_dev "$RPATH; rm -f '$JBROOT/prep_bootstrap.sh.liter8-backup'"
+    # Align with vphone-cli ensureRootHideBase: replace dangling dev -> /rootfs/dev,
+    # ensure rootfs -> /, enforce pwd.db/spwd.db modes and verify id root, and
+    # generate missing OpenSSH host keys if /etc/ssh exists.
+    sh_dev "$RPATH
+        if [ -L '$JBROOT/dev' ] && [ \"\$(readlink '$JBROOT/dev')\" = '/rootfs/dev' ]; then
+            rm -f '$JBROOT/dev' && ln -s /dev '$JBROOT/dev'
+        elif [ ! -e '$JBROOT/dev' ] && [ ! -L '$JBROOT/dev' ]; then
+            ln -s /dev '$JBROOT/dev'
+        fi
+        [ -e '$JBROOT/rootfs' ] || [ -L '$JBROOT/rootfs' ] || ln -s / '$JBROOT/rootfs'
+        [ ! -f '$JBROOT/etc/pwd.db' ] || { chown 0:0 '$JBROOT/etc/pwd.db' && chmod 0644 '$JBROOT/etc/pwd.db'; }
+        [ ! -f '$JBROOT/etc/spwd.db' ] || { chown 0:0 '$JBROOT/etc/spwd.db' && chmod 0600 '$JBROOT/etc/spwd.db'; }
+        [ ! -x '$JBROOT/usr/bin/id' ] || '$JBROOT/usr/bin/id' root >/dev/null
+        if [ -d '$JBROOT/etc/ssh' ] && [ -x '$JBROOT/usr/bin/ssh-keygen' ]; then
+            if [ ! -e '$JBROOT/etc/ssh/ssh_host_ed25519_key' ] ||
+               [ ! -e '$JBROOT/etc/ssh/ssh_host_ecdsa_key' ] ||
+               [ ! -e '$JBROOT/etc/ssh/ssh_host_rsa_key' ]; then
+                '$JBROOT/usr/bin/ssh-keygen' -A >/dev/null 2>&1 || true
+            fi
+        fi" || die "RootHide base link/account/host-key verification failed"
     ok "packages, passwd databases and root/mobile zsh shells configured"
     fi
 else
@@ -1719,11 +1739,18 @@ post-invoke=$JBROOT/usr/libexec/liter8/roothide-fixlinks
             fi
         fi
 
-        # Ensure RootHide's Procursus iphoneos-arm64e mirror is configured and
-        # install ldid so tweaksign can ad-hoc sign packages installed via Sileo.
+        # Ensure the RootHide base APT mirror is configured (OwnGoal Stripe when its
+        # keyring is present, else legacy RootHide Procursus mirror) and install ldid
+        # so tweaksign can ad-hoc sign packages installed via Sileo.
         sh_dev "$RPATH
             src='$JBROOT/etc/apt/sources.list.d/procursus.sources'
-            if ! grep -q 'roothide.github.io/procursus' \"\$src\" 2>/dev/null; then
+            if [ -f '$JBROOT/usr/share/keyrings/owngoal-procursus.gpg' ]; then
+                if ! grep -q 'stripe.owngoal.dev' \"\$src\" 2>/dev/null; then
+                    mkdir -p '$JBROOT/etc/apt/sources.list.d' &&
+                    printf 'Types: deb\nURIs: https://stripe.owngoal.dev/\nSuites: 1900\nComponents: main\nSigned-By: /usr/share/keyrings/owngoal-procursus.gpg\n' | tee \"\$src.new\" >/dev/null &&
+                    chown 0:0 \"\$src.new\" && chmod 0644 \"\$src.new\" && mv -f \"\$src.new\" \"\$src\"
+                fi
+            elif ! grep -q 'roothide.github.io/procursus' \"\$src\" 2>/dev/null; then
                 mkdir -p '$JBROOT/etc/apt/sources.list.d' &&
                 printf 'Types: deb\nURIs: https://roothide.github.io/procursus/\nSuites: iphoneos-arm64e/1900\nComponents: main\n' | tee \"\$src.new\" >/dev/null &&
                 chown 0:0 \"\$src.new\" && chmod 0644 \"\$src.new\" && mv -f \"\$src.new\" \"\$src\"

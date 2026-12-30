@@ -3640,22 +3640,38 @@ exec /bin/sh -c "$translated"
         fixlinks = bs_work / "roothide_fixlinks.py"
         fixlinks.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
 
-        # Real members are ./var/jb/... (the archive is the rootless tree), and
-        # the script normalizes them before matching.
+        # Real RootHide members (OwnGoal Stripe) are root-relative (no ./var/jb prefix).
         required = [
-            "./var/jb/usr/bin/dash",
-            "./var/jb/bin/sh",
-            "./var/jb/usr/bin/sh",
-            "./var/jb/usr/sbin/shshd",
-            "./var/jb/usr/bin/zsh",
+            "./.procursus_strapped",
+            "./prep_bootstrap.sh",
+            "./usr/bin/dash",
+            "./bin/sh",
+            "./usr/bin/sh",
+            "./usr/bin/zsh",
+            "./usr/bin/apt",
+            "./usr/bin/dpkg",
+            "./usr/bin/launchctl",
+            "./usr/share/keyrings/owngoal-procursus.gpg",
         ]
-        setuids = [f"./var/jb/usr/bin/suid{i}" for i in range(7)] + ["./var/jb/usr/sbin/shshd"]
+        setuids = [
+            "./usr/bin/sudo",
+            "./usr/bin/su",
+            "./usr/bin/passwd",
+            "./usr/bin/login",
+            "./usr/bin/chpass",
+            "./usr/bin/newgrp",
+            "./usr/bin/quota",
+        ]
+        terminfo_collisions = [
+            "./usr/share/terminfo/N/NCR260VT300WPP",
+            "./usr/share/terminfo/n/ncr260vt300wpp",
+        ]
         filler = [
-            f"./var/jb/usr/share/filler/f{i:04d}"
-            for i in range(6597 - len(required) - (len(setuids) - 1) - 1)
+            f"./usr/share/filler/f{i:04d}"
+            for i in range(1050 - len(required) - len(setuids) - len(terminfo_collisions) - 1)
         ]
 
-        def make_tar(path: Path, names: list[str]) -> None:
+        def make_tar(path: Path, names: list[str], *, bad_suid: bool = False) -> None:
             with tarfile.open(path, "w:") as tf:
                 for name in names:
                     info = tarfile.TarInfo(name)
@@ -3664,35 +3680,40 @@ exec /bin/sh -c "$translated"
                         info.linkname = "."
                         tf.addfile(info)
                         continue
-                    if name in ("./var/jb/bin/sh", "./var/jb/usr/bin/sh"):
+                    if name in ("./bin/sh", "./usr/bin/sh"):
                         info.type = tarfile.SYMTYPE
-                        info.linkname = "/usr/bin/dash"
+                        info.linkname = ".jbroot/usr/bin/dash"
+                        tf.addfile(info)
+                        continue
+                    if name == "./usr/share/terminfo/N/NCR260VT300WPP":
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = "../n/ncr260vt300wpp"
                         tf.addfile(info)
                         continue
                     if name in setuids:
-                        info.mode = 0o4755
+                        info.mode = 0o755 if (bad_suid and name == "./usr/bin/quota") else 0o4755
                     payload = b"x"
                     info.size = len(payload)
                     tf.addfile(info, io.BytesIO(payload))
 
-        good_names = ["./.jbroot"] + required + filler + [u for u in setuids if u not in required]
-        assert len(good_names) == 6597, len(good_names)
+        good_names = ["./.jbroot"] + required + setuids + terminfo_collisions + filler
         tar_ok = bs_work / "ok.tar"
         make_tar(tar_ok, good_names)
+        ok_tgz = bs_work / "ok.tgz"
         ok = subprocess.run(
             ["python3", str(body_path), str(tar_ok), str(bs_work / "tree_ok"),
-             str(bs_work / "ok.tgz"), str(fixlinks)],
+             str(ok_tgz), str(fixlinks)],
             capture_output=True,
             text=True,
         )
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        with tarfile.open(ok_tgz, "r:gz") as ver_tf:
+            self.assertEqual(len(ver_tf.getmembers()), len(good_names))
 
-        # Same entry count and setuid count, but dash is gone and a filler entry
-        # took its place: only the required-path check can see this.
-        bad_names = [n for n in good_names if n != "./var/jb/usr/bin/dash"] + [
-            "./var/jb/usr/share/filler/extra"
+        # Missing required shell must fail closed even when archive size is valid.
+        bad_names = [n for n in good_names if n != "./usr/bin/dash"] + [
+            "./usr/share/filler/extra"
         ]
-        assert len(bad_names) == 6597
         tar_bad = bs_work / "bad.tar"
         make_tar(tar_bad, bad_names)
         bad = subprocess.run(
@@ -3703,8 +3724,32 @@ exec /bin/sh -c "$translated"
         )
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("missing required path(s)", bad.stdout + bad.stderr)
-        self.assertIn("var/jb/usr/bin/dash", bad.stdout + bad.stderr)
-        self.assertNotIn("expected 6597 entries", bad.stdout + bad.stderr)
+        self.assertIn("usr/bin/dash", bad.stdout + bad.stderr)
+
+        # Losing setuid on any core binary must fail closed.
+        tar_suid = bs_work / "suid.tar"
+        make_tar(tar_suid, good_names, bad_suid=True)
+        suid = subprocess.run(
+            ["python3", str(body_path), str(tar_suid), str(bs_work / "tree_suid"),
+             str(bs_work / "suid.tgz"), str(fixlinks)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(suid.returncode, 0)
+        self.assertIn("invalid core setuid binaries", suid.stdout + suid.stderr)
+
+        # Case collision outside usr/share/terminfo/ must still fail closed.
+        collide_names = good_names[:-1] + ["./usr/share/filler/F0000"]
+        tar_col = bs_work / "collide.tar"
+        make_tar(tar_col, collide_names)
+        col = subprocess.run(
+            ["python3", str(body_path), str(tar_col), str(bs_work / "tree_col"),
+             str(bs_work / "col.tgz"), str(fixlinks)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(col.returncode, 0)
+        self.assertIn("unexpected case-colliding entry", col.stdout + col.stderr)
 
     def test_finalize_roothide_lhook_deny_merge_and_rhcfg_seed(self):
         jbroot = self._populate_roothide_finalize_env()

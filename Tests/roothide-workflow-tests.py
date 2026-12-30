@@ -35,8 +35,9 @@ import device_userspace_reboot  # noqa: E402
 from liter8_workflow import Context, WorkflowError  # noqa: E402
 
 
-EXPECTED_ROOTHIDE_BOOTSTRAP_SHA256 = (
-    "73beee2f377199b522dc5cb201c913119bd80be8aa481d8a7cb1ef4d5b417eb6"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+SAMPLE_PIN_SHA256 = (
+    "217da066280cd2d0d1350fb4aeeea1e117f195e25ef8bf6154c4c20f03febe24"
 )
 VALID_JBROOT_NAME = ".jbroot-0123456789ABCDEF"
 # Verify our test fixture constant mathematically:
@@ -359,11 +360,8 @@ class RoothideWorkflowTests(unittest.TestCase):
 
     # ------------------------------------------------- device_provision.py tests
 
-    def test_device_provision_pins_exact_roothide_bootstrap_sha256(self) -> None:
-        self.assertEqual(
-            device_provision.ROOTHIDE_BOOTSTRAP_SHA256,
-            EXPECTED_ROOTHIDE_BOOTSTRAP_SHA256,
-        )
+    def test_device_provision_roothide_bootstrap_unpinned_by_default(self) -> None:
+        self.assertFalse(hasattr(device_provision, "ROOTHIDE_BOOTSTRAP_SHA256"))
 
     def test_device_provision_rejects_invalid_jb_mode_fail_closed(self) -> None:
         for bad_mode in ("bogus", "", "ROOTHIDE", "roothide ", "1"):
@@ -489,18 +487,18 @@ class RoothideWorkflowTests(unittest.TestCase):
                 finally:
                     os.chdir(previous_cwd)
 
-    def test_device_provision_roothide_rejects_corrupted_archive_and_accepts_pinned_hash(self) -> None:
+    def test_device_provision_roothide_validates_zstd_and_optional_pin(self) -> None:
         roothide_archive = self.resources / "device/bootstrap_roothide_1900.tar.zst"
         roothide_archive.write_bytes(b"corrupted-roothide-bootstrap")
 
-        # Real sha256_file rejects mismatched content in source/device.
-        with self.assertRaisesRegex(WorkflowError, "roothide bootstrap archive failed"):
+        # Non-zstd content fails closed.
+        with self.assertRaisesRegex(WorkflowError, "not a valid zstd archive"):
             self._run_provision(action="bootstrap", extra_env={"LITER8_JB_MODE": "roothide"})
 
         # Broken symlink also fails closed.
         roothide_archive.unlink()
         roothide_archive.symlink_to(self.root / "nonexistent.tar.zst")
-        with self.assertRaisesRegex(WorkflowError, "roothide bootstrap archive failed"):
+        with self.assertRaisesRegex(WorkflowError, "regular zstd archive"):
             self._run_provision(action="bootstrap", extra_env={"LITER8_JB_MODE": "roothide"})
 
         # Corrupted cached archive left in device-runtime/workflow fails closed too.
@@ -508,26 +506,28 @@ class RoothideWorkflowTests(unittest.TestCase):
         staged_workflow = self.work / "device-runtime/workflow"
         staged_workflow.mkdir(parents=True, exist_ok=True)
         (staged_workflow / "bootstrap_roothide_1900.tar.zst").write_bytes(b"tampered-stage")
-        with self.assertRaisesRegex(WorkflowError, "roothide bootstrap archive failed"):
+        with self.assertRaisesRegex(WorkflowError, "not a valid zstd archive"):
             self._run_provision(action="bootstrap", extra_env={"LITER8_JB_MODE": "roothide"})
         (staged_workflow / "bootstrap_roothide_1900.tar.zst").unlink()
 
-        # When sha256_file matches ROOTHIDE_BOOTSTRAP_SHA256, prepare_runtime succeeds and copies it.
-        roothide_archive.write_bytes(b"valid-placeholder")
-        real_sha256 = device_provision.sha256_file
-
-        def selective_sha(path: Path) -> str:
-            if path.name == "bootstrap_roothide_1900.tar.zst":
-                return EXPECTED_ROOTHIDE_BOOTSTRAP_SHA256
-            return real_sha256(path)
-
-        with patch.object(device_provision, "sha256_file", side_effect=selective_sha):
-            calls = self._run_provision(
-                action="bootstrap", extra_env={"LITER8_JB_MODE": "roothide"}
-            )
+        # Unpinned valid zstd archive succeeds without a hardcoded SHA-256 pin.
+        roothide_archive.write_bytes(ZSTD_MAGIC + b"valid-placeholder")
+        calls = self._run_provision(
+            action="bootstrap", extra_env={"LITER8_JB_MODE": "roothide"}
+        )
         self.assertEqual([c.args[0].name for c in calls], ["install_bootstrap.sh"])
         self.assertEqual(calls[0].kwargs["environment"]["LITER8_JB_MODE"], "roothide")
         self.assertTrue((staged_workflow / "bootstrap_roothide_1900.tar.zst").is_file())
+
+        # Optional LITER8_ROOTHIDE_BOOTSTRAP_SHA256 still fails closed on mismatch.
+        with self.assertRaisesRegex(WorkflowError, "roothide bootstrap archive failed"):
+            self._run_provision(
+                action="bootstrap",
+                extra_env={
+                    "LITER8_JB_MODE": "roothide",
+                    "LITER8_ROOTHIDE_BOOTSTRAP_SHA256": SAMPLE_PIN_SHA256,
+                },
+            )
 
     # ------------------------------------------ device_userspace_reboot.py tests
 

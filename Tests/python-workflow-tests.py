@@ -6018,12 +6018,11 @@ exec /bin/sh -c "$translated"
         self.assertNotEqual(res_sym.returncode, 0)
         self.assertIn("SYMLINK", res_sym.stdout)
 
-        # RootHide mode also verifies all 8 setuid binaries.
+        # RootHide mode verifies all 7 OwnGoal Stripe setuid binaries (no shshd).
         rh_mnt2 = self.root / "bs-rh-mnt2"
         rh_jb = rh_mnt2 / "containers/Bundle/Application/.jbroot-0123456789ABCDEF"
         for d in (
             rh_jb / "usr/bin",
-            rh_jb / "usr/sbin",
             rh_jb / "etc/apt/apt.conf.d",
             rh_jb / "var/cache/apt/archives/partial",
             rh_jb / "var/lib/apt/sileolists/partial",
@@ -6047,7 +6046,6 @@ exec /bin/sh -c "$translated"
             "usr/bin/chpass",
             "usr/bin/newgrp",
             "usr/bin/quota",
-            "usr/sbin/shshd",
         ):
             suid_p = rh_jb / rel
             suid_p.write_bytes(b"suid")

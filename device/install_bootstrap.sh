@@ -45,9 +45,11 @@ ZST=bootstrap_1900.tar.zst
 ZST_SHA=8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb
 
 RH_ZST=bootstrap_roothide_1900.tar.zst
-RH_ZST_URL="https://roothide.github.io/procursus/bootstraps/1900/bootstrap.tar.zst"
-RH_ZST_SHA=73beee2f377199b522dc5cb201c913119bd80be8aa481d8a7cb1ef4d5b417eb6
-RH_ZST_SIZE=20760617
+# OwnGoal Stripe latest bootstrap (https://github.com/owngoal-dev/owngoal-stripe, 0BSD).
+# Intentionally unpinned by default so fresh installs pull the latest release;
+# operators may set LITER8_ROOTHIDE_BOOTSTRAP_SHA256 to enforce a digest pin.
+RH_ZST_URL="${LITER8_ROOTHIDE_BOOTSTRAP_URL:-https://stripe.owngoal.dev/bootstraps/1900/bootstrap-iphoneos-arm64e.tar.zst}"
+RH_ZST_PIN="${LITER8_ROOTHIDE_BOOTSTRAP_SHA256:-}"
 
 # The bootstrap's own launchctl aborts on load from iOS 26 onwards: it imports
 # _launch_active_user_switch strongly and Apple removed that routine. See
@@ -91,9 +93,10 @@ Acquire::AllowDowngradeToInsecureRepositories "true";
 APT::Get::AllowUnauthenticated "true";'
 
 ROOTHIDE_PROCURSUS_SOURCES='Types: deb
-URIs: https://roothide.github.io/procursus/
-Suites: iphoneos-arm64e/1900
-Components: main'
+URIs: https://stripe.owngoal.dev/
+Suites: 1900
+Components: main
+Signed-By: /usr/share/keyrings/owngoal-procursus.gpg'
 
 # Matches Dopamine2-roothide 3.0.13-30 DOBootstrapper.m DEFAULT_SOURCES
 # (excluding roothide.github.io/procursus which lives in procursus.sources).
@@ -203,16 +206,29 @@ apt_partial_state() {
         [ \"\$3\" = 501 ] && [ \"\$4\" = 501 ] && echo '501:501 0755' || echo \"BAD_OWNER(\${3}:\${4} \${1%[.+@]})\"" 2>/dev/null | tr -d '\r'
 }
 
-SETUID_BINS=(
-    usr/bin/sudo
-    usr/bin/su
-    usr/bin/passwd
-    usr/bin/login
-    usr/bin/chpass
-    usr/bin/newgrp
-    usr/bin/quota
-    usr/sbin/shshd
-)
+if [[ "$JB_MODE" == "roothide" ]]; then
+    # OwnGoal Stripe 1900 drops us.diatr.shshd (7 setuid binaries).
+    SETUID_BINS=(
+        usr/bin/sudo
+        usr/bin/su
+        usr/bin/passwd
+        usr/bin/login
+        usr/bin/chpass
+        usr/bin/newgrp
+        usr/bin/quota
+    )
+else
+    SETUID_BINS=(
+        usr/bin/sudo
+        usr/bin/su
+        usr/bin/passwd
+        usr/bin/login
+        usr/bin/chpass
+        usr/bin/newgrp
+        usr/bin/quota
+        usr/sbin/shshd
+    )
+fi
 
 setuid_bin_state() {
     local rel=$1 p="$DEV_JB/$1"
@@ -450,17 +466,30 @@ PY
 
 verify_roothide_zst() {
     local archive=$1
-    local size got
-    size=$(stat -f %z "$archive")
-    [[ "$size" == "$RH_ZST_SIZE" ]] || {
-        print -u2 "[!] roothide bootstrap size mismatch: got $size expected $RH_ZST_SIZE"
+    local got pin
+    [[ -f "$archive" && ! -L "$archive" ]] || {
+        print -u2 "[!] roothide bootstrap is not a regular file: $archive"
         return 1
     }
-    got=$(shasum -a 256 "$archive" | awk '{print $1}')
-    [[ "$got" == "$RH_ZST_SHA" ]] || {
-        print -u2 "[!] roothide bootstrap SHA-256 mismatch: got $got expected $RH_ZST_SHA"
-        return 1
-    }
+    python3 - "$archive" <<'PY' || return 1
+import sys
+with open(sys.argv[1], "rb") as fh:
+    magic = fh.read(4)
+if magic != b"\x28\xb5\x2f\xfd":
+    raise SystemExit("[!] roothide bootstrap is not a valid zstd archive")
+PY
+    pin=${RH_ZST_PIN:l}
+    if [[ -n "$pin" ]]; then
+        [[ "$pin" =~ '^[0-9a-f]{64}$' ]] || {
+            print -u2 "[!] LITER8_ROOTHIDE_BOOTSTRAP_SHA256 must be a 64-character hex digest"
+            return 1
+        }
+        got=$(shasum -a 256 "$archive" | awk '{print $1}')
+        [[ "$got" == "$pin" ]] || {
+            print -u2 "[!] roothide bootstrap SHA-256 mismatch: got $got expected $pin"
+            return 1
+        }
+    fi
 }
 
 prepare_roothide_tgz() {
@@ -489,6 +518,29 @@ def clean_rel(member_name: str) -> str:
         raise SystemExit(f"[!] normalized tar entry escapes root: {member_name!r}")
     return norm
 
+CORE_SETUIDS = (
+    "usr/bin/sudo",
+    "usr/bin/su",
+    "usr/bin/passwd",
+    "usr/bin/login",
+    "usr/bin/chpass",
+    "usr/bin/newgrp",
+    "usr/bin/quota",
+)
+
+def verify_core_setuids(member_map: dict, label: str) -> None:
+    bad = []
+    for rel in CORE_SETUIDS:
+        m = member_map.get(rel)
+        if m is None:
+            bad.append(f"{rel}:missing")
+        elif not m.isreg():
+            bad.append(f"{rel}:not-regular")
+        elif (m.mode & 0o7777) != 0o4755 or m.uid != 0 or m.gid != 0:
+            bad.append(f"{rel}:mode={oct(m.mode)}/{m.uid}:{m.gid}")
+    if bad:
+        raise SystemExit(f"[!] invalid core setuid binaries in roothide bootstrap ({label}): {', '.join(bad)}")
+
 if os.path.exists(tree_dir):
     shutil.rmtree(tree_dir)
 os.makedirs(tree_dir, exist_ok=True)
@@ -496,25 +548,32 @@ os.makedirs(tree_dir, exist_ok=True)
 with tarfile.open(raw_tar, "r:") as tf:
     members = tf.getmembers()
     entries = len(members)
-    member_names = {clean_rel(m.name) for m in members}
+    member_map = {clean_rel(m.name): m for m in members}
+    member_names = set(member_map)
     uids = sorted({m.uid for m in members})
+    gids = sorted({m.gid for m in members})
     setuids = sum(1 for m in members if m.isreg() and (m.mode & 0o4000))
-    print(f"[*] preflight: {entries} entries, uids={uids}, {setuids} setuid")
-    if entries != 6597:
-        raise SystemExit(f"[!] expected 6597 entries in roothide bootstrap, got {entries}")
-    if setuids != 8:
-        raise SystemExit(f"[!] expected 8 setuid binaries in roothide bootstrap, got {setuids}")
+    print(f"[*] preflight: {entries} entries, uids={uids}, gids={gids}, {setuids} setuid")
+    if entries < 1000:
+        raise SystemExit(f"[!] roothide bootstrap unexpectedly small: {entries} entries")
     if not set(uids).issubset({0, 501}):
         raise SystemExit(f"[!] unexpected uid(s) in roothide bootstrap: {uids}")
-    # A count check cannot see a substitution: a tarball missing dash but
-    # carrying one extra file elsewhere still has 6597 entries. These are the
-    # shells and the daemon the boot chain and us.diatr.shshd depend on.
+    if not set(gids).issubset({0, 1, 3, 501}):
+        raise SystemExit(f"[!] unexpected gid(s) in roothide bootstrap: {gids}")
+    verify_core_setuids(member_map, "preflight")
+    # Version-independent required files (RootHide tarballs are root-relative).
     required_paths = (
-        "var/jb/usr/bin/dash",
-        "var/jb/bin/sh",
-        "var/jb/usr/bin/sh",
-        "var/jb/usr/sbin/shshd",
-        "var/jb/usr/bin/zsh",
+        ".jbroot",
+        ".procursus_strapped",
+        "prep_bootstrap.sh",
+        "usr/bin/dash",
+        "bin/sh",
+        "usr/bin/sh",
+        "usr/bin/zsh",
+        "usr/bin/apt",
+        "usr/bin/dpkg",
+        "usr/bin/launchctl",
+        "usr/share/keyrings/owngoal-procursus.gpg",
     )
     missing_paths = [p for p in required_paths if p not in member_names]
     if missing_paths:
@@ -522,11 +581,24 @@ with tarfile.open(raw_tar, "r:") as tf:
 
     # Materialize a host staging tree without sudo so roothide_fixlinks.py can
     # inspect Mach-O headers and normalize symlinks without losing tar ownership/setuid.
+    # OwnGoal Stripe ships case-colliding entries strictly under usr/share/terminfo/;
+    # skip duplicate lowercased paths during host staging on case-insensitive APFS while
+    # preserving every original tar entry verbatim in out_tgz.
     deferred_dirs = []
+    seen_lower = set()
+    skipped_terminfo = 0
     for m in members:
         rel = clean_rel(m.name)
         if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
             raise SystemExit(f"[!] unsupported special file in bootstrap: {m.name!r}")
+        if rel != ".":
+            rel_lower = rel.lower()
+            if rel_lower in seen_lower:
+                if rel_lower.startswith("usr/share/terminfo/"):
+                    skipped_terminfo += 1
+                    continue
+                raise SystemExit(f"[!] unexpected case-colliding entry in bootstrap: {m.name!r}")
+            seen_lower.add(rel_lower)
         dst = tree_dir if rel == "." else os.path.join(tree_dir, rel)
         if rel != ".":
             parent = os.path.dirname(dst)
@@ -554,6 +626,17 @@ with tarfile.open(raw_tar, "r:") as tf:
     for d in deferred_dirs:
         os.chmod(d, 0o755)
 
+    # Guard against an older or regressed launchctl that strongly imports
+    # _launch_active_user_switch (removed on iOS 26+).
+    nm_bin = shutil.which("nm")
+    launchctl_path = os.path.join(tree_dir, "usr/bin/launchctl")
+    if nm_bin and os.path.isfile(launchctl_path):
+        nm_res = subprocess.run([nm_bin, "-m", launchctl_path], capture_output=True, text=True)
+        if nm_res.returncode == 0:
+            for line in nm_res.stdout.splitlines():
+                if "_launch_active_user_switch" in line and "undefined" in line and "weak external" not in line:
+                    raise SystemExit(f"[!] bootstrap launchctl strongly imports _launch_active_user_switch: {line.strip()}")
+
     subprocess.run([sys.executable, fixlinks_py, "--allow-staging-name", tree_dir], check=True)
     subprocess.run([sys.executable, fixlinks_py, "--check", "--allow-staging-name", tree_dir], check=True)
 
@@ -568,6 +651,7 @@ with tarfile.open(raw_tar, "r:") as tf:
 
     root_mtime = members[0].mtime if members else 0
     seen_symlinks = set()
+    seen_symlinks_lower = set()
     with tarfile.open(out_tgz, "w:gz", format=tarfile.GNU_FORMAT) as out_tf:
         for m in members:
             rel = clean_rel(m.name)
@@ -575,6 +659,7 @@ with tarfile.open(raw_tar, "r:") as tf:
             out_m.pax_headers = {}
             if m.issym():
                 seen_symlinks.add(rel)
+                seen_symlinks_lower.add(rel.lower())
                 if rel in fixed_symlinks:
                     out_m.linkname = fixed_symlinks[rel]
                 out_tf.addfile(out_m)
@@ -586,6 +671,8 @@ with tarfile.open(raw_tar, "r:") as tf:
 
         for rel, target in sorted(fixed_symlinks.items()):
             if rel in seen_symlinks:
+                continue
+            if rel.lower().startswith("usr/share/terminfo/") and rel.lower() in seen_symlinks_lower:
                 continue
             new_m = tarfile.TarInfo(name="./" + rel)
             new_m.type = tarfile.SYMTYPE
@@ -601,7 +688,9 @@ with tarfile.open(raw_tar, "r:") as tf:
 
 with tarfile.open(out_tgz, "r:gz") as ver_tf:
     ver_members = ver_tf.getmembers()
+    ver_map = {posixpath.normpath(m.name): m for m in ver_members}
     ver_uids = sorted({m.uid for m in ver_members})
+    ver_gids = sorted({m.gid for m in ver_members})
     ver_setuids = sum(1 for m in ver_members if m.isreg() and (m.mode & 0o4000))
     has_root_jbroot = any(
         posixpath.normpath(m.name) == ".jbroot" and m.issym() and m.linkname == "."
@@ -611,13 +700,14 @@ with tarfile.open(out_tgz, "r:gz") as ver_tf:
         m.name for m in ver_members
         if m.issym() and (m.linkname.startswith("/var/jb") or m.linkname.startswith("/private/var/jb"))
     ]
-    print(f"[*] repack: {len(ver_members)} entries, uids={ver_uids}, {ver_setuids} setuid")
-    if len(ver_members) < 6597:
-        raise SystemExit(f"[!] expected at least 6597 entries after repack, got {len(ver_members)}")
-    if ver_setuids != 8:
-        raise SystemExit(f"[!] expected 8 setuid binaries after repack, got {ver_setuids}")
+    print(f"[*] repack: {len(ver_members)} entries, uids={ver_uids}, gids={ver_gids}, {ver_setuids} setuid (skipped_terminfo={skipped_terminfo})")
+    if len(ver_members) < entries:
+        raise SystemExit(f"[!] expected at least {entries} entries after repack, got {len(ver_members)}")
+    verify_core_setuids(ver_map, "repack")
     if not set(ver_uids).issubset({0, 501}):
         raise SystemExit(f"[!] unexpected uid(s) after repack: {ver_uids}")
+    if not set(ver_gids).issubset({0, 1, 3, 501}):
+        raise SystemExit(f"[!] unexpected gid(s) after repack: {ver_gids}")
     if not has_root_jbroot:
         raise SystemExit("[!] missing ./.jbroot -> . symlink in repacked archive")
     if bad_abs:
@@ -785,9 +875,9 @@ if (( CHECK_ONLY )); then
             [[ "$suid_st" == "ok" ]] || bad_suid+=("${rel##*/}:${suid_st:-empty}")
         done
         if (( ${#bad_suid} == 0 )); then
-            printf "  %-24s %s\n" "setuid binaries (8)" "ok (04755 root:wheel)"
+            printf "  %-24s %s\n" "setuid binaries (${#SETUID_BINS})" "ok (04755 root:wheel)"
         else
-            printf "  %-24s %s\n" "setuid binaries (8)" "FAULT (${bad_suid[*]})"
+            printf "  %-24s %s\n" "setuid binaries (${#SETUID_BINS})" "FAULT (${bad_suid[*]})"
         fi
     fi
     for p in "$DEV_TGZ" "$DEV_STAGE"; do
@@ -827,10 +917,45 @@ fi
 
 if (( ! RESUME )); then
     if [[ "$JB_MODE" == "roothide" ]]; then
-        if [[ ! -f "$RH_ZST" ]]; then
+        if [[ -z "$RH_ZST_PIN" ]]; then
             command -v curl >/dev/null || { print -u2 "[!] curl not installed on the Mac"; exit 1; }
-            print "[*] downloading RootHide Procursus 1900 bootstrap -> $RH_ZST"
-            curl -sL --fail --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
+            [[ "$RH_ZST_URL" == https://* ]] || {
+                print -u2 "[!] RH_ZST_URL must use https://: $RH_ZST_URL"
+                exit 1
+            }
+            print "[*] fetching latest OwnGoal Stripe RootHide bootstrap -> $RH_ZST"
+            rm -f "$RH_ZST.part"
+            if [[ -f "$RH_ZST" ]]; then
+                verify_roothide_zst "$RH_ZST" || exit 1
+                curl -fSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+                    --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
+                    -z "$RH_ZST" -o "$RH_ZST.part" "$RH_ZST_URL" || {
+                    rm -f "$RH_ZST.part"
+                    print -u2 "[!] download failed: $RH_ZST_URL"
+                    exit 1
+                }
+            else
+                curl -fSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+                    --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
+                    -o "$RH_ZST.part" "$RH_ZST_URL" || {
+                    rm -f "$RH_ZST.part"
+                    print -u2 "[!] download failed: $RH_ZST_URL"
+                    exit 1
+                }
+            fi
+            if [[ -f "$RH_ZST.part" ]]; then
+                verify_roothide_zst "$RH_ZST.part" || { rm -f "$RH_ZST.part"; exit 1; }
+                mv -f "$RH_ZST.part" "$RH_ZST" || { rm -f "$RH_ZST.part"; exit 1; }
+            fi
+        elif [[ ! -f "$RH_ZST" ]]; then
+            command -v curl >/dev/null || { print -u2 "[!] curl not installed on the Mac"; exit 1; }
+            [[ "$RH_ZST_URL" == https://* ]] || {
+                print -u2 "[!] RH_ZST_URL must use https://: $RH_ZST_URL"
+                exit 1
+            }
+            print "[*] downloading pinned OwnGoal Stripe RootHide bootstrap -> $RH_ZST"
+            curl -fSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+                --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
                 -o "$RH_ZST.part" "$RH_ZST_URL" || {
                 rm -f "$RH_ZST.part"
                 print -u2 "[!] download failed: $RH_ZST_URL"
@@ -890,6 +1015,18 @@ if (( ! RESUME )); then
 
         setup_roothide_dual_container "$DEV_JB" "$DEV_SECONDARY" "$JBROOT_NAME" \
             || { print -u2 "[!] failed to set up dual-container AppGroup /var split"; exit 1; }
+
+        # Match vphone-cli's ensureRootHideBase: kernel resolves symlink text
+        # outside vroot, so dev must target /dev (never /rootfs/dev) and rootfs
+        # must target /; create missing base dirs with exact modes.
+        sshdev "if [ -L '$DEV_JB/dev' ] && [ \"\$(readlink '$DEV_JB/dev')\" = '/rootfs/dev' ]; then \
+                    /bin/rm -f '$DEV_JB/dev' || exit 1; \
+                fi; \
+                [ -e '$DEV_JB/dev' ] || [ -L '$DEV_JB/dev' ] || /bin/ln -s /dev '$DEV_JB/dev' || exit 1; \
+                [ -e '$DEV_JB/rootfs' ] || [ -L '$DEV_JB/rootfs' ] || /bin/ln -s / '$DEV_JB/rootfs' || exit 1; \
+                [ -e '$DEV_JB/etc' ] || { /bin/mkdir -p '$DEV_JB/etc' && /usr/sbin/chown 0:0 '$DEV_JB/etc' && /bin/chmod 0755 '$DEV_JB/etc' || exit 1; }; \
+                [ -e '$DEV_VAR/root' ] || { /bin/mkdir -p '$DEV_VAR/root' && /usr/sbin/chown 0:0 '$DEV_VAR/root' && /bin/chmod 0700 '$DEV_VAR/root' || exit 1; }" \
+            || { print -u2 "[!] failed to ensure RootHide base links/dirs"; exit 1; }
     else
         # ------------------------------------------------------------- prepare
         mkdir -p "$STAGE" || exit 1
@@ -1003,7 +1140,7 @@ if [[ "$JB_MODE" == "rootless" ]]; then
             /bin/mv '$DEV_JB/usr/bin/launchctl.new' '$DEV_JB/usr/bin/launchctl'" \
         || { print -u2 "[!] could not install launchctl"; exit 1; }
 else
-    print "[*] keeping Procursus-roothide launchctl 1:1.2.0 (weak imports, iOS 26+ compatible)"
+    print "[*] keeping OwnGoal Stripe launchctl 1:1.2.0-2 (weak imports, iOS 26+ compatible)"
 fi
 
 # ---------------------------------------------------------------- apt cache owner
@@ -1069,26 +1206,29 @@ sshdev "/usr/sbin/chown 0:0 '$DEV_JB/etc/apt/apt.conf.d/03sandbox.conf.new' && \
     || { print -u2 "[!] could not install 03sandbox.conf"; exit 1; }
 
 if [[ "$JB_MODE" == "roothide" ]]; then
-    # Upstream bootstrap_roothide_1900 ships apt.procurs.us/1900 which 404s for
-    # iphoneos-arm64e; point procursus.sources at RootHide's Procursus mirror so
-    # ldid, libplist3, debugserver-16, and other arm64e tools install cleanly.
-    print "[*] configuring RootHide Procursus APT source (procursus.sources)"
-    RH_SRC_FILE=$(mktemp) || exit 1
-    print -r -- "$ROOTHIDE_PROCURSUS_SOURCES" > "$RH_SRC_FILE"
-    sshdev "/bin/mkdir -p '$DEV_JB/etc/apt/sources.list.d' && /bin/rm -f '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new'" >/dev/null 2>&1 || true
-    sshdev_send "$RH_SRC_FILE" "/bin/cat > '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new'" \
-        || { rm -f "$RH_SRC_FILE"; print -u2 "[!] could not write procursus.sources"; exit 1; }
-    rm -f "$RH_SRC_FILE"
-    sshdev "/usr/sbin/chown 0:0 '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' && \
-            /bin/chmod 0644 '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' && \
-            /bin/mv -f '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' '$DEV_JB/etc/apt/sources.list.d/procursus.sources'" \
-        || { print -u2 "[!] could not install procursus.sources"; exit 1; }
+    # OwnGoal Stripe ships procursus.sources pointing at stripe.owngoal.dev with
+    # Signed-By: /usr/share/keyrings/owngoal-procursus.gpg. Only write that
+    # stanza when the keyring is present so resuming an older pre-OwnGoal
+    # RootHide install does not break apt with a missing Signed-By file.
+    if sshdev "[ -f '$DEV_JB/usr/share/keyrings/owngoal-procursus.gpg' ]" >/dev/null 2>&1; then
+        print "[*] configuring OwnGoal Stripe APT source (procursus.sources)"
+        RH_SRC_FILE=$(mktemp) || exit 1
+        print -r -- "$ROOTHIDE_PROCURSUS_SOURCES" > "$RH_SRC_FILE"
+        sshdev "/bin/mkdir -p '$DEV_JB/etc/apt/sources.list.d' && /bin/rm -f '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new'" >/dev/null 2>&1 || true
+        sshdev_send "$RH_SRC_FILE" "/bin/cat > '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new'" \
+            || { rm -f "$RH_SRC_FILE"; print -u2 "[!] could not write procursus.sources"; exit 1; }
+        rm -f "$RH_SRC_FILE"
+        sshdev "/usr/sbin/chown 0:0 '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' && \
+                /bin/chmod 0644 '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' && \
+                /bin/mv -f '$DEV_JB/etc/apt/sources.list.d/procursus.sources.new' '$DEV_JB/etc/apt/sources.list.d/procursus.sources'" \
+            || { print -u2 "[!] could not install procursus.sources"; exit 1; }
+    fi
 
     if ! sshdev "[ -f '$DEV_JB/etc/apt/sources.list.d/default.sources' ]" >/dev/null 2>&1; then
         print "[*] installing Dopamine2-roothide default APT sources (default.sources)"
         RH_DEF_FILE=$(mktemp) || exit 1
         print -r -- "$ROOTHIDE_DEFAULT_SOURCES" > "$RH_DEF_FILE"
-        sshdev "/bin/rm -f '$DEV_JB/etc/apt/sources.list.d/default.sources.new'" >/dev/null 2>&1 || true
+        sshdev "/bin/mkdir -p '$DEV_JB/etc/apt/sources.list.d' && /bin/rm -f '$DEV_JB/etc/apt/sources.list.d/default.sources.new'" >/dev/null 2>&1 || true
         sshdev_send "$RH_DEF_FILE" "/bin/cat > '$DEV_JB/etc/apt/sources.list.d/default.sources.new'" \
             || { rm -f "$RH_DEF_FILE"; print -u2 "[!] could not write default.sources"; exit 1; }
         rm -f "$RH_DEF_FILE"
@@ -1164,7 +1304,7 @@ chk "prep_bootstrap.sh present"   "[ -f '$DEV_JB/prep_bootstrap.sh' ] && echo ye
 # not `ls -l | awk '{print $3}'`: the ramdisk HAS NO awk, so that silently returns empty
 # and reports a false failure on a perfectly good install. Every other awk in these
 # scripts runs on the Mac against ssh output, not inside the remote command.
-# Check all 8 bootstrap setuid binaries across both rootless and roothide modes.
+# Check all bootstrap setuid binaries for this mode (8 rootless, 7 roothide).
 for rel in "${SETUID_BINS[@]}"; do
     suid_got=$(setuid_bin_state "$rel")
     if [[ "$suid_got" == "ok" ]]; then

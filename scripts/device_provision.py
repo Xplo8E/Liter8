@@ -15,7 +15,7 @@ from rootfs import STATE_SCHEMA, validate_rootfs
 
 
 BOOTSTRAP_SHA256 = "8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb"
-ROOTHIDE_BOOTSTRAP_SHA256 = "73beee2f377199b522dc5cb201c913119bd80be8aa481d8a7cb1ef4d5b417eb6"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 SSHRD_PAYLOAD_SHA256 = "ddfa230acd2789c7e61ddb0d2ec3df9a6c741f2ddcab58fc1a826d278be1d74d"
 OSLOG_SHA256 = "b15e0091dbf9d4276a2159d1f8f912425411c0b1516e8f0df873364ce909bbeb"
 VALID_JB_MODES = frozenset({"rootless", "roothide"})
@@ -51,14 +51,31 @@ def resolve_pkg_manager(environment: Mapping[str, str] | None = None) -> str:
 def _verify_roothide_bootstrap_if_present(path: Path, *, label: str) -> None:
     """Verify a bundled or staged RootHide bootstrap archive when present.
 
-    RootHide tarballs are downloaded on demand by install_bootstrap.sh /
-    fetch_payloads.sh rather than committed to git, so absence is allowed;
-    any present archive or broken symlink must still match the pinned digest.
+    OwnGoal Stripe tracks the latest release without a hardcoded version or
+    digest pin. Absence is allowed (install_bootstrap.sh fetches the latest
+    archive over HTTPS on demand), while any present file must be a regular
+    non-empty zstd archive (broken symlinks fail closed). Operators who want a
+    reproducible run may set LITER8_ROOTHIDE_BOOTSTRAP_SHA256.
     """
     if not (path.exists() or path.is_symlink()):
         return
-    if not path.is_file() or sha256_file(path) != ROOTHIDE_BOOTSTRAP_SHA256:
-        raise WorkflowError(f"{label} failed its SHA-256 check")
+    if not path.is_file() or path.is_symlink():
+        raise WorkflowError(f"{label} must be a regular zstd archive")
+    try:
+        with path.open("rb") as stream:
+            magic = stream.read(4)
+    except OSError as exc:
+        raise WorkflowError(f"{label} could not be read: {exc}") from exc
+    if magic != ZSTD_MAGIC:
+        raise WorkflowError(f"{label} is not a valid zstd archive")
+    pinned = os.environ.get("LITER8_ROOTHIDE_BOOTSTRAP_SHA256", "").strip().lower()
+    if pinned:
+        if len(pinned) != 64 or any(c not in "0123456789abcdef" for c in pinned):
+            raise WorkflowError(
+                "LITER8_ROOTHIDE_BOOTSTRAP_SHA256 must be a 64-character hex digest"
+            )
+        if sha256_file(path) != pinned:
+            raise WorkflowError(f"{label} failed its SHA-256 check")
 
 
 def sha256_file(path: Path) -> str:
