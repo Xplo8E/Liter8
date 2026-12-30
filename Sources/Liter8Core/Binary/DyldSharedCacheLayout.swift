@@ -371,25 +371,32 @@ public struct DyldSharedCacheLayout: Sendable {
         mappings: [DyldCacheMapping]
     ) throws -> [DyldCacheDylib] {
         var discovered: [DyldCacheDylib] = []
+        var headerOffsets: [(UInt64, UInt64)] = []
 
-        for mapping in mappings where mapping.isReadExecute {
-            let mappingEnd = mapping.fileOffset + mapping.size
-            var offset = (mapping.fileOffset + subcachePageStride - 1) & ~(subcachePageStride - 1)
-            while offset + 32 <= mappingEnd {
-                if try image.readUInt32(at: offset) == machMagic64,
-                   try image.readUInt32(at: offset + 4) == cpuTypeARM64,
-                   try image.readUInt32(at: offset + 12) == mhDylib
-                {
-                    let dylib = try parseEmbeddedDylib(
-                        in: image,
-                        at: offset,
-                        mappingEnd: mappingEnd,
-                        mappings: mappings
-                    )
-                    discovered.append(dylib)
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for mapping in mappings where mapping.isReadExecute {
+                let mappingEnd = min(mapping.fileOffset + mapping.size, imageEnd)
+                var offset = (mapping.fileOffset + subcachePageStride - 1) & ~(subcachePageStride - 1)
+                while offset + 32 <= mappingEnd {
+                    let pos = Int(offset)
+                    if UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: pos, as: UInt32.self)) == machMagic64,
+                       UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: pos + 4, as: UInt32.self)) == cpuTypeARM64,
+                       UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: pos + 12, as: UInt32.self)) == mhDylib
+                    {
+                        headerOffsets.append((offset, mappingEnd))
+                    }
+                    offset += subcachePageStride
                 }
-                offset += subcachePageStride
             }
+        }
+        for (offset, mappingEnd) in headerOffsets {
+            discovered.append(try parseEmbeddedDylib(
+                in: image,
+                at: offset,
+                mappingEnd: mappingEnd,
+                mappings: mappings
+            ))
         }
         return discovered
     }
@@ -523,12 +530,20 @@ public struct DyldSharedCacheLayout: Sendable {
     }
 
     private static func readBigEndianUInt32(in image: BinaryImage, at offset: UInt64) throws -> UInt32 {
-        let bytes = try image.bytes(at: offset, count: 4)
-        return bytes.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) }
+        guard offset <= UInt64(image.count), 4 <= UInt64(image.count) - offset else {
+            throw PatchfinderError.outOfBounds(offset: offset, length: 4)
+        }
+        return image.withRawBuffer { raw in
+            UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: Int(offset), as: UInt32.self))
+        }
     }
 
     private static func readBigEndianUInt64(in image: BinaryImage, at offset: UInt64) throws -> UInt64 {
-        let bytes = try image.bytes(at: offset, count: 8)
-        return bytes.withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(as: UInt64.self)) }
+        guard offset <= UInt64(image.count), 8 <= UInt64(image.count) - offset else {
+            throw PatchfinderError.outOfBounds(offset: offset, length: 8)
+        }
+        return image.withRawBuffer { raw in
+            UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: Int(offset), as: UInt64.self))
+        }
     }
 }

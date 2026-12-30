@@ -18,12 +18,29 @@ struct MaskedInstructionPattern: Sendable {
     let name: String
     let values: [UInt32]
     let masks: [UInt32]
+    /// Highest-specificity word checked first during full-text scans so
+    /// relaxed leading words (`ADRP`, `B`, `ignored`) do not trigger inner loops.
+    private let anchorIndex: Int
+    private let anchorMask: UInt32
+    private let anchorValue: UInt32
 
     init(name: String, values: [UInt32], masks: [UInt32]) {
         precondition(!values.isEmpty && values.count == masks.count)
         self.name = name
         self.values = values
         self.masks = masks
+        var bestIndex = 0
+        var bestBits = masks[0].nonzeroBitCount
+        for index in 1..<masks.count {
+            let bits = masks[index].nonzeroBitCount
+            if bits > bestBits {
+                bestBits = bits
+                bestIndex = index
+            }
+        }
+        self.anchorIndex = bestIndex
+        self.anchorMask = masks[bestIndex]
+        self.anchorValue = values[bestIndex]
     }
 
     /// Build a signature from instructions captured in a known-good reference
@@ -72,6 +89,23 @@ struct MaskedInstructionPattern: Sendable {
         return true
     }
 
+    @inline(__always)
+    private func matchesRaw(_ raw: UnsafeRawBufferPointer, at baseOffset: Int) -> Bool {
+        let anchorWord = UInt32(littleEndian: raw.loadUnaligned(
+            fromByteOffset: baseOffset + anchorIndex * 4,
+            as: UInt32.self
+        ))
+        if anchorWord & anchorMask != anchorValue { return false }
+        for index in 0..<values.count where index != anchorIndex {
+            let word = UInt32(littleEndian: raw.loadUnaligned(
+                fromByteOffset: baseOffset + index * 4,
+                as: UInt32.self
+            ))
+            if word & masks[index] != values[index] { return false }
+        }
+        return true
+    }
+
     /// Every matching offset in executable code, in file order.
     ///
     /// `limit` stops the scan once that many hits are found. A caller that
@@ -81,14 +115,100 @@ struct MaskedInstructionPattern: Sendable {
         layout: MachOLayout,
         limit: Int = .max
     ) throws -> [UInt64] {
+        guard limit > 0 else { return [] }
+        let byteCount = UInt64(values.count * 4)
         var hits: [UInt64] = []
-        for offset in layout.executableOffsets(window: UInt64(values.count * 4))
-            where try matches(in: image, at: offset)
-        {
-            hits.append(offset)
-            if hits.count >= limit { break }
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            outer: for range in layout.executableFileRanges {
+                let upper = min(range.upperBound, imageEnd)
+                guard upper > range.lowerBound, upper - range.lowerBound >= byteCount else {
+                    continue
+                }
+                let last = Int(upper - byteCount)
+                var offset = Int((range.lowerBound + 3) & ~UInt64(3))
+                while offset <= last {
+                    if matchesRaw(raw, at: offset) {
+                        hits.append(UInt64(offset))
+                        if hits.count >= limit { break outer }
+                    }
+                    offset += 4
+                }
+            }
         }
         return hits
+    }
+
+    /// Match several patterns across executable code in one raw-buffer pass,
+    /// returning each pattern's exact file-order hits at the matching index.
+    static func allMatches(
+        for patterns: [MaskedInstructionPattern],
+        in image: BinaryImage,
+        layout: MachOLayout
+    ) -> [[UInt64]] {
+        var results = Array(repeating: [UInt64](), count: patterns.count)
+        guard !patterns.isEmpty else { return results }
+
+        var exactBuckets: [UInt32: [Int]] = [:]
+        var nonExact: [Int] = []
+        var minWordCount = Int.max
+        for (index, pattern) in patterns.enumerated() {
+            if pattern.values.count < minWordCount { minWordCount = pattern.values.count }
+            if pattern.masks[0] == 0xFFFF_FFFF {
+                exactBuckets[pattern.values[0], default: []].append(index)
+            } else {
+                nonExact.append(index)
+            }
+        }
+        let minByteCount = UInt64(minWordCount * 4)
+        let hasSingleExact = exactBuckets.count == 1
+        let singleExactWord = hasSingleExact ? exactBuckets.keys.first! : 0
+        let singleExactIndices = hasSingleExact ? exactBuckets.values.first! : []
+
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for range in layout.executableFileRanges {
+                let upper = min(range.upperBound, imageEnd)
+                guard upper > range.lowerBound, upper - range.lowerBound >= minByteCount else {
+                    continue
+                }
+                let upperInt = Int(upper)
+                let lastStart = Int(upper - minByteCount)
+                var offset = Int((range.lowerBound + 3) & ~UInt64(3))
+                while offset <= lastStart {
+                    let word0 = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: offset,
+                        as: UInt32.self
+                    ))
+                    let bucket: [Int]?
+                    if hasSingleExact {
+                        bucket = (word0 == singleExactWord) ? singleExactIndices : nil
+                    } else if !exactBuckets.isEmpty {
+                        bucket = exactBuckets[word0]
+                    } else {
+                        bucket = nil
+                    }
+                    if let bucket {
+                        for patIdx in bucket {
+                            let pat = patterns[patIdx]
+                            if offset + pat.values.count * 4 <= upperInt, pat.matchesRaw(raw, at: offset) {
+                                results[patIdx].append(UInt64(offset))
+                            }
+                        }
+                    }
+                    if !nonExact.isEmpty {
+                        for patIdx in nonExact {
+                            let pat = patterns[patIdx]
+                            if offset + pat.values.count * 4 <= upperInt, pat.matchesRaw(raw, at: offset) {
+                                results[patIdx].append(UInt64(offset))
+                            }
+                        }
+                    }
+                    offset += 4
+                }
+            }
+        }
+        return results
     }
 
     func uniqueMatch(in image: BinaryImage, layout: MachOLayout) throws -> UInt64 {
@@ -101,17 +221,7 @@ struct MaskedInstructionPattern: Sendable {
     /// turn a missing anchor into a guess. Verifying a recorded *absence* is the
     /// one caller for which zero hits is the answer, not the failure.
     func firstMatch(in image: BinaryImage, layout: MachOLayout) throws -> UInt64? {
-        let byteCount = UInt64(values.count * 4)
-        for range in layout.executableFileRanges
-            where range.upperBound - range.lowerBound >= byteCount
-        {
-            var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + byteCount <= range.upperBound {
-                if try matches(in: image, at: offset) { return offset }
-                offset += 4
-            }
-        }
-        return nil
+        try allMatches(in: image, layout: layout, limit: 1).first
     }
 
     /// Count matching instructions without imposing a pass/fail threshold.

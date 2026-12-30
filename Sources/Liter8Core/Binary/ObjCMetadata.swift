@@ -29,10 +29,16 @@ struct ObjCSelectorStub: Hashable, Sendable {
 struct ObjCMetadata: Sendable {
     let image: BinaryImage
     let layout: MachOLayout
+    private let imageBase: UInt64?
 
     init(image: BinaryImage) throws {
         self.image = image
-        self.layout = try MachOLayout(image: image)
+        let parsed = try MachOLayout(image: image)
+        self.layout = parsed
+        self.imageBase = parsed.segments
+            .filter { $0.fileSize != 0 }
+            .map(\.virtualAddress)
+            .min()
     }
 
     func methods(named selector: String) throws -> [ObjCMethod] {
@@ -139,8 +145,7 @@ struct ObjCMetadata: Sendable {
             throw PatchfinderError.invalidFixture("Mach-O lacks Objective-C selector sections")
         }
 
-        let stringOffsets = image.findAll(utf8: selector, nulTerminated: true)
-            .filter { methodNames.fileRange.contains($0) }
+        let stringOffsets = image.findAll(utf8: selector, nulTerminated: true, in: methodNames.fileRange)
         guard !stringOffsets.isEmpty else { throw PatchfinderError.missingAnchor(selector) }
         let stringAddresses = Set(stringOffsets.compactMap { offset in
             layout.virtualAddress(forFileOffset: offset)
@@ -172,11 +177,7 @@ struct ObjCMetadata: Sendable {
         let isBind = raw & (UInt64(1) << 62) != 0
         guard !isBind else { return nil }
 
-        guard let imageBase = layout.segments
-            .filter({ $0.fileSize != 0 })
-            .map(\.virtualAddress)
-            .min()
-        else { return nil }
+        guard let imageBase else { return nil }
 
         // Authenticated rebases carry a 32-bit target; unauthenticated rebases
         // carry 43 target bits. `next`, diversity and high8 are deliberately

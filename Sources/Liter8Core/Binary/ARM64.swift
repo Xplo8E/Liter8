@@ -85,14 +85,105 @@ enum ARM64 {
         return 0x72A0_0000 | (UInt32(immediate) << 5) | destination
     }
 
+    /// Scan one or more mapped executable ranges for `ADRP+ADD` pairs targeting
+    /// any address in `targets`, avoiding per-instruction bounds checks and
+    /// segment lookups.
     static func adrpAddReferences(
         in image: BinaryImage,
-        to target: UInt64,
+        toTargets targets: [UInt64],
+        maximumInstructionGap: Int = 8,
+        mappedRanges: [(fileRange: Range<UInt64>, vmDelta: UInt64)]
+    ) -> [ADRPAddReference] {
+        guard maximumInstructionGap > 0, !targets.isEmpty else { return [] }
+        let singleTarget = targets.count == 1 ? targets[0] : nil
+        // Maximum ADD immediate displacement is imm12 << 12 = 0x00FF_F000.
+        let maxAddDisplacement: UInt64 = 0x00FF_F000
+        var references: [ADRPAddReference] = []
+
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for mapped in mappedRanges where mapped.fileRange.lowerBound < mapped.fileRange.upperBound {
+                var adrpOffset = (mapped.fileRange.lowerBound + 3) & ~UInt64(3)
+                let rangeEnd = min(mapped.fileRange.upperBound, imageEnd)
+                guard rangeEnd >= 4 else { continue }
+                let lastInstruction = rangeEnd - 4
+                let vmDelta = mapped.vmDelta
+
+                while adrpOffset <= lastInstruction {
+                    let adrp = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: Int(adrpOffset),
+                        as: UInt32.self
+                    ))
+                    guard isADRP(adrp) else {
+                        adrpOffset += 4
+                        continue
+                    }
+
+                    let page = adrpTarget(instruction: adrp, at: adrpOffset &+ vmDelta)
+                    let reachable: Bool
+                    if let singleTarget {
+                        reachable = (singleTarget &- page) <= maxAddDisplacement
+                    } else {
+                        var hit = false
+                        for target in targets where (target &- page) <= maxAddDisplacement {
+                            hit = true
+                            break
+                        }
+                        reachable = hit
+                    }
+                    guard reachable else {
+                        adrpOffset += 4
+                        continue
+                    }
+
+                    let adrpRegister = Int(adrp & 0x1F)
+                    for distance in 1...maximumInstructionGap {
+                        let addOffset = adrpOffset + UInt64(distance * 4)
+                        guard addOffset <= lastInstruction else { break }
+                        let add = UInt32(littleEndian: raw.loadUnaligned(
+                            fromByteOffset: Int(addOffset),
+                            as: UInt32.self
+                        ))
+                        guard isImmediateADD(add) else { continue }
+
+                        let destination = Int(add & 0x1F)
+                        let source = Int((add >> 5) & 0x1F)
+                        guard destination == adrpRegister, source == adrpRegister else { continue }
+
+                        let resolved = page &+ addImmediate(instruction: add)
+                        if let singleTarget {
+                            if resolved == singleTarget {
+                                references.append(.init(
+                                    adrpOffset: adrpOffset,
+                                    addOffset: addOffset,
+                                    target: resolved
+                                ))
+                            }
+                        } else if targets.contains(resolved) {
+                            references.append(.init(
+                                adrpOffset: adrpOffset,
+                                addOffset: addOffset,
+                                target: resolved
+                            ))
+                        }
+                    }
+                    adrpOffset += 4
+                }
+            }
+        }
+        return references
+    }
+
+    static func adrpAddReferences(
+        in image: BinaryImage,
+        toTargets targets: [UInt64],
         maximumInstructionGap: Int = 8,
         scanRanges: [Range<UInt64>]? = nil,
         addressForFileOffset: (UInt64) -> UInt64 = { $0 }
     ) throws -> [ADRPAddReference] {
-        guard maximumInstructionGap > 0 else { return [] }
+        guard maximumInstructionGap > 0, !targets.isEmpty else { return [] }
+        let singleTarget = targets.count == 1 ? targets[0] : nil
+        let maxAddDisplacement: UInt64 = 0x00FF_F000
 
         // Raw decoding is deliberate here: an ADRP+ADD xref is cheap to scan
         // across the whole image and Capstone is reserved for local semantic
@@ -100,52 +191,101 @@ enum ARM64 {
         var references: [ADRPAddReference] = []
         let ranges = scanRanges ?? [UInt64(0)..<UInt64(image.count)]
 
-        for range in ranges where range.lowerBound < range.upperBound {
-            var adrpOffset = (range.lowerBound + 3) & ~UInt64(3)
-            let rangeEnd = min(range.upperBound, UInt64(image.count))
-            guard rangeEnd >= 4 else { continue }
-            let lastInstruction = rangeEnd - 4
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for range in ranges where range.lowerBound < range.upperBound {
+                var adrpOffset = (range.lowerBound + 3) & ~UInt64(3)
+                let rangeEnd = min(range.upperBound, imageEnd)
+                guard rangeEnd >= 4 else { continue }
+                let lastInstruction = rangeEnd - 4
 
-            while adrpOffset <= lastInstruction {
-                let adrp = try image.readUInt32(at: adrpOffset)
-                guard isADRP(adrp) else {
-                    adrpOffset += 4
-                    continue
-                }
-
-                // ADRP uses the runtime PC. For flat iBoot payloads the caller
-                // supplies identity mapping; Mach-O callers provide vmaddr.
-                let page = adrpTarget(
-                    instruction: adrp,
-                    at: addressForFileOffset(adrpOffset)
-                )
-                let adrpRegister = Int(adrp & 0x1F)
-
-                // Compilers may schedule independent instructions between the
-                // page materialization and the ADD, so do not require adjacency.
-                for distance in 1...maximumInstructionGap {
-                    let addOffset = adrpOffset + UInt64(distance * 4)
-                    guard addOffset <= lastInstruction else { break }
-                    let add = try image.readUInt32(at: addOffset)
-                    guard isImmediateADD(add) else { continue }
-
-                    let destination = Int(add & 0x1F)
-                    let source = Int((add >> 5) & 0x1F)
-                    guard destination == adrpRegister, source == adrpRegister else { continue }
-
-                    let resolved = page &+ addImmediate(instruction: add)
-                    if resolved == target {
-                        references.append(.init(
-                            adrpOffset: adrpOffset,
-                            addOffset: addOffset,
-                            target: resolved
-                        ))
+                while adrpOffset <= lastInstruction {
+                    let adrp = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: Int(adrpOffset),
+                        as: UInt32.self
+                    ))
+                    guard isADRP(adrp) else {
+                        adrpOffset += 4
+                        continue
                     }
+
+                    // ADRP uses the runtime PC. For flat iBoot payloads the caller
+                    // supplies identity mapping; Mach-O callers provide vmaddr.
+                    let page = adrpTarget(
+                        instruction: adrp,
+                        at: addressForFileOffset(adrpOffset)
+                    )
+                    let reachable: Bool
+                    if let singleTarget {
+                        reachable = (singleTarget &- page) <= maxAddDisplacement
+                    } else {
+                        var hit = false
+                        for target in targets where (target &- page) <= maxAddDisplacement {
+                            hit = true
+                            break
+                        }
+                        reachable = hit
+                    }
+                    guard reachable else {
+                        adrpOffset += 4
+                        continue
+                    }
+
+                    let adrpRegister = Int(adrp & 0x1F)
+
+                    // Compilers may schedule independent instructions between the
+                    // page materialization and the ADD, so do not require adjacency.
+                    for distance in 1...maximumInstructionGap {
+                        let addOffset = adrpOffset + UInt64(distance * 4)
+                        guard addOffset <= lastInstruction else { break }
+                        let add = UInt32(littleEndian: raw.loadUnaligned(
+                            fromByteOffset: Int(addOffset),
+                            as: UInt32.self
+                        ))
+                        guard isImmediateADD(add) else { continue }
+
+                        let destination = Int(add & 0x1F)
+                        let source = Int((add >> 5) & 0x1F)
+                        guard destination == adrpRegister, source == adrpRegister else { continue }
+
+                        let resolved = page &+ addImmediate(instruction: add)
+                        if let singleTarget {
+                            if resolved == singleTarget {
+                                references.append(.init(
+                                    adrpOffset: adrpOffset,
+                                    addOffset: addOffset,
+                                    target: resolved
+                                ))
+                            }
+                        } else if targets.contains(resolved) {
+                            references.append(.init(
+                                adrpOffset: adrpOffset,
+                                addOffset: addOffset,
+                                target: resolved
+                            ))
+                        }
+                    }
+                    adrpOffset += 4
                 }
-                adrpOffset += 4
             }
         }
         return references
+    }
+
+    static func adrpAddReferences(
+        in image: BinaryImage,
+        to target: UInt64,
+        maximumInstructionGap: Int = 8,
+        scanRanges: [Range<UInt64>]? = nil,
+        addressForFileOffset: (UInt64) -> UInt64 = { $0 }
+    ) throws -> [ADRPAddReference] {
+        try adrpAddReferences(
+            in: image,
+            toTargets: [target],
+            maximumInstructionGap: maximumInstructionGap,
+            scanRanges: scanRanges,
+            addressForFileOffset: addressForFileOffset
+        )
     }
 
     private static func isADRP(_ instruction: UInt32) -> Bool {
