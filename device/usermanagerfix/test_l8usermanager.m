@@ -44,12 +44,16 @@ static mock_kpersona_slot_t gMockKernelSlots[8];
 static int gMockKernelAllocCount = 0;
 static int gMockForcedInfoErrno = 0;
 static int gMockForcedAllocErrno = 0;
+static int gMockInfoCallCount = 0;
+static uid_t gMockLastInfoID = 0;
 
 static void mock_kernel_reset(void) {
     memset(gMockKernelSlots, 0, sizeof(gMockKernelSlots));
     gMockKernelAllocCount = 0;
     gMockForcedInfoErrno = 0;
     gMockForcedAllocErrno = 0;
+    gMockInfoCallCount = 0;
+    gMockLastInfoID = 0;
 }
 
 static void mock_kernel_seed(uid_t id, int32_t type, uid_t uid, gid_t gid,
@@ -70,6 +74,8 @@ static void mock_kernel_seed(uid_t id, int32_t type, uid_t uid, gid_t gid,
 }
 
 static int mock_kpersona_info(uid_t id, struct l8um_kpersona_info_v2 *info) {
+    gMockInfoCallCount++;
+    gMockLastInfoID = id;
     if (gMockForcedInfoErrno != 0) {
         errno = gMockForcedInfoErrno;
         return -1;
@@ -94,6 +100,34 @@ static int mock_kpersona_info(uid_t id, struct l8um_kpersona_info_v2 *info) {
     }
     errno = ESRCH;
     return -1;
+}
+
+static int mock_kpersona_find_by_type(int persona_type, uid_t *id, size_t *idlen) {
+    if (gMockForcedInfoErrno != 0) {
+        errno = gMockForcedInfoErrno;
+        return -1;
+    }
+    if (id == NULL || idlen == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t cap = *idlen;
+    size_t found = 0;
+    for (size_t i = 0; i < sizeof(gMockKernelSlots) / sizeof(gMockKernelSlots[0]); i++) {
+        if (gMockKernelSlots[i].present &&
+            gMockKernelSlots[i].type == persona_type) {
+            if (found < cap) {
+                id[found] = gMockKernelSlots[i].id;
+            }
+            found++;
+        }
+    }
+    *idlen = found;
+    if (found == 0) {
+        errno = ESRCH;
+        return -1;
+    }
+    return (int)found;
 }
 
 static int mock_kpersona_alloc(struct l8um_kpersona_info_v2 *info, uid_t *id) {
@@ -162,6 +196,7 @@ static void reset_global_state(void) {
     atomic_store(&gAllowOsLog, false);
     atomic_store(&gDeferredLogFlushed, false);
     atomic_store(&gInterposeLoggedOnce, false);
+    atomic_store(&gPersonaFallbackLoggedOnce, false);
     pthread_mutex_lock(&gLogBufLock);
     gDeferredLogCount = 0;
     memset(gDeferredLogIsError, 0, sizeof(gDeferredLogIsError));
@@ -177,6 +212,7 @@ static void reset_global_state(void) {
     gL8umTestOps.real_ephemeral_fn = mock_real_ephemeral_storage;
     gL8umTestOps.kpersona_info_fn = mock_kpersona_info;
     gL8umTestOps.kpersona_alloc_fn = mock_kpersona_alloc;
+    gL8umTestOps.kpersona_find_by_type_fn = mock_kpersona_find_by_type;
 }
 
 static test_sandbox_t make_sandbox(void) {
@@ -303,7 +339,7 @@ static void test_persona_kb_ensure_preserves_99_199_atomic_and_idempotent(void) 
         pthread_mutex_lock(&gLogBufLock);
         assert(gDeferredLogCount >= 2);
         pthread_mutex_unlock(&gLogBufLock);
-        assert(gMockKernelAllocCount == 1);
+        assert(gMockKernelAllocCount == 3);
         assert(!dir_has_prefix(sb.root, ".persona.kb.tmp."));
         assert(!dir_has_prefix(sb.root, "persona.kb.tmp."));
 
@@ -352,7 +388,7 @@ static void test_persona_kb_ensure_preserves_99_199_atomic_and_idempotent(void) 
         /* Run 2: completely idempotent (no rewrite, generation unchanged, no new kpersona_alloc). */
         ok = l8um_ensure_personal_persona_and_kernel(true);
         assert(ok);
-        assert(gMockKernelAllocCount == 1);
+        assert(gMockKernelAllocCount == 3);
         NSData *written2 = [NSData dataWithContentsOfFile:
             [NSString stringWithUTF8String:sb.persona_path]];
         assert([written2 isEqualToData:written1]);
@@ -378,7 +414,7 @@ static void test_persona_kb_created_from_scratch_when_missing(void) {
         NSDictionary *root = l8um_decode_bplist(written, [NSDictionary class]);
         assert([[root objectForKey:@"UsePersonaGenerationID"] unsignedLongLongValue] == 1ULL);
         assert([[root objectForKey:@"UsePersonaManifestVersion"] unsignedIntValue] == 1U);
-        assert(gMockKernelAllocCount == 1);
+        assert(gMockKernelAllocCount == 3);
         remove_tree_recursive(sb.root);
     }
 }
@@ -414,7 +450,7 @@ static void test_persona_kb_collision_avoidance(void) {
 
         assert(l8um_ensure_personal_persona_and_kernel(true));
         assert(atomic_load(&gPersonalPersonaID) == 1002U);
-        assert(gMockKernelAllocCount == 1);
+        assert(gMockKernelAllocCount == 3);
 
         struct l8um_kpersona_info_v2 kinfo;
         memset(&kinfo, 0, sizeof(kinfo));
@@ -685,6 +721,192 @@ static void test_three_layer_gates_and_interpose(void) {
     }
 }
 
+static void test_kpersona_info_interpose_fallback_and_guards(void) {
+    @autoreleasepool {
+        reset_global_state();
+        test_sandbox_t sb = make_sandbox();
+        char *argvNormal[] = {"/usr/libexec/usermanagerd", "-t", "15", NULL};
+        char *argvInit[] = {"/usr/libexec/usermanagerd", "--init", NULL};
+        char *argvSwitch[] = {"/usr/libexec/usermanagerd", "--switch", NULL};
+        gL8umTestOps.progname_override = "usermanagerd";
+        gL8umTestOps.argc_override = 3;
+        gL8umTestOps.argv_override = argvNormal;
+
+        mock_kernel_seed(99U, 3, 0U, 0U, "SYSTEM");
+        mock_kernel_seed(1000U, L8UM_PERSONA_DEFAULT, L8UM_FOREGROUND_UID,
+                         L8UM_FOREGROUND_UID, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE");
+
+        struct l8um_kpersona_info_v2 info;
+        memset(&info, 0, sizeof(info));
+        info.persona_info_version = L8UM_PERSONA_INFO_V2;
+
+        /* Marker absent + armed -> ESRCH untouched, no fallback call. */
+        atomic_store(&gInterposeArmed, true);
+        atomic_store(&gSetupSucceeded, true);
+        atomic_store(&gPersonalPersonaID, 1000U);
+        gMockInfoCallCount = 0;
+        errno = 0;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1);
+        assert(errno == ESRCH && gMockInfoCallCount == 1);
+
+        write_file_bytes(sb.marker_path, [@"" dataUsingEncoding:NSUTF8StringEncoding], 0600);
+
+        /* Armed + valid marker + ESRCH + PERSONA_ID_NONE -> returns real persona 1000 without enabling os_log. */
+        assert(!atomic_load(&gAllowOsLog));
+        gMockInfoCallCount = 0;
+        memset(&info, 0, sizeof(info));
+        info.persona_info_version = L8UM_PERSONA_INFO_V2;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == 0);
+        assert(gMockInfoCallCount == 2);
+        assert(info.persona_id == 1000U && info.persona_type == L8UM_PERSONA_DEFAULT);
+        assert(info.persona_uid == L8UM_FOREGROUND_UID);
+        assert(strcasecmp(info.persona_name, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE") == 0);
+        assert(!atomic_load(&gAllowOsLog));
+
+        /* Specific IDs always pass straight through (no fallback). */
+        gMockInfoCallCount = 0;
+        memset(&info, 0, sizeof(info));
+        info.persona_info_version = L8UM_PERSONA_INFO_V2;
+        assert(l8um_interpose_kpersona_info(99U, &info) == 0 && info.persona_id == 99U);
+        assert(gMockInfoCallCount == 1);
+        gMockInfoCallCount = 0;
+        assert(l8um_interpose_kpersona_info(1000U, &info) == 0 && info.persona_id == 1000U);
+        assert(gMockInfoCallCount == 1);
+        gMockInfoCallCount = 0;
+        errno = 0;
+        assert(l8um_interpose_kpersona_info(1001U, &info) == -1 && errno == ESRCH);
+        assert(gMockInfoCallCount == 1);
+
+        /* Non-ESRCH error, NULL info, and non-v2 struct pass through with errno preserved. */
+        gMockForcedInfoErrno = EPERM;
+        gMockInfoCallCount = 0;
+        errno = 0;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1);
+        assert(errno == EPERM && gMockInfoCallCount == 1);
+        gMockForcedInfoErrno = ESRCH;
+        gMockInfoCallCount = 0;
+        errno = 0;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, NULL) == -1);
+        assert(errno == ESRCH && gMockInfoCallCount == 1);
+        info.persona_info_version = 1U;
+        gMockInfoCallCount = 0;
+        errno = 0;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1);
+        assert(errno == ESRCH && gMockInfoCallCount == 1);
+        info.persona_info_version = L8UM_PERSONA_INFO_V2;
+        gMockForcedInfoErrno = 0;
+
+        /* --init / --switch / unarmed / setup failed / id==0 / id==UINT32_MAX fail closed. */
+        gL8umTestOps.argc_override = 2;
+        gL8umTestOps.argv_override = argvInit;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1 && errno == ESRCH);
+        gL8umTestOps.argv_override = argvSwitch;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1 && errno == ESRCH);
+        gL8umTestOps.argc_override = 3;
+        gL8umTestOps.argv_override = argvNormal;
+        atomic_store(&gInterposeArmed, false);
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1 && errno == ESRCH);
+        atomic_store(&gInterposeArmed, true);
+        atomic_store(&gSetupSucceeded, false);
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1 && errno == ESRCH);
+        atomic_store(&gSetupSucceeded, true);
+        atomic_store(&gPersonalPersonaID, 0U);
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1 && errno == ESRCH);
+        atomic_store(&gPersonalPersonaID, UINT32_MAX);
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1 && errno == ESRCH);
+
+        /* Conflicting metadata at personal persona slot (wrong type/uid) fails closed. */
+        atomic_store(&gPersonalPersonaID, 1000U);
+        mock_kernel_seed(1000U, 2, L8UM_FOREGROUND_UID, L8UM_FOREGROUND_UID, "CONFLICT");
+        errno = 0;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1 && errno == ESRCH);
+        mock_kernel_seed(1000U, L8UM_PERSONA_DEFAULT, 0U, 0U, "WRONGUID");
+        errno = 0;
+        assert(l8um_interpose_kpersona_info((uid_t)UINT32_MAX, &info) == -1 && errno == ESRCH);
+
+        remove_tree_recursive(sb.root);
+    }
+}
+
+static void test_system_personas_allocated_idempotent_and_best_effort(void) {
+    @autoreleasepool {
+        reset_global_state();
+        test_sandbox_t sb = make_sandbox();
+        write_valid_usersession(sb.usersession_path,
+                                @"77777777-7777-7777-7777-777777777777",
+                                501U, 501U, @"/var/mobile");
+        NSData *origSysBucket = nil;
+        write_file_bytes(sb.persona_path,
+                         encode_bplist_strict(make_stock_persona_kb(1ULL, &origSysBucket)), 0600);
+        /* Seed unrelated uid=0 type=4 persona at 200 to prove we skip it and require uid=501. */
+        mock_kernel_seed(200U, L8UM_PERSONA_SYSTEM, 0U, 0U, "System0");
+
+        assert(l8um_ensure_personal_persona_and_kernel(true));
+        assert(gMockKernelAllocCount == 3);
+
+        struct l8um_kpersona_info_v2 kinfo;
+        memset(&kinfo, 0, sizeof(kinfo));
+        kinfo.persona_info_version = L8UM_PERSONA_INFO_V2;
+        assert(mock_kpersona_info(201U, &kinfo) == 0);
+        assert(kinfo.persona_type == L8UM_PERSONA_SYSTEM && kinfo.persona_uid == 501U);
+
+        memset(&kinfo, 0, sizeof(kinfo));
+        kinfo.persona_info_version = L8UM_PERSONA_INFO_V2;
+        assert(mock_kpersona_info(202U, &kinfo) == 0);
+        assert(kinfo.persona_type == L8UM_PERSONA_SYSTEM_PROXY && kinfo.persona_uid == 501U);
+
+        /* Idempotent second run allocates nothing new and leaves persona.kb untouched. */
+        assert(l8um_ensure_personal_persona_and_kernel(true));
+        assert(gMockKernelAllocCount == 3);
+        NSData *pData = [NSData dataWithContentsOfFile:
+            [NSString stringWithUTF8String:sb.persona_path]];
+        NSDictionary *root = l8um_decode_bplist(pData, [NSDictionary class]);
+        assert([[[root objectForKey:@"UserPersonaDictionary"] objectForKey:L8UM_SYSTEM_USER_UUID]
+                isEqualToData:origSysBucket]);
+
+        /* Existing matching type=4/6 with different IDs are reused without new allocs. */
+        reset_global_state();
+        gL8umTestOps.usersession_path_override = sb.usersession_path;
+        gL8umTestOps.persona_path_override = sb.persona_path;
+        gL8umTestOps.marker_path_override = sb.marker_path;
+        write_valid_usersession(sb.usersession_path,
+                                @"77777777-7777-7777-7777-777777777777",
+                                501U, 501U, @"/var/mobile");
+        mock_kernel_seed(197U, L8UM_PERSONA_SYSTEM, 501U, 501U, "System501");
+        mock_kernel_seed(199U, L8UM_PERSONA_SYSTEM_PROXY, 501U, 501U, "Proxy501");
+        assert(l8um_ensure_personal_persona_and_kernel(true));
+        assert(gMockKernelAllocCount == 1); /* Only personal 1000 allocated! */
+
+        /* kpersona_alloc failure on system personas is best-effort and does not abort personal 1000. */
+        reset_global_state();
+        gL8umTestOps.usersession_path_override = sb.usersession_path;
+        gL8umTestOps.persona_path_override = sb.persona_path;
+        gL8umTestOps.marker_path_override = sb.marker_path;
+        write_valid_usersession(sb.usersession_path,
+                                @"77777777-7777-7777-7777-777777777777",
+                                501U, 501U, @"/var/mobile");
+        /* Pre-seed personal 1000 so personal succeeds even with forced alloc failure for 4/6. */
+        assert(l8um_ensure_personal_persona_and_kernel(true));
+        uid_t pID = atomic_load(&gPersonalPersonaID);
+        mock_kernel_reset();
+        NSData *pRead = [NSData dataWithContentsOfFile:
+            [NSString stringWithUTF8String:sb.persona_path]];
+        NSDictionary *pRoot = l8um_decode_bplist(pRead, [NSDictionary class]);
+        NSData *bucket = [[pRoot objectForKey:@"UserPersonaDictionary"]
+                          objectForKey:@"77777777-7777-7777-7777-777777777777"];
+        NSArray *ents = l8um_decode_bplist(
+            [l8um_decode_bplist(bucket, [NSDictionary class]) objectForKey:@"BLOB"],
+            [NSArray class]);
+        NSString *pUUID = [[ents objectAtIndex:0] objectForKey:@"UserPersonaUniqueString"];
+        mock_kernel_seed(pID, L8UM_PERSONA_DEFAULT, 501U, 501U, [pUUID UTF8String]);
+        gMockForcedAllocErrno = EPERM;
+        assert(l8um_ensure_personal_persona_and_kernel(true));
+        assert(atomic_load(&gPersonalPersonaID) == pID);
+
+        remove_tree_recursive(sb.root);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_persona_kb_ensure_preserves_99_199_atomic_and_idempotent);
     RUN_TEST(test_persona_kb_created_from_scratch_when_missing);
@@ -693,6 +915,8 @@ int main(void) {
     RUN_TEST(test_usersession_kb_file_guard);
     RUN_TEST(test_read_regular_file_rejects_fifo_without_blocking);
     RUN_TEST(test_three_layer_gates_and_interpose);
+    RUN_TEST(test_kpersona_info_interpose_fallback_and_guards);
+    RUN_TEST(test_system_personas_allocated_idempotent_and_best_effort);
     printf("ALL %d l8usermanager host tests PASSED\n", gTestsRun);
     return 0;
 }

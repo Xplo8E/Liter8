@@ -70,7 +70,8 @@ stored-DDI reboot testing, and unverified subsystems below.
 | Wi-Fi auto-join | **Fixed (`[HW]`)** | `5e4e5cb`: `KernelHybridPPMResolver` bridges `24B156` legacy `libPPM` selector `12` to `22H390` `sMethods[12]`; `en0` auto-joins without opening Settings | Wake/unlock transitions and long-uptime repeat boots |
 | `D431` jetsam product type (`"iPhone12,5"` -> `"D431"`) | **Fixed (`[HW]`)** | `3bdc1f9`: deployed updated `lhook.dylib` and `l8hybrid27.dylib`; live `launchctl print` confirms real `D431.plist` priorities and limits; `8h 45m` uptime with `0` daemon crashes | Reboot test with stored `ddi-bak-20261229233924` restored |
 | Early-boot domestic passcode | **Fixed (`[HW]`)** | `3bdc1f9`: `lhook.c` directly `dlopen`s `l8localauth.dylib` before `.lhook_enabled` matches the boot session; prompt appeared immediately while stale | Repeat boots and host test coverage for RootHide `DATA_RW` / `xpcproxy` `g_saved_tokens` reuse |
-| `--with-sep` / iCloud shims (`.liter8-sep-ctkd`, `.liter8-icloud`) | **Armed & stable (`[HW]`, `6h+`)** | `AppleSEPManager` reports `sep-booted = Yes`, `HasXART = Yes`; both markers armed (`0644`, `0:0`) and `akd`/`accountsd`/`cdpd`/`ctkd`/`cloudd`/`Preferences` stayed healthy `6h+` with `0` crashes (`Accounts3.sqlite-wal` updated `06:41`) | Fresh sign-out -> sign-in, Octagon circle join, APNs push delivery, and constructor log lines |
+| `--with-sep` / iCloud shims (`.liter8-sep-ctkd`, `.liter8-icloud`) | **Sign-out/in verified (`[HW]`, live Piece B); deploy pending** | Piece A (`87f4778f…`) deployed on `/mnt1/usr/lib/l8usermanager.dylib`; Piece B (`PERSONA_SYSTEM=4` / `PERSONA_SYSTEM_PROXY=6` for `uid=501`) live-proven via in-memory personas `197`/`199`, unblocking `mach_voucher_persona_for_originator` and full iCloud sign-out + sign-in. Combined `86d797dc…` passes `9/9` host tests | SSHRD deploy + reboot test of Piece B (`86d797dc…`), Family Sharing (`"Thông tin gia đình không có sẵn"`), APNs push delivery, and Octagon circle join |
+| OwnGoal Stripe `1900` APT alignment | **Verified (`[HW]`)** | Deployed missing `owngoal-procursus.gpg` (`839ccffa…`) and updated `procursus.sources` (`c7efa0b4…`) over SSHRD without downgrading `3` newer packages or wiping `dpkg/status`; `7/7` core binaries matched byte-for-byte; `apt-get update` exited `0` verifying `InRelease` | Fresh clean-install provisioning test on a blank `.jbroot-*` |
 
 ## Verified follow-up fixes (2026-12-29)
 
@@ -144,3 +145,42 @@ stored-DDI reboot testing, and unverified subsystems below.
     Stripe `1900`** with `vphone-cli` `ensureRootHideBase` alignment and
     isolated on-device extraction/`dyld`/`gpgv` verification; see
     [ROOTHIDE_MODE.md](../ROOTHIDE_MODE.md).
+- **iCloud sign-out/sign-in & OwnGoal Stripe `1900` alignment (`2026-12-30`, Round 18):**
+  - **Piece A (`kpersona_info(PERSONA_ID_NONE)` fallback, deployed):** added
+    `__DATA,__interpose` for `kpersona_info` in
+    `device/usermanagerfix/l8usermanager.m` (strictly when armed, marker-valid,
+    `id == UINT32_MAX`, `ESRCH`, v2 struct, and readback from the verified
+    `uid=501` personal persona matches `type=5, id >= 1000`). Deployed Piece A
+    (`87f4778f…`, `204,576` B, `0755 root:wheel`, readback verified; backup
+    `/mnt2/root/Library/Liter8/r18-sshrd-bak/l8usermanager.dylib.orig`
+    `e8e0eeeb…`) over SSHRD. On normal boot, `usermanagerd` logged
+    `Successful Persona Observer registration of machServiceName` with `0`
+    `"NO PERSONAL PERSONA found"` / `"Failed to look up user UID"` lines, and
+    `backupd` progressed past `nil personaAttributes for 0 persona`.
+  - **Piece B (`PERSONA_SYSTEM=4` / `PERSONA_SYSTEM_PROXY=6` for `uid=501`,
+    live-proven; SSHRD deploy pending):** `22H390` XNU `bank.c` sets
+    `bt_flags |= 1` only when `(p_type & ~2) == 4`, and `24B156` `launchd`
+    selects `type=4` for `SystemPersonaServices` and `type=6` otherwise,
+    filtering `uid=501`. Without them, `mach_voucher_persona_for_originator`
+    failed with `KERN_INVALID_ARGUMENT (4)`, blocking CloudKit adoption and
+    iCloud sign-out. Seeding runtime personas `197 (type=4, uid=501)` and
+    `199 (type=6, uid=501)` (`uid=0` slots `196`/`198` went unused) and
+    restarting `cloudd` + `backupd` unblocked `cloudd` (`Adopted cached Voucher
+    for personaUniqStr`) and the operator confirmed full iCloud **sign-out and
+    sign-in** worked. `l8um_ensure_system_persona()` adds best-effort runtime
+    allocation for `type=4`/`6` (`uid=501`, IDs `200..999`, preserving
+    `persona.kb` and existing `99`/`199`). Combined build (`86d797dc…`, fat
+    `arm64+arm64e`, zero entitlements, `__DATA,__interpose` `0x20`) passed `9/9`
+    host tests; **SSHRD deploy and reboot-time verification remain pending**
+    (note `accountsd` started before `usermanagerd` on the measured boot, though
+    sign-out and sign-in succeeded anyway).
+  - **OwnGoal Stripe `1900` APT alignment (deployed & verified):** compared
+    live `.jbroot-*` against OwnGoal Stripe `1900` (`7/7` core binaries
+    byte-identical, `0` missing base packages, `3` packages newer on device:
+    `ca-certificates`, `gpgv`, `libintl8`). Installed missing
+    `owngoal-procursus.gpg` (`839ccffa…`) and updated `procursus.sources`
+    (`c7efa0b4…`, backup in `r18-sshrd-bak/procursus.sources.orig`) over SSHRD
+    without overwriting `dpkg/status`; `apt-get update` exited `0` verifying
+    `https://stripe.owngoal.dev 1900 InRelease`.
+  - **Remaining open item:** Settings -> iCloud -> Family Sharing displays
+    `"Thông tin gia đình không có sẵn"` (not yet investigated).

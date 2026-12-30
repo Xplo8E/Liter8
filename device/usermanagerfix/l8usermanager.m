@@ -73,7 +73,11 @@
 
 /* XNU persona ABI (bsd/sys/persona.h, iOS 18 / 22H390 verified). */
 #define L8UM_PERSONA_INFO_V2 2U
+#define L8UM_PERSONA_SYSTEM 4
 #define L8UM_PERSONA_DEFAULT 5
+#define L8UM_PERSONA_SYSTEM_PROXY 6
+#define L8UM_MIN_SYSTEM_ID 200U
+#define L8UM_MAX_SYSTEM_ID 999U
 #define L8UM_MAXLOGNAME 256
 #define L8UM_NGROUPS 16
 
@@ -97,6 +101,7 @@ _Static_assert(sizeof(struct l8um_kpersona_info_v2) == 348,
 extern bool os_variant_uses_ephemeral_storage(const char *subsystem);
 extern int kpersona_info(uid_t id, struct l8um_kpersona_info_v2 *info);
 extern int kpersona_alloc(struct l8um_kpersona_info_v2 *info, uid_t *id);
+extern int kpersona_find_by_type(int persona_type, uid_t *id, size_t *idlen);
 
 #ifdef LITER8_UM_TEST
 typedef struct l8um_test_ops {
@@ -111,6 +116,7 @@ typedef struct l8um_test_ops {
     bool (*real_ephemeral_fn)(const char *subsystem);
     int (*kpersona_info_fn)(uid_t id, struct l8um_kpersona_info_v2 *info);
     int (*kpersona_alloc_fn)(struct l8um_kpersona_info_v2 *info, uid_t *id);
+    int (*kpersona_find_by_type_fn)(int persona_type, uid_t *id, size_t *idlen);
 } l8um_test_ops_t;
 
 static l8um_test_ops_t gL8umTestOps = {
@@ -128,8 +134,9 @@ static l8um_test_ops_t gL8umTestOps = {
 static atomic_bool gAllowOsLog = false;
 static atomic_bool gDeferredLogFlushed = false;
 static atomic_bool gInterposeLoggedOnce = false;
+static atomic_bool gPersonaFallbackLoggedOnce = false;
 static pthread_mutex_t gLogBufLock = PTHREAD_MUTEX_INITIALIZER;
-#define L8UM_DEFERRED_LOG_SLOTS 4
+#define L8UM_DEFERRED_LOG_SLOTS 8
 static char gDeferredLogBufs[L8UM_DEFERRED_LOG_SLOTS][256];
 static bool gDeferredLogIsError[L8UM_DEFERRED_LOG_SLOTS];
 static size_t gDeferredLogCount = 0;
@@ -331,6 +338,21 @@ static int l8um_kpersona_alloc(struct l8um_kpersona_info_v2 *info, uid_t *id) {
     return -1;
 #else
     return kpersona_alloc(info, id);
+#endif
+}
+
+static int l8um_kpersona_find_by_type(int persona_type, uid_t *id, size_t *idlen) {
+#ifdef LITER8_UM_TEST
+    if (gL8umTestOps.kpersona_find_by_type_fn != NULL) {
+        return gL8umTestOps.kpersona_find_by_type_fn(persona_type, id, idlen);
+    }
+    (void)persona_type;
+    (void)id;
+    if (idlen != NULL) *idlen = 0;
+    errno = ENOSYS;
+    return -1;
+#else
+    return kpersona_find_by_type(persona_type, id, idlen);
 #endif
 }
 
@@ -710,6 +732,114 @@ static bool l8um_ensure_kernel_persona(uint32_t personaID,
 }
 
 /*
+ * Ensure XNU holds runtime PERSONA_SYSTEM (4) and PERSONA_SYSTEM_PROXY (6)
+ * personas for the foreground UID so launchd attaches them to daemons/apps
+ * (e.g. cloudd, backupd, Preferences). Without type 4/6, XNU bank.c leaves
+ * bt_flags=0 and mach_voucher_persona_for_originator() fails with
+ * KERN_INVALID_ARGUMENT (4), breaking CloudKit adoption and iCloud sign-out.
+ * Best-effort: failure is logged (deferred) without aborting personal persona
+ * setup, and persona.kb / persona 99 / persona 199 are never modified.
+ */
+static bool l8um_ensure_system_persona(int32_t personaType,
+                                       uint32_t uid,
+                                       uint32_t gid,
+                                       const char *name,
+                                       NSSet<NSNumber *> *reservedIDs) {
+    uid_t found[16];
+    memset(found, 0, sizeof(found));
+    size_t foundCount = sizeof(found) / sizeof(found[0]);
+    errno = 0;
+    int frc = l8um_kpersona_find_by_type(personaType, found, &foundCount);
+    if (frc >= 0) {
+        if (foundCount > (sizeof(found) / sizeof(found[0]))) {
+            foundCount = sizeof(found) / sizeof(found[0]);
+        }
+        for (size_t i = 0; i < foundCount; i++) {
+            struct l8um_kpersona_info_v2 check;
+            memset(&check, 0, sizeof(check));
+            check.persona_info_version = L8UM_PERSONA_INFO_V2;
+            if (l8um_kpersona_info(found[i], &check) == 0 &&
+                check.persona_type == personaType &&
+                check.persona_uid == (uid_t)uid) {
+                return true;
+            }
+        }
+    } else if (errno != ESRCH) {
+        int err = errno;
+        l8um_log_msg(true,
+                     "l8usermanager: kpersona_find_by_type(%d) failed: %d (%s)",
+                     personaType, err, strerror(err));
+        return false;
+    }
+
+    uint32_t candidate = L8UM_MIN_SYSTEM_ID;
+    while (candidate <= L8UM_MAX_SYSTEM_ID) {
+        if ([reservedIDs containsObject:@(candidate)]) {
+            candidate++;
+            continue;
+        }
+        struct l8um_kpersona_info_v2 probe;
+        memset(&probe, 0, sizeof(probe));
+        probe.persona_info_version = L8UM_PERSONA_INFO_V2;
+        errno = 0;
+        if (l8um_kpersona_info((uid_t)candidate, &probe) == 0) {
+            candidate++;
+            continue;
+        }
+        if (errno != ESRCH) {
+            int err = errno;
+            l8um_log_msg(true,
+                         "l8usermanager: kpersona_info(%u) failed while allocating type=%d: %d",
+                         candidate, personaType, err);
+            return false;
+        }
+        break;
+    }
+    if (candidate > L8UM_MAX_SYSTEM_ID) {
+        l8um_log_msg(true,
+                     "l8usermanager: no free kernel persona slot in %u..%u for type=%d",
+                     L8UM_MIN_SYSTEM_ID, L8UM_MAX_SYSTEM_ID, personaType);
+        return false;
+    }
+
+    struct l8um_kpersona_info_v2 kinfo;
+    memset(&kinfo, 0, sizeof(kinfo));
+    kinfo.persona_info_version = L8UM_PERSONA_INFO_V2;
+    kinfo.persona_id = (uid_t)candidate;
+    kinfo.persona_type = personaType;
+    kinfo.persona_gid = (gid_t)gid;
+    kinfo.persona_gmuid = (uid_t)uid;
+    kinfo.persona_uid = (uid_t)uid;
+    strlcpy(kinfo.persona_name, name, sizeof(kinfo.persona_name));
+
+    uid_t allocatedID = 0;
+    errno = 0;
+    if (l8um_kpersona_alloc(&kinfo, &allocatedID) != 0) {
+        int err = errno;
+        l8um_log_msg(true,
+                     "l8usermanager: kpersona_alloc(id=%u, type=%d, uid=%u) failed: %d (%s)",
+                     candidate, personaType, uid, err, strerror(err));
+        return false;
+    }
+    struct l8um_kpersona_info_v2 verify;
+    memset(&verify, 0, sizeof(verify));
+    verify.persona_info_version = L8UM_PERSONA_INFO_V2;
+    if (l8um_kpersona_info((uid_t)candidate, &verify) != 0 ||
+        verify.persona_id != (uid_t)candidate ||
+        verify.persona_type != personaType ||
+        verify.persona_uid != (uid_t)uid) {
+        l8um_log_msg(true,
+                     "l8usermanager: readback check failed for type=%d id=%u",
+                     personaType, candidate);
+        return false;
+    }
+    l8um_log_msg(false,
+                 "l8usermanager: allocated kernel persona id=%u type=%d uid=%u name=%s",
+                 candidate, personaType, uid, name);
+    return true;
+}
+
+/*
  * Shared setup: validate usersession.kb, ensure uid 501 type 0 in persona.kb
  * (atomic write, preserving all existing entries such as 99 & 199), ensure
  * matching XNU kernel persona, and populate thread-safe gSnapshot.
@@ -864,6 +994,7 @@ static bool l8um_ensure_personal_persona_and_kernel(bool requireKernel) {
                 [existingPersonalEntry objectForKey:@"UserPersonaUniqueString"]);
             if (![pidObj isKindOfClass:[NSNumber class]] ||
                 [(NSNumber *)pidObj unsignedIntValue] == 0 ||
+                [(NSNumber *)pidObj unsignedIntValue] == UINT32_MAX ||
                 uStr == nil) {
                 l8um_log_msg(true,
                              "l8usermanager: existing type 0 entry for uid 501 is malformed");
@@ -969,6 +1100,13 @@ static bool l8um_ensure_personal_persona_and_kernel(bool requireKernel) {
                 l8um_foreground_user_release(&fgUser);
                 return false;
             }
+            /* Best-effort runtime system personas for launchd SystemPersonaServices
+             * and user daemons/apps (see l8um_ensure_system_persona). */
+            [usedIDs addObject:@(personalID)];
+            (void)l8um_ensure_system_persona(L8UM_PERSONA_SYSTEM, fgUser.uid,
+                                             fgUser.gid, "Liter8System", usedIDs);
+            (void)l8um_ensure_system_persona(L8UM_PERSONA_SYSTEM_PROXY, fgUser.uid,
+                                             fgUser.gid, "Liter8SystemProxy", usedIDs);
         }
 
         atomic_store(&gPersonalPersonaID, personalID);
@@ -1017,6 +1155,76 @@ __attribute__((used)) static struct {
     __attribute__((section("__DATA,__interpose"))) = {
         (const void *)(unsigned long)&l8usermanager_os_variant_uses_ephemeral_storage,
         (const void *)(unsigned long)&os_variant_uses_ephemeral_storage,
+};
+#endif
+
+/* =========================================================================
+ * __DATA,__interpose on kpersona_info
+ * =========================================================================
+ * Daemons spawned without a kernel persona (e.g. backupd, atc) cause
+ * usermanagerd to call kpersona_info(UINT32_MAX, &info) when resolving the
+ * calling process's user UID for personal-persona lookups. Strictly when
+ * armed, marker-valid, id == PERSONA_ID_NONE (UINT32_MAX), and the real
+ * lookup fails with ESRCH on a v2 struct, delegate to the verified real XNU
+ * personal persona (>= 1000, type 5, uid 501).
+ */
+
+static int l8um_interpose_kpersona_info(uid_t id,
+                                        struct l8um_kpersona_info_v2 *info) {
+    int rc = l8um_kpersona_info(id, info);
+    if (rc == 0) {
+        return 0;
+    }
+    int origErr = errno;
+    if (origErr != ESRCH || id != (uid_t)UINT32_MAX || info == NULL ||
+        info->persona_info_version != L8UM_PERSONA_INFO_V2) {
+        errno = origErr;
+        return rc;
+    }
+    if (!atomic_load(&gInterposeArmed) || !atomic_load(&gSetupSucceeded)) {
+        errno = origErr;
+        return rc;
+    }
+    uint32_t pidVal = atomic_load(&gPersonalPersonaID);
+    if (pidVal < L8UM_MIN_PERSONAL_ID || pidVal == UINT32_MAX) {
+        errno = origErr;
+        return rc;
+    }
+    if (!l8um_progname_allows_activation() ||
+        !l8um_process_argv_allows_activation() ||
+        !l8um_validate_marker_at_path(l8um_marker_path())) {
+        errno = origErr;
+        return rc;
+    }
+
+    struct l8um_kpersona_info_v2 fbInfo;
+    memset(&fbInfo, 0, sizeof(fbInfo));
+    fbInfo.persona_info_version = L8UM_PERSONA_INFO_V2;
+    if (l8um_kpersona_info((uid_t)pidVal, &fbInfo) != 0 ||
+        fbInfo.persona_info_version != L8UM_PERSONA_INFO_V2 ||
+        fbInfo.persona_id != (uid_t)pidVal ||
+        fbInfo.persona_type != L8UM_PERSONA_DEFAULT ||
+        fbInfo.persona_uid != (uid_t)L8UM_FOREGROUND_UID) {
+        errno = origErr;
+        return rc;
+    }
+    memcpy(info, &fbInfo, sizeof(fbInfo));
+    if (!atomic_exchange(&gPersonaFallbackLoggedOnce, true)) {
+        l8um_log_msg(false,
+                     "l8usermanager: kpersona_info(PERSONA_ID_NONE) -> persona_id=%u (pid %d)",
+                     pidVal, getpid());
+    }
+    return 0;
+}
+
+#ifndef LITER8_UM_TEST
+__attribute__((used)) static struct {
+    const void *replacement;
+    const void *replacee;
+} _interpose_kpersona_info
+    __attribute__((section("__DATA,__interpose"))) = {
+        (const void *)(unsigned long)&l8um_interpose_kpersona_info,
+        (const void *)(unsigned long)&kpersona_info,
 };
 #endif
 
