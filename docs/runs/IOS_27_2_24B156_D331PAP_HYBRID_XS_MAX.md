@@ -66,12 +66,12 @@ stored-DDI reboot testing, and unverified subsystems below.
 | Camera 2x telephoto fallback | **Fixed (`[HW]`)** | `5cf0fc3`: `teleExposureLimitsDisabled = true` in `D331p/AVCaptureSession.plist`; preview stays live with top lens covered | Unrelated still-image gaps (`UB.bundle`, E5RT `err=9`, AF estimator `-12783`) |
 | Camera `1x <-> 2x` switch timing | **Explained (`[LOG]`)** | Switch 1 takes `459 ms` (stock `BWBravoStreamSelector` slave-rate elevation `3 -> 7` fps); Switches 2–6 take `< 1 ms`; no override added | — |
 | Photos / Contacts profile avatar | **Fixed (`[HW]`)** | Backed up `AddressBookImages.sqlitedb*`, deleted two stale pre-`d990e9c` `ABThumbnailImage` `format=0` rows, re-saved contact photo | — |
-| Apple Music lossless (`-42650`) | **Fixed (`[HW]`)** | `79c4abf`: `KernelHybridFairPlayAOCPQueryResolver` bridges `0x708616208c871d43` to `0x8b7c14b14a36d434`; `0` `-42650`/`-4275x` hits in `oslog --info` | Repeat boot, offline downloads, video DRM, AirPlay |
+| Apple Music lossless (`-42650`) | **Fixed (`[HW]`, repeat boot)** | `79c4abf`: `KernelHybridFairPlayAOCPQueryResolver` bridges `0x708616208c871d43` to `0x8b7c14b14a36d434`; `0` `-42650`/`-4275x` hits in `oslog --info`; re-verified playing after fresh `2026-12-30` reboot | Offline downloads, video DRM, AirPlay |
 | Wi-Fi auto-join | **Fixed (`[HW]`)** | `5e4e5cb`: `KernelHybridPPMResolver` bridges `24B156` legacy `libPPM` selector `12` to `22H390` `sMethods[12]`; `en0` auto-joins without opening Settings | Wake/unlock transitions and long-uptime repeat boots |
 | `D431` jetsam product type (`"iPhone12,5"` -> `"D431"`) | **Fixed (`[HW]`)** | `3bdc1f9`: deployed updated `lhook.dylib` and `l8hybrid27.dylib`; live `launchctl print` confirms real `D431.plist` priorities and limits; `8h 45m` uptime with `0` daemon crashes | Reboot test with stored `ddi-bak-20261229233924` restored |
 | Early-boot domestic passcode | **Fixed (`[HW]`)** | `3bdc1f9`: `lhook.c` directly `dlopen`s `l8localauth.dylib` before `.lhook_enabled` matches the boot session; prompt appeared immediately while stale | Repeat boots and host test coverage for RootHide `DATA_RW` / `xpcproxy` `g_saved_tokens` reuse |
-| `--with-sep` / iCloud shims (`.liter8-sep-ctkd`, `.liter8-icloud`) | **Sign-out/in verified (`[HW]`, live Piece B); deploy pending** | Piece A (`87f4778f…`) deployed on `/mnt1/usr/lib/l8usermanager.dylib`; Piece B (`PERSONA_SYSTEM=4` / `PERSONA_SYSTEM_PROXY=6` for `uid=501`) live-proven via in-memory personas `197`/`199`, unblocking `mach_voucher_persona_for_originator` and full iCloud sign-out + sign-in. Combined `86d797dc…` passes `9/9` host tests | SSHRD deploy + reboot test of Piece B (`86d797dc…`), APNs push delivery, and Octagon circle join |
-| iCloud Family Sharing & ScreenTime (`--with-sep`) | **Fixed (`[HW]`)** | `device/userland_fixups.py` and `device/sshrd_provision.sh` keep all 5 `SCREEN_TIME_LABELS` explicitly enabled (`false`) in `disabled.plist` under `--with-sep` (SEP-less keeps all 5 disabled). Live: `familycircled` (`pid 5391`), `ScreenTimeAgent` (`5455`), `ScreenTimeSettingsAgent` (`5459`, later idle-respawned as `5536`), `FamilyControlsAgent` (`5463`) stayed running with `0` crashes; operator confirmed both Settings -> iCloud -> Family and Settings -> Screen Time work (`com.apple.familynotificationd` is a dead key; actual label `com.apple.familynotification` was already loaded) | Fresh `--with-sep` SSHRD provision/Setup round-trip and reboot check |
+| `--with-sep` / iCloud shims (`.liter8-sep-ctkd`, `.liter8-icloud`) | **Fixed & reboot-verified (`[HW]`)** | Deployed combined `l8usermanager.dylib` (`86d797dc…`, Piece A + Piece B, readback verified) over SSHRD. Fresh reboot auto-allocated `id=200 (type=4, uid=501, Liter8System)` and `id=201 (type=6, uid=501, Liter8SystemProxy)` (`cloudd` -> `200`, `akd`/`familycircled`/`ScreenTime*`/`FamilyControlsAgent`/`fileproviderd` -> `201`); `0` `fileproviderd` crashes; operator confirmed iCloud, Family, Screen Time, and lossless playback | APNs push delivery, Octagon circle join, and `accountsd`/`backupd`/`Preferences` early-boot persona timing |
+| iCloud Family Sharing & ScreenTime (`--with-sep`) | **Fixed & reboot-verified (`[HW]`)** | `device/userland_fixups.py` and `device/sshrd_provision.sh` keep all 5 `SCREEN_TIME_LABELS` explicitly enabled (`false`) in `disabled.plist` under `--with-sep` (SEP-less keeps all 5 disabled). Persisted across fresh reboot (`familycircled` `243`, `ScreenTimeAgent` `230`, `ScreenTimeSettingsAgent` `328`, `FamilyControlsAgent` `357`, `0` crashes); operator confirmed both Settings -> iCloud -> Family and Settings -> Screen Time work (`com.apple.familynotificationd` is a dead key; actual label `com.apple.familynotification` was already loaded) | Fresh `--with-sep` SSHRD provision/Setup round-trip from blank state |
 | OwnGoal Stripe `1900` APT alignment | **Verified (`[HW]`)** | Deployed missing `owngoal-procursus.gpg` (`839ccffa…`) and updated `procursus.sources` (`c7efa0b4…`) over SSHRD without downgrading `3` newer packages or wiping `dpkg/status`; `7/7` core binaries matched byte-for-byte; `apt-get update` exited `0` verifying `InRelease` | Fresh clean-install provisioning test on a blank `.jbroot-*` |
 
 ## Verified follow-up fixes (2026-12-29)
@@ -171,10 +171,22 @@ stored-DDI reboot testing, and unverified subsystems below.
     sign-in** worked. `l8um_ensure_system_persona()` adds best-effort runtime
     allocation for `type=4`/`6` (`uid=501`, IDs `200..999`, preserving
     `persona.kb` and existing `99`/`199`). Combined build (`86d797dc…`, fat
-    `arm64+arm64e`, zero entitlements, `__DATA,__interpose` `0x20`) passed `9/9`
-    host tests; **SSHRD deploy and reboot-time verification remain pending**
-    (note `accountsd` started before `usermanagerd` on the measured boot, though
-    sign-out and sign-in succeeded anyway).
+    `arm64+arm64e`, zero entitlements, `__DATA,__interpose` `0x20`, `9/9` host
+    tests passed) was deployed over SSHRD to `/mnt1/usr/lib/l8usermanager.dylib`
+    (`204,688` B, `0755 root:wheel`, stage + final readback matched; Piece A
+    backed up to `r18-sshrd-bak/l8usermanager.dylib.pieceA`). On the fresh
+    `boot-hybrid-sep` reboot (`c7201323…` / `27765e66…`), XNU automatically
+    held `id=200 (type=4, uid=501, Liter8System)` and
+    `id=201 (type=6, uid=501, Liter8SystemProxy)` with no manual script:
+    `cloudd` (`168`) attached to `200`, and `akd` (`162`), `ScreenTimeAgent`
+    (`230`), `familycircled` (`243`), `ScreenTimeSettingsAgent` (`328`),
+    `fileproviderd` (`340`), and `FamilyControlsAgent` (`357`) attached to
+    `201` (`0` `fileproviderd` crashes, vs `7` crashes before `197`/`199` on
+    the prior boot). `accountsd` (`41`, started before `usermanagerd`),
+    `backupd` (`235`), and `Preferences` (`449`) showed `ESRCH`, as on the
+    prior boot where sign-out/sign-in succeeded. Operator confirmed iCloud,
+    Family Sharing, Screen Time, and Apple Music lossless playback all work on
+    this reboot.
   - **OwnGoal Stripe `1900` APT alignment (deployed & verified):** compared
     live `.jbroot-*` against OwnGoal Stripe `1900` (`7/7` core binaries
     byte-identical, `0` missing base packages, `3` packages newer on device:
@@ -201,6 +213,7 @@ stored-DDI reboot testing, and unverified subsystems below.
     keeps all 5 `SCREEN_TIME_LABELS` set to `false` (SEP-less keeps all 5 set
     to `true`). Stock iOS disabled keys (`bootpd`, `dhcp6d`,
     `magicswitchd.companion`, `security.otpaird`, `companioninferenceserviced`)
-    were left untouched. Operator confirmed Settings -> Screen Time works. Fresh
-    `--with-sep` SSHRD re-provisioning/Setup and reboot verification remain
-    pending.
+    were left untouched. Operator confirmed Settings -> Screen Time works both
+    before and after the fresh reboot with `disabled.plist` persisted (`0`
+    crashes). Fresh `--with-sep` SSHRD re-provisioning/Setup from a blank state
+    remains pending.
