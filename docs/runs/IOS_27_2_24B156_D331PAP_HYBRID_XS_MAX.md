@@ -68,8 +68,9 @@ stored-DDI reboot testing, and unverified subsystems below.
 | Photos / Contacts profile avatar | **Fixed (`[HW]`)** | Backed up `AddressBookImages.sqlitedb*`, deleted two stale pre-`d990e9c` `ABThumbnailImage` `format=0` rows, re-saved contact photo | — |
 | Apple Music lossless (`-42650`) | **Fixed (`[HW]`)** | `79c4abf`: `KernelHybridFairPlayAOCPQueryResolver` bridges `0x708616208c871d43` to `0x8b7c14b14a36d434`; `0` `-42650`/`-4275x` hits in `oslog --info` | Repeat boot, offline downloads, video DRM, AirPlay |
 | Wi-Fi auto-join | **Fixed (`[HW]`)** | `5e4e5cb`: `KernelHybridPPMResolver` bridges `24B156` legacy `libPPM` selector `12` to `22H390` `sMethods[12]`; `en0` auto-joins without opening Settings | Wake/unlock transitions and long-uptime repeat boots |
-| `D431` jetsam product type (`"iPhone12,5"` -> `"D431"`) | **Fixed (`[HW]`)** | `3bdc1f9`: deployed updated `lhook.dylib` and `l8hybrid27.dylib`; live `launchctl print` confirms real `D431.plist` priorities and limits | Reboot test with stored `ddi-bak-20261229233924` restored; long-uptime 4 GB memory pressure |
+| `D431` jetsam product type (`"iPhone12,5"` -> `"D431"`) | **Fixed (`[HW]`)** | `3bdc1f9`: deployed updated `lhook.dylib` and `l8hybrid27.dylib`; live `launchctl print` confirms real `D431.plist` priorities and limits; `8h 45m` uptime with `0` daemon crashes | Reboot test with stored `ddi-bak-20261229233924` restored |
 | Early-boot domestic passcode | **Fixed (`[HW]`)** | `3bdc1f9`: `lhook.c` directly `dlopen`s `l8localauth.dylib` before `.lhook_enabled` matches the boot session; prompt appeared immediately while stale | Repeat boots and host test coverage for RootHide `DATA_RW` / `xpcproxy` `g_saved_tokens` reuse |
+| `--with-sep` / iCloud shims (`.liter8-sep-ctkd`, `.liter8-icloud`) | **Armed & stable (`[HW]`, `6h+`)** | `AppleSEPManager` reports `sep-booted = Yes`, `HasXART = Yes`; both markers armed (`0644`, `0:0`) and `akd`/`accountsd`/`cdpd`/`ctkd`/`cloudd`/`Preferences` stayed healthy `6h+` with `0` crashes (`Accounts3.sqlite-wal` updated `06:41`) | Fresh sign-out -> sign-in, Octagon circle join, APNs push delivery, and constructor log lines |
 
 ## Verified follow-up fixes (2026-12-29)
 
@@ -125,3 +126,21 @@ stored-DDI reboot testing, and unverified subsystems below.
   worked, after which `l8boot` updated `.lhook_enabled` and restarted
   `SpringBoard` (`4431`) and `coreauthd` (`4440`). See
   [ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH](../research/ROUND17_DDI_JETSAM_CAMERA_EARLY_LOCALAUTH.md).
+- **8h 45m uptime & `--with-sep` / iCloud check (`2026-12-30 09:26 +07`):**
+  - Armed root-owned `0644` `<jbroot>/.liter8-sep-ctkd` and
+    `<jbroot>/.liter8-icloud` (keeping `.pre-provision` originals intact) and
+    restarted `akd` (`5203`), `accountsd` (`5205`), `cdpd` (`5207`), `ctkd`
+    (`5209`), `cloudd` (`5231`), and `Preferences` (`5228`). All stayed alive
+    continuously for `~6h` with `0` crashes; `Accounts3.sqlite-wal` updated
+    (`3.5 MB`, `06:41`, metadata only). Existing iCloud session remained signed
+    in; fresh sign-out -> sign-in, Octagon circle join, and APNs push delivery
+    remain unverified on hybrid `24B156`/`22H390`.
+  - Under enforced `D431.plist` limits, `wifid`, `cameracaptured`, `backboardd`,
+    `audiomxd`, `SpringBoard`, `mobileassetd`, `identityservicesd`, `securityd`,
+    and `apsd` stayed alive uninterrupted for `8h 20m–8h 45m` (`load 1.54 /
+    1.60 / 1.63`), with only overnight `knowledgeconstructiond.cpu_resource`
+    (`04:15`) and `logd.cpu_resource` (`04:48`) reports.
+  - Also switched the RootHide bootstrap flow to unpinned latest **OwnGoal
+    Stripe `1900`** with `vphone-cli` `ensureRootHideBase` alignment and
+    isolated on-device extraction/`dyld`/`gpgv` verification; see
+    [ROOTHIDE_MODE.md](../ROOTHIDE_MODE.md).

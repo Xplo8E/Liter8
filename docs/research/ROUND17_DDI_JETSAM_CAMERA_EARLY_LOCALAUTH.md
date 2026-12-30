@@ -81,9 +81,13 @@ Filtered `idevicesyslog` (`6,803` lines) during operator `1x -> 2x -> 1x -> 2x -
 - During the first normal boot after deployment, `kern.bootsessionuuid` was `A245302C-3B30-4067-B249-84C2507209CD` while `.lhook_enabled` still held the prior boot's `A94E19EA-1C77-43BA-97EE-B24D38522497`, and `SpringBoard` (pid `40`) and `coreauthd` (pid `133`) were still the original early-boot spawns.
 - Unlocking in that pre-session state immediately showed the domestic passcode prompt and authenticated cleanly (operator-confirmed).
 - Post-unlock, `l8boot` updated `.lhook_enabled` to `A245302C-3B30-4067-B249-84C2507209CD` and restarted `SpringBoard` (`4431`) and `coreauthd` (`4440`) with no new daemon crash reports.
+- **8h 45m soak & `--with-sep` / iCloud check (`2026-12-30 09:26 +07`):**
+  - Core daemons under enforced `D431.plist` limits (`wifid`, `cameracaptured`, `backboardd`, `audiomxd`, `SpringBoard`, `mobileassetd`, `identityservicesd`, `securityd`, `apsd`) stayed alive `8h 20m–8h 45m` (`load 1.54 / 1.60 / 1.63`), with only routine overnight `knowledgeconstructiond.cpu_resource` (`04:15`) and `logd.cpu_resource` (`04:48`).
+  - `AppleSEPManager` reports `sep-booted = Yes`, `HasXART = Yes` (checked via `ioreg` only; `seputil` not run). Armed `<jbroot>/.liter8-sep-ctkd` and `<jbroot>/.liter8-icloud` (`root:wheel`, `0644`, keeping `.pre-provision` untouched) and restarted `akd` (`5203`), `accountsd` (`5205`), `cdpd` (`5207`), `ctkd` (`5209`), `cloudd` (`5231`), and `Preferences` (`5228`); all stayed running `~6h` with `0` crashes (`Accounts3.sqlite-wal` updated `06:41`, metadata only). Existing iCloud session remained signed in; fresh sign-out -> sign-in, Octagon circle join, APNs push delivery, and shim constructor log lines remain unverified.
 
 ## Known gaps / unverified
 
 - Restoring `ddi-bak-20261229233924` into `codex.system/cryptex/` and rebooting to verify `com.apple.jetsamproperties.DDI.plist` loads without PID 1 abort.
-- Repeat boots, media/camera regressions, and long-uptime memory pressure under enforced `D431.plist` limits on `iPhone11,6`.
+- Repeat boots and media/camera regressions under enforced `D431.plist` limits on `iPhone11,6`.
+- Fresh iCloud sign-out -> sign-in, Octagon circle join, and APNs push delivery on hybrid `24B156`/`22H390` with `.liter8-sep-ctkd` and `.liter8-icloud` armed.
 - Host negative test coverage for RootHide `DATA_RW` minting and `xpcproxy` `g_saved_tokens` reuse in `test_early_localauth_loading()` (not yet added).
