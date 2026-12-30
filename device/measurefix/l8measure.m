@@ -132,7 +132,7 @@ static bool l8measure_marker_armed(void) {
 /* ------------------------------------------------------------- swizzle A */
 
 static BOOL l8_initMLNetwork(id self, SEL _cmd, uint64_t engine) {
-    L8InitMLNetworkIMP orig = gOrigInitMLNetwork;
+    L8InitMLNetworkIMP orig = __atomic_load_n(&gOrigInitMLNetwork, __ATOMIC_ACQUIRE);
     if (orig == NULL) return NO;
     if (engine != L8_MEASURE_REQ_ANE) {
         return orig(self, _cmd, engine);
@@ -161,9 +161,9 @@ static BOOL l8_initMLNetwork(id self, SEL _cmd, uint64_t engine) {
 /* ------------------------------------------------------------- swizzle B */
 
 static BOOL l8_initContext(id self, SEL _cmd) {
-    L8InitContextIMP orig = gOrigInitContext;
+    L8InitContextIMP orig = __atomic_load_n(&gOrigInitContext, __ATOMIC_ACQUIRE);
     if (orig == NULL) return NO;
-    ptrdiff_t offset = gEngineIvarOffset;
+    ptrdiff_t offset = __atomic_load_n(&gEngineIvarOffset, __ATOMIC_ACQUIRE);
     if (!atomic_load(&gAneInitFailed) || offset < 0) {
         return orig(self, _cmd);
     }
@@ -225,12 +225,20 @@ static bool l8measure_swap(Class cls, const char *name, unsigned arguments,
         return false;
     }
     IMP current = method_getImplementation(method);
+    if (current == NULL) return false;
     if (current == replacement) {
-        return (*out_orig != NULL);
+        return (__atomic_load_n(out_orig, __ATOMIC_ACQUIRE) != NULL);
     }
-    method_setImplementation(method, replacement);
-    if (method_getImplementation(method) != replacement) return false;
-    *out_orig = current;
+    /* Publish the original IMP before swapping so concurrent callers never see NULL. */
+    __atomic_store_n(out_orig, current, __ATOMIC_RELEASE);
+    IMP previous = method_setImplementation(method, replacement);
+    if (previous == NULL || method_getImplementation(method) != replacement) {
+        __atomic_store_n(out_orig, NULL, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (previous != current && previous != replacement) {
+        __atomic_store_n(out_orig, previous, __ATOMIC_RELEASE);
+    }
     return true;
 }
 
@@ -257,14 +265,13 @@ static bool l8measure_try_hook_classes(const char *understanding_name,
     if (!hookedA && understanding_name != NULL) {
         Class understanding = objc_lookUpClass(understanding_name);
         if (understanding != Nil) {
-            IMP origML = (IMP)gOrigInitMLNetwork;
             /* The engine argument is a 64-bit integer: unsigned (Q) in the
              * headers this was written against, signed (q) in 24B156
              * SceneIntelligence. The hook only compares it with 1 and 5. */
             if (l8measure_swap(understanding, "initMLNetworkWithComputeEngine:", 3,
-                               L8_MEASURE_ML_ENCODINGS, (IMP)l8_initMLNetwork, &origML) &&
-                origML != NULL) {
-                gOrigInitMLNetwork = (L8InitMLNetworkIMP)origML;
+                               L8_MEASURE_ML_ENCODINGS, (IMP)l8_initMLNetwork,
+                               (IMP *)&gOrigInitMLNetwork) &&
+                __atomic_load_n(&gOrigInitMLNetwork, __ATOMIC_ACQUIRE) != NULL) {
                 atomic_store(&gHookedML, true);
                 hookedA = true;
             }
@@ -276,12 +283,11 @@ static bool l8measure_try_hook_classes(const char *understanding_name,
         if (network != Nil) {
             ptrdiff_t offset = l8measure_engine_ivar_offset(network);
             if (offset >= 0) {
-                IMP origCtx = (IMP)gOrigInitContext;
+                /* Publish ivar offset before swapping initContext. */
+                __atomic_store_n(&gEngineIvarOffset, offset, __ATOMIC_RELEASE);
                 if (l8measure_swap(network, "initContext", 2, "B@:",
-                                   (IMP)l8_initContext, &origCtx) &&
-                    origCtx != NULL) {
-                    gEngineIvarOffset = offset;
-                    gOrigInitContext = (L8InitContextIMP)origCtx;
+                                   (IMP)l8_initContext, (IMP *)&gOrigInitContext) &&
+                    __atomic_load_n(&gOrigInitContext, __ATOMIC_ACQUIRE) != NULL) {
                     atomic_store(&gHookedCtx, true);
                     hookedB = true;
                 }
