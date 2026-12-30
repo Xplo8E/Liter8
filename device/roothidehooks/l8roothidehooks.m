@@ -90,7 +90,6 @@ static pthread_mutex_t gL8RhSwizzleLock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Associated-object tag keys for per-request hiding within SpringBoard and lsd. */
 static const char kL8DenyQueryTagKey = 0;
-static const char kL8BlockSchemeTagKey = 0;
 
 /* SpringBoard original IMPs */
 static IMP gOrigSnapshotContainerPath = NULL;
@@ -110,6 +109,7 @@ static IMP gOrigResolveQueries = NULL;
 
 /* Re-entrancy guards for lsd hooks that invoke LaunchServices helpers. */
 static __thread int gL8InSchemeLookup = 0;
+static __thread NSURL *gL8BlockedSchemeURL = nil;
 static __thread int gL8InResolveQueries = 0;
 
 /* Reusable DSO-first jbroot cache helper (tested directly in host self-tests). */
@@ -595,9 +595,13 @@ static BOOL l8_rh_is_jailbreak_url_scheme(NSString *scheme, const char *jbroot) 
     if (ws == nil || ![ws respondsToSelector:availSel]) {
         return NO;
     }
+    NSArray *apps = nil;
     gL8InSchemeLookup++;
-    NSArray *apps = ((id (*)(id, SEL, id))objc_msgSend)(ws, availSel, scheme);
-    gL8InSchemeLookup--;
+    @try {
+        apps = ((id (*)(id, SEL, id))objc_msgSend)(ws, availSel, scheme);
+    } @finally {
+        gL8InSchemeLookup--;
+    }
     if (![apps isKindOfClass:[NSArray class]]) {
         return NO;
     }
@@ -836,13 +840,10 @@ static void l8_sb_openApplication(id self, SEL _cmd, NSString *bundleIdentifier,
 static id l8_lsd_urlOverrideInit(id self, SEL _cmd, NSURL *url) {
     IMP origIMP = L8_RH_LOAD_IMP(gOrigURLOverrideInit);
     if (!origIMP) return nil;
-    if ([url isKindOfClass:[NSURL class]] &&
+    if (url != nil && url == gL8BlockedSchemeURL &&
         l8_rh_marker_armed(NULL, 0, NULL)) {
-        NSNumber *tag = objc_getAssociatedObject(url, &kL8BlockSchemeTagKey);
-        if (tag && [tag boolValue]) {
-            [self release];
-            return nil;
-        }
+        [self release];
+        return nil;
     }
     return ((id (*)(id, SEL, id))origIMP)(self, _cmd, url);
 }
@@ -857,13 +858,10 @@ static id l8_lsd_getIsURL(id self, SEL _cmd, NSURL *url, BOOL *pCheckable, BOOL 
         self, _cmd, url, &checkable, &hasHandler);
 
     if ((checkable || hasHandler) &&
-        [url isKindOfClass:[NSURL class]] &&
+        url != nil && url == gL8BlockedSchemeURL &&
         l8_rh_marker_armed(NULL, 0, NULL)) {
-        NSNumber *tag = objc_getAssociatedObject(url, &kL8BlockSchemeTagKey);
-        if (tag && [tag boolValue]) {
-            checkable = NO;
-            hasHandler = NO;
-        }
+        checkable = NO;
+        hasHandler = NO;
     }
 
     if (pCheckable) *pCheckable = checkable;
@@ -895,24 +893,31 @@ static BOOL l8_lsd_canOpenURL(id self, SEL _cmd, NSURL *url, BOOL isPublic,
     if (!origIMP) return NO;
 
     char jbroot[L8_JBROOT_SCRATCH_MAX];
-    BOOL tagged = NO;
+    BOOL blocked = NO;
     if (connection != nil && [url isKindOfClass:[NSURL class]] &&
         l8_rh_marker_armed(jbroot, sizeof(jbroot), NULL)) {
         pid_t caller = l8_lsd_connection_pid(connection);
         if (caller > 1 && l8_rh_pid_is_blacklisted(caller, jbroot) &&
             l8_rh_is_jailbreak_url_scheme([url scheme], jbroot)) {
-            objc_setAssociatedObject(url, &kL8BlockSchemeTagKey,
-                                     @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            tagged = YES;
+            blocked = YES;
         }
     }
 
-    BOOL ret = ((BOOL (*)(id, SEL, id, BOOL, BOOL, id, NSError **))origIMP)(
-        self, _cmd, url, isPublic, isPrivate, connection, perror);
+    NSURL *prevBlocked = gL8BlockedSchemeURL;
+    if (blocked) {
+        /* Thread-local scope avoids mutating shared NSURL instances across
+         * concurrent lsd XPC threads and stays exception-safe. */
+        gL8BlockedSchemeURL = url;
+    }
+    BOOL ret = NO;
+    @try {
+        ret = ((BOOL (*)(id, SEL, id, BOOL, BOOL, id, NSError **))origIMP)(
+            self, _cmd, url, isPublic, isPrivate, connection, perror);
+    } @finally {
+        gL8BlockedSchemeURL = prevBlocked;
+    }
 
-    if (tagged) {
-        objc_setAssociatedObject(url, &kL8BlockSchemeTagKey,
-                                 nil, OBJC_ASSOCIATION_ASSIGN);
+    if (blocked) {
         return NO;
     }
     return ret;
@@ -1181,10 +1186,14 @@ static NSDictionary *l8_lsd_filter_plugin_query_result(
                 if (unitQuery == nil) continue;
                 NSMutableSet *subQueries = [[NSMutableSet alloc] initWithObjects:unitQuery, nil];
                 NSError *subErr = nil;
+                id subResult = nil;
                 gL8InResolveQueries++;
-                id subResult = ((id (*)(id, SEL, id, id, NSError **))origIMP)(
-                    self, _cmd, subQueries, connection, &subErr);
-                gL8InResolveQueries--;
+                @try {
+                    subResult = ((id (*)(id, SEL, id, id, NSError **))origIMP)(
+                        self, _cmd, subQueries, connection, &subErr);
+                } @finally {
+                    gL8InResolveQueries--;
+                }
                 [subQueries release];
                 if (subErr == nil && [subResult isKindOfClass:[NSDictionary class]]) {
                     (void)l8_lsd_filter_plugin_query_result(
