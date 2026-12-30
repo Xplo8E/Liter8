@@ -758,7 +758,7 @@ static kern_return_t l8_aks_unwrap_key(const void *source, int source_len,
     uint8_t want[32];
     blob_mac(mk, source, kBlobHeader + kBlobNonce, ct, ct_len, want);
     secure_zero(mk, sizeof(mk));
-    if (memcmp(want, mac, kBlobMac) != 0) {
+    if (timingsafe_bcmp(want, mac, kBlobMac) != 0) {
         secure_zero(want, sizeof(want));
         syslog(LOG_ERR, "l8keychain: HMAC check failed for class %d",
                keyclass);

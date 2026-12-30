@@ -9,8 +9,10 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 
 /* Overridable so a test can compile a shim into a harness that calls the
@@ -26,10 +28,24 @@
     };
 #endif
 
+static pthread_once_t g_l8_sec_use_sys_once = PTHREAD_ONCE_INIT;
+static CFTypeRef g_l8_sec_use_sys_keychain = NULL;
+
+static inline void l8_resolve_use_system_keychain_once(void)
+{
+    const CFTypeRef *address = (const CFTypeRef *)dlsym(RTLD_DEFAULT, "kSecUseSystemKeychain");
+    g_l8_sec_use_sys_keychain = address != NULL ? *address : NULL;
+}
+
 /* The value of a Security constant that has no public declaration, or NULL
- * when this build does not export it. */
+ * when this build does not export it. Caches kSecUseSystemKeychain so hot
+ * SecItem* paths avoid repeated dlsym() walks under the dyld lock. */
 static inline CFTypeRef private_security_constant(const char *name)
 {
+    if (name != NULL && strcmp(name, "kSecUseSystemKeychain") == 0) {
+        pthread_once(&g_l8_sec_use_sys_once, l8_resolve_use_system_keychain_once);
+        return g_l8_sec_use_sys_keychain;
+    }
     const CFTypeRef *address = (const CFTypeRef *)dlsym(RTLD_DEFAULT, name);
     return address != NULL ? *address : NULL;
 }
