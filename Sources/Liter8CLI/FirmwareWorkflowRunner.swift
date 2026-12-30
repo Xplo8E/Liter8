@@ -274,9 +274,16 @@ enum FirmwareWorkflowRunner {
                     "--hybrid-ios27 is only valid for fw get-boot or fw hybrid-provision"
                 )
             }
-            guard includeExperimental else {
+            guard let hybridProfile = HybridWorkflowRegistry.profiles.first(where: {
+                $0.bootProfileID == profile.id
+            }) else {
                 throw PatchfinderError.invalidFixture(
-                    "--hybrid-ios27 requires --experimental"
+                    "--hybrid-ios27 is not supported for firmware profile \(profile.id)"
+                )
+            }
+            guard hybridProfile.validationState == .reviewed || includeExperimental else {
+                throw PatchfinderError.invalidFixture(
+                    "--hybrid-ios27 requires --experimental for unreviewed hybrid profile \(hybridProfile.id)"
                 )
             }
             if action == "get-boot" {
@@ -291,20 +298,14 @@ enum FirmwareWorkflowRunner {
                     )
                 }
             }
-            guard let hybridProfile = HybridWorkflowRegistry.profiles.first(where: {
-                $0.bootProfileID == profile.id
-            }) else {
-                throw PatchfinderError.invalidFixture(
-                    "--hybrid-ios27 is not supported for firmware profile \(profile.id)"
-                )
-            }
             _ = try HybridWorkflowRegistry.resolveProfiles(for: hybridProfile)
         }
         let sourceRoot = workDirectory.appendingPathComponent(profile.extractedDirectoryName)
         let serialConsole = workflowEnvironment[SerialConsole.environmentKey] == "1"
-        let hybridPair = includeExperimental
-            ? try matchingHybridProfiles(forBootProfile: profile)
-            : nil
+        let hybridPair = try matchingHybridProfiles(
+            forBootProfile: profile,
+            includeExperimental: includeExperimental
+        )
         // `--serial` is carried as a child-process variable, so the literal in
         // the context has to be built from the flag the caller passed rather
         // than from this process's environment.
@@ -466,9 +467,13 @@ enum FirmwareWorkflowRunner {
     ]
 
     static func matchingHybridProfiles(
-        forBootProfile profile: DeviceWorkflowProfile
+        forBootProfile profile: DeviceWorkflowProfile,
+        includeExperimental: Bool = false
     ) throws -> (hybrid: HybridWorkflowProfile, boot: DeviceWorkflowProfile, userland: DeviceWorkflowProfile)? {
-        let matches = HybridWorkflowRegistry.profiles.filter { $0.bootProfileID == profile.id }
+        let matches = HybridWorkflowRegistry.profiles.filter {
+            $0.bootProfileID == profile.id
+                && ($0.validationState == .reviewed || includeExperimental)
+        }
         guard matches.count == 1, let hybridProfile = matches.first else {
             return nil
         }

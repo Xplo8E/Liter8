@@ -27,9 +27,9 @@ APTickets/SHSH blobs, TSS requests/responses, pairing keys, or device
 credentials in logs or run reports.
 
 - **Target hardware:** `iPhone11,6` (`d331pap`, `BoardID 0x1A`, `ChipID 0x8020`, Apple A12 Bionic `T8020`, 6.5" Summit OLED)
-- **Boot / kernel / SEP base:** iOS `18.7.12` (`22H390`), `xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020` (PPL-only, no SPTM/TXM), `iBoot-11881.140.96.700.4`, hardware `SEPOS`, profile `iphone11,6-d331pap-22H390` (`.experimental`)
-- **Userland donor:** iOS `27.2.1` (`24B156`), `iPhone12,5` (`d431ap`, `ChipID 0x8030`, `BoardID 0x02`, 6.5" 2688×1242 OLED), profile `iphone12,5-d431ap-24B156` (`.experimental`)
-- **Curated hybrid profile:** `iphone11,6-d331pap-22H390+24B156` in [`HybridWorkflowRegistry`](../../Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift#L41-L67) (`.experimental`, kernel plan `boot-hybrid-sep`)
+- **Boot / kernel / SEP base:** iOS `18.7.12` (`22H390`), `xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020` (PPL-only, no SPTM/TXM), `iBoot-11881.140.96.700.4`, hardware `SEPOS`, profile `iphone11,6-d331pap-22H390` (`.reviewed`)
+- **Userland donor:** iOS `27.2.1` (`24B156`), `iPhone12,5` (`d431ap`, `ChipID 0x8030`, `BoardID 0x02`, 6.5" 2688×1242 OLED), profile `iphone12,5-d431ap-24B156` (`.experimental` standalone)
+- **Curated hybrid profile:** `iphone11,6-d331pap-22H390+24B156` in [`HybridWorkflowRegistry`](../../Sources/Liter8Core/Firmware/HybridWorkflowProfile.swift#L41-L67) (`.reviewed`, kernel plan `boot-hybrid-sep`; `--experimental` no longer required, `--board d331pap` still required on multi-board IPSWs)
 - **Background design & gap notes:**
   [`IOS27_A12_PORT_PLAN.md`](../plans/IOS27_A12_PORT_PLAN.md),
   [`IOS27_A12_KERNEL_USERLAND_GAPS.md`](../research/IOS27_A12_KERNEL_USERLAND_GAPS.md),
@@ -92,7 +92,7 @@ As verified in current source (`main`):
     transplant / `--check` / `--rollback` automation in
     [`device/sshrd_hybrid_transplant.sh`](../../device/sshrd_hybrid_transplant.sh) (which also cleanly arms `<jbroot>/.liter8-localauth` for iOS 27 domestic passcode when `l8localauth.dylib` is installed and no stale `com.liter8.passcode.db` exists),
     [`scripts/device_hybrid_provision.py`](../../scripts/device_hybrid_provision.py),
-    and `fw hybrid-provision --experimental --hybrid-bundle <dir> [--jb-mode <rootless|roothide>] [--pkg-manager <sileo|irisin|both>]`:
+    and `fw hybrid-provision --hybrid-bundle <dir> [--jb-mode <rootless|roothide>] [--pkg-manager <sileo|irisin|both>]` (`--experimental` is no longer required for `.reviewed` hybrid profile `iphone11,6-d331pap-22H390+24B156`):
     - Default `--jb-mode rootless` arms `/mnt2/jb/.liter8-hybrid27`; opt-in `--jb-mode roothide` discovers the unique XOR-validated `.jbroot-<16HEX>` under `/mnt2/containers/Bundle/Application/` (failing closed on `/mnt2/jb` conflicts, symlinks, invalid checksums, or zero/multiple roots) and arms `<jbroot>/.liter8-hybrid27` with zero `/mnt2/jb` leaks.
     - `--rollback` disarms both System (`/mnt1/usr/lib/.liter8-hybrid27-pid1`) and `<jbroot>/.liter8-hybrid27` markers.
   - Selectable package manager (`--pkg-manager <sileo|irisin|both>`) wired into `fw bootstrap`, `fw provision`, `fw hybrid-provision`, and `fw finalize` (`PackageManager.swift`): defaults to `irisin` (`Lakr233/Irisin` `v5.1.11`) on iOS 27 and hybrid iOS 27 (`24B156` on `22H390`), and `sileo` on homogeneous iOS 18 (`22H390`).

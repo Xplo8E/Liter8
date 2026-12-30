@@ -826,7 +826,8 @@ for jb_action in bootstrap provision finalize setup-shell setup-debugger userspa
 done
 
 # 20. fw get-boot --hybrid-ios27 is strictly opt-in, scrubs inherited
-#     LITER8_HYBRID_IOS27=1, requires --experimental + --with-sep (no --tfp0),
+#     LITER8_HYBRID_IOS27=1, requires --with-sep (no --tfp0), works without
+#     --experimental on the reviewed d331pap 22H390+24B156 hybrid profile,
 #     refuses non-hybrid profiles before Python, and forwards LITER8_HYBRID_IOS27=1
 #     only on an explicit registered hybrid boot profile (d331pap 22H390).
 rm -f "$WORK_DIR/stub-handoff.json" "$WORK_DIR/context.json"
@@ -836,16 +837,12 @@ LITER8_HYBRID_IOS27=1 "$PATCHER" fw get-boot --work-dir "$WORK_DIR" \
 assert_handoff get-boot-default "$REAL_TICKET"
 
 rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
-if "$PATCHER" fw get-boot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
+"$PATCHER" fw get-boot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
     --with-sep --hybrid-ios27 --fresh-ticket \
-    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
-    > "$TEST_ROOT/get-boot-hybrid-no-exp.log" 2>&1; then
-    echo "fw get-boot --hybrid-ios27 unexpectedly accepted without --experimental" >&2
-    exit 1
-fi
-grep -q 'requires --experimental' "$TEST_ROOT/get-boot-hybrid-no-exp.log"
-test ! -e "$D331_DUAL_WORK_DIR/stub-handoff.json"
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+assert_handoff_in "$D331_DUAL_WORK_DIR" get-boot-hybrid-ios27
 
+rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json" "$D331_DUAL_WORK_DIR/context.json"
 if "$PATCHER" fw get-boot --work-dir "$D331_DUAL_WORK_DIR" --board d331pap \
     --experimental --hybrid-ios27 --fresh-ticket \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR" \
@@ -996,7 +993,7 @@ rm -rf "$D331_DUAL_WORK_DIR/Ramdisk"
 rm -f "$D331_DUAL_WORK_DIR/stub-handoff.json"
 LITER8_JB_MODE=roothide LITER8_PKG_MANAGER=sileo \
     "$PATCHER" fw hybrid-provision --work-dir "$D331_DUAL_WORK_DIR" \
-    --board d331pap --experimental --rollback \
+    --board d331pap --rollback \
     --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 assert_handoff_in "$D331_DUAL_WORK_DIR" hybrid-provision rootless irisin
 

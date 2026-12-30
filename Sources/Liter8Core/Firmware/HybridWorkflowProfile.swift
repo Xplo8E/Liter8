@@ -40,36 +40,40 @@ public struct HybridWorkflowProfile: Codable, Equatable, Sendable {
 
 public enum HybridWorkflowRegistry {
     public static let profiles: [HybridWorkflowProfile] = [
-        // Unverified on physical hardware (iPhone XS Max, iPhone11,6 / d331pap):
-        // pairs the iOS 18.7.12 (22H390) A12 T8020 bootchain, kernel, and
-        // hardware SEPOS base with the iOS 27.2.1 (24B156) iPhone 11 Pro Max
-        // (iPhone12,5 / d431ap, 6.5" 2688x1242 OLED) userland donor.
+        // Promoted to .reviewed after hardware and reboot-verified runs on
+        // iPhone XS Max (iPhone11,6 / d331pap): pairs the iOS 18.7.12 (22H390)
+        // A12 T8020 bootchain, kernel, and hardware SEPOS base with the
+        // iOS 27.2.1 (24B156) iPhone 11 Pro Max (iPhone12,5 / d431ap, 6.5"
+        // 2688x1242 OLED) userland donor. Standalone iphone12,5-d431ap-24B156
+        // stays .experimental in DeviceWorkflowRegistry.
         HybridWorkflowProfile(
             id: "iphone11,6-d331pap-22H390+24B156",
             bootProfileID: "iphone11,6-d331pap-22H390",
             userlandProfileID: "iphone12,5-d431ap-24B156",
-            validationState: .experimental,
+            validationState: .reviewed,
             kernelPlanName: "boot-hybrid-sep",
             requiresCryptexPrebootStaging: true,
             requiresDonorGraphicsOverlay: true,
             unverifiedSubsystems: [
-                "hardware-boot",
-                "pid1-launchd",
-                "cryptex1-preboot-dyld-shared-cache",
-                "agx-g11p-metal-display",
-                "iomfb-swapend-springboard",
-                "live-sep-activation-icloud",
-                "mach-msg2-bsd-syscalls",
-                "ppl-codesign-invalid",
-                "jailbreak-finalize-repeat-boot",
+                "stored-ddi-reboot",
+                "blank-state-with-sep-setup",
+                "blank-jbroot-clean-install",
+                "apns-push-delivery",
+                "octagon-circle-join",
+                "irisin-v5.1.11",
+                "music-offline-drm-airplay",
+                "hardware-sep-passcode-apple-pay",
+                "cellular-data-volte",
             ]
         ),
     ]
 
     /// Selects the single curated hybrid profile matching both IPSW identities,
-    /// failing closed when experimental mode is disabled, when either IPSW is
-    /// multi-board without an explicit board selection, or when either build or
-    /// pairing is unprofiled.
+    /// failing closed when either IPSW is multi-board without an explicit board
+    /// selection, when either build or pairing is unprofiled, or when an
+    /// experimental pairing or boot profile is requested without opt-in.
+    /// A `.reviewed` hybrid pairing may match an `.experimental` donor userland
+    /// profile without promoting that donor for standalone restores.
     public static func profile(
         bootIdentity: IPSWIdentity,
         userlandIdentity: IPSWIdentity,
@@ -77,10 +81,6 @@ public enum HybridWorkflowRegistry {
         bootBoard: String? = nil,
         userlandBoard: String? = nil
     ) -> HybridWorkflowProfile? {
-        guard includeExperimental else {
-            return nil
-        }
-
         // Refuse any multi-board IPSW without explicit board disambiguation,
         // even if only one of its boards happens to have a registered profile.
         if bootBoard == nil && Set(bootIdentity.buildIdentities.map(\.deviceClass)).count != 1 {
@@ -96,7 +96,7 @@ public enum HybridWorkflowRegistry {
             board: bootBoard
         ), let userlandProfile = DeviceWorkflowRegistry.profile(
             for: userlandIdentity,
-            includeExperimental: includeExperimental,
+            includeExperimental: true,
             board: userlandBoard
         ) else {
             return nil

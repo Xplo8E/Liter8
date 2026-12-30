@@ -157,7 +157,7 @@ expect_fail "fw prepare rejects --serial"        fw prepare --serial
 expect_fail "fw make-cfw rejects --demote-ap"    fw make-cfw --demote-ap
 expect_fail "fw boot rejects --demote-ap"        fw boot --demote-ap
 expect_fail "fw boot rejects --hybrid-ios27"     fw boot --hybrid-ios27
-expect_fail "fw get-boot --hybrid-ios27 requires --experimental" fw get-boot --hybrid-ios27 --with-sep
+expect_ok "fw get-boot accepts --hybrid-ios27 --with-sep without --experimental" fw get-boot --hybrid-ios27 --with-sep --help
 expect_fail "fw get-boot --hybrid-ios27 requires --with-sep"     fw get-boot --hybrid-ios27 --experimental
 expect_fail "fw get-boot --hybrid-ios27 rejects --tfp0"          fw get-boot --hybrid-ios27 --experimental --with-sep --tfp0
 expect_fail "fw get-boot rejects --permissive-txm" fw get-boot --permissive-txm
@@ -259,7 +259,7 @@ expect_ok "hybrid-profiles"               hybrid-profiles
 expect_contains "hybrid-profiles lists iPhone11,6 hybrid id" "iphone11,6-d331pap-22H390+24B156" hybrid-profiles
 expect_contains "hybrid-profiles lists bootProfileID" "bootProfileID: iphone11,6-d331pap-22H390" hybrid-profiles
 expect_contains "hybrid-profiles lists userlandProfileID" "userlandProfileID: iphone12,5-d431ap-24B156" hybrid-profiles
-expect_contains "hybrid-profiles lists validationState" "validationState: experimental" hybrid-profiles
+expect_contains "hybrid-profiles lists validationState" "validationState: reviewed" hybrid-profiles
 expect_contains "hybrid-profiles lists kernelPlanName" "kernelPlanName: boot-hybrid-sep" hybrid-profiles
 expect_contains "hybrid-profiles lists unverifiedSubsystems" "unverifiedSubsystems:" hybrid-profiles
 expect_ok "fw actions"                    fw actions

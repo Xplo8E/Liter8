@@ -19,7 +19,7 @@ struct HybridWorkflowProfileTests {
 
         #expect(hybrid.bootProfileID == "iphone11,6-d331pap-22H390")
         #expect(hybrid.userlandProfileID == "iphone12,5-d431ap-24B156")
-        #expect(hybrid.validationState == .experimental)
+        #expect(hybrid.validationState == .reviewed)
         #expect(hybrid.kernelPlanName == "boot-hybrid-sep")
         #expect(hybrid.requiresCryptexPrebootStaging)
         #expect(hybrid.requiresDonorGraphicsOverlay)
@@ -30,19 +30,28 @@ struct HybridWorkflowProfileTests {
         #expect(decoded == hybrid)
     }
 
-    @Test func curatedLookupRequiresExperimentalOptInAndExplicitBoardsOnMultiBoardIPSWs() throws {
+    @Test func curatedLookupWorksWithoutExperimentalAndRequiresExplicitBoardsOnMultiBoardIPSWs() throws {
         let bootMultiBoard = try multiBoard22H390Identity()
         let userlandMultiBoard = try multiBoard24B156Identity()
 
-        // Default (includeExperimental: false) must always refuse even with exact boards.
+        // Standalone donor d431ap 24B156 remains .experimental (not promoted by the hybrid pair).
         #expect(
-            HybridWorkflowRegistry.profile(
-                bootIdentity: bootMultiBoard,
-                userlandIdentity: userlandMultiBoard,
-                bootBoard: "d331pap",
-                userlandBoard: "d431ap"
+            DeviceWorkflowRegistry.profile(
+                for: userlandMultiBoard,
+                includeExperimental: false,
+                board: "d431ap"
             ) == nil
         )
+
+        // Default (includeExperimental: false) resolves the .reviewed hybrid pair with explicit boards.
+        let reviewedDefault = HybridWorkflowRegistry.profile(
+            bootIdentity: bootMultiBoard,
+            userlandIdentity: userlandMultiBoard,
+            bootBoard: "d331pap",
+            userlandBoard: "d431ap"
+        )
+        #expect(reviewedDefault?.id == Self.curatedID)
+        #expect(reviewedDefault?.validationState == .reviewed)
 
         // Multi-board IPSWs without explicit board disambiguation must fail closed.
         #expect(
@@ -96,9 +105,9 @@ struct HybridWorkflowProfileTests {
             userlandBoard: "d431ap"
         )
         #expect(resolved?.id == Self.curatedID)
-        #expect(resolved?.validationState == .experimental)
+        #expect(resolved?.validationState == .reviewed)
 
-        // Single-board IPSWs work with explicit opt-in without board arguments.
+        // Single-board IPSWs work without experimental opt-in or board arguments.
         let singleBoot = try parseIdentity(
             productVersion: "18.7.12",
             build: "22H390",
@@ -115,7 +124,7 @@ struct HybridWorkflowProfileTests {
             HybridWorkflowRegistry.profile(
                 bootIdentity: singleBoot,
                 userlandIdentity: singleUserland
-            ) == nil
+            )?.id == Self.curatedID
         )
         #expect(
             HybridWorkflowRegistry.profile(

@@ -434,9 +434,10 @@ struct Firmware: ParsableCommand {
         @Flag(
             name: .customLong("hybrid-ios27"),
             help: """
-            EXPERIMENTAL: Build normal-boot artifacts using the boot-hybrid-sep \
-            kernel plan (requires --experimental and --with-sep on a registered \
-            hybrid boot profile; cannot be combined with --tfp0). Off by default.
+            Build normal-boot artifacts using the boot-hybrid-sep kernel plan \
+            (requires --with-sep on a registered hybrid boot profile; unreviewed \
+            hybrid profiles also require --experimental; cannot be combined with \
+            --tfp0). Off by default.
             """
         )
         var hybridIOS27 = false
@@ -449,9 +450,6 @@ struct Firmware: ParsableCommand {
 
         func validate() throws {
             if hybridIOS27 {
-                guard common.experimental else {
-                    throw ValidationError("fw get-boot --hybrid-ios27 requires --experimental")
-                }
                 guard withSEP else {
                     throw ValidationError("fw get-boot --hybrid-ios27 requires --with-sep")
                 }
@@ -682,7 +680,7 @@ struct Firmware: ParsableCommand {
     struct HybridProvision: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "hybrid-provision",
-            abstract: "Verify or apply an experimental hybrid iOS 27 userland bundle in SSHRD."
+            abstract: "Verify or apply a hybrid iOS 27 userland bundle in SSHRD."
         )
 
         @Option(
@@ -722,9 +720,6 @@ struct Firmware: ParsableCommand {
         @OptionGroup var packageManager: PackageManagerOption
 
         func validate() throws {
-            if !common.experimental {
-                throw ValidationError("fw hybrid-provision requires --experimental")
-            }
             if !rollback && (hybridBundle == nil || hybridBundle!.isEmpty) {
                 throw ValidationError("fw hybrid-provision requires --hybrid-bundle <dir> (or --rollback)")
             }
