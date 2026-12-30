@@ -56,8 +56,15 @@ confirmed the phone had booted normally and was using it.
 
 ## State after this run
 
-The pairing remains experimental pending broader validation across repeat boots,
-stored-DDI reboot testing, and unverified subsystems below.
+As of `2026-12-30`, the operator marks **`iPhone11,6` / `d331pap` hybrid
+(`22H390` + `24B156`) feature complete** based on hardware and reboot-verified
+daily-use checks below (`HybridWorkflowRegistry` in Swift still requires
+`--experimental` and `--board d331pap`). Remaining untested sub-cases and known
+platform gaps remain explicitly recorded per row (fresh blank-state `--with-sep`
+Setup and blank-`.jbroot-*` clean install, stored-DDI reboot test, APNs push
+delivery, Octagon circle join, `Irisin v5.1.11`, Music offline downloads/video
+DRM/AirPlay, hardware SEP passcode/APFS Content Protection/Apple Pay, and
+cellular data/VoLTE).
 
 ## Hybrid bug status summary (as of 2026-12-30)
 
