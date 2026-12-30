@@ -188,8 +188,8 @@ final class KernelHybridWakeGestureResolverTests: XCTestCase {
         let hybridRecords = try KernelBootHybridSEPResolver().resolve(in: image)
         // 2115 before Round 12 + 64 wake-gesture + 7 IOSurface signaled-only eviction
         // + 15 developer_mode_state + 22 FairPlay create + 97 FairPlay AOCP query
-        // + 76 AppleT8020PPM selector-12 bridge.
-        XCTAssertEqual(hybridRecords.count, 2396)
+        // + 76 AppleT8020PPM selector-12 bridge + 4 kernel-codesign-invalid.
+        XCTAssertEqual(hybridRecords.count, 2400)
         let ownIDs = Set(wgRecords.map(\.id))
         let hybridByID = Dictionary(uniqueKeysWithValues: hybridRecords.map { ($0.id, $0) })
         for rec in wgRecords {
@@ -210,9 +210,9 @@ final class KernelHybridWakeGestureResolverTests: XCTestCase {
             }
         }
 
-        // Non-hybrid boot-sep plan must remain completely untouched (274 records).
+        // Non-hybrid boot-sep plan includes kernel-codesign-invalid (274 + 4 = 278 records).
         let bootSEPRecords = try KernelBootWithSEPResolver().resolve(in: image)
-        XCTAssertEqual(bootSEPRecords.count, 274)
+        XCTAssertEqual(bootSEPRecords.count, 278)
 
         // Guarded apply of full hybrid plan + idempotent re-resolve & re-apply on real 22H390.
         let patchedData = try GuardedPatchApplier.apply(hybridRecords, to: image).data

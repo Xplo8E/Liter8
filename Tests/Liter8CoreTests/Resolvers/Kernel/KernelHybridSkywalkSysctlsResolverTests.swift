@@ -166,16 +166,16 @@ final class KernelHybridSkywalkSysctlsResolverTests: XCTestCase {
         let reapplied = try GuardedPatchApplier.apply(reresolved, to: patched)
         XCTAssertTrue(reapplied.dispositions.values.allSatisfy { $0 == .alreadyApplied })
 
-        // Verify non-hybrid boot-sep remains unchanged at 274 records.
+        // Verify non-hybrid boot-sep includes kernel-codesign-invalid (274 + 4 = 278 records).
         let bootSep = try KernelBootWithSEPResolver().resolve(in: image)
-        XCTAssertEqual(bootSep.count, 274)
+        XCTAssertEqual(bootSep.count, 278)
 
         // Verify full boot-hybrid-sep composes cleanly with zero overlap.
         // 2115 prior to Round 12 wake-gesture bridge, plus 64 records from
         // KernelHybridWakeGestureResolver (63-word cave shim + 1 dispatch hook).
         let hybrid = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(hybrid.count, 2396)
-        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2396)
+        XCTAssertEqual(hybrid.count, 2400)
+        XCTAssertEqual(Set(hybrid.map(\.offset)).count, 2400)
     }
 
     func testFailsClosedOnReal24B156Kernelcache() throws {

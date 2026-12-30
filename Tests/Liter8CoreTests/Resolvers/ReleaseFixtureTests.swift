@@ -386,7 +386,7 @@ final class Release22H390FixtureTests: XCTestCase {
                 (name("kernel-exec-setuid"), .execSetuid, 77),
                 (name("kernel-tfp0"), .tfp0, 5),
                 (name("kernel-diagnostic"), .diagnostic, 44),
-                (name("kernel-boot-jit"), .bootJIT, 214),
+                (name("kernel-boot-jit"), .bootJIT, 218),
             ],
             other: [
                 (name("ibss-validate"), iBoot, 2),
@@ -451,7 +451,7 @@ final class Release22H390FixtureTests: XCTestCase {
                 checked += records.count
             }
         }
-        XCTAssertEqual(checked, 1084, "every 22H390 record must be covered")
+        XCTAssertEqual(checked, 1092, "every 22H390 record must be covered")
     }
 
     /// One kernelcache, two iBoot payloads - asserted, not assumed.
@@ -547,7 +547,7 @@ final class Release22H390FixtureTests: XCTestCase {
         )
         let snapshot = try await KernelFixtureStore.shared.snapshot(for: identity)
         let records = try KernelBootWithSEPTFP0Resolver().resolve(in: snapshot.image)
-        XCTAssertEqual(records.count, 279)
+        XCTAssertEqual(records.count, 283)
         XCTAssertEqual(
             records.suffix(5).map(\.id), [
                 "kernel.tfp0.task-conversion",
@@ -558,7 +558,7 @@ final class Release22H390FixtureTests: XCTestCase {
             ]
         )
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 279)
+        XCTAssertEqual(applied.dispositions.count, 283)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
     }
 
@@ -591,8 +591,8 @@ final class Release22H390FixtureTests: XCTestCase {
         // KernelHybridDeveloperModeResolver, 22 from KernelHybridFairPlayCreateResolver,
         // and 97 from KernelHybridFairPlayAOCPQueryResolver, and 76 from
         // KernelHybridPPMResolver (75-word cave shim + 1 externalMethod hook).
-        // 2320 + 76 = 2396, re-verified against the 22H390 kernelcache.
-        XCTAssertEqual(records.count, 2396)
+        // 2320 + 76 + 4 (kernel-codesign-invalid) = 2400, re-verified against the 22H390 kernelcache.
+        XCTAssertEqual(records.count, 2400)
         XCTAssertEqual(Set(records.map(\.offset)).count, records.count)
         let ids = Set(records.map(\.id))
         for requiredID in [
@@ -622,11 +622,15 @@ final class Release22H390FixtureTests: XCTestCase {
             "kernel.hybrid-fairplay-aocp.site-b",
             "kernel.hybrid-ppm.external-method-hook",
             "kernel.hybrid-vm-flags.mach-vm-allocate-kernel",
+            "kernel.codesign.ppl-allow-invalid.byte",
+            "kernel.codesign.vm-fault-cs-bypass",
+            "kernel.codesign.vm-map-protect.keep-execute",
+            "kernel.codesign.vm-map-protect.disallow-new-exec",
         ] {
             XCTAssertTrue(ids.contains(requiredID), "missing \(requiredID)")
         }
         let applied = try GuardedPatchApplier.apply(records, to: snapshot.image)
-        XCTAssertEqual(applied.dispositions.count, 2396)
+        XCTAssertEqual(applied.dispositions.count, 2400)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
 
         // Verify SHARED_REGION_BASE_ARM64 (immediately following create-size) stayed untouched.

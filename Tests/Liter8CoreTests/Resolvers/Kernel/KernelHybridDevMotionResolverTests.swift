@@ -185,7 +185,7 @@ final class KernelHybridDevMotionResolverTests: XCTestCase {
         }
 
         let bootSEPRecords = try KernelBootWithSEPResolver().resolve(in: image)
-        XCTAssertEqual(bootSEPRecords.count, 274)
+        XCTAssertEqual(bootSEPRecords.count, 278)
 
         // Guarded apply + idempotent re-resolve & re-apply on real 22H390.
         let patchedData = try GuardedPatchApplier.apply(hybridRecords, to: image).data

@@ -111,9 +111,9 @@ final class KernelHybridSkywalkPbufpoolResolverTests: XCTestCase {
             XCTAssertFalse(targetRange.overlaps(otherRange), "overlap with \(other.id) at \(other.offset.hex)")
         }
 
-        // Confirm non-hybrid boot-sep count remains untouched.
+        // Confirm non-hybrid boot-sep count includes kernel-codesign-invalid (274 + 4).
         let nonHybrid = try KernelBootWithSEPResolver().resolve(in: image)
-        XCTAssertEqual(nonHybrid.count, 274)
+        XCTAssertEqual(nonHybrid.count, 278)
 
         // Guarded apply + idempotent re-resolve/re-apply with full boot-hybrid-sep plan.
         let applied = try GuardedPatchApplier.apply(existing, to: image)

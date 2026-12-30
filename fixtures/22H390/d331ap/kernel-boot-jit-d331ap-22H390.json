@@ -1,5 +1,5 @@
 {
-  "expectedOutputSHA256" : "e6d40ffabe404a84f464395f5b945b39a31d7cc6331e79dfea4ce7efbabf7af4",
+  "expectedOutputSHA256" : "bfe39c6b11b204647036485dd076317cfc6715eeeed88456eacb2e01b47ff042",
   "expectedPatches" : [
     {
       "id" : "kernel.identity.0",
@@ -786,6 +786,30 @@
       "offset" : 14964852,
       "originalBytes" : "00000000",
       "replacementBytes" : "ff0f5fd6"
+    },
+    {
+      "id" : "kernel.codesign.ppl-allow-invalid.byte",
+      "offset" : 23334252,
+      "originalBytes" : "7f0a0339",
+      "replacementBytes" : "680a0339"
+    },
+    {
+      "id" : "kernel.codesign.vm-fault-cs-bypass",
+      "offset" : 15998684,
+      "originalBytes" : "d6001836",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.codesign.vm-map-protect.keep-execute",
+      "offset" : 16089620,
+      "originalBytes" : "41010054",
+      "replacementBytes" : "0a000014"
+    },
+    {
+      "id" : "kernel.codesign.vm-map-protect.disallow-new-exec",
+      "offset" : 16089668,
+      "originalBytes" : "28fc0f36",
+      "replacementBytes" : "e1ffff17"
     },
     {
       "id" : "kernel.ppl.restricted-entitlements",

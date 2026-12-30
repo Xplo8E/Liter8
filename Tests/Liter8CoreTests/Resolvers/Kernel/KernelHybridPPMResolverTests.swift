@@ -32,14 +32,14 @@ final class KernelHybridPPMResolverTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(shim.last?.replacementWord) & 0xFC00_0000, 0x1400_0000)
 
         let full = try KernelBootHybridSEPResolver().resolve(in: image)
-        XCTAssertEqual(full.count, 2396)
-        XCTAssertEqual(Set(full.map(\.offset)).count, 2396)
+        XCTAssertEqual(full.count, 2400)
+        XCTAssertEqual(Set(full.map(\.offset)).count, 2400)
         for record in records {
             XCTAssertTrue(full.contains(record), record.id)
         }
 
         let applied = try GuardedPatchApplier.apply(full, to: image)
-        XCTAssertEqual(applied.dispositions.count, 2396)
+        XCTAssertEqual(applied.dispositions.count, 2400)
         XCTAssertTrue(applied.dispositions.values.allSatisfy { $0 == .applied })
         let patched = BinaryImage(data: applied.data)
 

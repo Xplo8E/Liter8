@@ -96,7 +96,11 @@ public struct KernelPPLAllowInvalidResolver: Sendable {
         static let movW8_0x101: UInt32 = 0x5280_2028     // mov  w8, #0x101
         static let strW8X19_0xb0: UInt32 = 0xb900_b268   // str  w8, [x19, #0xb0]
         static let strbW8X19_0xb0: UInt32 = 0x3902_c268  // strb w8, [x19, #0xb0]
+        static let strbWzrX19_0xc2: UInt32 = 0x3903_0a7f // strb wzr, [x19, #0xc2]
+        static let strbW8X19_0xc2: UInt32 = 0x3903_0a68  // strb w8, [x19, #0xc2]
     }
+
+    private enum Shape { case darwin25, xnu11417 }
 
     // The 13-word final-state producer, exact for T8020. Index 10 has two
     // encodings (STP of two words vs a 64-bit STUR) depending on the Darwin 25
@@ -123,43 +127,98 @@ public struct KernelPPLAllowInvalidResolver: Sendable {
         0xf80b_427f, // stur xzr, [x19, #0xb4]       (variant B)
     ]
 
+    // XNU 11417 (iOS 18.7.12 / 22H390, T8020) keeps pmap+0xc5/+0xc6 and
+    // pmap+0xc1/+0xc2 as separate byte stores rather than merging each pair
+    // into a halfword store. Because w8 is already 1 for pmap+0xc1, only
+    // `strb wzr, [x19, #0xc2]` changes to `strb w8, [x19, #0xc2]`, and the
+    // reference-count store at pmap+0xb0 stays untouched.
+    private static let producerXNU11417 = MaskedInstructionPattern(
+        name: "PPL pmap allow-invalid producer (XNU 11417)",
+        referenceWords: [
+            0x6f00_e400, // movi.2d v0, #0
+            0x3c85_8260, // stur q0, [x19, #0x58]
+            0xf900_3e7f, // str xzr, [x19, #0x78]
+            0xb900_827f, // str wzr, [x19, #0x80]
+            0x3903_167f, // strb wzr, [x19, #0xc5]
+            0x3903_1a7f, // strb wzr, [x19, #0xc6]
+            0x3c88_8260, // stur q0, [x19, #0x88]
+            0x3d80_2a60, // str q0, [x19, #0xa0]
+            0x3902_627f, // strb wzr, [x19, #0x98]
+            Opcode.movW8One,
+            0x3903_0668, // strb w8, [x19, #0xc1]
+            Opcode.strbWzrX19_0xc2,
+            0x2916_fe7f, // stp wzr, wzr, [x19, #0xb4]
+            0xd503_3bbf, // dmb ish
+            Opcode.strW8X19_0xb0,
+        ]
+    )
+
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
 
         // Filter before the uniqueness check, so a lookalike with some other
         // word 10 is neither accepted nor counted as a second candidate.
-        let entry = try Self.producer.allMatches(in: image, layout: layout)
-            .filter { Self.producerWord10.contains(try image.readUInt32(at: $0 + 10 * 4)) }
-            .uniqueCandidate(Self.producer.name)
+        var hits: [(offset: UInt64, shape: Shape)] = []
+        for offset in try Self.producer.allMatches(in: image, layout: layout)
+            where Self.producerWord10.contains(try image.readUInt32(at: offset + 10 * 4)) {
+            hits.append((offset, .darwin25))
+        }
+        for offset in try Self.producerXNU11417.allMatches(in: image, layout: layout) {
+            hits.append((offset, .xnu11417))
+        }
+        let hit = try hits.uniqueCandidate(
+            Self.producer.name,
+            offsets: { $0.map(\.offset) }
+        )
 
-        let immOffset = entry + 8 * 4
-        let refcountOffset = entry + 12 * 4
-        let evidence = [
-            "exact 13-word T8020 pmap_create_options_internal final-state producer",
-            "unique match in executable kernel segments",
-            "allow-invalid byte pmap+0xc2 set via the existing +0xc1 halfword store",
-            "reference-count store narrowed to a byte so pmap+0xb0 stays 1",
-        ]
-        return [
-            PatchRecord(
-                id: "kernel.codesign.ppl-allow-invalid.immediate",
-                component: "kernelcache",
-                offset: immOffset,
-                original: Opcode.movW8One,
-                replacement: Opcode.movW8_0x101,
-                summary: "Initialise every pmap with the PPL allow-invalid byte set",
-                evidence: evidence
-            ),
-            PatchRecord(
-                id: "kernel.codesign.ppl-allow-invalid.refcount",
-                component: "kernelcache",
-                offset: refcountOffset,
-                original: Opcode.strW8X19_0xb0,
-                replacement: Opcode.strbW8X19_0xb0,
-                summary: "Keep the pmap reference count a byte after widening the init immediate",
-                evidence: evidence
-            ),
-        ]
+        switch hit.shape {
+        case .darwin25:
+            let immOffset = hit.offset + 8 * 4
+            let refcountOffset = hit.offset + 12 * 4
+            let evidence = [
+                "exact 13-word T8020 pmap_create_options_internal final-state producer",
+                "unique match in executable kernel segments",
+                "allow-invalid byte pmap+0xc2 set via the existing +0xc1 halfword store",
+                "reference-count store narrowed to a byte so pmap+0xb0 stays 1",
+            ]
+            return [
+                PatchRecord(
+                    id: "kernel.codesign.ppl-allow-invalid.immediate",
+                    component: "kernelcache",
+                    offset: immOffset,
+                    original: Opcode.movW8One,
+                    replacement: Opcode.movW8_0x101,
+                    summary: "Initialise every pmap with the PPL allow-invalid byte set",
+                    evidence: evidence
+                ),
+                PatchRecord(
+                    id: "kernel.codesign.ppl-allow-invalid.refcount",
+                    component: "kernelcache",
+                    offset: refcountOffset,
+                    original: Opcode.strW8X19_0xb0,
+                    replacement: Opcode.strbW8X19_0xb0,
+                    summary: "Keep the pmap reference count a byte after widening the init immediate",
+                    evidence: evidence
+                ),
+            ]
+        case .xnu11417:
+            let byteOffset = hit.offset + 11 * 4
+            return [
+                PatchRecord(
+                    id: "kernel.codesign.ppl-allow-invalid.byte",
+                    component: "kernelcache",
+                    offset: byteOffset,
+                    original: Opcode.strbWzrX19_0xc2,
+                    replacement: Opcode.strbW8X19_0xc2,
+                    summary: "Initialise every pmap with the PPL allow-invalid byte set",
+                    evidence: [
+                        "exact 15-word XNU 11417 T8020 pmap_create_options_internal final-state producer",
+                        "unique match across Darwin 25 and XNU 11417 encodings in executable kernel segments",
+                        "reuses w8 = 1 from pmap+0xc1 to write pmap+0xc2 while keeping pmap+0xb0 refcount at 1",
+                    ]
+                ),
+            ]
+        }
     }
 }
 
@@ -274,7 +333,7 @@ public struct KernelVMMapProtectResolver: Sendable {
     public static let name = "kernel-vm-map-protect"
     public init() {}
 
-    private enum Shape { case darwin255, darwin264 }
+    private enum Shape { case darwin255, darwin264, xnu11417 }
 
     private static let gate255 = MaskedInstructionPattern(name: "vm_map_protect 25.5 gate", values: [
         0x120a_0000, 0x5280_00c0, 0x0a20_0000, 0x7100_001f, 0x7a40_0800, 0x5400_0001,
@@ -288,20 +347,39 @@ public struct KernelVMMapProtectResolver: Sendable {
         0xffff_fc00, 0xffff_ffe0, 0xffe0_fc00, 0xffff_fc00, 0xffff_fc1f, 0xffff_fe1f, 0xff00_001f,
     ])
 
+    // XNU 11417 (iOS 18.7.12 / 22H390, T8020) vm_map_protect W+X gate:
+    //   mov  wM, #6            (VM_PROT_WRITE | VM_PROT_EXECUTE)
+    //   bics wzr, wM, wP       (sets Z iff (new_prot & 6) == 6)
+    //   b.ne skip              -> forced to unconditional `b skip`
+    //   tbnz wE, #23, skip     (entry->used_for_jit; must share `skip`)
+    // Followed at `skip` by:
+    //   add  xR, xMap, #0xd8
+    //   ldrb wT, [xR, #1]      (map->map_disallow_new_exec is bit 1 of +0xd9)
+    //   tbz  wT, #1, loop      -> forced to unconditional `b loop`
+    private static let gateXNU11417 = MaskedInstructionPattern(name: "vm_map_protect XNU 11417 gate", values: [
+        0x5280_00c0, 0x6a20_001f, 0x5400_0001, 0x37b8_0000,
+    ], masks: [
+        0xffff_ffe0, 0xffe0_fc1f, 0xff00_001f, 0xfff8_0000,
+    ])
+
     public func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
 
         var hits: [(offset: UInt64, shape: Shape)] = []
         for range in layout.executableFileRanges {
             var offset = (range.lowerBound + 3) & ~UInt64(3)
-            while offset + 24 <= range.upperBound {
-                if try Self.gate255.matches(in: image, at: offset),
+            while offset + 16 <= range.upperBound {
+                if offset + 24 <= range.upperBound,
+                   try Self.gate255.matches(in: image, at: offset),
                    Self.registersFlow(try Self.words(6, at: offset, in: image), shape: .darwin255) {
                     hits.append((offset, .darwin255))
                 } else if offset + 28 <= range.upperBound,
                           try Self.gate264.matches(in: image, at: offset),
                           Self.registersFlow(try Self.words(7, at: offset, in: image), shape: .darwin264) {
                     hits.append((offset, .darwin264))
+                } else if try Self.gateXNU11417.matches(in: image, at: offset),
+                          Self.matchesXNU11417Gate(try Self.words(4, at: offset, in: image), at: offset) {
+                    hits.append((offset, .xnu11417))
                 }
                 offset += 4
             }
@@ -323,13 +401,23 @@ public struct KernelVMMapProtectResolver: Sendable {
             throw PatchfinderError.noCandidate("vm_map_protect gate outside any executable range")
         }
 
-        let branchOffset = hit.offset + (hit.shape == .darwin255 ? 5 : 6) * 4
+        let branchIndex: UInt64 = switch hit.shape {
+        case .darwin255: 5
+        case .darwin264: 6
+        case .xnu11417: 2
+        }
+        let branchOffset = hit.offset + branchIndex * 4
         let branch = try image.readUInt32(at: branchOffset)
         guard let skipTarget = ARM64.conditionalTarget(instruction: branch, at: branchOffset),
               code.contains(skipTarget),
               let unconditional = try Self.encodeBranch(from: branchOffset, to: skipTarget, layout: layout)
         else {
             throw PatchfinderError.noCandidate("vm_map_protect skip branch")
+        }
+        let shapeEvidence: String = switch hit.shape {
+        case .darwin255: "XNU 25.5 arm64e preflight gate (KPF matches_255)"
+        case .darwin264: "iOS 26.4 preflight gate (KPF matches_264)"
+        case .xnu11417: "XNU 11417 W+X preflight gate (mov #6 / bics / b.ne / tbnz #23 sharing target)"
         }
         var records = [PatchRecord(
             id: "kernel.codesign.vm-map-protect.keep-execute",
@@ -339,10 +427,8 @@ public struct KernelVMMapProtectResolver: Sendable {
             replacement: unconditional,
             summary: "Always skip vm_map_protect's execute downgrade",
             evidence: [
-                hit.shape == .darwin255
-                    ? "XNU 25.5 arm64e preflight gate (KPF matches_255)"
-                    : "iOS 26.4 preflight gate (KPF matches_264)",
-                "unique match across both Darwin 25 encodings",
+                shapeEvidence,
+                "unique match across Darwin 25 and XNU 11417 encodings",
                 "branch forced to its existing target, not a fabricated one",
             ]
         )]
@@ -405,6 +491,42 @@ public struct KernelVMMapProtectResolver: Sendable {
                 summary: "Neutralise vm_map_protect's bit-9 execute test",
                 evidence: ["tb(n)z #9 within eight instructions of the skip target"]
             ))
+        case .xnu11417:
+            // Exact 3-word map_disallow_new_exec test at skipTarget:
+            //   add  xR, xMap, #0xd8
+            //   ldrb wT, [xR, #1]
+            //   tbz  wT, #1, loop
+            guard skipTarget + 12 <= code.upperBound else {
+                throw PatchfinderError.noCandidate("map_disallow_new_exec decision")
+            }
+            let addWord = try image.readUInt32(at: skipTarget)
+            let ldrbWord = try image.readUInt32(at: skipTarget + 4)
+            let tbzOffset = skipTarget + 8
+            let tbzWord = try image.readUInt32(at: tbzOffset)
+            let isAddD8 = (addWord & 0xffff_fc00) == 0x9103_6000       // add xR, xM, #0xd8
+            let isLdrb1 = (ldrbWord & 0xffff_fc00) == 0x3940_0400      // ldrb wT, [xR, #1]
+            let isTbz1 = (tbzWord & 0xfff8_0000) == 0x3608_0000        // tbz wT, #1, loop
+            guard isAddD8, isLdrb1, isTbz1,
+                  Self.rd(addWord) == Self.rn(ldrbWord),
+                  Self.rd(ldrbWord) == Self.rd(tbzWord),
+                  let loopTarget = ARM64.testBranchTarget(instruction: tbzWord, at: tbzOffset),
+                  code.contains(loopTarget),
+                  let always = try Self.encodeBranch(from: tbzOffset, to: loopTarget, layout: layout)
+            else {
+                throw PatchfinderError.noCandidate("map_disallow_new_exec decision")
+            }
+            records.append(PatchRecord(
+                id: "kernel.codesign.vm-map-protect.disallow-new-exec",
+                component: "kernelcache",
+                offset: tbzOffset,
+                original: tbzWord,
+                replacement: always,
+                summary: "Ignore map_disallow_new_exec in vm_map_protect",
+                evidence: [
+                    "add #0xd8 / ldrb #1 / tbz #1 at the W+X skip target",
+                    "branch forced to its existing loop target",
+                ]
+            ))
         }
         return records
     }
@@ -465,8 +587,18 @@ public struct KernelVMMapProtectResolver: Sendable {
         case .darwin264:
             // Same five, one slot later and with the AND after the BIC.
             (and, mov, bic, cmp, ccmp) = (words[3], words[1], words[2], words[4], words[5])
+        case .xnu11417:
+            return false
         }
         return rd(mov) == rn(bic) && rd(bic) == rn(cmp) && rd(and) == rn(ccmp)
+    }
+
+    private static func matchesXNU11417Gate(_ words: [UInt32], at offset: UInt64) -> Bool {
+        guard rd(words[0]) == rn(words[1]),
+              let bneTarget = ARM64.conditionalTarget(instruction: words[2], at: offset + 8),
+              let tbnzTarget = ARM64.testBranchTarget(instruction: words[3], at: offset + 12)
+        else { return false }
+        return bneTarget == tbnzTarget
     }
 
     private static func rd(_ word: UInt32) -> UInt32 { word & 0x1f }

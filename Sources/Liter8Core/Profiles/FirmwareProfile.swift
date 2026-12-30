@@ -154,6 +154,15 @@ public enum KernelResolverProfileRegistry {
                     signature: "t8020-pmap-cs-devmode-xnu11417-v1",
                     payload: "allow-restricted-entitlements-v1"
                 ),
+                // Opt into T8020 PPL allow-invalid, vm_fault_enter cs_bypass,
+                // and vm_map_protect RW->RX / disallow_new_exec relaxations so
+                // runtime hooks (MSHookFunction/EKHook) and anonymous RW->RX
+                // remaps (e.g. wiki.qaq.claude's s.dylib) are not stripped to
+                // r--/rw- and killed with CODESIGNING / Invalid Page.
+                KernelCodeSigningResolver.variantKey: ResolverVariantProfile(
+                    signature: "t8020-codesign-invalid-xnu11417-v1",
+                    payload: "allow-invalid-vm-map-protect-v1"
+                ),
                 // Embedded XNU mount_common() forces MNT_NOSUID (0x8) and drops
                 // it from the caller cmdflags mask, so root's `mount -u -o suid`
                 // leaves /private/var mounted nosuid. Opt into restoring suid

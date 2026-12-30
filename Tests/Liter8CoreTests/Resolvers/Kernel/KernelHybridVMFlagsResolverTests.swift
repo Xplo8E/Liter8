@@ -162,13 +162,13 @@ final class KernelHybridVMFlagsResolverTests: XCTestCase {
         XCTAssertThrowsError(try KernelHybridVMFlagsResolver().resolve(in: image))
     }
 
-    func testNonHybridBootWithSEPRemains274Records() throws {
+    func testNonHybridBootWithSEPRemains278Records() throws {
         guard FileManager.default.fileExists(atPath: Self.real22H390KernelPath) else {
             throw XCTSkip("Private 22H390 kernelcache not available")
         }
         let image = try BinaryImage(contentsOf: URL(fileURLWithPath: Self.real22H390KernelPath))
         let records = try KernelBootWithSEPResolver().resolve(in: image)
-        XCTAssertEqual(records.count, 274)
+        XCTAssertEqual(records.count, 278)
     }
 }
 
