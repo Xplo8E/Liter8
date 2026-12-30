@@ -838,14 +838,43 @@ static void restart_opted_in_daemons(const struct l8boot_paths *paths) {
         { paths->files_marker,          "fileproviderd" },
         { paths->files_marker,          "bird" },
     };
+#if L8BOOT_RESPRING
+    const char *armed[sizeof(targets) / sizeof(targets[0])];
+    size_t armed_count = 0;
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
         if (!targets[i].marker || targets[i].marker[0] == '\0' || !trusted_marker(targets[i].marker)) continue;
-#if L8BOOT_RESPRING
-        restart_daemon_by_name(targets[i].daemon);
-#else
-        printf("l8boot: marker armed, would restart %s\n", targets[i].daemon);
-#endif
+        armed[armed_count++] = targets[i].daemon;
     }
+    if (armed_count == 0) return;
+
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size == 0) return;
+    size += size / 4;
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs) return;
+    if (sysctl(mib, 3, procs, &size, NULL, 0) == 0) {
+        size_t proc_count = size / sizeof *procs;
+        for (size_t i = 0; i < proc_count; i++) {
+            for (size_t t = 0; t < armed_count; t++) {
+                if (!proc_matches_name(&procs[i], armed[t])) continue;
+                pid_t pid = procs[i].kp_proc.p_pid;
+                if (kill(pid, SIGKILL) == 0) {
+                    printf("l8boot: restarted %s (pid %d) so its tweaks load\n", armed[t], (int)pid);
+                } else {
+                    printf("l8boot: could not restart %s (pid %d): %s\n", armed[t], (int)pid, strerror(errno));
+                }
+                break;
+            }
+        }
+    }
+    free(procs);
+#else
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        if (!targets[i].marker || targets[i].marker[0] == '\0' || !trusted_marker(targets[i].marker)) continue;
+        printf("l8boot: marker armed, would restart %s\n", targets[i].daemon);
+    }
+#endif
 }
 
 /* The SpringBoard pid and how long it has been running, or 0 when absent. */
