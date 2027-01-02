@@ -48,28 +48,59 @@ public enum GuardedPatchApplier {
         }
 
         var dispositions: [String: PatchDisposition] = [:]
-        for record in sorted {
-            let found = try image.bytes(at: record.offset, count: record.originalBytes.count)
-            if found == record.originalBytes {
-                dispositions[record.id] = .applied
-            } else if found == record.replacementBytes {
-                dispositions[record.id] = .alreadyApplied
-            } else {
+        dispositions.reserveCapacity(sorted.count)
+        let imageSize = UInt64(image.count)
+        try image.withRawBuffer { raw in
+            guard let base = raw.baseAddress else {
+                if let first = sorted.first {
+                    throw PatchfinderError.outOfBounds(offset: first.offset, length: first.originalBytes.count)
+                }
+                return
+            }
+            for record in sorted {
+                let len = record.originalBytes.count
+                guard record.offset <= imageSize, UInt64(len) <= imageSize - record.offset else {
+                    throw PatchfinderError.outOfBounds(offset: record.offset, length: len)
+                }
+                let start = Int(record.offset)
+                let slice = UnsafeRawBufferPointer(start: base.advanced(by: start), count: len)
+                let matchesOriginal = record.originalBytes.withUnsafeBytes { expected in
+                    expected.count == len && memcmp(slice.baseAddress, expected.baseAddress, len) == 0
+                }
+                if matchesOriginal {
+                    dispositions[record.id] = .applied
+                    continue
+                }
+                let matchesReplacement = record.replacementBytes.withUnsafeBytes { expected in
+                    expected.count == len && memcmp(slice.baseAddress, expected.baseAddress, len) == 0
+                }
+                if matchesReplacement {
+                    dispositions[record.id] = .alreadyApplied
+                    continue
+                }
                 throw PatchfinderError.preimageMismatch(
                     id: record.id,
                     offset: record.offset,
                     expected: record.originalBytes,
-                    found: found
+                    found: try image.bytes(at: record.offset, count: len)
                 )
             }
         }
 
         var output = image.data
-        for record in sorted where dispositions[record.id] == .applied {
-            output.replaceSubrange(
-                Int(record.offset)..<(Int(record.offset) + record.replacementBytes.count),
-                with: record.replacementBytes
-            )
+        let hasWrites = sorted.contains { dispositions[$0.id] == .applied }
+        if hasWrites {
+            output.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                for record in sorted where dispositions[record.id] == .applied {
+                    let len = record.replacementBytes.count
+                    record.replacementBytes.withUnsafeBytes { src in
+                        if let srcBase = src.baseAddress {
+                            memcpy(base.advanced(by: Int(record.offset)), srcBase, len)
+                        }
+                    }
+                }
+            }
         }
         return PatchApplicationResult(data: output, dispositions: dispositions)
     }

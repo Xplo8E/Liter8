@@ -176,7 +176,7 @@ class RootfsCleanupTests(unittest.TestCase):
     def test_successful_publication_leaves_new_mount_available(self):
         self.run_prepare()
         self.assertEqual(self.verbs(), ["imageinfo", "attach"])
-        self.assertEqual(json.loads(self.state.read_text())["mountpoint"], str(self.mountpoint))
+        self.assertEqual(json.loads(self.state.read_text())["mountpoint"], str(self.mountpoint.resolve()))
 
     def test_failed_write_or_close_cleans_temporary_state(self):
         original = tempfile.NamedTemporaryFile

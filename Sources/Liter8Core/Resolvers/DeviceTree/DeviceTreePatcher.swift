@@ -1,12 +1,24 @@
 import Foundation
 
-/// The two DeviceTree plans used by the beta-4 boot flows.
+/// The DeviceTree plans used by the boot flows.
 ///
 /// The SSH ramdisk only needs content protection removed. Normal boot also
 /// carries the three state properties used by the AKS/diagnostic workarounds.
+/// `normalWithSEP` keeps hardware SEPOS active by removing content protection,
+/// retaining `/defaults/no-effaceable-storage=1` and `/chosen/ephemeral-storage=1`,
+/// and omitting `/product/boot-ios-diagnostics=1`.
+/// `normalHybridSEP` extends `normalWithSEP` for iOS 27 userlands booted on older
+/// donor DeviceTrees by deriving `/product/unique-model` from the root node's
+/// first `compatible` entry (`<board>AP\0` / `<board>DEV\0`), which iOS 27
+/// `libMobileGestalt` requires for `HWModelDescriptionForAnalytics`,
+/// `HWModelDescriptionForCamera`, `HWModelDescriptionForAudio`,
+/// `HWModelDescriptionForAutomatedTesting`, `HWModelDescriptionForPowerPerf`,
+/// and `HWModelDescriptionForUserVisibility`.
 public enum DeviceTreePatchPlan: String, CaseIterable, Sendable {
     case restore = "devicetree-restore"
     case normal = "devicetree-normal"
+    case normalWithSEP = "devicetree-normal-sep"
+    case normalHybridSEP = "devicetree-normal-hybrid-sep"
 }
 
 public enum DeviceTreeChangeDisposition: String, Sendable {
@@ -127,7 +139,7 @@ public enum DeviceTreePatcher {
         }
 
         var changes: [DeviceTreeChange] = []
-        for operation in operations(for: plan) {
+        for operation in try operations(for: plan, root: root) {
             changes.append(try apply(operation, to: root))
         }
 
@@ -139,7 +151,7 @@ public enum DeviceTreePatcher {
     /// Verify a previously patched DeviceTree without modifying it.
     public static func verify(_ data: Data, plan: DeviceTreePatchPlan) throws {
         let root = try parsePayload(data)
-        for operation in operations(for: plan) {
+        for operation in try operations(for: plan, root: root) {
             switch operation {
             case let .remove(nodePath, propertyName):
                 let node = try resolveNode(root, path: nodePath)
@@ -155,15 +167,18 @@ public enum DeviceTreePatcher {
         }
     }
 
-    private static func operations(for plan: DeviceTreePatchPlan) -> [Operation] {
+    private static func operations(for plan: DeviceTreePatchPlan, root: Node) throws -> [Operation] {
         var operations: [Operation] = [
-            // Without SEP, the research build cannot provide an encrypted data
-            // volume. Removing this property matches the existing Python/QEMU
-            // path and prevents the boot flow from demanding one.
+            // Without SEP (and when normal-booting with unencrypted /private/var),
+            // remove content-protect so the boot flow does not demand an
+            // encrypted data volume.
             .remove(nodePath: "/defaults", property: "content-protect"),
         ]
 
-        if plan == .normal {
+        switch plan {
+        case .restore:
+            return operations
+        case .normal:
             operations += [
                 // Tell AppleKeyStore that effaceable storage is unavailable.
                 .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
@@ -176,22 +191,51 @@ public enum DeviceTreePatcher {
                 // normal plan prevents a stale SSHRD DeviceTree being reused.
                 .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
             ]
+        case .normalWithSEP:
+            // Keep `/defaults/no-effaceable-storage=1` and `/chosen/ephemeral-storage=1`
+            // (required for unencrypted `/private/var` boot without hitting `sks timeout
+            // strike` in `AppleSEPKeyStore`), while omitting `/product/boot-ios-diagnostics=1`
+            // (which blocks DCBAASigner BAA signing).
+            operations += [
+                .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
+                .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
+            ]
+        case .normalHybridSEP:
+            // Same SEP + unencrypted /private/var properties as `normalWithSEP`, plus
+            // `/product/unique-model` derived strictly from root `/compatible[0]` so
+            // iOS 27 `libMobileGestalt` resolves all `HWModelDescriptionFor*` queries
+            // (Camera, Audio, Analytics, AutomatedTesting, PowerPerf, UserVisibility).
+            //
+            // `/chosen/amfi-allows-trust-cache-load=1`: AMFI reads this once at init
+            // (4-byte OSData, nonzero) and then skips only its `deviceUnlocked()`
+            // gate before loading an external-manifest trust cache. With ephemeral
+            // storage the SEP has no persistent device keybag, so that AKS extended
+            // lock-state query fails (0xe00002f0) and AMFI refuses every load with
+            // 0xe00002d8. cryptexd then waits forever on a stored DDI and lockdownd
+            // never enables USB. The entitlement check and trust-cache/IM4M
+            // validation still run. See docs/research/ROUND12_CRYPTEXD_DEVICE_LOCKED.md.
+            operations += [
+                .set(nodePath: "/defaults", property: "no-effaceable-storage", value: littleEndianOne),
+                .set(nodePath: "/chosen", property: "ephemeral-storage", value: littleEndianOne),
+                .set(nodePath: "/chosen", property: "amfi-allows-trust-cache-load", value: littleEndianOne),
+                .set(nodePath: "/product", property: "unique-model", value: try deriveUniqueModel(from: root)),
+            ]
+        }
 
-            if APDemotion.isRequested {
-                // iBoot never publishes this one, so the template value is what
-                // the kernel sees. The other two terms of
-                // AMFDRIsNonDefaultDemotionState are handled elsewhere:
-                // certificate-security-mode already reads 1, and
-                // effective-production-status-ap is suppressed in iBoot because
-                // iBoot would otherwise overwrite whatever is set here.
-                operations.append(
-                    .set(
-                        nodePath: "/chosen",
-                        property: "effective-security-mode-sep",
-                        value: littleEndianOne
-                    )
+        if APDemotion.isRequested {
+            // iBoot never publishes this one, so the template value is what
+            // the kernel sees. The other two terms of
+            // AMFDRIsNonDefaultDemotionState are handled elsewhere:
+            // certificate-security-mode already reads 1, and
+            // effective-production-status-ap is suppressed in iBoot because
+            // iBoot would otherwise overwrite whatever is set here.
+            operations.append(
+                .set(
+                    nodePath: "/chosen",
+                    property: "effective-security-mode-sep",
+                    value: littleEndianOne
                 )
-            }
+            )
         }
         return operations
     }
@@ -199,6 +243,38 @@ public enum DeviceTreePatcher {
     private static var littleEndianOne: Data {
         var value = UInt32(1).littleEndian
         return withUnsafeBytes(of: &value) { Data($0) }
+    }
+
+    /// Derive the NUL-terminated `/product/unique-model` value from the root node's
+    /// first `compatible` entry (e.g. `D331pAP\0iPhone11,6\0AppleARM\0` -> `D331pAP\0`),
+    /// matching `24B156` `d421ap`/`d431ap` DeviceTrees. Fails closed if `compatible`
+    /// is missing, malformed, or does not start with a valid `<board>AP`/`<board>DEV` token.
+    private static func deriveUniqueModel(from root: Node) throws -> Data {
+        guard let compat = root.properties.first(where: { $0.name == "compatible" }) else {
+            throw PatchfinderError.invalidDeviceTree("missing root compatible property required for /product/unique-model")
+        }
+        guard let nulIndex = compat.value.firstIndex(of: 0) else {
+            throw PatchfinderError.invalidDeviceTree("root compatible property is not NUL-terminated")
+        }
+        let firstEntry = compat.value[compat.value.startIndex..<nulIndex]
+        guard firstEntry.count >= 3, firstEntry.count < propertyNameSize else {
+            throw PatchfinderError.invalidDeviceTree("root compatible[0] length out of range for /product/unique-model")
+        }
+        let isASCIIAlnum = firstEntry.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+        }
+        guard isASCIIAlnum else {
+            throw PatchfinderError.invalidDeviceTree("root compatible[0] contains non-alphanumeric bytes")
+        }
+        let model = String(decoding: firstEntry, as: UTF8.self)
+        guard model.hasSuffix("AP") || model.hasSuffix("DEV") else {
+            throw PatchfinderError.invalidDeviceTree("root compatible[0] (\(model)) does not end with AP or DEV")
+        }
+        var result = Data(firstEntry)
+        result.append(0)
+        return result
     }
 
     private static func apply(_ operation: Operation, to root: Node) throws -> DeviceTreeChange {

@@ -22,6 +22,15 @@ stock-signing plans too. Inline hooks are the exception: they need TXM's debug-m
 patches, which every `fw get-boot` boot carries in `txm boot-permissive` (see
 `USING_TWEAKS.md`).
 
+On the 22H390 + 24B156 hybrid (`boot-hybrid-sep`), RootHide's sysctl hook makes
+`security.mac.amfi.developer_mode_status` read 1 even when the kernel's real
+`developer_mode_state()` is off. With it off, `exception_deliver` sends read-only
+task/thread ports; `debugserver` compares those against the control-port names from
+`task_for_pid`/`task_threads`, rejects the exception, and then crashes on a NULL
+resume action in `MachThread::ThreadWillResume`. `KernelHybridDeveloperModeResolver`
+patches the inlined `developer_mode_state()` byte loads in `boot-hybrid-sep` for this
+case (verified on iPhone XS Max, 2026-12-24).
+
 ## The code signing monitor is TXM, not XNU
 
 On this device:

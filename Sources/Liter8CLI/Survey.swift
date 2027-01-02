@@ -48,7 +48,22 @@ enum Survey {
     private struct Candidate {
         let url: URL
         let fourcc: String
+        /// Device class the filename names (`d331pap` in
+        /// `DeviceTree.d331pap.im4p`), or nil for a component the archive
+        /// shares between boards (`kernelcache.release.iphone11`).
+        let board: String?
         let image: BinaryImage
+    }
+
+    /// The result of asking which image a plan runs against.
+    private enum Lookup {
+        case image(Candidate)
+        /// No candidate for this fourcc at all; nothing to report.
+        case absent
+        /// Several boards ship this fourcc and no `--board` says which. Picking
+        /// one by sorted filename is what reported d321ap rows for a
+        /// three-device IPSW, so the row is withheld instead.
+        case ambiguous(String)
     }
 
     private struct Row {
@@ -58,24 +73,28 @@ enum Survey {
         let note: String?
     }
 
-    static func run(directory: URL) throws -> Int32 {
-        let candidates = try discover(in: directory)
-        guard !candidates.isEmpty else {
+    static func run(directory: URL, board: String? = nil) throws -> Int32 {
+        let components = try discover(in: directory)
+        guard !components.isEmpty else {
             throw PatchfinderError.invalidFixture(
                 "no IM4P firmware components found under \(directory.path); "
                     + "run fw prepare on the IPSW first"
             )
         }
+        let owners = manifestOwners(in: directory)
 
         print("surveying \(directory.path)")
-        for candidate in candidates.sorted(by: { $0.fourcc < $1.fourcc }) {
+        for candidate in components.values.joined()
+            .sorted(by: { $0.url.lastPathComponent < $1.url.lastPathComponent }) {
             let name = candidate.url.lastPathComponent
-            print("  \(candidate.fourcc)  \(name) (\(candidate.image.count) bytes)")
+            let labelled = labels(of: candidate, owners: owners)
+            let scoped = labelled.isEmpty ? "" : "  [\(labelled.joined(separator: ", "))]"
+            print("  \(candidate.fourcc)  \(name) (\(candidate.image.count) bytes)\(scoped)")
         }
 
         // The kernel identity decides how much of a port this is, so report it
         // before the table rather than leaving it to a separate command.
-        if let kernel = candidates.first(where: { $0.fourcc == "krnl" }) {
+        if let kernel = components["krnl"]?.first {
             print("")
             reportKernelIdentity(kernel.image)
         }
@@ -84,7 +103,7 @@ enum Survey {
         // profile registers them; on a known profile without the opt-in their
         // "no candidate" is expected, not a porting failure. An unregistered
         // kernel still probes them.
-        let kernelProfile = candidates.first(where: { $0.fourcc == "krnl" })
+        let kernelProfile = components["krnl"]?.first
             .flatMap { KernelResolverProfileRegistry.detect(in: $0.image) }
 
         var rows: [Row] = []
@@ -103,26 +122,32 @@ enum Survey {
                                     note: "skipped, not used by \(profile.id)"))
                     continue
                 }
-                guard let candidate = artifact(for: component, plan: plan, in: candidates) else {
+                switch try artifact(for: component, plan: plan, board: board,
+                                    in: components, owners: owners) {
+                case .absent:
                     continue
-                }
-                if let driver = requiresDriver[plan],
-                   candidate.image.findAll(utf8: driver).isEmpty {
-                    rows.append(Row(component: component, plan: plan, count: nil,
-                                    note: "skipped, no \(driver) in this \(candidate.fourcc)"))
+                case .ambiguous(let note):
+                    rows.append(Row(component: component, plan: plan, count: nil, note: note))
                     continue
-                }
-                do {
-                    let records = try resolveRecords(
-                        named: resolver,
-                        in: candidate.image,
-                        options: ResolverOptions()
-                    )
-                    rows.append(Row(component: component, plan: plan,
-                                    count: records.count, note: nil))
-                } catch {
-                    rows.append(Row(component: component, plan: plan, count: nil,
-                                    note: reason(for: error)))
+                case .image(let candidate):
+                    if let driver = requiresDriver[plan],
+                       candidate.image.findAll(utf8: driver).isEmpty {
+                        rows.append(Row(component: component, plan: plan, count: nil,
+                                        note: "skipped, no \(driver) in this \(candidate.fourcc)"))
+                        continue
+                    }
+                    do {
+                        let records = try resolveRecords(
+                            named: resolver,
+                            in: candidate.image,
+                            options: ResolverOptions()
+                        )
+                        rows.append(Row(component: component, plan: plan,
+                                        count: records.count, note: nil))
+                    } catch {
+                        rows.append(Row(component: component, plan: plan, count: nil,
+                                        note: reason(for: error)))
+                    }
                 }
             }
         }
@@ -136,29 +161,140 @@ enum Survey {
     /// on some devices. Selecting by plan prefix keeps the result meaningful on
     /// a device where they diverge, and falls back so a directory holding only
     /// one of them still surveys every iBoot plan.
+    ///
+    /// Board-specific components are scoped, never chosen by filename order: a
+    /// multi-device extraction tree holds one iBSS per board and the
+    /// alphabetically first one is a different phone. The kernelcache is shared
+    /// by every board in one IPSW, so it keeps the plain first-by-name
+    /// selection.
     private static func artifact(
         for component: String,
         plan: String,
-        in candidates: [Candidate]
-    ) -> Candidate? {
+        board: String?,
+        in components: [String: [Candidate]],
+        owners: [String: Set<String>]
+    ) throws -> Lookup {
         guard component == "iboot" else {
             let wanted = component == "txm" ? "trxm" : "krnl"
-            return candidates.first { $0.fourcc == wanted }
+            return components[wanted]?.first.map(Lookup.image) ?? .absent
         }
         let preferred = plan.hasPrefix("ibec") ? "ibec" : "ibss"
-        return candidates.first { $0.fourcc == preferred }
-            ?? candidates.first { $0.fourcc == "ibss" || $0.fourcc == "ibec" }
+        let fallback = preferred == "ibss" ? "ibec" : "ibss"
+        for fourcc in [preferred, fallback] {
+            guard let candidates = components[fourcc] else { continue }
+            if let board {
+                let scoped = candidates.filter { candidate in
+                    labels(of: candidate, owners: owners).contains {
+                        $0.caseInsensitiveCompare(board) == .orderedSame
+                    }
+                }
+                guard let chosen = scoped.first else {
+                    let available = Set(candidates.flatMap { labels(of: $0, owners: owners) })
+                    throw PatchfinderError.invalidFixture(
+                        "no \(fourcc) for board \(board) under this tree; "
+                            + "boards with a \(fourcc): "
+                            + available.sorted().joined(separator: ", ")
+                    )
+                }
+                return .image(chosen)
+            }
+            // More than one *board's* image is present. Two containers that
+            // serve the same board (RELEASE beside RESEARCH_RELEASE) are not
+            // ambiguous: the sorted-name tie-break below still applies.
+            let labelSets = Set(candidates.map {
+                labels(of: $0, owners: owners).sorted().joined(separator: ",")
+            })
+            if labelSets.count > 1 {
+                let available = Set(candidates.flatMap { labels(of: $0, owners: owners) })
+                return .ambiguous(
+                    "skipped, ambiguous (\(available.sorted().joined(separator: ", "))); "
+                        + "needs --board"
+                )
+            }
+            guard let chosen = candidates.first else { continue }
+            return .image(chosen)
+        }
+        return .absent
     }
 
-    private static func discover(in directory: URL) throws -> [Candidate] {
+    /// Which board(s) a component belongs to.
+    ///
+    /// BuildManifest is authoritative because the filename suffix is the
+    /// *component's* device, not the identity's device class: the 22H390
+    /// iPhone11,6 (`d331pap`) erase identity uses `iBSS.d331p.RELEASE.im4p` and
+    /// `DeviceTree.d331pap.im4p`. Reading that mapping is what lets
+    /// `--board d331pap` select the right iBSS at all.
+    ///
+    /// A tree without a manifest (a hand-made directory, or one component
+    /// copied out on its own) falls back to the filename suffix.
+    private static func labels(
+        of candidate: Candidate,
+        owners: [String: Set<String>]
+    ) -> [String] {
+        if let declared = owners[candidate.url.lastPathComponent], !declared.isEmpty {
+            return declared.sorted()
+        }
+        return candidate.board.map { [$0] } ?? []
+    }
+
+    /// filename → device classes the manifest lists for it.
+    private static func manifestOwners(in directory: URL) -> [String: Set<String>] {
+        let url = directory.appendingPathComponent("BuildManifest.plist")
+        guard let data = try? Data(contentsOf: url),
+              let propertyList = try? PropertyListSerialization
+                  .propertyList(from: data, options: [], format: nil),
+              let document = propertyList as? [String: Any],
+              let identities = document["BuildIdentities"] as? [[String: Any]]
+        else { return [:] }
+
+        var owners: [String: Set<String>] = [:]
+        for identity in identities {
+            guard let info = identity["Info"] as? [String: Any],
+                  let deviceClass = info["DeviceClass"] as? String,
+                  let manifest = identity["Manifest"] as? [String: Any]
+            else { continue }
+            for entry in manifest.values {
+                guard let entry = entry as? [String: Any],
+                      let entryInfo = entry["Info"] as? [String: Any],
+                      let path = entryInfo["Path"] as? String
+                else { continue }
+                owners[URL(fileURLWithPath: path).lastPathComponent, default: []
+                ].insert(deviceClass)
+            }
+        }
+        return owners
+    }
+
+    /// The device suffix a component filename carries.
+    ///
+    /// Extracted components are `<Component>.<Suffix>[.RELEASE].im4p`
+    /// (`iBSS.d331p.RELEASE.im4p`, `DeviceTree.d331pap.im4p`). The suffix is not
+    /// always the identity's device class, so this is only a fallback for a tree
+    /// with no BuildManifest; a shared component
+    /// (`kernelcache.release.iphone11`) names no device at all.
+    private static func board(of url: URL) -> String? {
+        let parts = url.lastPathComponent.split(separator: ".")
+        guard parts.count >= 3, parts.last.map({ $0.lowercased() }) == "im4p" else {
+            return nil
+        }
+        return String(parts[1])
+    }
+
+    /// Every candidate per fourcc, each sorted by filename.
+    ///
+    /// A RESEARCH_RELEASE build sits beside the RELEASE one and carries the
+    /// same fourcc, so the per-fourcc order is what makes a tie-break between
+    /// two same-board containers deterministic rather than filesystem-order
+    /// dependent.
+    private static func discover(in directory: URL) throws -> [String: [Candidate]] {
         let fileManager = FileManager.default
         guard let walker = fileManager.enumerator(
             at: directory,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
-        ) else { return [] }
+        ) else { return [:] }
 
-        var found: [String: Candidate] = [:]
+        var found: [String: [Candidate]] = [:]
         for case let url as URL in walker {
             let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             guard values?.isRegularFile == true else { continue }
@@ -171,20 +307,17 @@ enum Survey {
                   componentForFourCC[fourcc] != nil
             else { continue }
 
-            // A RESEARCH_RELEASE build sits beside the RELEASE one and carries
-            // the same fourcc. Keep the first by sorted name so the choice is
-            // deterministic rather than filesystem-order dependent.
-            if let existing = found[fourcc],
-               existing.url.lastPathComponent <= url.lastPathComponent {
-                continue
-            }
-            found[fourcc] = Candidate(
+            found[fourcc, default: []].append(Candidate(
                 url: url,
                 fourcc: fourcc,
+                board: board(of: url),
                 image: BinaryImage(data: artifact.payload)
-            )
+            ))
         }
-        return Array(found.values)
+        for fourcc in found.keys {
+            found[fourcc]?.sort { $0.url.lastPathComponent < $1.url.lastPathComponent }
+        }
+        return found
     }
 
     private static func reportKernelIdentity(_ image: BinaryImage) {

@@ -31,6 +31,7 @@ typedef void (*EvaluatePolicyIMP)(id, SEL, NSInteger, NSDictionary *,
                                   L8PolicyReply);
 
 static EvaluatePolicyIMP gOriginalEvaluatePolicy;
+static dispatch_once_t gInstallOnce;
 
 static bool is_expected_sep_less_failure(NSError *error)
 {
@@ -51,13 +52,17 @@ static bool is_expected_sep_less_failure(NSError *error)
 static void l8_evaluatePolicy(id self, SEL command, NSInteger policy,
                               NSDictionary *options, L8PolicyReply reply)
 {
+    EvaluatePolicyIMP original = __atomic_load_n(&gOriginalEvaluatePolicy, __ATOMIC_ACQUIRE);
+    if (original == NULL) {
+        return;
+    }
     if (policy != kLocationBasedTrustComputerPolicy || reply == nil ||
         !pairing_fallback_enabled()) {
-        gOriginalEvaluatePolicy(self, command, policy, options, reply);
+        original(self, command, policy, options, reply);
         return;
     }
 
-    gOriginalEvaluatePolicy(
+    original(
         self, command, policy, options, ^(id result, NSError *error) {
             if (result == nil && is_expected_sep_less_failure(error)) {
                 syslog(LOG_NOTICE,
@@ -78,24 +83,43 @@ static void install_trust_computer_policy_guard(void)
         return;
     }
 
-    Class context = objc_lookUpClass("LAContext");
-    SEL selector = sel_registerName("evaluatePolicy:options:reply:");
-    Method method = context != Nil ? class_getInstanceMethod(context, selector)
-                                   : NULL;
-    if (method == NULL) {
-        syslog(LOG_ERR,
-               "l8pair: private Trust-computer policy method is unavailable");
-        return;
-    }
+    dispatch_once(&gInstallOnce, ^{
+        Class context = objc_lookUpClass("LAContext");
+        SEL selector = sel_registerName("evaluatePolicy:options:reply:");
+        Method method = context != Nil ? class_getInstanceMethod(context, selector)
+                                       : NULL;
+        if (method == NULL) {
+            syslog(LOG_ERR,
+                   "l8pair: private Trust-computer policy method is unavailable");
+            return;
+        }
+        if (method_getNumberOfArguments(method) != 5) {
+            syslog(LOG_ERR,
+                   "l8pair: unexpected argument count (%u) for evaluatePolicy:options:reply:",
+                   method_getNumberOfArguments(method));
+            return;
+        }
 
-    gOriginalEvaluatePolicy =
-        (EvaluatePolicyIMP)method_setImplementation(method,
-                                                     (IMP)l8_evaluatePolicy);
-    if (gOriginalEvaluatePolicy == NULL) {
-        syslog(LOG_ERR,
-               "l8pair: could not install Trust-computer policy guard");
-        return;
-    }
-    syslog(LOG_NOTICE,
-           "l8pair: installed marker-gated Trust-computer policy guard");
+        IMP current = method_getImplementation(method);
+        if (current == NULL || current == (IMP)l8_evaluatePolicy) {
+            return;
+        }
+        /* Publish original IMP before swapping so concurrent lockdownd threads
+         * entering l8_evaluatePolicy never observe NULL. */
+        __atomic_store_n(&gOriginalEvaluatePolicy, (EvaluatePolicyIMP)current,
+                         __ATOMIC_RELEASE);
+        IMP previous = method_setImplementation(method, (IMP)l8_evaluatePolicy);
+        if (previous == NULL) {
+            __atomic_store_n(&gOriginalEvaluatePolicy, NULL, __ATOMIC_RELEASE);
+            syslog(LOG_ERR,
+                   "l8pair: could not install Trust-computer policy guard");
+            return;
+        }
+        if (previous != current && previous != (IMP)l8_evaluatePolicy) {
+            __atomic_store_n(&gOriginalEvaluatePolicy, (EvaluatePolicyIMP)previous,
+                             __ATOMIC_RELEASE);
+        }
+        syslog(LOG_NOTICE,
+               "l8pair: installed marker-gated Trust-computer policy guard");
+    });
 }

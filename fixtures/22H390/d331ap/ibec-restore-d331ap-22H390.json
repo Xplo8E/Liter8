@@ -1,0 +1,32 @@
+{
+  "expectedOutputSHA256" : "f43d4906dcd135ced2365b234d4fb464aecc5dc37f639e06e20a6484a27bfb31",
+  "expectedPatches" : [
+    {
+      "id" : "ibss.validate-asn1.branch",
+      "offset" : 182348,
+      "originalBytes" : "21090054",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "ibss.validate-asn1.result",
+      "offset" : 182352,
+      "originalBytes" : "e00314aa",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "ibec.recovery-nonce.preserve",
+      "offset" : 234636,
+      "originalBytes" : "48010837",
+      "replacementBytes" : "0a000014"
+    }
+  ],
+  "expectedSize" : 2192912,
+  "resolver" : "ibec-restore",
+  "sha256" : "7d989b879cbcc25336b97320115f1c66da36669a19636058b54343f931ca6639",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "iBEC.d331.RELEASE.im4p",
+    "device" : "iPhone XS"
+  }
+}

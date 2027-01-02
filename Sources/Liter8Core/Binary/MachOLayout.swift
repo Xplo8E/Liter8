@@ -43,6 +43,10 @@ struct MachOLayout: Sendable {
     let image: BinaryImage
     let segments: [MachOSegment]
     let sections: [MachOSection]
+    let executableSegments: [MachOSegment]
+    let executableFileRanges: [Range<UInt64>]
+    private let fileLookupSegments: [MachOSegment]?
+    private let vmLookupSegments: [MachOSegment]?
 
     init(image: BinaryImage) throws {
         guard try image.readUInt32(at: 0) == Self.magic64 else {
@@ -110,6 +114,23 @@ struct MachOLayout: Sendable {
         }
         segments = parsed
         sections = parsedSections
+        let execSegs = parsed.filter(\.isExecutable)
+        executableSegments = execSegs
+        executableFileRanges = execSegs.map(\.fileRange)
+
+        let nonEmpty = parsed.filter { $0.fileSize > 0 }
+        let byFile = nonEmpty.sorted { $0.fileOffset < $1.fileOffset }
+        let fileDisjoint = zip(byFile, byFile.dropFirst()).allSatisfy {
+            $0.0.fileOffset + $0.0.fileSize <= $0.1.fileOffset
+        }
+        fileLookupSegments = fileDisjoint ? byFile : nil
+
+        let byVM = nonEmpty.sorted { $0.virtualAddress < $1.virtualAddress }
+        let vmDisjoint = zip(byVM, byVM.dropFirst()).allSatisfy {
+            $0.1.virtualAddress >= $0.0.virtualAddress
+                && $0.0.fileSize <= $0.1.virtualAddress - $0.0.virtualAddress
+        }
+        vmLookupSegments = vmDisjoint ? byVM : nil
         self.image = image
     }
 
@@ -117,10 +138,6 @@ struct MachOLayout: Sendable {
     /// terminator when all 16 bytes are used.
     private static func fixedName(in image: BinaryImage, at offset: UInt64) throws -> String {
         String(decoding: try image.bytes(at: offset, count: 16).prefix { $0 != 0 }, as: UTF8.self)
-    }
-
-    var executableFileRanges: [Range<UInt64>] {
-        segments.filter(\.isExecutable).map(\.fileRange)
     }
 
     /// Every instruction-aligned file offset in executable code that still has
@@ -137,6 +154,22 @@ struct MachOLayout: Sendable {
     }
 
     func virtualAddress(forFileOffset offset: UInt64) -> UInt64? {
+        if let sorted = fileLookupSegments {
+            var low = 0
+            var high = sorted.count
+            while low < high {
+                let mid = (low + high) / 2
+                let seg = sorted[mid]
+                if offset < seg.fileOffset {
+                    high = mid
+                } else if offset >= seg.fileOffset + seg.fileSize {
+                    low = mid + 1
+                } else {
+                    return seg.virtualAddress + (offset - seg.fileOffset)
+                }
+            }
+            return nil
+        }
         guard let segment = segments.first(where: { $0.fileRange.contains(offset) }) else {
             return nil
         }
@@ -144,6 +177,22 @@ struct MachOLayout: Sendable {
     }
 
     func fileOffset(forVirtualAddress address: UInt64) -> UInt64? {
+        if let sorted = vmLookupSegments {
+            var low = 0
+            var high = sorted.count
+            while low < high {
+                let mid = (low + high) / 2
+                let seg = sorted[mid]
+                if address < seg.virtualAddress {
+                    high = mid
+                } else if address - seg.virtualAddress >= seg.fileSize {
+                    low = mid + 1
+                } else {
+                    return seg.fileOffset + (address - seg.virtualAddress)
+                }
+            }
+            return nil
+        }
         guard let segment = segments.first(where: {
             address >= $0.virtualAddress && address < $0.virtualAddress + $0.fileSize
         }) else { return nil }
@@ -164,15 +213,33 @@ struct MachOLayout: Sendable {
                 "target file offset \(targetOffset.hex) is outside mapped segments"
             )
         }
-        return try ARM64.adrpAddReferences(
+        return ARM64.adrpAddReferences(
             in: image,
-            to: targetAddress,
-            scanRanges: executableFileRanges,
-            addressForFileOffset: { offset in
-                // The scan ranges above contain only mapped executable bytes.
-                // Falling back would hide a malformed map, so retain the
-                // impossible value and let the reference fail to match.
-                virtualAddress(forFileOffset: offset) ?? UInt64.max
+            toTargets: [targetAddress],
+            mappedRanges: executableSegments.map {
+                (fileRange: $0.fileRange, vmDelta: $0.virtualAddress &- $0.fileOffset)
+            }
+        )
+    }
+
+    /// Resolve code references to any of several byte locations in one pass.
+    func adrpAddReferences(toFileOffsets targetOffsets: Set<UInt64>) throws -> [ADRPAddReference] {
+        guard !targetOffsets.isEmpty else { return [] }
+        var targets: [UInt64] = []
+        targets.reserveCapacity(targetOffsets.count)
+        for targetOffset in targetOffsets {
+            guard let targetAddress = virtualAddress(forFileOffset: targetOffset) else {
+                throw PatchfinderError.invalidFixture(
+                    "target file offset \(targetOffset.hex) is outside mapped segments"
+                )
+            }
+            targets.append(targetAddress)
+        }
+        return ARM64.adrpAddReferences(
+            in: image,
+            toTargets: targets,
+            mappedRanges: executableSegments.map {
+                (fileRange: $0.fileRange, vmDelta: $0.virtualAddress &- $0.fileOffset)
             }
         )
     }
@@ -213,12 +280,33 @@ struct MachOLayout: Sendable {
                 "call target file offset \(targetOffset.hex) is outside mapped segments"
             )
         }
-        return try executableOffsets(window: window).filter { offset in
-            guard let address = virtualAddress(forFileOffset: offset) else { return false }
-            return ARM64.branchLinkTarget(
-                instruction: try image.readUInt32(at: offset),
-                at: address
-            ) == targetAddress
+        var callers: [UInt64] = []
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for seg in executableSegments {
+                let range = seg.fileRange
+                let upper = min(range.upperBound, imageEnd)
+                guard upper > range.lowerBound,
+                      upper - range.lowerBound >= window,
+                      upper >= 4
+                else { continue }
+                let last = min(upper - window, upper - 4)
+                let vmDelta = seg.virtualAddress &- seg.fileOffset
+                var offset = (range.lowerBound + 3) & ~UInt64(3)
+                while offset <= last {
+                    let word = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: Int(offset),
+                        as: UInt32.self
+                    ))
+                    if word & 0xFC00_0000 == 0x9400_0000,
+                       ARM64.directBranchTarget(instruction: word, at: offset &+ vmDelta) == targetAddress
+                    {
+                        callers.append(offset)
+                    }
+                    offset += 4
+                }
+            }
         }
+        return callers
     }
 }

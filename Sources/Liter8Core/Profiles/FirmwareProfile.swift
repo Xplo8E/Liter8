@@ -89,12 +89,113 @@ private let tfp0Variant = ResolverVariantProfile(
     payload: KernelTFP0Resolver.payloadID
 )
 
+/// The two-word launch-constraint stub every measured n104 kernel keeps.
+///
+/// The pad-safe three-word stub is the default for a kernel with no registered
+/// variant, but on these builds the two-word form is what was hardware- and
+/// Python-reference-validated byte for byte, so nothing here may move. On a
+/// padded `bti c; pacibsp` entry, which is what RC `24A435` and the 27.2/27.3
+/// toolchains emit, it writes the same two words as the default and no fixture
+/// moves either way.
+private let launchConstraintsLegacyVariant = ResolverVariantProfile(
+    signature: "amfi-launch-constraints-semantic-v1",
+    payload: KernelAMFIResolver.LaunchConstraintsPayload.legacy.rawValue
+)
+
 /// The reviewed build-to-variant map.
 ///
 /// This table contains no offsets. Offsets remain outputs of semantic
 /// resolution and fixture-only verification oracles.
 public enum KernelResolverProfileRegistry {
     public static let profiles: [KernelResolverProfile] = [
+        KernelResolverProfile(
+            // First A12 (T8020) profile. The credential-manager family is
+            // recovered from this build's own kext metadata, so it is named
+            // here; `acm-probe` of `ios18_7_12-22H390-acm-v1` against the
+            // clean kernelcache matches 25 of 25 recorded entries exactly and
+            // confirms `updateAnalytics` absent. tfp0 is resolver-verified on
+            // the shared 22H390 kernelcache (signature
+            // ios18_7_12-22H390-tfp0-v1, payload task-for-pid-zero-slide-v3),
+            // but no device runtime run exists yet, so hardware boot remains
+            // unverified and it is not named here as a hardware-validated
+            // capability.
+            //
+            // Validation state: device-tested on iPhone XS Max (iPhone11,6 /
+            // d331pap) across erase restore, SSHRD provisioning, normal boot,
+            // repeat boot, --with-sep live SEPOS/activation/iCloud, domestic
+            // software passcode, and RootHide mode. iPhone XS Max dual-SIM
+            // (iPhone11,4 / d331ap) remains experimental.
+            id: "ios18_7_12-22H390-d331",
+            productVersion: "18.7.12",
+            builds: ["22H390"],
+            // One kernelcache serves all three iPhone 11 devices of the IPSW
+            // (iPhone11,2/iPhone11,4/iPhone11,6). The boards are listed here
+            // because the artifact cannot split them, not because each was
+            // measured: components differ, the kernel does not.
+            boards: ["d331ap", "d331pap"],
+            component: "kernelcache.release.iphone11",
+            embeddedFingerprint: "xnu-11417.140.69.706.66~1/RELEASE_ARM64_T8020",
+            resolverVariants: [
+                // Measured on 22H390: a live SSHRD boot reached launchd (PID 1)
+                // and failed com.apple.restored_external with OS_REASON_EXEC,
+                // matching the T8020 PPL loaded-trust-cache check. The helper
+                // and its unique direct `cbz w0` / `mov w8, #8` caller were
+                // measured on `kernelcache.release.iphone11`.
+                KernelPPLTrustCacheResolver.name: ResolverVariantProfile(
+                    signature: "t8020-loaded-trust-cache-xnu11417-v1",
+                    payload: "loaded-trust-cache-true-v1"
+                ),
+                // T8020 (no TXM) rejects task_for_pid-allow and
+                // com.apple.system-task-ports.control in PMAP_CS unless PPL
+                // developer mode is enabled. Without this, pfwatch,
+                // pfruntimeprobe (PosterBoard wallpaper repair) and
+                // ellekit/loader are killed with SIGKILL on exec.
+                KernelPPLRestrictedEntitlementsResolver.name: ResolverVariantProfile(
+                    signature: "t8020-pmap-cs-devmode-xnu11417-v1",
+                    payload: "allow-restricted-entitlements-v1"
+                ),
+                // Opt into T8020 PPL allow-invalid, vm_fault_enter cs_bypass,
+                // and vm_map_protect RW->RX / disallow_new_exec relaxations so
+                // runtime hooks (MSHookFunction/EKHook) and anonymous RW->RX
+                // remaps (e.g. wiki.qaq.claude's s.dylib) are not stripped to
+                // r--/rw- and killed with CODESIGNING / Invalid Page.
+                KernelCodeSigningResolver.variantKey: ResolverVariantProfile(
+                    signature: "t8020-codesign-invalid-xnu11417-v1",
+                    payload: "allow-invalid-vm-map-protect-v1"
+                ),
+                // Embedded XNU mount_common() forces MNT_NOSUID (0x8) and drops
+                // it from the caller cmdflags mask, so root's `mount -u -o suid`
+                // leaves /private/var mounted nosuid. Opt into restoring suid
+                // remounts on the verified 22H390 build.
+                KernelMountSuidResolver.name: ResolverVariantProfile(
+                    signature: KernelMountSuidResolver.supportedSignatureVariant,
+                    payload: KernelMountSuidResolver.supportedPayloadVariant
+                ),
+                // Release arm64 XNU (SECURITY_RELEASE) compiles out CONFIG_SETUID
+                // in exec_handle_sugid(), leaving P_SUGID set without updating
+                // euid/svuid/egid/svgid even after /private/var clears MNT_NOSUID.
+                KernelExecSetuidResolver.name: ResolverVariantProfile(
+                    signature: KernelExecSetuidResolver.supportedSignatureVariant,
+                    payload: KernelExecSetuidResolver.supportedPayloadVariant
+                ),
+                // Twenty-five methods, not twenty-six: `updateAnalytics` was
+                // added to AppleSEPCredentialManager after 18.7.12 and is
+                // recorded absent, which the resolver re-proves against the
+                // image. The payload is unchanged - every method still returns
+                // its status in w0. See KernelCredentialManagerSignatures.
+                // See KernelCredentialManagerSignatures.release22H390V1.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios18_7_12-22H390-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                // Resolver-verified on the shared 22H390 kernelcache; no
+                // device runtime run yet, so hardware boot is unverified.
+                KernelTFP0Resolver.variantKey: ResolverVariantProfile(
+                    signature: KernelTFP0Resolver.xnu11417SignatureID,
+                    payload: KernelTFP0Resolver.payloadID
+                ),
+            ]
+        ),
         KernelResolverProfile(
             id: "ios27-beta2-24A5370h-d421ap",
             productVersion: "27.0 beta 2",
@@ -117,6 +218,10 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.0.94.502.2~2/RELEASE_ARM64_T8030",
             resolverVariants: [
+                // Measured: this build has no `bti c; pacibsp` pair anywhere, so
+                // its entry is a bare PACIBSP. The two-word form is what its
+                // committed 20-record fixture and the Python reference pin.
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 "kernel-credential-manager": ResolverVariantProfile(
                     signature: "ios27-early-beta-acm-v1",
                     payload: "acm-return-success-v1"
@@ -148,6 +253,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.2.10~2/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // All 26 release method bodies are now recorded in
                 // KernelCredentialManagerSignatures.release24A435V1, recovered
                 // from com.apple.driver.AppleSEPCredentialManager and checked to
@@ -167,6 +273,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.40.144.0.1~55/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // A separate family from 24A435 even though 23 of its 26 shapes
                 // still match: only cmdContextV3 changed, and recording that as
                 // a shared variant would let either build's shapes stand in for
@@ -191,6 +298,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.40.162~93/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to beta 1, recorded separately because the
                 // raw words differ in the fields masked as layout drift. See
                 // KernelCredentialManagerSignatures.release24B5089gV1.
@@ -210,6 +318,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.40.177.0.3~16/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to both earlier seeds, recorded separately
                 // for the same reason beta 2 was. See
                 // KernelCredentialManagerSignatures.release24B5099fV1.
@@ -229,6 +338,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.42.3~13/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to beta 3; see
                 // KernelCredentialManagerSignatures.release24B5110aV1.
                 "kernel-credential-manager": ResolverVariantProfile(
@@ -275,6 +385,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.42.3~28/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to beta 4; see
                 // KernelCredentialManagerSignatures.release24B119V1.
                 "kernel-credential-manager": ResolverVariantProfile(
@@ -313,6 +424,7 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.iphone12b",
             embeddedFingerprint: "xnu-13432.60.57~17/RELEASE_ARM64_T8030",
             resolverVariants: [
+                KernelAMFIResolver.launchConstraintsVariantKey: launchConstraintsLegacyVariant,
                 // Shape-identical to 27.2 release: acm-probe of the 24B119
                 // family matches 24/26 exact with only the two scored entries
                 // ambiguous, and the positional rails hold at the same
@@ -402,8 +514,48 @@ public enum KernelResolverProfileRegistry {
     /// Returning nil is intentional: unknown firmware must never be silently
     /// labelled as one of the reviewed builds.
     public static func detect(in image: BinaryImage) -> KernelResolverProfile? {
-        let matches = profiles.filter {
-            !image.findAll(utf8: $0.embeddedFingerprint).isEmpty
+        // Every registered XNU fingerprint begins with "xnu-". Finding that
+        // shared prefix once avoids scanning a 55-70 MB kernelcache once per
+        // profile while still checking every profile for ambiguity.
+        let prefix = Data("xnu-".utf8)
+        let prefixBytes = Array("xnu-".utf8)
+        var xnuProfiles: [(profile: KernelResolverProfile, bytes: [UInt8])] = []
+        var otherProfiles: [KernelResolverProfile] = []
+        for profile in profiles {
+            let utf8 = Array(profile.embeddedFingerprint.utf8)
+            if utf8.starts(with: prefixBytes) {
+                xnuProfiles.append((profile, utf8))
+            } else {
+                otherProfiles.append(profile)
+            }
+        }
+
+        var matchedIDs: Set<String> = []
+        var matches: [KernelResolverProfile] = []
+        if !xnuProfiles.isEmpty {
+            let hits = image.findAll(prefix)
+            image.withRawBuffer { raw in
+                guard let base = raw.baseAddress else { return }
+                let total = raw.count
+                for hit in hits {
+                    let start = Int(hit)
+                    for entry in xnuProfiles where !matchedIDs.contains(entry.profile.id) {
+                        let len = entry.bytes.count
+                        guard start + len <= total else { continue }
+                        let equal = entry.bytes.withUnsafeBytes { needle in
+                            memcmp(base.advanced(by: start), needle.baseAddress, len) == 0
+                        }
+                        if equal {
+                            matchedIDs.insert(entry.profile.id)
+                            matches.append(entry.profile)
+                        }
+                    }
+                    if matchedIDs.count == xnuProfiles.count { break }
+                }
+            }
+        }
+        for profile in otherProfiles where image.contains(utf8: profile.embeddedFingerprint) {
+            matches.append(profile)
         }
         return matches.count == 1 ? matches[0] : nil
     }

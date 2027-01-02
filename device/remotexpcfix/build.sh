@@ -3,7 +3,10 @@
 
 set -eu
 BASE="$(cd "$(dirname "$0")" && pwd)"
-. "$BASE/../build_common.sh"
+TOOLS="$BASE/../../tools"
+. "$BASE/../build-common.sh"
+l8_resolve_ldid "$TOOLS"
+l8_resolve_ios_sdk
 OUT="$BASE/l8remotepairing.dylib"
 
 for arch in arm64 arm64e; do
@@ -26,7 +29,7 @@ rm -f "$BASE/l8remotepairing_arm64.dylib" \
     "$BASE/l8remotepairing_arm64e.dylib"
 "$LDID" -S -Cadhoc "$OUT"
 
-require_slices "$OUT"
+l8_verify_fat_slices "$OUT"
 for arch in arm64 arm64e; do
     interpose_size=$(otool -arch "$arch" -l "$OUT" \
         | awk '/sectname __interpose/{found=1} found && /size/{print $2; exit}')
@@ -45,6 +48,7 @@ strings -a "$OUT" | grep -q '^/usr/lib/.liter8-remotepairing-fallback$' \
     || { echo "[!] marker guard is absent" >&2; exit 1; }
 strings -a "$OUT" | grep -q '^com.apple.RemotePairing$' \
     || { echo "[!] RemotePairing access-group guard is absent" >&2; exit 1; }
-require_no_entitlements "$OUT"
+[ -z "$("$LDID" -e "$OUT")" ] \
+    || { echo "[!] l8remotepairing unexpectedly carries entitlements" >&2; exit 1; }
 
 echo "[+] $OUT ($archs, marker-gated RemoteXPC keybag and keychain repair)"

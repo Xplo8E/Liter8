@@ -7,10 +7,17 @@ still validate, because the fixup recomputes whatever is there.
 
 So this compares byte ranges instead. Four regions are expected to differ:
 
-  offset 16          ncmds, one higher
-  offset 20          sizeofcmds, larger by the command size
-  end of commands    the appended LC_LOAD_WEAK_DYLIB itself
+  offset 16          ncmds
+  offset 20          sizeofcmds
+  the command block  the appended LC_LOAD_WEAK_DYLIB itself
   two code slots     SHA-256 of the header page and the command page
+
+One shape change is recognised: on a binary whose own slack cannot hold the
+command (iOS 18.7.12 launchd has 16 bytes for a 40-byte load), the patcher drops
+LC_FUNCTION_STARTS and LC_DATA_IN_CODE and rewrites the block compactly. Then
+the expected difference is that single rewritten region, and the command list is
+checked to be exactly the stock list minus those two plus the hook. A drop of
+anything else, or a byte change outside the region, fails here.
 
 Anything else that differs is a bug, and this exits non-zero if it finds one.
 
@@ -57,25 +64,67 @@ def expected_regions(stock, patched, hook_path=HOOK_PATH):
     ncmds_new, size_new = struct.unpack_from("<II", patched, 16)
 
     command = patch_launchd.build_command(hook_path)
-    if ncmds_new != ncmds_old + 1:
-        raise SystemExit(f"ncmds is {ncmds_old} -> {ncmds_new}, expected exactly +1")
-    if size_new != size_old + len(command):
-        raise SystemExit(f"sizeofcmds is {size_old} -> {size_new}, expected +{len(command)}")
+    stock_commands = patch_launchd.parse_commands(stock, ncmds_old)
+    patched_commands = patch_launchd.parse_commands(patched, ncmds_new)
 
-    command_start = 32 + size_old
-    command_end = command_start + len(command)
-    if stock[command_start:command_end] != bytes(len(command)):
-        raise SystemExit("stock load-command pre-image is not zero padding")
-    if patched[command_start:command_end] != command:
-        raise SystemExit(f"appended command is not the exact weak load for {hook_path}")
+    def command_bytes(blob, commands):
+        return [bytes(blob[offset:offset + size]) for _, offset, size in commands]
 
     regions = {
         (16, 20): f"ncmds {ncmds_old} -> {ncmds_new}",
         (20, 24): f"sizeofcmds {size_old} -> {size_new}",
     }
 
-    regions[(command_start, command_end)] = \
-        f"appended load command ({command_end - command_start} bytes)"
+    if command_bytes(patched, patched_commands) == command_bytes(stock, stock_commands) + [command]:
+        # Appended shape: everything already there is untouched, and the new
+        # command sits in the zero padding that followed the block.
+        if ncmds_new != ncmds_old + 1:
+            raise SystemExit(f"ncmds is {ncmds_old} -> {ncmds_new}, expected exactly +1")
+        if size_new != size_old + len(command):
+            raise SystemExit(f"sizeofcmds is {size_old} -> {size_new}, expected +{len(command)}")
+
+        command_start = 32 + size_old
+        command_end = command_start + len(command)
+        if stock[command_start:command_end] != bytes(len(command)):
+            raise SystemExit("stock load-command pre-image is not zero padding")
+        if patched[command_start:command_end] != command:
+            raise SystemExit(f"appended command is not the exact weak load for {hook_path}")
+
+        regions[(command_start, command_end)] = \
+            f"appended load command ({command_end - command_start} bytes)"
+    else:
+        # Reclaimed shape: the block is rewritten, so compare the command list
+        # rather than a fixed offset. Only the metadata commands may go.
+        dropped = [c for c in stock_commands if c[0] in patch_launchd.RECLAIMABLE_METADATA]
+        expected = [bytes(stock[offset:offset + size])
+                    for cmd, offset, size in stock_commands
+                    if cmd not in patch_launchd.RECLAIMABLE_METADATA] + [command]
+        if not dropped:
+            raise SystemExit("command list changed but no reclaimable metadata was present")
+        if command_bytes(patched, patched_commands) != expected:
+            raise SystemExit(
+                "command list is not the stock list minus the reclaimable metadata "
+                f"plus the hook; {len(patched_commands)} commands in the output")
+        freed = sum(size for _, _, size in dropped)
+        if ncmds_new != ncmds_old - len(dropped) + 1:
+            raise SystemExit(
+                f"ncmds is {ncmds_old} -> {ncmds_new}, expected "
+                f"{ncmds_old - len(dropped) + 1}")
+        if size_new != size_old - freed + len(command):
+            raise SystemExit(
+                f"sizeofcmds is {size_old} -> {size_new}, expected "
+                f"{size_old - freed + len(command)}")
+
+        # Every command before the first dropped one keeps its offset and its
+        # bytes; from there to the end of the new block is the one region a
+        # correct patch may touch. The tail must be zero padding again.
+        block_end = 32 + size_new
+        ceiling = patch_launchd.first_text_section_offset(patched, ncmds_new)
+        if patched[block_end:ceiling] != bytes(ceiling - block_end):
+            raise SystemExit("the tail after the rewritten block is not zero padding")
+        names = ", ".join(patch_launchd.RECLAIMABLE_NAMES[c[0]] for c in dropped)
+        regions[(dropped[0][1], block_end)] = \
+            f"rewritten load commands, dropped {names} ({block_end - dropped[0][1]} bytes)"
 
     # Code slots for every page whose contents moved.
     sig_offset, _ = resign_pagehashes.find_code_signature(patched)
@@ -85,8 +134,12 @@ def expected_regions(stock, patched, hook_path=HOOK_PATH):
             struct.unpack_from(">IIIIIIIIIBBBBI", patched, cd)
         page_size = 1 << page_shift
         slots_base = cd + hash_offset
-        for page in {16 // page_size, command_start // page_size,
-                     (command_end - 1) // page_size}:
+        # Every page holding a permitted change, taking both ends of each
+        # region so the two shapes need no separate rule here.
+        pages = set()
+        for start, end in regions:
+            pages.update({start // page_size, (end - 1) // page_size})
+        for page in pages:
             if page >= n_code:
                 continue
             at = slots_base + page * hash_size

@@ -36,7 +36,16 @@ public struct IBSSBootArgsResolver: Sendable {
     /// the UART and the screen stops showing this log, so it cannot be the
     /// default.
     public static var normalBootArguments: String {
-        SerialConsole.applied(to: "-v debug=0x2014e launchd_unsecure_cache=1 wdt=-1")
+        normalBootArguments(serial: SerialConsole.isRequested)
+    }
+
+    /// The same literal for a caller that knows `--serial` explicitly, such as
+    /// the Swift workflow context built before the child process inherits it.
+    public static func normalBootArguments(serial: Bool) -> String {
+        SerialConsole.applied(
+            to: "-v debug=0x2014e launchd_unsecure_cache=1 wdt=-1",
+            requested: serial
+        )
     }
 
     public let bootArguments: String

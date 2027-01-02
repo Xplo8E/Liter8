@@ -12,6 +12,7 @@
 - [ ] Validate the normal Xcode/debugserver/LLDB lifecycle on-device.
 - [ ] Fix Apple services.
 - [ ] Update the existing tweak-injection path for the current Liter8 runtime.
+- [ ] Add an on-device launcher app icon for `l8reboot` (explicit non-goal of the current semi-tethered userspace-reboot implementation; currently triggered via `sudo /var/jb/usr/bin/l8reboot` from a terminal app or via `liter8 fw userspace-reboot` over SSH; see [the userspace reboot runbook](runs/UNTETHERED_RUNBOOK.md)).
 
 ## P1: Make `fw get-boot` and `fw get-rd` incremental
 

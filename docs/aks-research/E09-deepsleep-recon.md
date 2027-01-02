@@ -312,7 +312,7 @@ LPEM check has a non-fatal path.
 
 - The main direct-push precedent is established (fdc6111, post-merge review fix).
 - PR #35 is rebased onto main, retargeted, source-only, still draft.
-- tools/poolwalk.py + the isa-decode (low 40 bits = class, slide 0x8694000) remain the
+- docs/aks-research/poolwalk.py + the isa-decode (low 40 bits = class, slide 0x8694000) remain the
   live-debug toolkit.
 - Serial capture available: Serialis session 2026-11-06_12-31-29 (the boot analyzed
   here). A fresh capture during a sleep attempt would catch the exact failing

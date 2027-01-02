@@ -7,6 +7,26 @@ import Foundation
 /// image before any output is written, and the resulting manifest explains
 /// which part of a multi-instruction stub changed.
 struct KernelAMFIResolver: Sendable {
+    /// Variant key for the launch-constraint stub payload. Nothing here reads a
+    /// build ID: the profile registry has already mapped the embedded XNU
+    /// fingerprint to a payload name, and an image it does not know simply has
+    /// no variant and takes the current stub.
+    static let launchConstraintsVariantKey = "kernel-amfi-launch-constraints"
+
+    /// The two recorded shapes of the launch-constraint stub.
+    ///
+    /// `padSafe` supplies a `bti c` landing pad for a bare `PACIBSP` entry.
+    /// `legacy` is the two-word form that shipped before that pad was noticed:
+    /// it writes from `ARM64.stubStart`, which is `entry + 4` when the compiler
+    /// emitted `bti c; pacibsp` and `entry` otherwise. The n104 builds measured
+    /// with the two-word form are hardware- and Python-reference-validated on
+    /// those exact bytes, so their profiles keep `legacy`; a build with no
+    /// registered variant gets `padSafe`.
+    enum LaunchConstraintsPayload: String, Sendable {
+        case padSafe = "launch-constraints-return-zero-v2"
+        case legacy = "launch-constraints-return-zero-v1"
+    }
+
     func resolve(in image: BinaryImage) throws -> [PatchRecord] {
         let layout = try MachOLayout(image: image)
         return try trustCacheStub(in: image, layout: layout)
@@ -26,42 +46,105 @@ struct KernelAMFIResolver: Sendable {
     private func trustCacheStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         var hits: [(start: UInt64, outRegister: UInt32)] = []
 
-        for start in layout.executableOffsets(window: 0x40) {
-            guard try image.readUInt32(at: start) == 0xD503_237F else { continue } // PACIBSP
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            // Keep the original 0x40 scan window while reading up to 24 words
+            // only inside image bounds (matching prior `readUInt32` safety).
+            for range in layout.executableFileRanges {
+                let upper = min(range.upperBound, imageEnd)
+                guard upper > range.lowerBound, upper - range.lowerBound >= 0x40 else { continue }
+                let lastStart = Int(upper - 0x40)
+                var start = Int((range.lowerBound + 3) & ~UInt64(3))
+                while start <= lastStart {
+                    let word0 = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: start,
+                        as: UInt32.self
+                    ))
+                    guard word0 == 0xD503_237F else { // PACIBSP
+                        start += 4
+                        continue
+                    }
+                    let availableWords = min(24, (Int(imageEnd) - start) / 4)
+                    // Only inspect `mov x19, xN` (0xAA00_03F3 | (N << 16)) up to the
+                    // first nested PACIBSP, matching `!words[1..<saveIndex].contains(PACIBSP)`.
+                    var seenRegisters: UInt32 = 0
+                    for saveIndex in 1..<availableWords {
+                        let w = UInt32(littleEndian: raw.loadUnaligned(
+                            fromByteOffset: start + saveIndex * 4,
+                            as: UInt32.self
+                        ))
+                        if w == 0xD503_237F { break } // nested PACIBSP/function start
+                        guard w & 0xFFE0_FFFF == 0xAA00_03F3 else { continue }
+                        let outRegister = (w >> 16) & 0x1F
+                        guard outRegister < 31 else { continue }
+                        let regBit = UInt32(1) << outRegister
+                        // Preserve `words.firstIndex(of: saveOutParameter)` semantics:
+                        // evaluate only the earliest occurrence for each register.
+                        if (seenRegisters & regBit) != 0 { continue }
+                        seenRegisters |= regBit
 
-            let words = try (0..<24).map { try image.readUInt32(at: start + UInt64($0 * 4)) }
-            for outRegister in UInt32(0)..<31 {
-                let saveOutParameter = 0xAA00_03F3 | (outRegister << 16) // mov x19, xN
-                let passStackSlot = 0x9100_03E0 | outRegister           // mov xN, sp
-                guard let saveIndex = words.firstIndex(of: saveOutParameter),
-                      // Do not let a short wrapper borrow the body of the
-                      // next function merely because our lookahead spans it.
-                      !words[1..<saveIndex].contains(0xD503_237F), // no nested PACIBSP/function start
-                      let zeroIndex = words.indices.dropFirst(saveIndex + 1).first(where: {
-                          words[$0] & 0xFFC0_7FFF == 0xA900_7FFF
-                      }),
-                      let stackIndex = words.indices.dropFirst(zeroIndex + 1).first(where: {
-                          words[$0] == passStackSlot
-                      }),
-                      let callIndex = words.indices.dropFirst(stackIndex + 1).first(where: {
-                          words[$0] & 0xFC00_0000 == 0x9400_0000
-                      }),
-                      let resultIndex = words.indices.dropFirst(callIndex + 1).first(where: {
-                          words[$0] == 0xAA00_03F4 // mov x20, x0
-                      }),
-                      words.indices.dropFirst(resultIndex + 1).contains(where: {
-                          $0 < min(words.count, resultIndex + 8)
-                              && words[$0] & 0x7F00_001F == 0x3500_0000 // cbnz w0
-                      }),
-                      words.indices.dropFirst(resultIndex + 1).contains(where: {
-                          $0 < min(words.count, resultIndex + 8)
-                              && words[$0] & 0xFF00_001F == 0xB400_0013 // cbz x19
-                      })
-                else { continue }
+                        let passStackSlot = 0x9100_03E0 | outRegister // mov xN, sp
+                        var zeroIndex: Int?
+                        for i in (saveIndex + 1)..<availableWords {
+                            let iw = UInt32(littleEndian: raw.loadUnaligned(
+                                fromByteOffset: start + i * 4,
+                                as: UInt32.self
+                            ))
+                            if iw & 0xFFC0_7FFF == 0xA900_7FFF { zeroIndex = i; break }
+                        }
+                        guard let z = zeroIndex else { continue }
 
-                hits.append((start, outRegister))
+                        var stackIndex: Int?
+                        for i in (z + 1)..<availableWords {
+                            let iw = UInt32(littleEndian: raw.loadUnaligned(
+                                fromByteOffset: start + i * 4,
+                                as: UInt32.self
+                            ))
+                            if iw == passStackSlot { stackIndex = i; break }
+                        }
+                        guard let s = stackIndex else { continue }
+
+                        var callIndex: Int?
+                        for i in (s + 1)..<availableWords {
+                            let iw = UInt32(littleEndian: raw.loadUnaligned(
+                                fromByteOffset: start + i * 4,
+                                as: UInt32.self
+                            ))
+                            if iw & 0xFC00_0000 == 0x9400_0000 { callIndex = i; break }
+                        }
+                        guard let c = callIndex else { continue }
+
+                        var resultIndex: Int?
+                        for i in (c + 1)..<availableWords {
+                            let iw = UInt32(littleEndian: raw.loadUnaligned(
+                                fromByteOffset: start + i * 4,
+                                as: UInt32.self
+                            ))
+                            if iw == 0xAA00_03F4 { resultIndex = i; break } // mov x20, x0
+                        }
+                        guard let r = resultIndex else { continue }
+
+                        let checkEnd = min(availableWords, r + 8)
+                        var hasCbnz = false
+                        var hasCbz = false
+                        for i in (r + 1)..<checkEnd {
+                            let iw = UInt32(littleEndian: raw.loadUnaligned(
+                                fromByteOffset: start + i * 4,
+                                as: UInt32.self
+                            ))
+                            if iw & 0x7F00_001F == 0x3500_0000 { hasCbnz = true } // cbnz w0
+                            if iw & 0xFF00_001F == 0xB400_0013 { hasCbz = true }  // cbz x19
+                            if hasCbnz && hasCbz { break }
+                        }
+                        if hasCbnz && hasCbz {
+                            hits.append((UInt64(start), outRegister))
+                        }
+                    }
+                    start += 4
+                }
             }
         }
+        hits.sort { $0.start == $1.start ? $0.outRegister < $1.outRegister : $0.start < $1.start }
 
         let hit = try hits.uniqueCandidate("AMFI trust-cache function", offsets: { $0.map(\.start) })
 
@@ -90,6 +173,93 @@ struct KernelAMFIResolver: Sendable {
 
     // MARK: - Small entry-point stubs
 
+    /// One word of the launch-constraint stub, keyed from the function entry.
+    struct LaunchConstraintsWord: Equatable, Sendable {
+        let id: String
+        let delta: UInt64
+        let replacement: UInt32
+        let summary: String
+        var evidence: [String]
+    }
+
+    /// The words the launch-constraint stub writes, decided by the entry shape.
+    ///
+    /// This function has zero direct callers: it is entered only through a
+    /// `pacia`-signed `mac_policy_ops` slot (`blraa x20, x17`), so its first
+    /// instruction is its landing pad and the stub must leave one behind. When
+    /// the compiler emitted `bti c; pacibsp` the pad is already there and the
+    /// stub writes from the prologue, exactly as `ARM64.stubStart` computes.
+    /// When it emitted a bare `pacibsp` there is no pad to skip, so the stub
+    /// supplies one. A plain `RET` is the correct tail because `blraa` leaves
+    /// LR unsigned. `bti c` is a `HINT` on a pre-`FEAT_BTI` core (T8020) or an
+    /// unguarded page (`GP == 0`); on a Guarded Page (`GP == 1`, bit 50 of the
+    /// stage-1 descriptor) it is the required pad, and `SCTLR_EL1.BT1` only
+    /// decides whether `PACIBSP` also accepts `BTYPE == 0b11`. Returns nil for
+    /// any other entry shape.
+    static func launchConstraintsWords(
+        entryFirst: UInt32,
+        entrySecond: UInt32,
+        payload: LaunchConstraintsPayload = .padSafe
+    ) -> [LaunchConstraintsWord]? {
+        let padded = entryFirst == ARM64.btiC && entrySecond == ARM64.pacibsp
+        guard padded || entryFirst == ARM64.pacibsp else { return nil }
+        // Both payloads write the same two words and differ only in where the
+        // first one lands: `legacy` reproduces `ARM64.stubStart`, `padSafe`
+        // always starts at the prologue so the entry word can carry the pad.
+        // On a padded entry the two agree byte for byte.
+        let shift: UInt64 = (payload == .padSafe || padded) ? 4 : 0
+        let tail = [
+            LaunchConstraintsWord(
+                id: "kernel.amfi.launch-constraints.result",
+                delta: shift,
+                replacement: ARM64.movW0Zero,
+                summary: "Return success from AMFI launch-constraint validation",
+                evidence: ["function uniquely owns the Validation Category diagnostic"]
+            ),
+            LaunchConstraintsWord(
+                id: "kernel.amfi.launch-constraints.return",
+                delta: shift + 4,
+                replacement: ARM64.ret,
+                summary: "Return immediately after the launch-constraint result",
+                evidence: ["paired entry-point stub"]
+            ),
+        ]
+        guard payload == .padSafe, !padded else { return tail }
+        let bare = "entry is a bare PACIBSP reached only through a taken address, so the stub supplies the landing pad"
+        return [
+            LaunchConstraintsWord(
+                id: "kernel.amfi.launch-constraints.landing",
+                delta: 0,
+                replacement: ARM64.btiC,
+                summary: "Supply the BTI landing pad the launch-constraint stub would remove",
+                evidence: [bare]
+            ),
+        ] + tail.map { word in
+            var word = word
+            word.evidence.append(bare)
+            return word
+        }
+    }
+
+    /// The stub payload this image's profile selects, or `padSafe` when the
+    /// profile registers none. A registered variant whose payload name is not
+    /// one this resolver ships is refused rather than silently downgraded.
+    private func launchConstraintsPayload(in image: BinaryImage) throws -> LaunchConstraintsPayload {
+        let profile = KernelResolverProfileRegistry.detect(in: image)
+        guard let variant = profile?.variants(for: Self.launchConstraintsVariantKey) else {
+            return .padSafe
+        }
+        guard variant.support == .supported,
+              let payload = LaunchConstraintsPayload(rawValue: variant.payload) else {
+            throw PatchfinderError.unsupportedFirmwareProfile(
+                resolver: Self.launchConstraintsVariantKey,
+                profile: profile?.id ?? "unidentified",
+                variant: variant.payload
+            )
+        }
+        return payload
+    }
+
     private func launchConstraintsStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         let reference = try uniqueStringReference(
             "AMFI: Validation Category info",
@@ -97,27 +267,24 @@ struct KernelAMFIResolver: Sendable {
             layout: layout
         )
         let entry = try functionStart(beforeOrAt: reference.adrpOffset, in: image, layout: layout)
-        // This function is reached only through a taken address on RC 24A435,
-        // so its landing pad has to survive the stub.
-        let start = ARM64.stubStart(atEntry: entry, in: image)
-        return try [
-            wordPatch(
-                id: "kernel.amfi.launch-constraints.result",
-                offset: start,
-                replacement: ARM64.movW0Zero,
-                summary: "Return success from AMFI launch-constraint validation",
-                evidence: ["function uniquely owns the Validation Category diagnostic"],
+        let payload = try launchConstraintsPayload(in: image)
+        guard let words = Self.launchConstraintsWords(
+            entryFirst: try image.readUInt32(at: entry),
+            entrySecond: try image.readUInt32(at: entry + 4),
+            payload: payload
+        ) else {
+            throw PatchfinderError.noCandidate("AMFI launch-constraint entry point")
+        }
+        return try words.map {
+            try wordPatch(
+                id: $0.id,
+                offset: entry + $0.delta,
+                replacement: $0.replacement,
+                summary: $0.summary,
+                evidence: $0.evidence,
                 image: image
-            ),
-            wordPatch(
-                id: "kernel.amfi.launch-constraints.return",
-                offset: start + 4,
-                replacement: ARM64.ret,
-                summary: "Return immediately after the launch-constraint result",
-                evidence: ["paired entry-point stub"],
-                image: image
-            ),
-        ]
+            )
+        }
     }
 
     /// PE_i_can_has_debugger is tiny and has no stable string. Its durable
@@ -126,36 +293,57 @@ struct KernelAMFIResolver: Sendable {
     /// return it. Direct-call counts rank structurally valid leaves; they are
     /// not used as a build-specific numeric threshold.
     private func debuggerStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
-        let callCounts = try directCallCounts(in: layout)
+        let callCounts = directCallCounts(in: layout)
         var candidates: [(offset: UInt64, callers: Int)] = []
 
-        for range in layout.executableFileRanges {
-            var offset = max(alignedStart(of: range), range.lowerBound + 4)
-            while offset + 52 <= range.upperBound {
-                let previous = try image.readUInt32(at: offset - 4)
-                guard try image.readUInt32(at: offset) & 0x9F00_001F == 0x9000_0008,
-                      ARM64.isReturn(previous) || previous == 0xD503_237F, // RET* or PACIBSP boundary
-                      try image.readUInt32(at: offset + 4) & 0xFF00_001F == 0xB400_0000 // CBZ X0,<target>
-                else {
-                    offset += 4
-                    continue
-                }
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for range in layout.executableFileRanges {
+                let upper = min(range.upperBound, imageEnd)
+                var offset = max(alignedStart(of: range), range.lowerBound + 4)
+                guard upper >= 52 else { continue }
+                let last = Int(upper - 52)
+                var cursor = Int(offset)
+                while cursor <= last {
+                    let word0 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
+                    if word0 & 0x9F00_001F != 0x9000_0008 {
+                        cursor += 4
+                        continue
+                    }
+                    let previous = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor - 4, as: UInt32.self))
+                    let word1 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor + 4, as: UInt32.self))
+                    guard ARM64.isReturn(previous) || previous == 0xD503_237F, // RET* or PACIBSP boundary
+                          word1 & 0xFF00_001F == 0xB400_0000 // CBZ X0,<target>
+                    else {
+                        cursor += 4
+                        continue
+                    }
 
-                let hasLoad = try (1...8).contains { index in
-                    let word = try image.readUInt32(at: offset + UInt64(index * 4))
-                    return word & 0xFFC0_03E0 == 0xB940_0100 // ldr wN, [x8, #imm]
+                    var hasLoad = false
+                    for index in 1...8 {
+                        let word = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor + index * 4, as: UInt32.self))
+                        if word & 0xFFC0_03E0 == 0xB940_0100 { hasLoad = true; break } // ldr wN, [x8, #imm]
+                    }
+                    var storesThroughOutput = false
+                    if hasLoad {
+                        for index in 2...10 {
+                            let word = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor + index * 4, as: UInt32.self))
+                            if word & 0xFFC0_03E0 == 0xB900_0000 { storesThroughOutput = true; break } // str wN, [x0, #imm]
+                        }
+                    }
+                    var returnsLocally = false
+                    if storesThroughOutput {
+                        for index in 2...12 {
+                            let word = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor + index * 4, as: UInt32.self))
+                            if ARM64.isReturn(word) { returnsLocally = true; break }
+                        }
+                    }
+                    if hasLoad, storesThroughOutput, returnsLocally {
+                        offset = UInt64(cursor)
+                        candidates.append((offset, callCounts[offset, default: 0]))
+                    }
+                    cursor += 4
                 }
-                let storesThroughOutput = try (2...10).contains { index in
-                    let word = try image.readUInt32(at: offset + UInt64(index * 4))
-                    return word & 0xFFC0_03E0 == 0xB900_0000 // str wN, [x0, #imm]
-                }
-                let returnsLocally = try (2...12).contains { index in
-                    ARM64.isReturn(try image.readUInt32(at: offset + UInt64(index * 4)))
-                }
-                if hasLoad, storesThroughOutput, returnsLocally {
-                    candidates.append((offset, callCounts[offset, default: 0]))
-                }
-                offset += 4
             }
         }
 
@@ -195,16 +383,31 @@ struct KernelAMFIResolver: Sendable {
     /// is what identifies the accessor.
     private func developerModeStub(in image: BinaryImage, layout: MachOLayout) throws -> [PatchRecord] {
         var hits: [UInt64] = []
-        for offset in layout.executableOffsets(window: 24) {
-            let words = try (0..<6).map { try image.readUInt32(at: offset + UInt64($0 * 4)) }
-            let isAdrpX8 = words[0] & 0x9F00_001F == 0x9000_0008 // ADRP X8,<page>
-            let isLdrX8FromX8 = words[1] & 0xFFC0_03FF == 0xF940_0108 // LDR X8,[X8,#imm]
-            let isCbzX8 = words[2] & 0xFF00_001F == 0xB400_0008 // CBZ X8,<target>
-            let isLdrbW8FromX8 = words[3] & 0xFFC0_03FF == 0x3940_0108 // LDRB W8,[X8,#imm]
-            let isAndW0W8One = words[4] == 0x1200_0100 // AND W0,W8,#1
-            if isAdrpX8, isLdrX8FromX8, isCbzX8,
-               isLdrbW8FromX8, isAndW0W8One, ARM64.isReturn(words[5]) {
-                hits.append(offset)
+        image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for range in layout.executableFileRanges {
+                let upper = min(range.upperBound, imageEnd)
+                guard upper > range.lowerBound, upper - range.lowerBound >= 24 else { continue }
+                let last = Int(upper - 24)
+                var offset = Int((range.lowerBound + 3) & ~UInt64(3))
+                while offset <= last {
+                    let w0 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                    if w0 & 0x9F00_001F == 0x9000_0008 { // ADRP X8,<page>
+                        let w1 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self))
+                        let w2 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self))
+                        let w3 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 12, as: UInt32.self))
+                        let w4 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 16, as: UInt32.self))
+                        let w5 = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 20, as: UInt32.self))
+                        if w1 & 0xFFC0_03FF == 0xF940_0108, // LDR X8,[X8,#imm]
+                           w2 & 0xFF00_001F == 0xB400_0008, // CBZ X8,<target>
+                           w3 & 0xFFC0_03FF == 0x3940_0108, // LDRB W8,[X8,#imm]
+                           w4 == 0x1200_0100,               // AND W0,W8,#1
+                           ARM64.isReturn(w5) {
+                            hits.append(UInt64(offset))
+                        }
+                    }
+                    offset += 4
+                }
             }
         }
         let start = try hits.uniqueCandidate("developer_mode_state")
@@ -438,10 +641,7 @@ struct KernelAMFIResolver: Sendable {
         let occurrences = image.findAll(utf8: phrase)
         guard !occurrences.isEmpty else { throw PatchfinderError.missingAnchor(phrase) }
         let starts = Set(occurrences.map { image.containingCStringStart(beforeOrAt: $0) })
-        var references: [ADRPAddReference] = []
-        for start in starts {
-            references.append(contentsOf: try layout.adrpAddReferences(toFileOffset: start))
-        }
+        let references = try layout.adrpAddReferences(toFileOffsets: starts)
         guard !references.isEmpty else {
             throw PatchfinderError.noCandidate("kernel xref: \(phrase)")
         }
@@ -471,11 +671,32 @@ struct KernelAMFIResolver: Sendable {
         ARM64.nextFunctionStart(after: start, in: image, layout: layout, limit: maximumDistance)
     }
 
-    private func directCallCounts(in layout: MachOLayout) throws -> [UInt64: Int] {
+    private func directCallCounts(in layout: MachOLayout) -> [UInt64: Int] {
         var counts: [UInt64: Int] = [:]
-        for offset in layout.executableOffsets(window: 4) {
-            if let target = try layout.directCallTarget(at: offset) {
-                counts[target, default: 0] += 1
+        layout.image.withRawBuffer { raw in
+            let imageEnd = UInt64(raw.count)
+            for seg in layout.executableSegments {
+                let upper = min(seg.fileRange.upperBound, imageEnd)
+                guard upper > seg.fileRange.lowerBound, upper >= 4 else { continue }
+                let last = Int(upper - 4)
+                let vmDelta = seg.virtualAddress &- seg.fileOffset
+                var offset = Int((seg.fileRange.lowerBound + 3) & ~UInt64(3))
+                while offset <= last {
+                    let word = UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: offset,
+                        as: UInt32.self
+                    ))
+                    if word & 0xFC00_0000 == 0x9400_0000,
+                       let targetAddress = ARM64.directBranchTarget(
+                           instruction: word,
+                           at: UInt64(offset) &+ vmDelta
+                       ),
+                       let target = layout.fileOffset(forVirtualAddress: targetAddress)
+                    {
+                        counts[target, default: 0] += 1
+                    }
+                    offset += 4
+                }
             }
         }
         return counts

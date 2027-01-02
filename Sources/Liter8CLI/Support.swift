@@ -49,14 +49,47 @@ let resolverGroups: [String: [String: String]] = [
         "credential-manager": KernelCredentialManagerResolver.name,
         "sandbox": KernelSandboxResolver.name,
         "sandbox-public": KernelSandboxCompatibilityResolver.name,
+        "hybrid-sandbox": KernelHybridSandboxResolver.name,
+        "hybrid-shared-region": KernelHybridSharedRegionResolver.name,
+        "hybrid-mach-msg": KernelHybridMachMsgResolver.name,
+        "hybrid-mach-port-guard": KernelHybridMachPortGuardResolver.name,
+        "hybrid-sysctl": KernelHybridSysctlResolver.name,
+        "hybrid-aks-passthrough": KernelHybridAKSPassthroughResolver.name,
+        "hybrid-iomfb": KernelHybridIOMFBResolver.name,
+        "hybrid-corecapture": KernelHybridCoreCaptureResolver.name,
+        "hybrid-hid-event": KernelHybridHIDEventResolver.name,
+        "hybrid-iogpu": KernelHybridIOGPUResolver.name,
+        "hybrid-posix-spawn": KernelHybridPosixSpawnResolver.name,
+        "hybrid-skywalk-schema": KernelHybridSkywalkSchemaResolver.name,
+        "hybrid-skywalk-metadata": KernelHybridSkywalkMetadataResolver.name,
+        "hybrid-skywalk-sysctls": KernelHybridSkywalkSysctlsResolver.name,
+        "hybrid-skywalk-pbufpool": KernelHybridSkywalkPbufpoolResolver.name,
+        "hybrid-priv-grant": KernelHybridPrivGrantResolver.name,
+        "hybrid-iosurface": KernelHybridIOSurfaceResolver.name,
+        "hybrid-iosurface-shared": KernelHybridIOSurfaceSharedResolver.name,
+        "hybrid-iosurface-transaction": KernelHybridIOSurfaceTransactionResolver.name,
+        "hybrid-battery-pack": KernelHybridBatteryPackResolver.name,
+        "hybrid-haptics": KernelHybridHapticsResolver.name,
+        "hybrid-workloop-flag": KernelHybridWorkloopFlagResolver.name,
+        "hybrid-devmotion": KernelHybridDevMotionResolver.name,
+        "hybrid-wake-gesture": KernelHybridWakeGestureResolver.name,
+        "hybrid-vm-flags": KernelHybridVMFlagsResolver.name,
+        "hybrid-gpu-role": KernelHybridGPURoleResolver.name,
+        "hybrid-sandbox-builtin-profile": KernelHybridSandboxBuiltinProfileResolver.name,
         "ppl-allow-invalid": KernelPPLAllowInvalidResolver.name,
         "vm-fault-cs-bypass": KernelVMFaultCSBypassResolver.name,
         "vm-map-protect": KernelVMMapProtectResolver.name,
         "valeria": KernelValeriaResolver.name,
         "exception-port": KernelExceptionPortResolver.name,
+        "mount-suid": KernelMountSuidResolver.name,
+        "exec-setuid": KernelExecSetuidResolver.name,
+        "tfp0": KernelTFP0Resolver.variantKey,
         "boot": KernelBootResolver.name,
         "boot-jit": KernelBootJITResolver.name,
         "boot-tfp0": KernelBootTFP0Resolver.name,
+        "boot-sep": KernelBootWithSEPResolver.name,
+        "boot-sep-tfp0": KernelBootWithSEPTFP0Resolver.name,
+        "boot-hybrid-sep": KernelBootHybridSEPResolver.name,
         // Keep the public CLI spelling stable while the Swift type describes
         // the plan's real cross-build compatibility contract.
         "boot-public": KernelBootCompatibilityResolver.name,
@@ -77,10 +110,20 @@ let resolverGroups: [String: [String: String]] = [
         "ctkd": CTKDResolver.name,
         "mobileactivationd": MobileActivationDResolver.name,
         "commcenter": CommCenterDataActivationResolver.name,
+        "dsc-a12-va-mask": DyldSharedCacheA12VAMaskResolver.name,
+        "dsc-a12-baseband-boot-strategy": DyldSharedCacheA12BasebandBootStrategyResolver.name,
+        "dsc-a12-telephony-capabilities": DyldSharedCacheA12TelephonyCapabilitiesResolver.name,
+        "dsc-a12-camera-caps-data": DyldSharedCacheA12CameraCapsResolver.dataPlanName,
+        "dsc-a12-camera-caps-avf": DyldSharedCacheA12CameraCapsResolver.avfPlanName,
+        "dsc-a12-camera-caps-cm": DyldSharedCacheA12CameraCapsResolver.cmPlanName,
+        "dsc-a12-camera-cva-cm": DyldSharedCacheA12CMCapturePipelineResolver.planName,
+        "dsc-unencrypted-splashboard-protclass": DyldSharedCacheSplashBoardProtClassResolver.name,
     ],
     "devicetree": [
         "restore": DeviceTreePatchPlan.restore.rawValue,
         "normal": DeviceTreePatchPlan.normal.rawValue,
+        "normal-sep": DeviceTreePatchPlan.normalWithSEP.rawValue,
+        "normal-hybrid-sep": DeviceTreePatchPlan.normalHybridSEP.rawValue,
     ],
 ]
 
@@ -141,7 +184,8 @@ struct ResolverTuningOptions: ParsableArguments {
 func resolveRecords(
     named name: String,
     in image: BinaryImage,
-    options: ResolverOptions
+    options: ResolverOptions,
+    inputURL: URL? = nil
 ) throws -> [PatchRecord] {
     switch name {
     case IBSSBootArgsResolver.name:
@@ -159,6 +203,35 @@ func resolveRecords(
             throw ValidationError("\(name) requires --pinot-id <value>")
         }
         return try IBECPinotForceIDResolver(panelID: panelID).resolve(in: image)
+    case DyldSharedCacheA12CameraCapsResolver.avfPlanName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CameraCapsResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CameraCapsResolver.resolveCode(
+            in: image,
+            siblingOf: inputURL,
+            target: .avf
+        )
+    case DyldSharedCacheA12CameraCapsResolver.cmPlanName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CameraCapsResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CameraCapsResolver.resolveCode(
+            in: image,
+            siblingOf: inputURL,
+            target: .cm
+        )
+    case DyldSharedCacheA12CMCapturePipelineResolver.planName:
+        try options.requireNoTuning(resolver: name)
+        guard let inputURL else {
+            throw ValidationError("\(name) requires an input file path to locate sibling \(DyldSharedCacheA12CMCapturePipelineResolver.dataSubcacheFilename)")
+        }
+        return try DyldSharedCacheA12CMCapturePipelineResolver.resolveSibling(
+            in: image,
+            siblingOf: inputURL
+        )
     default:
         try options.requireNoTuning(resolver: name)
         return try ResolverRegistry.resolve(named: name, in: image)
@@ -281,4 +354,18 @@ func printProfile(_ profile: KernelResolverProfile) {
         guard let variants = profile.resolverVariants[resolver] else { continue }
         print("  \(resolver): signatures=\(variants.signature), payload=\(variants.payload), status=\(variants.support.rawValue)")
     }
+}
+
+func printHybridProfile(_ profile: HybridWorkflowProfile) {
+    print("\(profile.id):")
+    print("  bootProfileID: \(profile.bootProfileID)")
+    print("  userlandProfileID: \(profile.userlandProfileID)")
+    print("  validationState: \(profile.validationState.rawValue)")
+    print("  kernelPlanName: \(profile.kernelPlanName)")
+    print("  requiresCryptexPrebootStaging: \(profile.requiresCryptexPrebootStaging)")
+    print("  requiresDonorGraphicsOverlay: \(profile.requiresDonorGraphicsOverlay)")
+    let unverified = profile.unverifiedSubsystems.isEmpty
+        ? "none"
+        : profile.unverifiedSubsystems.joined(separator: ", ")
+    print("  unverifiedSubsystems: \(unverified)")
 }

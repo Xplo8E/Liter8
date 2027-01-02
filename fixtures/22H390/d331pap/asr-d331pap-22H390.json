@@ -1,0 +1,20 @@
+{
+  "expectedOutputSHA256" : "6397ea29a7139fc32260ba54225a66397793a10623591125aaa32ba880aea2bf",
+  "expectedPatches" : [
+    {
+      "id" : "asr.signature-mismatch-branch",
+      "offset" : 150816,
+      "originalBytes" : "e0310035",
+      "replacementBytes" : "1f2003d5"
+    }
+  ],
+  "expectedSize" : 396864,
+  "resolver" : "asr-signature",
+  "sha256" : "d97dd831ed5f4bb2cfff7fdcc7269c4c0ac3b41cc6f09e22caf82644e4704eed",
+  "target" : {
+    "board" : "d331pap",
+    "build" : "22H390",
+    "component" : "asr",
+    "device" : "iPhone XS Max"
+  }
+}

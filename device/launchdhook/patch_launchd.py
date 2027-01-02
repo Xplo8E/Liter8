@@ -34,6 +34,19 @@ LC_REQ_DYLD = 0x80000000
 LC_SEGMENT_64 = 0x19
 LC_LOAD_WEAK_DYLIB = 0x18 | LC_REQ_DYLD
 DYLIB_COMMAND_SIZE = 24
+LC_FUNCTION_STARTS = 0x26
+LC_DATA_IN_CODE = 0x29
+
+# Metadata commands dyld does not require: both describe tables in __LINKEDIT
+# that only symbolication and disassembly read (function-start addresses, and
+# which __text ranges are literal pools). Measured need: iOS 18.7.12 (22H390)
+# /sbin/launchd has 16 bytes of load-command slack, so a 40-byte weak load for
+# /usr/lib/lhook cannot fit, while removing these two 16-byte commands from the
+# same block makes exactly 48. Nothing else in this binary is droppable: every
+# other command is either required by dyld or by the signature this file keeps.
+RECLAIMABLE_METADATA = (LC_FUNCTION_STARTS, LC_DATA_IN_CODE)
+RECLAIMABLE_NAMES = {LC_FUNCTION_STARTS: "LC_FUNCTION_STARTS",
+                     LC_DATA_IN_CODE: "LC_DATA_IN_CODE"}
 SECTION_64_SIZE = 80
 SEGMENT_64_HEADER_SIZE = 72
 
@@ -46,6 +59,25 @@ def parse_header(blob):
     if magic != MH_MAGIC_64:
         raise ValueError(f"not a 64-bit Mach-O: magic 0x{magic:08x}")
     return ncmds, sizeofcmds
+
+
+def parse_commands(blob, ncmds):
+    """Return [(cmd, file offset, cmdsize)] in file order.
+
+    Bounded on both ends: a size below 8 or one that runs past the file is a
+    malformed header, not something to keep walking through.
+    """
+    commands = []
+    offset = HEADER_SIZE
+    for _ in range(ncmds):
+        if offset + 8 > len(blob):
+            raise ValueError(f"load command at 0x{offset:x} runs past the file")
+        cmd, cmdsize = struct.unpack_from("<II", blob, offset)
+        if cmdsize < 8 or offset + cmdsize > len(blob):
+            raise ValueError(f"load command at 0x{offset:x} has an invalid size {cmdsize}")
+        commands.append((cmd, offset, cmdsize))
+        offset += cmdsize
+    return commands
 
 
 def first_text_section_offset(blob, ncmds):
@@ -114,6 +146,10 @@ def main():
                         help="dylib path to load (default: %(default)s)")
     parser.add_argument("--apply", action="store_true",
                         help="write the output; without it this only reports")
+    parser.add_argument("--reclaim-metadata", action="store_true",
+                        help="if the command does not fit the existing slack, drop "
+                             "LC_FUNCTION_STARTS and LC_DATA_IN_CODE to make room "
+                             "(see RECLAIMABLE_METADATA); a no-op when it fits")
     args = parser.parse_args()
 
     blob = bytearray(pathlib.Path(args.binary).read_bytes())
@@ -136,13 +172,27 @@ def main():
     if already_loads(blob, ncmds, args.path):
         sys.exit(f"[!] {args.path} is already a load command; refusing to add it twice")
 
-    if len(command) > slack:
-        sys.exit(f"[!] needs {len(command)} bytes, only {slack} available. "
-                 f"Path must be at most {slack - DYLIB_COMMAND_SIZE - 1} characters.")
-
+    # Zero padding is the pre-image for both shapes below, so it is checked
+    # before either one decides it has room.
     padding = blob[end_of_commands:ceiling]
     if padding != bytes(slack):
         sys.exit("[!] the region after the load commands is not zero padding; refusing")
+
+    commands = parse_commands(blob, ncmds)
+    dropped = []
+    if len(command) > slack:
+        if not args.reclaim_metadata:
+            sys.exit(f"[!] needs {len(command)} bytes, only {slack} available. "
+                     f"Path must be at most {slack - DYLIB_COMMAND_SIZE - 1} characters.")
+        dropped = [c for c in commands if c[0] in RECLAIMABLE_METADATA]
+        freed = sum(size for _, _, size in dropped)
+        names = ", ".join(RECLAIMABLE_NAMES[cmd] for cmd, _, _ in dropped)
+        print(f"reclaimable      {freed} bytes ({len(dropped)} metadata command(s): {names})")
+        if slack + freed < len(command):
+            sys.exit(f"[!] needs {len(command)} bytes, {slack} free and only {freed} "
+                     f"reclaimable; this binary cannot carry {args.path}")
+        slack += freed
+        print(f"effective slack  {slack} bytes")
 
     print(f"[+] fits, {slack - len(command)} bytes of padding left over")
 
@@ -153,13 +203,32 @@ def main():
     if not args.output:
         sys.exit("[!] --apply needs -o/--output")
 
-    blob[end_of_commands:end_of_commands + len(command)] = command
-    struct.pack_into("<II", blob, 16, ncmds + 1, sizeofcmds + len(command))
+    if dropped:
+        # Rewrite the whole block compactly: the kept commands verbatim and in
+        # order, then the new one. Each command keeps its own 8-byte alignment,
+        # so nothing downstream of the block moves except by the net difference.
+        keep = [c for c in commands if c[0] not in RECLAIMABLE_METADATA]
+        block = bytearray()
+        for _, offset, size in keep:
+            block += blob[offset:offset + size]
+        block += command
+        if HEADER_SIZE + len(block) > ceiling:
+            sys.exit(f"[!] {len(block)} bytes of commands would overrun 0x{ceiling:x}")
+        blob[HEADER_SIZE:HEADER_SIZE + len(block)] = block
+        blob[HEADER_SIZE + len(block):ceiling] = bytes(ceiling - HEADER_SIZE - len(block))
+        for cmd, offset, size in dropped:
+            print(f"    dropped {RECLAIMABLE_NAMES[cmd]} at 0x{offset:x} ({size} bytes)")
+        ncmds_after, sizeofcmds_after = len(keep) + 1, len(block)
+    else:
+        blob[end_of_commands:end_of_commands + len(command)] = command
+        ncmds_after, sizeofcmds_after = ncmds + 1, sizeofcmds + len(command)
+
+    struct.pack_into("<II", blob, 16, ncmds_after, sizeofcmds_after)
 
     out = pathlib.Path(args.output)
     out.write_bytes(bytes(blob))
     print(f"\n[+] wrote {out} ({len(blob)} bytes, size unchanged)")
-    print(f"    ncmds {ncmds} -> {ncmds + 1}, sizeofcmds {sizeofcmds} -> {sizeofcmds + len(command)}")
+    print(f"    ncmds {ncmds} -> {ncmds_after}, sizeofcmds {sizeofcmds} -> {sizeofcmds_after}")
     print( "    next: re-sign it, the signature no longer covers page 0")
 
 

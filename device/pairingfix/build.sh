@@ -3,7 +3,10 @@
 
 set -eu
 BASE="$(cd "$(dirname "$0")" && pwd)"
-. "$BASE/../build_common.sh"
+TOOLS="$BASE/../../tools"
+. "$BASE/../build-common.sh"
+l8_resolve_ldid "$TOOLS"
+l8_resolve_ios_sdk
 OUT="$BASE/l8pair.dylib"
 
 for arch in arm64 arm64e; do
@@ -19,7 +22,7 @@ lipo -create "$BASE/l8pair_arm64.dylib" "$BASE/l8pair_arm64e.dylib" -output "$OU
 rm -f "$BASE/l8pair_arm64.dylib" "$BASE/l8pair_arm64e.dylib"
 "$LDID" -S -Cadhoc "$OUT"
 
-require_slices "$OUT"
+l8_verify_fat_slices "$OUT"
 for arch in arm64 arm64e; do
     interpose_size=$(otool -arch "$arch" -l "$OUT" \
         | awk '/sectname __interpose/{found=1} found && /size/{print $2; exit}')
@@ -32,6 +35,7 @@ strings -a "$OUT" | grep -q '^com.apple.lockdown.pairingkeypair$' \
     || { echo "[!] pairing key label is absent" >&2; exit 1; }
 strings -a "$OUT" | grep -q 'LocationBasedTrustComputer' \
     || { echo "[!] Trust-computer policy guard is absent" >&2; exit 1; }
-require_no_entitlements "$OUT"
+[ -z "$("$LDID" -e "$OUT")" ] \
+    || { echo "[!] l8pair unexpectedly carries entitlements" >&2; exit 1; }
 
 echo "[+] $OUT ($archs, marker-gated pairing fallback)"

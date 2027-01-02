@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  ElleKit/Substrate filter. Personal persona fallback for FileProvider,
+	  LocalStorageFileProvider.appex, Files.app, DocumentManager helpers, and
+	  MobileSafari on SEP-less / ephemeral-storage boots that skip UserManagement
+	  type 0 personal persona initialization.
+	-->
+	<key>Filter</key>
+	<dict>
+		<key>Mode</key>
+		<string>Any</string>
+		<key>Bundles</key>
+		<array>
+			<string>com.apple.mobilesafari</string>
+			<string>com.apple.DocumentsApp</string>
+		</array>
+		<key>Executables</key>
+		<array>
+			<string>fileproviderd</string>
+			<string>LocalStorageFileProvider</string>
+			<string>Files</string>
+			<string>Downloads</string>
+			<string>com.apple.DocumentManagerCore.Downloads</string>
+			<string>com.apple.DocumentManagerCore.Rename</string>
+			<string>SaveToFiles</string>
+			<string>com.apple.DocumentManager.Service</string>
+			<string>MobileSafari</string>
+			<string>BrowserEngineKit.Intermediary</string>
+			<string>bird</string>
+			<string>cloudd</string>
+			<string>com.apple.CloudDocs.iCloudDriveFileProvider</string>
+			<string>com.apple.CloudDocs.MobileDocumentsFileProviderUI</string>
+		</array>
+	</dict>
+</dict>
+</plist>

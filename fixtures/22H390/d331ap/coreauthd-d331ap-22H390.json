@@ -1,0 +1,20 @@
+{
+  "expectedOutputSHA256" : "f928c04a9f70e3c9793bd25b163fb59d78298e8fbab1f7109e1d75cff6088a5d",
+  "expectedPatches" : [
+    {
+      "id" : "coreauthd.dto-ratchet.start-controller",
+      "offset" : 31592,
+      "originalBytes" : "e67c0094",
+      "replacementBytes" : "1f2003d5"
+    }
+  ],
+  "expectedSize" : 351072,
+  "resolver" : "coreauthd",
+  "sha256" : "d479cb7f9de2531e85c5af0edd7d91ed9f4a29fea7e192565f7754f1440b22d7",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "coreauthd",
+    "device" : "iPhone XS"
+  }
+}

@@ -78,7 +78,7 @@ struct Resolve: ParsableCommand {
 
         let image = BinaryImage(data: artifact.payload)
         reportProfile(for: image, resolver: resolver)
-        let records = try resolveRecords(named: resolver, in: image, options: options)
+        let records = try resolveRecords(named: resolver, in: image, options: options, inputURL: URL(fileURLWithPath: input).standardizedFileURL)
         try printRecords(records, json: json)
     }
 }
@@ -166,7 +166,7 @@ struct Apply: ParsableCommand {
 
         let image = BinaryImage(data: artifact.payload)
         reportProfile(for: image, resolver: resolver)
-        let records = try resolveRecords(named: resolver, in: image, options: options)
+        let records = try resolveRecords(named: resolver, in: image, options: options, inputURL: inputURL)
         let result = try GuardedPatchApplier.apply(records, to: image)
         let encoded = try artifact.encoded(
             replacingPayloadWith: result.data,

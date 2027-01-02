@@ -1,0 +1,20 @@
+{
+  "expectedOutputSHA256" : "2b5ef22e6ad0ba7ea1ceaf489a3de206a24014c8d4c073b80dea9eef9a04f8e7",
+  "expectedPatches" : [
+    {
+      "id" : "restored-external.fdr-result",
+      "offset" : 500916,
+      "originalBytes" : "e0031aaa",
+      "replacementBytes" : "000080d2"
+    }
+  ],
+  "expectedSize" : 3351056,
+  "resolver" : "restored-external-fdr",
+  "sha256" : "4d40d853b6254a219f2c565b936acf70207eb45d57c795e2e55c72ec43aa75b6",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "restored_external",
+    "device" : "iPhone XS"
+  }
+}

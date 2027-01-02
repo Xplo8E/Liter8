@@ -1,0 +1,44 @@
+{
+  "expectedOutputSHA256" : "0bf0a9d11cae19c7575c065ad085153f6ec33a043cc2c1299ca0b5e402e5e278",
+  "expectedPatches" : [
+    {
+      "id" : "kernel.tfp0.task-conversion",
+      "offset" : 15311644,
+      "originalBytes" : "3f0100eb",
+      "replacementBytes" : "ff031feb"
+    },
+    {
+      "id" : "kernel.tfp0.pid-zero",
+      "offset" : 20105064,
+      "originalBytes" : "370c0034",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "kernel.tfp0.kernel-map",
+      "offset" : 15320148,
+      "originalBytes" : "41010054",
+      "replacementBytes" : "0a000014"
+    },
+    {
+      "id" : "kernel.tfp0.dyld-info-cave",
+      "offset" : 14964856,
+      "originalBytes" : "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "replacementBytes" : "48e1ffb0084547f99f0208ebc100005468e1ff90089544f9df0200f9c80600f90856021488fe41f9c80200f9880242f9c80600f903560214"
+    },
+    {
+      "id" : "kernel.tfp0.dyld-info-slide-scoped",
+      "offset" : 15577256,
+      "originalBytes" : "88fe41f9",
+      "replacementBytes" : "f4a9fd17"
+    }
+  ],
+  "expectedSize" : 58114048,
+  "resolver" : "kernel-tfp0",
+  "sha256" : "181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782",
+  "target" : {
+    "board" : "d331pap",
+    "build" : "22H390",
+    "component" : "kernelcache.release.iphone11",
+    "device" : "iPhone XS Max"
+  }
+}

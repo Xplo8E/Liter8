@@ -4,8 +4,10 @@
 <dict>
 	<!--
 	  ElleKit/Substrate filter. Persona resolution for an install happens in
-	  installd (MobileInstallation) and installcoordinationd (IXApplicationIdentity
-	  calls the same MIAppIdentity method), so only those two load this.
+	  installd (MobileInstallation), installcoordinationd (IXApplicationIdentity
+	  calls the same MIAppIdentity method), and appstored (links
+	  InstalledContentLibrary.framework and resolves personas in-process), so
+	  only those three load this.
 	-->
 	<key>Filter</key>
 	<dict>
@@ -13,6 +15,7 @@
 		<array>
 			<string>installd</string>
 			<string>installcoordinationd</string>
+			<string>appstored</string>
 		</array>
 	</dict>
 </dict>

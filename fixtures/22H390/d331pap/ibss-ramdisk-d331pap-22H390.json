@@ -1,0 +1,44 @@
+{
+  "expectedOutputSHA256" : "0cd298e39cb3b377c96f3199d5042571d87372e1a1d8cfa19b201c6245f56647",
+  "expectedPatches" : [
+    {
+      "id" : "ibss.validate-asn1.branch",
+      "offset" : 182360,
+      "originalBytes" : "21090054",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "ibss.validate-asn1.result",
+      "offset" : 182364,
+      "originalBytes" : "e00314aa",
+      "replacementBytes" : "000080d2"
+    },
+    {
+      "id" : "ibss.boot-args.adrp",
+      "offset" : 196672,
+      "originalBytes" : "620600f0",
+      "replacementBytes" : "e2080090"
+    },
+    {
+      "id" : "ibss.boot-args.add",
+      "offset" : 196676,
+      "originalBytes" : "422c0f91",
+      "replacementBytes" : "42002791"
+    },
+    {
+      "id" : "ibss.boot-args.string",
+      "offset" : 1362368,
+      "originalBytes" : "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "replacementBytes" : "72643d6d6430202d76207764743d2d312064656275673d30783230313465206261636b6c696768742d6c6576656c3d3130323400"
+    }
+  ],
+  "expectedSize" : 2192904,
+  "resolver" : "ibss-ramdisk",
+  "sha256" : "53f5171fa86a0953065ec16b971bd0e861497cf042e071801d55d83ef275c22c",
+  "target" : {
+    "board" : "d331pap",
+    "build" : "22H390",
+    "component" : "iBSS.d331p.RELEASE.im4p",
+    "device" : "iPhone XS Max"
+  }
+}

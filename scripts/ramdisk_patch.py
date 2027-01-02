@@ -74,8 +74,8 @@ def patch_ramdisk() -> None:
 
                 # Replace bytes through the original inode. A rename on the
                 # mounted image would change its uid/gid to the host user.
-                with installed.open("r+b") as output:
-                    output.write(staged.read_bytes())
+                with staged.open("rb") as source, installed.open("r+b") as output:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
                     output.truncate()
             after = installed.stat()
             if (after.st_ino, after.st_uid, after.st_gid, after.st_mode) != (

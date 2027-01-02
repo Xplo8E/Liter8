@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  ElleKit/Substrate filter. Scoped exclusively to ctkd so stock ctkd can
+	  serve real hardware SEPOS keys on --with-sep boots when explicitly opted
+	  in via /private/var/jb/.liter8-sep-ctkd.
+	-->
+	<key>Filter</key>
+	<dict>
+		<key>Executables</key>
+		<array>
+			<string>ctkd</string>
+		</array>
+	</dict>
+</dict>
+</plist>

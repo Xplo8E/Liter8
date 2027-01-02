@@ -54,6 +54,34 @@ final class KernelCodeSigningResolverTests: XCTestCase {
         XCTAssertEqual(try KernelPPLAllowInvalidResolver().resolve(in: image).count, 2)
     }
 
+    private var pplProducerXNU11417: [UInt32] {
+        [
+            0x6f00_e400, 0x3c85_8260, 0xf900_3e7f, 0xb900_827f, 0x3903_167f,
+            0x3903_1a7f, 0x3c88_8260, 0x3d80_2a60, 0x3902_627f, 0x5280_0028,
+            0x3903_0668, 0x3903_0a7f, 0x2916_fe7f, 0xd503_3bbf, 0xb900_b268,
+        ]
+    }
+
+    func testPPLAllowInvalidXNU11417SetsAllowInvalidByteWithoutTouchingRefcount() throws {
+        let image = image(words: nop(4) + pplProducerXNU11417 + nop(4))
+        let records = try KernelPPLAllowInvalidResolver().resolve(in: image)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records[0].id, "kernel.codesign.ppl-allow-invalid.byte")
+        XCTAssertEqual(records[0].offset, 0x4000 + UInt64((4 + 11) * 4))
+        XCTAssertEqual(records[0].originalWord, 0x3903_0a7f)
+        XCTAssertEqual(records[0].replacementWord, 0x3903_0a68)
+        _ = try GuardedPatchApplier.apply(records, to: image)
+    }
+
+    func testPPLAllowInvalidRejectsBothDarwin25AndXNU11417Present() throws {
+        let image = image(words: pplProducer + nop(2) + pplProducerXNU11417)
+        XCTAssertThrowsError(try KernelPPLAllowInvalidResolver().resolve(in: image)) { error in
+            guard case PatchfinderError.ambiguousCandidate = error else {
+                return XCTFail("expected ambiguousCandidate, got \(error)")
+            }
+        }
+    }
+
     func testPPLAllowInvalidRejectsADuplicateProducer() throws {
         let image = image(words: pplProducer + nop(2) + pplProducer)
         XCTAssertThrowsError(try KernelPPLAllowInvalidResolver().resolve(in: image))
@@ -159,6 +187,51 @@ final class KernelCodeSigningResolverTests: XCTestCase {
         XCTAssertEqual(records[1].offset, 0x4000 + UInt64((2 + 7 + 1 + 1) * 4))
         XCTAssertEqual((records[1].replacementWord ?? 0) & 0xFC00_0000, 0x1400_0000)
         _ = try GuardedPatchApplier.apply(records, to: image)
+    }
+
+    func testVMMapProtectHandlesTheXNU11417Shape() throws {
+        // Loop target at index 0; gate at index 4 (offset +16);
+        // b.ne +10 (to index 16 = skipTarget), tbnz w8,#23,+9 (also index 16).
+        let loop = nop(4)
+        let gate: [UInt32] = [
+            0x5280_00c9, // mov w9, #6
+            0x6a34_013f, // bics wzr, w9, w20
+            0x5400_0141, // b.ne +10 -> index 16
+            0x37b8_0128, // tbnz w8, #23, +9 -> index 16
+        ]
+        let body = nop(8) // indices 8..15
+        // skipTarget at index 16: add x8, x19, #0xd8; ldrb w8, [x8, #1]; tbz w8, #1, -18 (to index 0)
+        let tbzLoop: UInt32 = 0x360f_fdc8 // imm14 = -18 (0x3fee) -> target = 18 - 18 = 0
+        let disallow: [UInt32] = [0x9103_6268, 0x3940_0508, tbzLoop]
+        let words = loop + gate + body + disallow + nop(2)
+        let image = image(words: words)
+        let records = try KernelVMMapProtectResolver().resolve(in: image)
+        XCTAssertEqual(records.count, 2)
+        XCTAssertEqual(records[0].id, "kernel.codesign.vm-map-protect.keep-execute")
+        XCTAssertEqual(records[0].offset, 0x4000 + UInt64(6 * 4))
+        XCTAssertEqual(records[0].replacementWord, 0x1400_000a)
+        XCTAssertEqual(records[1].id, "kernel.codesign.vm-map-protect.disallow-new-exec")
+        XCTAssertEqual(records[1].offset, 0x4000 + UInt64(18 * 4))
+        XCTAssertEqual(records[1].replacementWord, 0x17ff_ffee)
+        _ = try GuardedPatchApplier.apply(records, to: image)
+    }
+
+    func testVMMapProtectRejectsXNU11417MismatchedTargetsOrRegisters() throws {
+        // Mismatched b.ne vs tbnz #23 target.
+        let loop = nop(4)
+        let badTarget: [UInt32] = [0x5280_00c9, 0x6a34_013f, 0x5400_0141, 0x37b8_0108]
+        let body = nop(8)
+        let disallow: [UInt32] = [0x9103_6268, 0x3940_0508, 0x360f_fdc8]
+        XCTAssertThrowsError(try KernelVMMapProtectResolver().resolve(in: image(words: loop + badTarget + body + disallow + nop(2))))
+
+        // Mismatched mov w9 / bics w10 register.
+        let badReg: [UInt32] = [0x5280_00c9, 0x6a34_015f, 0x5400_0141, 0x37b8_0128]
+        XCTAssertThrowsError(try KernelVMMapProtectResolver().resolve(in: image(words: loop + badReg + body + disallow + nop(2))))
+
+        // Mismatched ldrb/tbz register at skipTarget.
+        let goodGate: [UInt32] = [0x5280_00c9, 0x6a34_013f, 0x5400_0141, 0x37b8_0128]
+        let badDisallow: [UInt32] = [0x9103_6268, 0x3940_0508, 0x360f_fdc9]
+        XCTAssertThrowsError(try KernelVMMapProtectResolver().resolve(in: image(words: loop + goodGate + body + badDisallow + nop(2))))
     }
 
     // MARK: - follow-up window uniqueness
@@ -351,6 +424,10 @@ final class KernelCodeSigningResolverTests: XCTestCase {
     func testOptInKeysMatchTheComposedPlanGates() {
         XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: KernelPPLTrustCacheResolver.name),
                        KernelPPLTrustCacheResolver.name)
+        XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: KernelMountSuidResolver.name),
+                       KernelMountSuidResolver.name)
+        XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: KernelExecSetuidResolver.name),
+                       KernelExecSetuidResolver.name)
         for name in [KernelPPLAllowInvalidResolver.name, KernelVMFaultCSBypassResolver.name,
                      KernelVMMapProtectResolver.name] {
             XCTAssertEqual(KernelOptInResolvers.optInKey(forResolver: name), KernelCodeSigningResolver.variantKey)
@@ -377,6 +454,17 @@ final class KernelCodeSigningResolverTests: XCTestCase {
             $0.variants(for: KernelCodeSigningResolver.variantKey) == nil
         })
         XCTAssertTrue(KernelOptInResolvers.isUnused(resolver: name, by: notOptedIn))
+        XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelMountSuidResolver.name, by: nil))
+        let mountSuidNotOptedIn = try XCTUnwrap(KernelResolverProfileRegistry.profiles.first {
+            $0.variants(for: KernelMountSuidResolver.name) == nil
+        })
+        let mountSuidOptedIn = try XCTUnwrap(KernelResolverProfileRegistry.profiles.first {
+            $0.variants(for: KernelMountSuidResolver.name) != nil
+        })
+        XCTAssertTrue(KernelOptInResolvers.isUnused(resolver: KernelMountSuidResolver.name, by: mountSuidNotOptedIn))
+        XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelMountSuidResolver.name, by: mountSuidOptedIn))
+        XCTAssertTrue(KernelOptInResolvers.isUnused(resolver: KernelExecSetuidResolver.name, by: mountSuidNotOptedIn))
+        XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelExecSetuidResolver.name, by: mountSuidOptedIn))
         XCTAssertFalse(KernelOptInResolvers.isUnused(resolver: KernelExceptionPortResolver.name, by: notOptedIn))
     }
 

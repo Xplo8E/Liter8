@@ -1,0 +1,104 @@
+{
+  "expectedOutputSHA256" : "c3d4c7a512243a3d10cda05315667464c6d9aba0989c84a670a0ef956410efbf",
+  "expectedPatches" : [
+    {
+      "id" : "kernel.valeria.class-command-registration.inactive-owner-check",
+      "offset" : 47386768,
+      "originalBytes" : "686a40f9",
+      "replacementBytes" : "ec518497"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.0",
+      "offset" : 14964800,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "5f2403d5"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.1",
+      "offset" : 14964804,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "7f2303d5"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.2",
+      "offset" : 14964808,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f57bbfa9"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.3",
+      "offset" : 14964812,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f50301aa"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.4",
+      "offset" : 14964816,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "686a40f9"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.5",
+      "offset" : 14964820,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "c80000b4"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.6",
+      "offset" : 14964824,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "094940b9"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.7",
+      "offset" : 14964828,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "89000036"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.8",
+      "offset" : 14964832,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e00313aa"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.9",
+      "offset" : 14964836,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "71ae7b94"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.10",
+      "offset" : 14964840,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e8031faa"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.11",
+      "offset" : 14964844,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "e10315aa"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.12",
+      "offset" : 14964848,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "f57bc1a8"
+    },
+    {
+      "id" : "kernel.valeria.registration-shim.13",
+      "offset" : 14964852,
+      "originalBytes" : "00000000",
+      "replacementBytes" : "ff0f5fd6"
+    }
+  ],
+  "expectedSize" : 58114048,
+  "resolver" : "kernel-valeria",
+  "sha256" : "181893658858bf8a66d2bc60a54da70eb9f7324b1ddbd07295e178b0d9674782",
+  "target" : {
+    "board" : "d331ap",
+    "build" : "22H390",
+    "component" : "kernelcache.release.iphone11",
+    "device" : "iPhone XS"
+  }
+}

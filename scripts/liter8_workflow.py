@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -104,15 +104,48 @@ class Context:
     normal_ibss_additional_plans: tuple[str, ...] = ()
     restore_ibss_additional_plans: tuple[str, ...] = ()
     preserve_im4p_compression: bool = False
+    patches_restore_ibec: bool = True
     normal_boot_static_trust_cache: bool = False
     optional_passthrough_firmware: frozenset[str] = frozenset()
+    # The iBSS/restore and iBSS/normal boot-argument literals, already
+    # serial-adjusted by Swift. Python sends them with `setenv boot-args`, so
+    # it must never hold its own copies.
+    restore_boot_arguments: str = ""
+    normal_boot_arguments: str = ""
+    # The exact identity a TSS request is signed for: productType, deviceClass,
+    # build, productVersion, boardID, chipID.
+    tss: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls) -> "Context":
         context_path = required_environment_path("LITER8_CONTEXT")
         document = json.loads(context_path.read_text())
-        if document.get("schema") != 2:
+        if document.get("schema") != 3:
             raise WorkflowError(f"unsupported Liter8 context schema: {document.get('schema')}")
+
+        boot_arguments = document.get("bootArguments")
+        if not isinstance(boot_arguments, dict):
+            raise WorkflowError("Liter8 context has no boot-argument literals")
+        # Both literals are required rather than defaulted: a missing key means
+        # an old launcher, and a Python-side copy could then drift from the
+        # literal the iBSS resolver baked in.
+        restore_arguments = boot_arguments.get("restore")
+        if not isinstance(restore_arguments, str) or not restore_arguments.strip():
+            raise WorkflowError("Liter8 context bootArguments has no restore literal")
+        normal_arguments = boot_arguments.get("normal")
+        if not isinstance(normal_arguments, str) or not normal_arguments.strip():
+            raise WorkflowError("Liter8 context bootArguments has no normal literal")
+        tss = document.get("tss")
+        if not isinstance(tss, dict):
+            raise WorkflowError("Liter8 context has no TSS identity")
+        for key in ("productType", "deviceClass", "build", "productVersion"):
+            if not isinstance(tss.get(key), str) or not tss[key]:
+                raise WorkflowError(f"Liter8 context TSS identity has no {key}")
+        for key in ("boardID", "chipID"):
+            # bool is an int subclass, so an accepted boolean would silently
+            # become board 0 or 1 in the TSS request.
+            if not isinstance(tss.get(key), int) or isinstance(tss.get(key), bool):
+                raise WorkflowError(f"Liter8 context TSS identity has no {key}")
 
         # Boot policy is required context, even when its arrays are empty. A
         # missing key means an old launcher produced this file, not that the
@@ -132,6 +165,13 @@ class Context:
         static_trust_cache = boot_plan.get("normalBootUsesStaticTrustCache")
         if not isinstance(static_trust_cache, bool):
             raise WorkflowError("Liter8 context boot plan has no normal-boot trust cache policy")
+        # A build whose iBoot refuses any modified iBEC keeps the shipped
+        # container. Required, not defaulted: an absent key means an old launcher
+        # produced this file, and silently patching iBEC would build a restore
+        # image that cannot leave iBSS.
+        patches_restore_ibec = boot_plan.get("patchesRestoreIBEC")
+        if not isinstance(patches_restore_ibec, bool):
+            raise WorkflowError("Liter8 context boot plan has no restore iBEC patch policy")
         # Which passthrough firmware this board may legitimately lack. Required
         # for the same reason as the arrays above: an absent key means an old
         # launcher wrote this file, not that every image is optional. The empty
@@ -159,8 +199,12 @@ class Context:
             normal_ibss_additional_plans=normal_plans,
             restore_ibss_additional_plans=restore_plans,
             preserve_im4p_compression=preserve_compression,
+            patches_restore_ibec=patches_restore_ibec,
             normal_boot_static_trust_cache=static_trust_cache,
             optional_passthrough_firmware=frozenset(optional_firmware),
+            restore_boot_arguments=restore_arguments,
+            normal_boot_arguments=normal_arguments,
+            tss=dict(tss),
         )
 
     def component(self, name: str, *, in_cfw: bool = False) -> Path:
@@ -318,7 +362,7 @@ class Context:
                 command.append("--preserve-compression")
             run(command)
             os.replace(temporary_path, target)
-            if temporary_records_path is not None:
+            if temporary_records_path is not None and records_path is not None:
                 # Publish the matching evidence only after the patched target
                 # occupies its final path. A failure before this point keeps
                 # both the old target and any old record file intact.
@@ -333,7 +377,7 @@ class Context:
         """Bind later verification to the exact artifact written by this run."""
         hashes = self.state / "artifact-hashes"
         hashes.mkdir(exist_ok=True)
-        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        digest = sha256_file(target)
         (hashes / f"{record_name}.sha256").write_text(f"{digest}\n")
 
 
@@ -353,6 +397,9 @@ def required_environment_path(name: str) -> Path:
     return Path(value).expanduser().resolve()
 
 
+_EXECUTABLE_PROBE_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
 def _can_execute(executable: str) -> bool:
     """Can this binary be launched at all on this host?
 
@@ -361,6 +408,15 @@ def _can_execute(executable: str) -> bool:
     exec failure raises OSError, and a dyld failure kills the child with a
     signal rather than letting it exit, which is a negative return code.
     """
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        st = os.stat(executable)
+        cache_key = (executable, st.st_mtime_ns, st.st_size)
+        cached = _EXECUTABLE_PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        pass
     try:
         result = subprocess.run(
             [executable, "--version"],
@@ -369,11 +425,14 @@ def _can_execute(executable: str) -> bool:
             stderr=subprocess.DEVNULL,
             timeout=20,
         )
+        ok = result.returncode >= 0
     except OSError:
-        return False
+        ok = False
     except subprocess.TimeoutExpired:
-        return True
-    return result.returncode >= 0
+        ok = True
+    if cache_key is not None:
+        _EXECUTABLE_PROBE_CACHE[cache_key] = ok
+    return ok
 
 
 def runnable_tool(*names: str) -> str | None:

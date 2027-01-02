@@ -1,94 +1,148 @@
 /*
- * l8_passcodematch - the confirm-step plaintext hook (build 13h).
+ * l8_passcodematch - confirm-step passcode equality hook for Preferences.
  *
- * The set-passcode confirm compare is client-side: -[LAPSPasscode isEqual:]
- * -> -[passcode] -> -[data] -> -[LACSExtractablePassword data:] -> the
- * LACS C-level ACM decrypt, which fails SEP-less and raises
- * NSInternalInconsistencyException("Failed to extract passcode data")
- * (measured: both Preferences and coreauthd died of the rethrow, corpses
- * Preferences-2026-11-06-205837.000.ips / coreauthd-...-205837.ips).
+ * During Set/Change Passcode, -[LAPSPasscode isEqual:] compares the first and
+ * confirmation entries. On SEP-less / slot-0-less boots the stock path
+ * extracts plaintext via LACSExtractablePassword -> ACM decrypt and throws
+ * NSInternalInconsistencyException.
  *
- * The plaintext only exists at init: -[LAPSPasscode
- * initWithLocalizedPasscode:type:] / initWithPasscode:type: receive the
- * entered string and immediately wrap it into the extractable password.
- * This section records that string on the object (associated reference)
- * and serves -[data] from it, so the confirm compare runs on plaintext
- * equality without touching the SEP-bound crypto.
+ * This section hooks initWithPasscode:type:, initWithLocalizedPasscode:type:,
+ * and isEqual: on LAPSPasscode. It NEVER retains plaintext NSString objects:
+ * on init it encodes the UTF-8 bytes into a transient stack/heap buffer,
+ * computes a 32-byte per-process random-keyed HMAC-SHA256 digest, immediately
+ * scrubs the temporary buffer with memset_s, and attaches ONLY the 32-byte
+ * digest for constant-time comparison in isEqual:.
  *
- * Marker-gated; forwards everything when the marker is off.
+ * Marker-gated and process-scoped to Preferences.
  */
+#define __STDC_WANT_LIB_EXT1__ 1
 #import "l8_hooking.h"
-#import <os/log.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
-#import <stdatomic.h>
 
-static char kL8PasscodeStringKey;
+#include <CommonCrypto/CommonCrypto.h>
+#include <dispatch/dispatch.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char kL8PasscodeDigestKey;
 
 static IMP gOriginalInitPasscode;
 static IMP gOriginalInitLocalized;
-static IMP gOriginalData;
+static IMP gOriginalIsEqual;
 
+static uint8_t gProcessHmacKey[CC_SHA256_DIGEST_LENGTH];
 static atomic_bool gMatchInstalled = ATOMIC_VAR_INIT(false);
 
 BOOL l8_passcodematch_installed(void) {
     return atomic_load(&gMatchInstalled);
 }
 
-/* @@:@@ - (id)string, (id)type. The original throws when the passcode type
- * rejects the string; only successful objects get the string associated. */
+static void l8_ensure_hmac_key(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        arc4random_buf(gProcessHmacKey, sizeof(gProcessHmacKey));
+    });
+}
+
+static NSData *l8_compute_passcode_digest(NSString *string) {
+    if (string == nil || ![string isKindOfClass:[NSString class]]) return nil;
+    NSUInteger charLen = [string length];
+    if (charLen == 0) return nil;
+
+    NSUInteger maxBytes = [string maximumLengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (maxBytes == 0 || maxBytes > 4096) return nil;
+
+    char stackBuf[256];
+    size_t bufCap = maxBytes <= sizeof(stackBuf) ? sizeof(stackBuf) : maxBytes;
+    char *buf = bufCap <= sizeof(stackBuf) ? stackBuf : (char *)malloc(bufCap);
+    if (buf == NULL) return nil;
+
+    NSUInteger usedLen = 0;
+    NSRange remaining = NSMakeRange(0, charLen);
+    BOOL ok = [string getBytes:buf
+                     maxLength:bufCap
+                    usedLength:&usedLen
+                      encoding:NSUTF8StringEncoding
+                       options:0
+                         range:NSMakeRange(0, charLen)
+                remainingRange:&remaining];
+    NSData *digestData = nil;
+    if (ok && remaining.length == 0 && usedLen > 0) {
+        l8_ensure_hmac_key();
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CCHmac(kCCHmacAlgSHA256, gProcessHmacKey, sizeof(gProcessHmacKey),
+               buf, usedLen, digest);
+        digestData = [[[NSData alloc] initWithBytes:digest length:sizeof(digest)] autorelease];
+        memset_s(digest, sizeof(digest), 0, sizeof(digest));
+    }
+
+    memset_s(buf, bufCap, 0, bufCap);
+    if (buf != stackBuf) {
+        free(buf);
+    }
+    return digestData;
+}
+
 static id l8_passcode_init(id self, SEL sel, id string, id type, IMP original) {
+    if (original == NULL) return nil;
     id result = ((id (*)(id, SEL, id, id))original)(self, sel, string, type);
-    if (result != nil && l8_marker_enabled()) {
-        objc_setAssociatedObject(result, &kL8PasscodeStringKey, string,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (result != nil && l8_is_preferences_process() && l8_marker_enabled()) {
+        NSData *digest = l8_compute_passcode_digest((NSString *)string);
+        if (digest != nil) {
+            objc_setAssociatedObject(result, &kL8PasscodeDigestKey, digest,
+                                     OBJC_ASSOCIATION_COPY_NONATOMIC);
+        }
     }
     return result;
 }
 
 static id l8_passcode_initPasscode(id self, SEL sel, id string, id type) {
-    return l8_passcode_init(self, sel, string, type, gOriginalInitPasscode);
+    return l8_passcode_init(self, sel, string, type, L8_LOAD_IMP(gOriginalInitPasscode));
 }
 
 static id l8_passcode_initLocalized(id self, SEL sel, id string, id type) {
-    return l8_passcode_init(self, sel, string, type, gOriginalInitLocalized);
+    return l8_passcode_init(self, sel, string, type, L8_LOAD_IMP(gOriginalInitLocalized));
 }
 
-/* @@: - the original returns an autoreleased NSData (or empty). */
-static id l8_passcode_data(id self, SEL sel) {
-    if (l8_marker_enabled()) {
-        NSString *string = objc_getAssociatedObject(self, &kL8PasscodeStringKey);
-        if (string != nil) {
-            NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
-            if (data != nil) {
-                return data; /* factory: autoreleased, matches the original */
-            }
+static BOOL l8_passcode_isEqual(id self, SEL sel, id other) {
+    if (l8_is_preferences_process() && l8_marker_enabled()) {
+        if (self == other) return YES;
+        if (other == nil) return NO;
+        NSData *d1 = objc_getAssociatedObject(self, &kL8PasscodeDigestKey);
+        NSData *d2 = objc_getAssociatedObject(other, &kL8PasscodeDigestKey);
+        if (d1 != nil && d2 != nil &&
+            [d1 isKindOfClass:[NSData class]] && [d2 isKindOfClass:[NSData class]] &&
+            [d1 length] == CC_SHA256_DIGEST_LENGTH &&
+            [d2 length] == CC_SHA256_DIGEST_LENGTH) {
+            return timingsafe_bcmp([d1 bytes], [d2 bytes], CC_SHA256_DIGEST_LENGTH) == 0;
         }
     }
-    return ((id (*)(id, SEL))gOriginalData)(self, sel);
+    IMP orig = L8_LOAD_IMP(gOriginalIsEqual);
+    if (orig != NULL) {
+        return ((BOOL (*)(id, SEL, id))orig)(self, sel, other);
+    }
+    return self == other;
 }
 
 void l8_passcodematch_install_if_ready(void) {
-    if (atomic_load(&gMatchInstalled)) return;
+    if (!l8_is_preferences_process()) return;
     Class cls = objc_lookUpClass("LAPSPasscode");
-    if (cls == Nil) {
-        /* LocalAuthenticationEmbeddedUI not loaded yet; the image-load
-         * callback retries on the next family image. */
-        return;
-    }
-    atomic_store(&gMatchInstalled, true);
-    static const char *const initEncodings[] = {"@@:@@", "c@:@@"};
-    static const char *const dataEncodings[] = {"@@:", "c@:"};
-    int hooked = 0;
-    hooked |= l8_swap_any(class_getInstanceMethod(cls, sel_registerName("initWithPasscode:type:")),
-                          "LAPSPasscode initWithPasscode:type:", 4, initEncodings, 2,
-                          (IMP)l8_passcode_initPasscode, &gOriginalInitPasscode) << 0;
-    hooked |= l8_swap_any(class_getInstanceMethod(cls, sel_registerName("initWithLocalizedPasscode:type:")),
-                          "LAPSPasscode initWithLocalizedPasscode:type:", 4, initEncodings, 2,
-                          (IMP)l8_passcode_initLocalized, &gOriginalInitLocalized) << 1;
-    hooked |= l8_swap_any(class_getInstanceMethod(cls, sel_registerName("data")),
-                          "LAPSPasscode data", 2, dataEncodings, 2,
-                          (IMP)l8_passcode_data, &gOriginalData) << 2;
-    os_log_error(OS_LOG_DEFAULT, "l8passcodematch: confirm-compare hook mask 0x%x in pid %d",
-                 hooked, getpid());
+    if (cls == Nil) return;
+
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        static const char *const initEncodings[] = {"@@:@@"};
+        static const char *const isEqualEncodings[] = {"B@:@", "c@:@"};
+
+        (void)l8_swap_any(class_getInstanceMethod(cls, sel_registerName("initWithPasscode:type:")),
+                          "LAPSPasscode initWithPasscode:type:", 4, initEncodings, 1,
+                          (IMP)l8_passcode_initPasscode, &gOriginalInitPasscode);
+        (void)l8_swap_any(class_getInstanceMethod(cls, sel_registerName("initWithLocalizedPasscode:type:")),
+                          "LAPSPasscode initWithLocalizedPasscode:type:", 4, initEncodings, 1,
+                          (IMP)l8_passcode_initLocalized, &gOriginalInitLocalized);
+        (void)l8_swap_any(class_getInstanceMethod(cls, sel_registerName("isEqual:")),
+                          "LAPSPasscode isEqual:", 3, isEqualEncodings, 2,
+                          (IMP)l8_passcode_isEqual, &gOriginalIsEqual);
+        atomic_store(&gMatchInstalled, true);
+    });
 }

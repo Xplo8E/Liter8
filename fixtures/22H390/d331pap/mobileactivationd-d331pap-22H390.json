@@ -1,0 +1,44 @@
+{
+  "expectedOutputSHA256" : "780286aa9f3a5bd80320b5a7841623c4b1886425d611ad1e66deba4094f5e5b4",
+  "expectedPatches" : [
+    {
+      "id" : "mobileactivationd.should-hactivate",
+      "offset" : 95056,
+      "originalBytes" : "00504039",
+      "replacementBytes" : "20008052"
+    },
+    {
+      "id" : "mobileactivationd.activation-state.migration-gate",
+      "offset" : 6304,
+      "originalBytes" : "76050036",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "mobileactivationd.activation-state.adrp",
+      "offset" : 6400,
+      "originalBytes" : "28130090",
+      "replacementBytes" : "c0130090"
+    },
+    {
+      "id" : "mobileactivationd.activation-state.add",
+      "offset" : 6404,
+      "originalBytes" : "08413b91",
+      "replacementBytes" : "00402b91"
+    },
+    {
+      "id" : "mobileactivationd.activation-state.dereference",
+      "offset" : 6408,
+      "originalBytes" : "000140f9",
+      "replacementBytes" : "1f2003d5"
+    }
+  ],
+  "expectedSize" : 3018768,
+  "resolver" : "mobileactivationd",
+  "sha256" : "17076de71a65e1096c74ee87ee6d4460748f2dfc7ffb9760ba4cf8439bfbb26e",
+  "target" : {
+    "board" : "d331pap",
+    "build" : "22H390",
+    "component" : "mobileactivationd",
+    "device" : "iPhone XS Max"
+  }
+}

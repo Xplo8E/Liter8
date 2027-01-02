@@ -12,7 +12,10 @@
 
 set -eu
 BASE="$(cd "$(dirname "$0")" && pwd)"
-. "$BASE/../build_common.sh"
+TOOLS="$BASE/../../tools"
+. "$BASE/../build-common.sh"
+l8_resolve_ldid "$TOOLS"
+l8_resolve_ios_sdk
 # Deterministic-build note: the hardware-validated binary (E04 full-pass
 # matrix, byte-identical check against the deployed dylib) was produced with
 # Xcode 27.0 (27A266a), iPhoneOS27.0 SDK. Same toolchain + source = same
@@ -36,7 +39,7 @@ lipo -create "$BASE/l8keychain_arm64.dylib" "$BASE/l8keychain_arm64e.dylib" \
 rm -f "$BASE/l8keychain_arm64.dylib" "$BASE/l8keychain_arm64e.dylib"
 "$LDID" -S -Icom.liter8.l8keychain -Cadhoc "$OUT"
 
-require_slices "$OUT"
+l8_verify_fat_slices "$OUT"
 # The interpose section is the whole mechanism: two entries, wrap + unwrap,
 # each entry a replacement/replacee pointer pair (0x20 bytes total).
 n=$(otool -arch arm64 -l "$OUT" | grep -A3 'sectname __interpose' | awk '/size/{print $2}' | head -1)
@@ -49,6 +52,7 @@ otool -arch arm64 -L "$OUT" | grep -q '/System/Library/PrivateFrameworks/AppleKe
 # entry, so the check counts unique names).
 imports=$(otool -arch arm64 -Iv "$OUT" 2>/dev/null | grep '_aks_' | awk '{print $3}' | sort -u | wc -l | tr -d ' ')
 [ "$imports" = "2" ] || { echo "[!] expected 2 unique aks_* imports, found $imports" >&2; exit 1; }
-require_no_entitlements "$OUT"
+[ -z "$("$LDID" -e "$OUT")" ] \
+    || { echo "[!] l8keychain unexpectedly carries entitlements" >&2; exit 1; }
 
 echo "[+] $OUT ($archs, securityd-only software class-key interposer)"

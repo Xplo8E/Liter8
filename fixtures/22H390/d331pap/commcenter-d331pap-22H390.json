@@ -1,0 +1,32 @@
+{
+  "expectedOutputSHA256" : "52b23a4a3e162243471580dc0b31cc5c126dd0f191173ca7b7584e76ffe68904",
+  "expectedPatches" : [
+    {
+      "id" : "commcenter.data-connection.context-index",
+      "offset" : 8405608,
+      "originalBytes" : "e1010054",
+      "replacementBytes" : "0f000014"
+    },
+    {
+      "id" : "commcenter.data-settings.activation-status",
+      "offset" : 6493040,
+      "originalBytes" : "60040036",
+      "replacementBytes" : "1f2003d5"
+    },
+    {
+      "id" : "commcenter.data-settings.activate-baseband-state",
+      "offset" : 6506680,
+      "originalBytes" : "a0030036",
+      "replacementBytes" : "1f2003d5"
+    }
+  ],
+  "expectedSize" : 31113088,
+  "resolver" : "commcenter-data-activation",
+  "sha256" : "77ef543a172aa293c1cbc43829789a8b83acafb468bf558b20b57dc2a7d8c44e",
+  "target" : {
+    "board" : "d331pap",
+    "build" : "22H390",
+    "component" : "CommCenter",
+    "device" : "iPhone XS Max"
+  }
+}
