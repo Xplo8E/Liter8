@@ -809,7 +809,7 @@ specs: list[tuple[list[Path], str, str, str, str]] = [
     ([rdir / "lhook.dylib", rdir / "usr/lib/lhook"], "/mnt1/usr/lib/lhook", "0755", "macho", "none"),
     ([rdir / "systemhook.dylib", rdir / "usr/lib/systemhook.dylib"], "/mnt1/usr/lib/systemhook.dylib", "0755", "macho", "none"),
     ([rdir / "l8hybrid27.dylib", rdir / "usr/lib/l8hybrid27.dylib"], "/mnt1/usr/lib/l8hybrid27.dylib", "0755", "macho", "none"),
-    ([rdir / "sbextissue", rdir / "usr/local/bin/sbextissue"], "/mnt1/usr/local/bin/sbextissue", "0755", "macho", "container"),
+    ([rdir / "sbextissue", rdir / "usr/local/bin/sbextissue"], "/mnt1/usr/local/bin/sbextissue", "0755", "macho", "none"),
     ([rdir / "lhookctl", rdir / "usr/bin/lhookctl"], f"{jbroot}/usr/bin/lhookctl", "0755", "macho", "container"),
     ([rdir / "tweaks/l8sepbag", rdir / "usr/bin/l8sepbag"], f"{jbroot}/usr/bin/l8sepbag", "0755", "macho", "container"),
     ([rdir / "usr/local/bin/l8boot", rdir / "l8boot", siblings_parent / "boothelper/l8boot"], "/mnt1/usr/local/bin/l8boot", "0755", "macho", "container"),
